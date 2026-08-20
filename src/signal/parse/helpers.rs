@@ -64,7 +64,12 @@ fn sanitize_file_name(name: &str) -> String {
 
 /// `download_dir.join(name)` if it resolves inside `download_dir`
 /// (defense-in-depth against traversal and symlinks pointing out).
-fn contained_path(download_dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+/// Returns the plain, non-canonical join, so callers keep the path the
+/// user configured. Shared with the native backend (#643 U14).
+pub(crate) fn contained_dest(
+    download_dir: &std::path::Path,
+    name: &str,
+) -> Option<std::path::PathBuf> {
     let dest = download_dir.join(name);
     let canon_dir = download_dir
         .canonicalize()
@@ -154,35 +159,12 @@ pub(crate) fn parse_attachment(
         .and_then(|v| v.as_str())
         .unwrap_or("application/octet-stream")
         .to_string();
-    let filename = value
-        .get("filename")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+    let filename = value.get("filename").and_then(|v| v.as_str());
 
-    // Generate a filename if signal-cli didn't provide one
-    let mut effective_name = filename.clone().unwrap_or_else(|| {
-        let ext = mime_to_ext(&content_type);
-        // Use last 8 chars of attachment ID for uniqueness
-        format!("{}.{ext}", short_id(&id))
-    });
+    // Sanitize the effective name (may be generated if filename is missing)
+    let effective_name = sanitize_attachment_name(filename, &id, &content_type);
 
-    // Strip doubled extension (e.g. "photo.jpg.jpg" → "photo.jpg")
-    if let Some(dot_pos) = effective_name.rfind('.') {
-        let ext = &effective_name[dot_pos..]; // e.g. ".jpg"
-        let base = &effective_name[..dot_pos];
-        if base.ends_with(ext) {
-            effective_name = base.to_string();
-        }
-    }
-
-    // Sanitize filename: strip path separators and traversal sequences
-    // to prevent writes outside the download directory.
-    effective_name = sanitize_file_name(&effective_name);
-    if effective_name.is_empty() {
-        effective_name = format!("{}.bin", short_id(&id));
-    }
-
-    let dest = contained_path(download_dir, &effective_name)?;
+    let dest = contained_dest(download_dir, &effective_name)?;
 
     // Find source: "file" field from JSON, or signal-cli's attachment storage
     let src = value
@@ -250,7 +232,7 @@ fn place_attachment(
     let fallback = || Some(src.to_string_lossy().into_owned());
     for candidate in candidates {
         let candidate = sanitize_file_name(&candidate);
-        let Some(dest) = contained_path(download_dir, &candidate) else {
+        let Some(dest) = contained_dest(download_dir, &candidate) else {
             continue;
         };
         let local = Some(dest.to_string_lossy().into_owned());
@@ -352,21 +334,89 @@ fn find_signal_cli_attachment(id: &str, content_type: &str) -> Option<std::path:
 }
 
 /// Map common MIME types to file extensions
-fn mime_to_ext(mime: &str) -> &str {
+pub(crate) fn mime_to_ext(mime: &str) -> &str {
     match mime {
         "image/jpeg" => "jpg",
         "image/png" => "png",
         "image/gif" => "gif",
         "image/webp" => "webp",
+        "image/heic" => "heic",
         "video/mp4" => "mp4",
         "video/quicktime" => "mov",
         "audio/mpeg" => "mp3",
         "audio/ogg" => "ogg",
         "audio/aac" => "aac",
+        "audio/mp4" => "m4a",
+        "audio/wav" => "wav",
         "application/pdf" => "pdf",
         "text/plain" => "txt",
         _ => "bin",
     }
+}
+
+/// Map file extensions to MIME types. Case-insensitive. Covers outgoing uploads.
+/// Used by the native backend for encoding attachment metadata.
+#[allow(dead_code)]
+pub(crate) fn ext_to_mime(path: &std::path::Path) -> String {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    let mime = match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "heic" => "image/heic",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "ogg" => "audio/ogg",
+        "aac" => "audio/aac",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        _ => "application/octet-stream",
+    };
+
+    mime.to_string()
+}
+
+/// Sanitize an attachment filename to prevent path traversal attacks.
+/// Generates a name from attachment ID + MIME type if filename is None.
+/// Strips doubled extensions, path separators, and traversal sequences.
+pub(crate) fn sanitize_attachment_name(
+    filename: Option<&str>,
+    id: &str,
+    content_type: &str,
+) -> String {
+    // Generate a filename if signal-cli didn't provide one
+    let mut effective_name = filename.map(str::to_string).unwrap_or_else(|| {
+        let ext = mime_to_ext(content_type);
+        // Use last 8 chars of attachment ID for uniqueness
+        format!("{}.{ext}", short_id(id))
+    });
+
+    // Strip doubled extension (e.g. "photo.jpg.jpg" → "photo.jpg")
+    if let Some(dot_pos) = effective_name.rfind('.') {
+        let ext = &effective_name[dot_pos..]; // e.g. ".jpg"
+        let base = &effective_name[..dot_pos];
+        if base.ends_with(ext) {
+            effective_name = base.to_string();
+        }
+    }
+
+    // Sanitize filename: strip path separators and traversal sequences
+    // to prevent writes outside the download directory.
+    effective_name = sanitize_file_name(&effective_name);
+    if effective_name.is_empty() {
+        effective_name = format!("{}.bin", short_id(id));
+    }
+
+    effective_name
 }
 
 /// Format an expiration timer value as a human-readable string.
@@ -739,5 +789,52 @@ mod tests {
 
         assert!(first[0].image_created_by_siggy);
         assert!(!again[0].image_created_by_siggy, "second parse reuses it");
+    }
+
+    #[test]
+    fn traversal_names_are_sanitized_and_contained() {
+        let dir = tempfile::tempdir().unwrap();
+        let canon_dir = dir
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|_| dir.path().to_path_buf());
+        for hostile in ["../../.bashrc", "/etc/passwd", "..\\..\\evil.exe"] {
+            let name = sanitize_attachment_name(Some(hostile), "attid1234", "text/plain");
+            assert!(
+                !name.contains('/') && !name.contains('\\') && !name.contains(".."),
+                "sanitized name must not carry separators or traversal: {name}"
+            );
+            let dest =
+                contained_dest(dir.path(), &name).expect("sanitized name must be containable");
+            assert!(dest.starts_with(&canon_dir));
+        }
+    }
+
+    #[test]
+    fn missing_filename_generates_id_derived_name() {
+        // Last 8 chars of the id + mime-derived extension - the exact
+        // generation parse_attachment performs today ("someattachmentid"
+        // is 16 chars; its last 8 are "chmentid"). If mime_to_ext maps
+        // image/jpeg to something other than "jpg", fix THIS literal to
+        // match the existing helper, never the helper to match the test.
+        let name = sanitize_attachment_name(None, "someattachmentid", "image/jpeg");
+        assert_eq!(name, "chmentid.jpg");
+    }
+
+    #[test]
+    fn ext_to_mime_maps_common_types() {
+        use std::path::Path;
+        assert_eq!(ext_to_mime(Path::new("a.jpg")), "image/jpeg");
+        assert_eq!(ext_to_mime(Path::new("a.PNG")), "image/png");
+        assert_eq!(ext_to_mime(Path::new("a.gif")), "image/gif");
+        assert_eq!(ext_to_mime(Path::new("a.webp")), "image/webp");
+        assert_eq!(ext_to_mime(Path::new("a.mp4")), "video/mp4");
+        assert_eq!(ext_to_mime(Path::new("a.aac")), "audio/aac");
+        assert_eq!(ext_to_mime(Path::new("a.pdf")), "application/pdf");
+        assert_eq!(
+            ext_to_mime(Path::new("a.unknownext")),
+            "application/octet-stream"
+        );
+        assert_eq!(ext_to_mime(Path::new("noext")), "application/octet-stream");
     }
 }
