@@ -115,7 +115,13 @@ mod native_impl {
         // of being lost.
         let db_path = crate::resolve_db_path(config);
         let journal_db = db_path.exists().then_some(db_path);
-        let engine = supervisor::spawn(store::store_file(&config.account), journal_db)?;
+        // Same download dir as the TUI, so attachments a oneshot pulls (and
+        // the journaled paths replayed later) land where the TUI looks.
+        let engine = supervisor::spawn(
+            store::store_file(&config.account),
+            journal_db,
+            config.download_dir.clone(),
+        )?;
         Ok(NativeHeadless::new(engine))
     }
 
