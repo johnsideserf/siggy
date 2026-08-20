@@ -175,7 +175,9 @@ async fn ensure_manager<'a>(
     slot.as_mut()
 }
 
-async fn load_manager(store_file: &Path) -> anyhow::Result<Manager<SqliteStore, Registered>> {
+pub(super) async fn load_manager(
+    store_file: &Path,
+) -> anyhow::Result<Manager<SqliteStore, Registered>> {
     // Already held via supervisor::spawn; kept so no store open bypasses
     // the single-instance guard (#685).
     super::store::lock_store(store_file)?;
