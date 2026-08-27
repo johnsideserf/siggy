@@ -242,6 +242,8 @@ mod native_impl {
                     token: token.clone(),
                     group_id: recipient,
                     body,
+                    // Text-only oneshot (`send_text`).
+                    attachment: None,
                     timestamp_ms: wire_ts as u64,
                 }
             } else {
@@ -249,6 +251,8 @@ mod native_impl {
                     token: token.clone(),
                     recipient,
                     body,
+                    // Text-only oneshot (`send_text`).
+                    attachment: None,
                     timestamp_ms: wire_ts as u64,
                 }
             };
