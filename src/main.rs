@@ -584,7 +584,9 @@ async fn main() -> Result<()> {
                 eprintln!("Usage: siggy [OPTIONS]");
                 eprintln!();
                 eprintln!("Options:");
-                eprintln!("  -a, --account <NUMBER>  Phone number (E.164 format)");
+                eprintln!(
+                    "  -a, --account <NUMBER>  Phone number (E.164 format); not saved. Env: SIGGY_ACCOUNT"
+                );
                 eprintln!("  -c, --config <PATH>     Config file path");
                 eprintln!("      --setup             Run first-time setup wizard");
                 eprintln!(
@@ -651,10 +653,10 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    // Account precedence (#719): -a > SIGGY_ACCOUNT > secrets file > legacy
+    // config.toml. load() resolves the last three; -a is session-only.
     let mut config = Config::load(config_path)?;
-    if let Some(acct) = account {
-        config.account = acct;
-    }
+    config.apply_cli_account(account);
 
     // Refuse to run with `proxy` set (#656): the old passthrough used a
     // signal-cli flag that never existed, and every other spawn (linking,
