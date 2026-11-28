@@ -51,6 +51,8 @@ sidebar_on_right = false
 theme = "Default"
 keybinding_profile = "Default"
 settings_profile = "Default"
+update_check = true
+install_method = "auto"
 ```
 
 ### Field reference
@@ -87,6 +89,8 @@ settings_profile = "Default"
 | `theme` | string | `"Default"` | Color theme name |
 | `keybinding_profile` | string | `"Default"` | Keybinding profile (`Default`, `Emacs`, `Minimal`, or custom) |
 | `settings_profile` | string | `"Default"` | Settings profile preset (`Default`, `Minimal`, `Full`, or custom) |
+| `update_check` | bool | `true` | Offer the manual "Check for updates" action (`u` in About, `/update`). `false` hides it everywhere, e.g. for distro packages. siggy never checks on its own; see [Checking for updates](features.md#checking-for-updates) |
+| `install_method` | string | `"auto"` | Which upgrade command the update check suggests: `auto` (detect locally from the binary's location), `brew`, `cargo`, or `manual` (show the release link and README install options). Any value but `auto` skips detection |
 
 > **Removed: `proxy`.** Earlier versions documented a `proxy` field that was passed to
 > signal-cli as `--proxy`, a flag signal-cli does not have, so it never worked and

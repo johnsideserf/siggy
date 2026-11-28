@@ -982,7 +982,7 @@ pub fn handle_overlay_key(app: &mut App, code: KeyCode) -> (bool, Option<SendReq
             (true, send)
         }
         OverlayKind::About => {
-            app.close_overlay();
+            app.handle_about_key(code);
             (true, None)
         }
         OverlayKind::Profile => {

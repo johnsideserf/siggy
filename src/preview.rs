@@ -73,7 +73,9 @@ fn fetch_preview(url: &str) -> Result<LinkPreview, String> {
     })
 }
 
-fn agent() -> ureq::Agent {
+/// ureq agent with the whole-fetch timeout. Also used by the update check
+/// (`crate::update_check`).
+pub(crate) fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(FETCH_TIMEOUT))
         .build()

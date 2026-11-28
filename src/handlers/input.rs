@@ -150,6 +150,10 @@ pub fn handle_input(app: &mut App) -> Option<SendRequest> {
             app.open_overlay(OverlayKind::About);
             None
         }
+        InputAction::CheckUpdate => {
+            app.check_for_updates(true);
+            None
+        }
         InputAction::Keybindings => {
             app.open_overlay(OverlayKind::Keybindings);
             app.keybindings_overlay.index = 0;

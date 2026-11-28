@@ -31,6 +31,10 @@ pub struct CommandInfo {
     pub description: &'static str,
 }
 
+/// The manual update check (#753). Hidden from the palette and autocomplete
+/// when `update_check = false`.
+pub const UPDATE_COMMAND: &str = "/update";
+
 pub const COMMANDS: &[CommandInfo] = &[
     CommandInfo {
         name: "/join",
@@ -151,6 +155,12 @@ pub const COMMANDS: &[CommandInfo] = &[
         alias: "",
         args: "",
         description: "About siggy",
+    },
+    CommandInfo {
+        name: UPDATE_COMMAND,
+        alias: "",
+        args: "",
+        description: "Check for updates (one request to GitHub)",
     },
     CommandInfo {
         name: "/keybindings",
@@ -277,6 +287,8 @@ pub enum InputAction {
     Profile,
     /// Show about overlay
     About,
+    /// Check GitHub for a newer release (manual only, #753)
+    CheckUpdate,
     /// Open keybindings overlay
     Keybindings,
     /// Open the emoji picker overlay (optional initial search filter)
@@ -383,6 +395,7 @@ pub fn parse_input(input: &str) -> InputAction {
         "/verify" | "/v" => InputAction::Verify,
         "/profile" => InputAction::Profile,
         "/about" => InputAction::About,
+        UPDATE_COMMAND => InputAction::CheckUpdate,
         "/keybindings" | "/kb" => InputAction::Keybindings,
         "/export" => parse_export_args(&arg),
         "/preview" => {
@@ -683,6 +696,7 @@ mod tests {
     #[case("/v", InputAction::Verify)]
     #[case("/profile", InputAction::Profile)]
     #[case("/about", InputAction::About)]
+    #[case("/update", InputAction::CheckUpdate)]
     #[case("/keybindings", InputAction::Keybindings)]
     #[case("/kb", InputAction::Keybindings)]
     #[case("/bell", InputAction::ToggleBell(None))]

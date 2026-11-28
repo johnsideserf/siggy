@@ -448,6 +448,43 @@ to edit inline, and Save to push changes to Signal's servers.
 Use `/about` to see the app version, description, author, license, and
 repository link.
 
+## Checking for updates
+
+Press `u` in the About overlay, or run `/update` (which opens About for you),
+to check whether a newer siggy release exists. The result shows in About and
+on the status bar:
+
+- "You're up to date (vX.Y.Z)" or "vA.B.C available (you have vX.Y.Z)"
+- a link to the release page
+- how siggy thinks it was installed, and why (for example
+  `Detected: Homebrew (binary at /opt/homebrew/Cellar/siggy/...)`)
+- the upgrade command for that install method. Press `c` to copy it to the
+  clipboard (or the release link, when there is no single command).
+
+**Update check: one request to GitHub when you press it, nothing else.
+Install detection is local only.** siggy never checks at startup or in the
+background. The check is a single `GET` of
+`https://api.github.com/repos/johnsideserf/siggy/releases/latest` with a
+generic `siggy/<version>` user agent, the same for every user; it does not
+include your install method or anything else about you. siggy does not run
+the upgrade for you.
+
+Install detection looks only at where the running binary lives:
+
+| Binary location | Detected as | Upgrade hint |
+|---|---|---|
+| `.../Cellar/siggy/<ver>/...` | Homebrew | `brew upgrade siggy` |
+| `$CARGO_HOME/bin` (default `~/.cargo/bin`), and siggy is listed in `$CARGO_HOME/.crates2.json` | cargo | `cargo install siggy --locked` |
+| `/usr/bin` or `/usr/local/bin` | system package (e.g. AUR `siggy-bin`) | update it with your package manager |
+| `~/.local/bin` | install.sh (a best guess) | the `install.sh` one-liner from the README |
+| `%LOCALAPPDATA%\siggy\siggy.exe` | install.ps1 | the `install.ps1` one-liner from the README |
+| anywhere else | unknown | the release page and the README install options |
+
+If the guess is wrong, set `install_method` in the config (`"brew"`,
+`"cargo"` or `"manual"`) to skip detection. Packagers who want their package
+manager to own updates can set `update_check = false`, which removes the `u`
+key and the `/update` command. See [Configuration](configuration.md).
+
 ## Sidebar position
 
 The sidebar can be placed on the left (default) or right side of the screen.

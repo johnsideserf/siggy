@@ -1,0 +1,34 @@
+---
+source: src/ui/mod.rs
+expression: output
+---
+ Chats               │╭ Alice ─────────────────────────────────────────────────────────────────────╮
+  ? +15550007777 (1) ││[08:00] <Alice> Good morning! How's your day going?                         │
+  • ##Family (2)     ││    👍  1                                                                    │
+  • Carol (1)        ││● [08:05] <you> Just getting started, coffee in hand                        │
+    ##Rust Devs      ││    ❤️  1                                                                    │
+  ╭ About ───────────────────────────────────────────────────────────────────────────────────────╮ │
+▸ │                                                                                              │ │
+  │  siggy v1.15.1                                                                               │ │
+  │                                                                                              │ │
+  │  A terminal Signal messenger client                                                          │ │
+  │                                                                                              │ │
+  │  Created by John Sideserf                                                                    │ │
+  │  License: AGPL-3.0                                                                           │ │
+  │  github.com/johnsideserf/siggy                                                               │ │
+  │                                                                                              │m│
+  │  v1.16.0 available (you have v1.15.0)                                                        │ │
+  │  Release: https://github.com/johnsideserf/siggy/releases/tag/v1.16.0                         │ │
+  │  Detected: install.sh (binary at /home/alice/.local/bin/siggy; a best guess, ~/.local/bin is │ │
+  │    also used for manual installs)                                                            │ │
+  │  Upgrade:                                                                                    │ │
+  │    curl -fsSL https://raw.githubusercontent.com/johnsideserf/siggy/master/install.sh | bash  │ │
+  │                                                                                              │ │
+  │  u: check again  c: copy command  any other key: close                                       │ │
+  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯ │
+                     ││    🎉  1                                                                    │
+                     │╰────────────────────────────────────────────────────────────────────────────╯
+                     │╭────────────────────────────────────────────────────────────────────────────╮
+                     ││  Type a message...                                                         │
+                     │╰────────────────────────────────────────────────────────────────────────────╯
+ [INSERT] │  ● connected │ Alice │ 7 chats

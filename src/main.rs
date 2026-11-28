@@ -44,6 +44,7 @@ mod signal;
 mod theme;
 mod trigger;
 mod ui;
+mod update_check;
 
 use std::collections::HashMap;
 use std::io;
@@ -1593,6 +1594,9 @@ async fn run_app<B: backend::Backend>(
     app.incognito = incognito;
     app.media.download_dir = config.download_dir.clone();
     app.media.audio_player = config.audio_player.clone();
+    // Update check (#753): config only. Nothing here or below starts a check.
+    app.media.update_check.enabled = config.update_check;
+    app.media.update_check.install_method = config.install_method;
     // Message triggers (#615): loaded here (not in App::new) so tests and
     // demo mode never pick up the user's triggers.toml.
     app.triggers = trigger::TriggerEngine::load_default();
@@ -1763,6 +1767,10 @@ async fn run_app<B: backend::Backend>(
         }
         // Background /preview fetch (#267): apply the result when it lands.
         if app.poll_preview_fetch() {
+            needs_redraw = true;
+        }
+        // Manual update check (#753): apply the result when it lands.
+        if app.poll_update_check() {
             needs_redraw = true;
         }
         // Voice playback progress (#618): reap the player / refresh the line.

@@ -1410,6 +1410,55 @@ impl App {
         }
     }
 
+    /// Start a manual update check (#753): the About overlay's `u` key and
+    /// `/update` both land here, and nothing else calls it. `open_about`
+    /// opens the About overlay so the result has somewhere to show.
+    /// Blocked (status message only) when `update_check = false`.
+    pub fn check_for_updates(&mut self, open_about: bool) {
+        if !self.media.update_check.enabled {
+            self.status_message = crate::update_check::DISABLED_MESSAGE.to_string();
+            return;
+        }
+        if open_about && !self.is_overlay(OverlayKind::About) {
+            self.open_overlay(OverlayKind::About);
+        }
+        self.status_message = self.media.update_check.start();
+    }
+
+    /// Drain the background update check, if one is running (#753).
+    /// Returns true when a result was applied (so the caller can redraw).
+    pub fn poll_update_check(&mut self) -> bool {
+        match self.media.update_check.poll() {
+            Some(status) => {
+                self.status_message = status;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// About overlay keys: `u` checks for updates, `c` copies the upgrade
+    /// command once a check has succeeded, anything else closes.
+    pub(crate) fn handle_about_key(&mut self, code: KeyCode) {
+        let enabled = self.media.update_check.enabled;
+        match code {
+            KeyCode::Char('u') if enabled => self.check_for_updates(false),
+            KeyCode::Char('c') if enabled => {
+                match self.media.update_check.copy_text().map(str::to_string) {
+                    Some(text) => self.copy_text_to_clipboard(&text),
+                    None => self.close_overlay(),
+                }
+            }
+            _ => self.close_overlay(),
+        }
+    }
+
+    /// Whether a slash command is offered in autocomplete and the palette.
+    /// `/update` is hidden when `update_check = false` (#753).
+    pub(crate) fn command_visible(&self, cmd: &crate::input::CommandInfo) -> bool {
+        cmd.name != crate::input::UPDATE_COMMAND || self.media.update_check.enabled
+    }
+
     /// Kill and reap the voice player child, if one is playing (#618).
     /// Returns true when something was actually stopped.
     pub(crate) fn stop_voice_playback(&mut self) -> bool {
@@ -1493,6 +1542,9 @@ impl App {
             }
         }
         for cmd in crate::input::COMMANDS {
+            if !self.command_visible(cmd) {
+                continue;
+            }
             let haystack = format!("{} {}", cmd.name, cmd.description);
             if let Some(score) = list_overlay::fuzzy_score(&query, &haystack) {
                 scored.push((
@@ -3163,6 +3215,9 @@ impl App {
             let prefix = buf.to_lowercase();
             let mut candidates = Vec::new();
             for (i, cmd) in COMMANDS.iter().enumerate() {
+                if !self.command_visible(cmd) {
+                    continue;
+                }
                 if cmd.name.starts_with(&prefix)
                     || (!cmd.alias.is_empty() && cmd.alias.starts_with(&prefix))
                 {
@@ -4089,9 +4144,13 @@ impl App {
             self.status_message = "No message to copy".to_string();
             return;
         };
+        self.copy_text_to_clipboard(&text);
+    }
 
+    /// Put `text` on the system clipboard, arming the auto-clear timer.
+    pub(crate) fn copy_text_to_clipboard(&mut self, text: &str) {
         match arboard::Clipboard::new() {
-            Ok(mut clipboard) => match clipboard.set_text(&text) {
+            Ok(mut clipboard) => match clipboard.set_text(text) {
                 Ok(()) => {
                     self.status_message = "Copied to clipboard".to_string();
                     if self.notifications.clipboard_clear_seconds > 0 {
