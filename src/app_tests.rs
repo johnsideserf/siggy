@@ -5040,6 +5040,129 @@ fn attachment_without_filename_uses_content_type(mut app: App) {
     );
 }
 
+// --- #762: image decode/downscale is deferred off the UI thread ---
+
+/// Write a small real PNG into a leaked tempdir and return its path.
+fn write_tmp_png(name: &str) -> String {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(name);
+    std::mem::forget(dir);
+    image::RgbImage::from_pixel(8, 8, image::Rgb([200, 30, 30]))
+        .save(&path)
+        .expect("write png");
+    path.to_string_lossy().into_owned()
+}
+
+fn incoming_image_msg(path: &str) -> SignalMessage {
+    let mut msg = make_msg("+1", None, None, false);
+    msg.attachments = vec![Attachment {
+        id: "a1".to_string(),
+        content_type: "image/png".to_string(),
+        filename: Some("pic.png".to_string()),
+        local_path: Some(path.to_string()),
+    }];
+    msg
+}
+
+#[rstest]
+fn incoming_image_attachment_defers_render(mut app: App) {
+    app.image.image_mode = crate::domain::ImageMode::Halfblock;
+    let path = write_tmp_png("pic.png");
+    app.handle_signal_event(SignalEvent::MessageReceived(incoming_image_msg(&path)));
+
+    let msg = app.store.conversations["+1"]
+        .messages
+        .iter()
+        .find(|m| m.body.starts_with("[image:"))
+        .expect("image message stored");
+    assert_eq!(msg.image_path.as_deref(), Some(path.as_str()));
+    assert!(
+        msg.image_lines.is_none(),
+        "image must not be rendered synchronously on receive"
+    );
+}
+
+#[rstest]
+fn incoming_link_preview_image_defers_render(mut app: App) {
+    app.image.image_mode = crate::domain::ImageMode::Halfblock;
+    app.image.show_link_previews = true;
+    let path = write_tmp_png("preview.png");
+    let mut msg = make_msg("+1", Some("see https://example.com"), None, false);
+    msg.previews = vec![crate::signal::types::LinkPreview {
+        url: "https://example.com".to_string(),
+        title: Some("Example".to_string()),
+        description: None,
+        image_path: Some(path.clone()),
+    }];
+    app.handle_signal_event(SignalEvent::MessageReceived(msg));
+
+    let dm = &app.store.conversations["+1"].messages[0];
+    let preview = dm.preview.as_ref().expect("preview attached");
+    assert_eq!(preview.image_path.as_deref(), Some(path.as_str()));
+    assert_eq!(dm.preview_image_path.as_deref(), Some(path.as_str()));
+    assert!(
+        dm.preview_image_lines.is_none(),
+        "preview image must not be rendered synchronously on receive"
+    );
+}
+
+#[rstest]
+fn outgoing_image_attachment_defers_render(mut app: App) {
+    app.image.image_mode = crate::domain::ImageMode::Halfblock;
+    app.store
+        .get_or_create_conversation("+1", "Alice", false, &app.db);
+    app.active_conversation = Some("+1".to_string());
+    let path = write_tmp_png("sent.png");
+    app.pending_attachment = Some(std::path::PathBuf::from(&path));
+    app.input.buffer = "caption".to_string();
+    app.input.cursor = app.input.buffer.len();
+
+    let req = app.handle_input();
+    assert!(matches!(req, Some(SendRequest::Message { .. })));
+
+    let msg = app.store.conversations["+1"]
+        .messages
+        .last()
+        .expect("outgoing message stored");
+    assert!(msg.body.starts_with("[image: sent.png]"));
+    assert_eq!(msg.image_path.as_deref(), Some(path.as_str()));
+    assert!(
+        msg.image_lines.is_none(),
+        "sent image must not be rendered synchronously"
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn background_render_picks_up_incoming_image(mut app: App) {
+    app.image.image_mode = crate::domain::ImageMode::Halfblock;
+    let path = write_tmp_png("bg.png");
+    app.handle_signal_event(SignalEvent::MessageReceived(incoming_image_msg(&path)));
+    app.join_conversation("+1");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        app.ensure_active_images();
+        let msg = app.store.conversations["+1"]
+            .messages
+            .iter()
+            .find(|m| m.body.starts_with("[image:"))
+            .expect("image message stored");
+        if msg.image_lines.is_some() {
+            assert!(
+                msg.image_lines.as_ref().is_some_and(|l| !l.is_empty()),
+                "background render produced lines"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background render did not complete within 5s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 #[rstest]
 fn audio_attachment_renders_as_voice(mut app: App) {
     // Voice notes / audio attachments get a play affordance, not the generic
