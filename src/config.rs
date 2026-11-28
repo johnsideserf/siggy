@@ -646,7 +646,7 @@ fn expand_home(s: &str, home: Option<&Path>) -> String {
         return home.to_string_lossy().into_owned();
     }
     // Join segment by segment so the result uses the platform separator
-    // (on Windows `home.join("a/b")` would yield a mixed `C:\\Users\\x\\a/b`).
+    // (on Windows `home.join("a/b")` would yield a mixed `C:\Users\x\a/b`).
     match s.strip_prefix("~/") {
         Some(rest) => rest
             .split('/')
@@ -1069,7 +1069,7 @@ mod tests {
         assert_eq!(collapse_home(Path::new("signal-cli"), Some(home)), None);
         assert_eq!(collapse_home(Path::new("/home/alice/x"), None), None);
 
-        // Compare as paths: on Windows the joined separator is `\\`.
+        // Compare as paths: on Windows the joined separator is `\`.
         assert_eq!(
             Path::new(&expand_home("~/dl/sig", Some(home))),
             Path::new("/home/alice/dl/sig")
