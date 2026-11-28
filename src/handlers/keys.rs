@@ -811,7 +811,19 @@ pub fn handle_global_key(app: &mut App, modifiers: KeyModifiers, code: KeyCode) 
         app.input.quit_confirm = false;
         app.update_status();
     }
+    // An open overlay owns Tab/Shift+Tab (emoji categories, settings,
+    // autocomplete, ... - #733). Exempt: MessageRequest auto-opens on
+    // unaccepted conversations and would otherwise trap sidebar cycling;
+    // SidebarFilter is documented to be cleared by Tab switching (#240).
+    let overlay_owns_tab = app.has_overlay()
+        && !matches!(
+            app.active_overlay(),
+            Some(OverlayKind::MessageRequest | OverlayKind::SidebarFilter)
+        );
     match action {
+        Some(KeyAction::NextConversation | KeyAction::PrevConversation) if overlay_owns_tab => {
+            false
+        }
         Some(KeyAction::Quit) => {
             if app.input.buffer.is_empty() || app.input.quit_confirm {
                 app.should_quit = true;
@@ -820,7 +832,7 @@ pub fn handle_global_key(app: &mut App, modifiers: KeyModifiers, code: KeyCode) 
             }
             true
         }
-        Some(KeyAction::NextConversation) if !app.is_overlay(OverlayKind::Autocomplete) => {
+        Some(KeyAction::NextConversation) => {
             app.next_conversation();
             true
         }
@@ -933,6 +945,7 @@ pub fn handle_overlay_key(app: &mut App, code: KeyCode) -> (bool, Option<SendReq
             EmojiPickerAction::Select(emoji) => {
                 let source = app.emoji_picker.source;
                 app.emoji_picker.close();
+                app.close_overlay();
                 match source {
                     EmojiPickerSource::Input => {
                         app.input.buffer.insert_str(app.input.cursor, &emoji);
@@ -948,6 +961,7 @@ pub fn handle_overlay_key(app: &mut App, code: KeyCode) -> (bool, Option<SendReq
             EmojiPickerAction::Close => {
                 let was_reaction = app.emoji_picker.source == EmojiPickerSource::Reaction;
                 app.emoji_picker.close();
+                app.close_overlay();
                 if was_reaction {
                     app.open_overlay(OverlayKind::ReactionPicker);
                 }

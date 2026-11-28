@@ -7054,3 +7054,152 @@ fn dropping_app_removes_paste_temp_dir_and_files(mut app: App) {
 
     assert!(!dir.exists(), "{} should be removed on drop", dir.display());
 }
+
+// --- #733: emoji picker Esc/Enter/Tab ---
+
+/// Route a key press exactly like the main loop does: global keybindings
+/// first, then the active overlay if the global layer didn't consume it.
+fn press_key(app: &mut App, modifiers: KeyModifiers, code: KeyCode) -> Option<SendRequest> {
+    if app.handle_global_key(modifiers, code) {
+        return None;
+    }
+    app.handle_overlay_key(code).1
+}
+
+/// Two conversations with +1 active, so a conversation switch is observable.
+fn two_conversations(app: &mut App) {
+    app.store
+        .get_or_create_conversation("+1", "Alice", false, &app.db);
+    app.store
+        .get_or_create_conversation("+2", "Bob", false, &app.db);
+    app.active_conversation = Some("+1".to_string());
+}
+
+fn open_input_emoji_picker(app: &mut App) {
+    app.emoji_picker
+        .open(crate::domain::EmojiPickerSource::Input, None);
+    app.open_overlay(OverlayKind::EmojiPicker);
+}
+
+#[rstest]
+fn emoji_picker_esc_closes_input_picker(mut app: App) {
+    open_input_emoji_picker(&mut app);
+    press_key(&mut app, KeyModifiers::NONE, KeyCode::Esc);
+    assert!(!app.is_overlay(OverlayKind::EmojiPicker));
+    assert!(!app.has_overlay());
+}
+
+#[rstest]
+fn emoji_picker_enter_inserts_and_closes(mut app: App) {
+    open_input_emoji_picker(&mut app);
+    let expected = app
+        .emoji_picker
+        .selected_emoji()
+        .expect("first category has emoji")
+        .to_string();
+    press_key(&mut app, KeyModifiers::NONE, KeyCode::Enter);
+    assert_eq!(app.input.buffer, expected);
+    assert_eq!(app.input.cursor, expected.len());
+    assert!(!app.is_overlay(OverlayKind::EmojiPicker));
+    assert!(!app.has_overlay());
+}
+
+#[rstest]
+fn emoji_picker_tab_cycles_category_not_conversation(mut app: App) {
+    two_conversations(&mut app);
+    open_input_emoji_picker(&mut app);
+    press_key(&mut app, KeyModifiers::NONE, KeyCode::Tab);
+    assert_eq!(app.emoji_picker.category_index, 1);
+    assert_eq!(app.active_conversation.as_deref(), Some("+1"));
+    assert!(app.is_overlay(OverlayKind::EmojiPicker));
+}
+
+#[rstest]
+fn emoji_picker_backtab_cycles_category_not_conversation(mut app: App) {
+    two_conversations(&mut app);
+    open_input_emoji_picker(&mut app);
+    press_key(&mut app, KeyModifiers::SHIFT, KeyCode::BackTab);
+    assert_eq!(
+        app.emoji_picker.category_index,
+        crate::domain::CATEGORIES.len() - 1
+    );
+    assert_eq!(app.active_conversation.as_deref(), Some("+1"));
+    assert!(app.is_overlay(OverlayKind::EmojiPicker));
+}
+
+#[rstest]
+fn tab_without_overlay_switches_conversation(mut app: App) {
+    two_conversations(&mut app);
+    press_key(&mut app, KeyModifiers::NONE, KeyCode::Tab);
+    assert_eq!(app.active_conversation.as_deref(), Some("+2"));
+    press_key(&mut app, KeyModifiers::SHIFT, KeyCode::BackTab);
+    assert_eq!(app.active_conversation.as_deref(), Some("+1"));
+}
+
+#[rstest]
+fn tab_switches_past_message_request_overlay(mut app: App) {
+    // MessageRequest auto-opens on unaccepted conversations; it must not
+    // trap Tab/Shift+Tab cycling (#733 design decision).
+    two_conversations(&mut app);
+    app.store.conversations.get_mut("+2").unwrap().accepted = false;
+    press_key(&mut app, KeyModifiers::NONE, KeyCode::Tab);
+    assert_eq!(app.active_conversation.as_deref(), Some("+2"));
+    assert!(app.is_overlay(OverlayKind::MessageRequest));
+    press_key(&mut app, KeyModifiers::NONE, KeyCode::Tab);
+    assert_eq!(app.active_conversation.as_deref(), Some("+1"));
+    assert!(!app.has_overlay());
+    press_key(&mut app, KeyModifiers::SHIFT, KeyCode::BackTab);
+    assert!(app.is_overlay(OverlayKind::MessageRequest));
+    press_key(&mut app, KeyModifiers::SHIFT, KeyCode::BackTab);
+    assert_eq!(app.active_conversation.as_deref(), Some("+1"));
+}
+
+#[rstest]
+fn tab_in_settings_toggles_setting_not_conversation(mut app: App) {
+    two_conversations(&mut app);
+    app.open_overlay(OverlayKind::Settings);
+    app.settings_overlay.index = 0;
+    let before = (SETTINGS[0].get)(&app);
+    press_key(&mut app, KeyModifiers::NONE, KeyCode::Tab);
+    assert_eq!(
+        (SETTINGS[0].get)(&app),
+        !before,
+        "Tab must toggle the setting"
+    );
+    assert_eq!(app.active_conversation.as_deref(), Some("+1"));
+    assert!(app.is_overlay(OverlayKind::Settings));
+}
+
+#[rstest]
+fn tab_switches_and_clears_sidebar_filter(mut app: App) {
+    // Documented (#240): Tab/Shift+Tab switching clears the sidebar filter.
+    two_conversations(&mut app);
+    for (modifiers, code, expected) in [
+        (KeyModifiers::NONE, KeyCode::Tab, "+2"),
+        (KeyModifiers::SHIFT, KeyCode::BackTab, "+1"),
+    ] {
+        app.open_overlay(OverlayKind::SidebarFilter);
+        app.sidebar_filter.query = "b".to_string();
+        press_key(&mut app, modifiers, code);
+        assert_eq!(app.active_conversation.as_deref(), Some(expected));
+        assert!(!app.is_overlay(OverlayKind::SidebarFilter));
+        assert!(app.sidebar_filter.query.is_empty());
+    }
+}
+
+#[rstest]
+fn reaction_emoji_picker_esc_returns_to_reaction_picker(mut app: App) {
+    app.open_overlay(OverlayKind::ReactionPicker);
+    press_key(&mut app, KeyModifiers::NONE, KeyCode::Char('e'));
+    assert!(app.is_overlay(OverlayKind::EmojiPicker));
+    press_key(&mut app, KeyModifiers::NONE, KeyCode::Esc);
+    assert!(app.is_overlay(OverlayKind::ReactionPicker));
+}
+
+#[rstest]
+fn reaction_emoji_picker_enter_closes(mut app: App) {
+    app.open_overlay(OverlayKind::ReactionPicker);
+    press_key(&mut app, KeyModifiers::NONE, KeyCode::Char('e'));
+    press_key(&mut app, KeyModifiers::NONE, KeyCode::Enter);
+    assert!(!app.has_overlay());
+}

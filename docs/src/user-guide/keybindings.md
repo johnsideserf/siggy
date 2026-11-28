@@ -97,7 +97,7 @@ The tables below show the Default profile bindings.
 |---|---|
 | `Ctrl+C` | Quit |
 | `Ctrl+P` | Command palette (fuzzy finder over conversations and commands) |
-| `Tab` / `Shift+Tab` | Next / previous conversation |
+| `Tab` / `Shift+Tab` | Next / previous conversation (when no popup is open) |
 | `PgUp` / `PgDn` | Scroll messages (5 lines) |
 | `Ctrl+Left` / `Ctrl+Right` | Resize sidebar |
 
