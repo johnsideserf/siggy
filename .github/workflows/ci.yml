@@ -12,6 +12,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          # Full history and tags, for the release credits check below.
+          fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -28,6 +31,25 @@ jobs:
 
       - name: App field-count ratchet
         run: bash scripts/check-app-field-count.sh
+
+      # Every version has its own entry in docs/src/changelog.md (the
+      # docsite changelog), so a version bump without one fails here.
+      - name: Changelog entry
+        run: bash scripts/check-changelog.sh
+
+      # Only on a release PR, i.e. when Cargo.toml's version is not tagged
+      # yet: everyone outside the maintainers who opened a PR or reported an
+      # issue since the last tag must be credited in the new entry.
+      - name: Release credits
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -nE 's/^version = "(.*)"/\1/p' Cargo.toml | head -1)
+          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+            echo "v$version is already tagged; not a release PR, skipping."
+          else
+            bash scripts/release-credits.sh --strict
+          fi
 
   test:
     name: Test (${{ matrix.os }})

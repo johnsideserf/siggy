@@ -111,7 +111,8 @@ Patch release for the broken proxy config
   kind, so the field is gone; if you had it set, siggy exits with an
   explanation and pointers to OS-level alternatives (JVM proxy properties
   via `JAVA_TOOL_OPTIONS`, proxychains). If you relied on this setting
-  for privacy, be aware your traffic was never proxied.
+  for privacy, be aware your traffic was never proxied. Reported by
+  [@biennvops](https://github.com/biennvops).
 
 ## v1.14.0
 
