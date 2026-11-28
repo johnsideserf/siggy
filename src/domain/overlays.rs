@@ -66,6 +66,10 @@ pub struct SettingsOverlayState {
     /// `fire_deferred_settings_hooks` to decide whether to queue the
     /// mouse-capture toggle on close.
     pub mouse_snapshot: bool,
+    /// Config file the app was started with (`-c <path>` or the default).
+    /// `App::save_settings` loads from and writes back to it (#754). Set
+    /// once in `App::new`; empty only for a default-constructed state.
+    pub config_path: std::path::PathBuf,
 }
 
 /// State for the sidebar type-to-filter overlay (`/_`).

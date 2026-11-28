@@ -3566,6 +3566,78 @@ fn settings_round_trip_through_table(mut app: App) {
     assert!(!fresh.notifications.notify_group);
 }
 
+/// #754: an App started with `-c work.toml` must read settings from and
+/// write them to work.toml, not the default config.toml next to it. The
+/// App's account ("+10000000000", standing in for `-a` / SIGGY_ACCOUNT)
+/// must still not be persisted anywhere.
+#[test]
+fn save_settings_writes_the_config_the_app_was_started_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work.toml");
+    let sibling = dir.path().join("config.toml");
+    std::fs::write(&work, "theme = \"Nord\"\nsidebar_width = 30\n").unwrap();
+    std::fs::write(&sibling, "theme = \"Dracula\"\n").unwrap();
+
+    let mut app = App::new(
+        "+10000000000".to_string(),
+        Database::open_in_memory().unwrap(),
+        &work,
+    );
+    assert_eq!(app.settings_overlay.config_path, work);
+    app.nerd_fonts = true;
+    // The config half of save_settings: the other half (keybinding
+    // overrides) writes under the real dirs::config_dir().
+    app.save_config_settings();
+
+    let written = crate::config::Config::load_from(&work, None).unwrap();
+    assert!(written.nerd_fonts, "toggle not written to work.toml");
+    assert_eq!(
+        std::fs::read_to_string(&sibling).unwrap(),
+        "theme = \"Dracula\"\n",
+        "sibling config.toml must be untouched"
+    );
+    assert!(!std::fs::read_to_string(&work).unwrap().contains("+1000"));
+    assert!(!dir.path().join("work.secrets.toml").exists());
+    assert!(!dir.path().join("secrets.toml").exists());
+}
+
+/// #754: `-c` pointing at a file that doesn't exist yet: the first settings
+/// save creates it there.
+#[test]
+fn save_settings_creates_a_missing_dash_c_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let fresh = dir.path().join("accounts").join("new.toml");
+    let mut app = App::new(
+        "+10000000000".to_string(),
+        Database::open_in_memory().unwrap(),
+        &fresh,
+    );
+    app.nerd_fonts = true;
+    app.save_config_settings();
+    let written = crate::config::Config::load_from(&fresh, None).unwrap();
+    assert!(written.nerd_fonts);
+    assert!(!dir.path().join("accounts").join("config.toml").exists());
+}
+
+/// A config that stopped parsing after startup (hand-edited while running)
+/// is left alone rather than overwritten with defaults, and nothing is
+/// written to a sibling or default config instead.
+#[test]
+fn save_settings_leaves_an_unparseable_config_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work.toml");
+    std::fs::write(&work, "theme = \n").unwrap();
+    let mut app = App::new(
+        "+10000000000".to_string(),
+        Database::open_in_memory().unwrap(),
+        &work,
+    );
+    app.nerd_fonts = true;
+    app.save_config_settings();
+    assert_eq!(std::fs::read_to_string(&work).unwrap(), "theme = \n");
+    assert!(!dir.path().join("config.toml").exists());
+}
+
 #[rstest]
 fn group_add_filter_excludes_existing_members(mut app: App) {
     app.store

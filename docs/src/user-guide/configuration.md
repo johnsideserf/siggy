@@ -15,6 +15,9 @@ You can override the path with the `-c` flag:
 siggy -c /path/to/config.toml
 ```
 
+Settings changes are saved back to that file. If it doesn't exist yet, siggy
+creates it the first time it saves.
+
 ## Config fields
 
 All fields are optional. Here is a complete example with defaults:
@@ -190,8 +193,9 @@ toggles for runtime settings:
 - Keybinding profile selector
 - Settings profile selector
 
-Changes made in the settings overlay are saved to the config file when you
-close the overlay, and persist across sessions.
+Changes made in the settings overlay are saved to the config file siggy was
+started with (the `-c` file, if you gave one) when you close the overlay, and
+persist across sessions.
 
 ## Settings profiles
 
@@ -248,8 +252,9 @@ account = "+15552220000"
 ```
 
 An `account` line still inside `personal.toml` or `work.toml` keeps working.
-Moving it into the matching `*.secrets.toml` keeps it out of the config file.
-You can also skip the secrets files and pass `-a` each time.
+The next time siggy saves that config, it moves the line into the matching
+`*.secrets.toml`, as it does for `config.toml`. You can also skip the secrets
+files and pass `-a` each time.
 
 ```sh
 siggy -c ~/.config/siggy/personal.toml
