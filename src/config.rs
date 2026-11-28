@@ -103,6 +103,13 @@ pub struct Config {
     #[serde(skip)]
     pub(crate) legacy_account: String,
 
+    /// The file this config was loaded from (`-c <path>` or the default),
+    /// so `save()` writes back to it rather than to the default config
+    /// (#754). Clones carry it. `None` (e.g. `Config::default()`) saves to
+    /// the default path.
+    #[serde(skip)]
+    pub(crate) source_path: Option<PathBuf>,
+
     /// Path to signal-cli binary. A leading `~/` expands to the home dir on
     /// load; home-relative paths are written back as `~/...`.
     #[serde(
@@ -349,6 +356,7 @@ impl Default for Config {
             account: String::new(),
             persisted_account: String::new(),
             legacy_account: String::new(),
+            source_path: None,
             signal_cli_path: default_signal_cli_path(),
             download_dir: default_download_dir(),
             notify_direct: true,
@@ -403,7 +411,14 @@ impl Config {
             }
         };
 
-        Self::load_from(&config_path, std::env::var(ACCOUNT_ENV).ok())
+        Self::load_at(&config_path)
+    }
+
+    /// Load the config at an already-resolved path, reading `SIGGY_ACCOUNT`
+    /// from the environment exactly as startup does. Used to re-read the
+    /// `-c` / default config before saving settings (#754).
+    pub fn load_at(config_path: &Path) -> Result<Self> {
+        Self::load_from(config_path, std::env::var(ACCOUNT_ENV).ok())
     }
 
     /// Load the config at `config_path` plus its secrets file. `env_account`
@@ -433,6 +448,7 @@ impl Config {
             Some(a) if !a.is_empty() => a,
             _ => config.persisted_account.clone(),
         };
+        config.source_path = Some(config_path.to_path_buf());
         Ok(config)
     }
 
@@ -478,10 +494,18 @@ impl Config {
         });
     }
 
-    /// Serialize this config to TOML and write it to the default config path.
-    /// (Always the default path, even under `-c`: known bug #754.)
+    /// Serialize this config to TOML and write it back to the file it was
+    /// loaded from (`-c <path>` or the default), see [`Config::save_target`].
     pub fn save(&self) -> Result<()> {
-        self.save_to(&Self::default_config_path())
+        self.save_to(&self.save_target())
+    }
+
+    /// Where `save()` writes: the path this config was loaded from, or the
+    /// default config path for a config that was never loaded (#754).
+    pub fn save_target(&self) -> PathBuf {
+        self.source_path
+            .clone()
+            .unwrap_or_else(Self::default_config_path)
     }
 
     /// Write config.toml (never containing `account`) and, when there is a
@@ -997,6 +1021,90 @@ mod tests {
         c.set_linked_account("+15550001111".into());
         c.save_to(&cfg_path).unwrap();
         assert!(read(&dir.path().join("secrets.toml")).contains("+15550001111"));
+    }
+
+    // --- save() honours the loaded path, i.e. `-c` (#754) ---
+    //
+    // Every test that calls save() first asserts save_target(), so a
+    // regression panics before anything can be written to the real
+    // default config.
+
+    #[test]
+    fn named_config_saves_to_its_own_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work.toml");
+        let sibling = dir.path().join("config.toml");
+        write(&work, "theme = \"Nord\"\n");
+        write(&sibling, "theme = \"Dracula\"\n");
+
+        let mut c = Config::load_from(&work, None).unwrap();
+        assert_eq!(c.save_target(), work);
+        assert_ne!(c.save_target(), Config::default_config_path());
+        c.theme = "Gruvbox".into();
+        c.save().unwrap();
+
+        assert!(read(&work).contains("Gruvbox"));
+        assert_eq!(read(&sibling), "theme = \"Dracula\"\n");
+    }
+
+    #[test]
+    fn named_config_legacy_account_migrates_to_its_own_secrets_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work.toml");
+        let sibling = dir.path().join("config.toml");
+        let sibling_secrets = dir.path().join("secrets.toml");
+        write(&work, "account = \"+15550001111\"\ntheme = \"Nord\"\n");
+        write(&sibling, "theme = \"Dracula\"\n");
+        write(&sibling_secrets, "account = \"+15550002222\"\n");
+
+        let c = Config::load_from(&work, None).unwrap();
+        assert_eq!(c.save_target(), work);
+        c.save().unwrap();
+
+        assert!(!read(&work).contains("account"));
+        assert!(read(&dir.path().join("work.secrets.toml")).contains("+15550001111"));
+        assert_eq!(read(&sibling), "theme = \"Dracula\"\n");
+        assert_eq!(read(&sibling_secrets), "account = \"+15550002222\"\n");
+        let back = Config::load_from(&work, None).unwrap();
+        assert_eq!(back.account, "+15550001111");
+        assert_eq!(back.theme, "Nord");
+    }
+
+    #[test]
+    fn a_clone_saves_to_the_originals_path() {
+        // The setup wizard saves a clone (`working_config`) of the config
+        // main loaded.
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work.toml");
+        let original = Config::load_from(&work, None).unwrap();
+        let mut working = original.clone();
+        assert_eq!(working.save_target(), work);
+        working.set_linked_account("+15550001111".into());
+        working.save().unwrap();
+        assert!(work.exists());
+        assert!(read(&dir.path().join("work.secrets.toml")).contains("+15550001111"));
+        assert!(!dir.path().join("config.toml").exists());
+        assert!(!dir.path().join("secrets.toml").exists());
+    }
+
+    #[test]
+    fn default_config_still_targets_the_default_path() {
+        // Guard: a Config that was never loaded keeps saving to the default.
+        assert_eq!(
+            Config::default().save_target(),
+            Config::default_config_path()
+        );
+    }
+
+    #[test]
+    fn save_creates_a_named_config_that_does_not_exist_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("accounts").join("new.toml");
+        let c = Config::load_from(&fresh, None).unwrap();
+        assert_eq!(c.save_target(), fresh);
+        c.save().unwrap();
+        assert!(fresh.exists());
+        assert!(!dir.path().join("accounts").join("config.toml").exists());
     }
 
     #[test]

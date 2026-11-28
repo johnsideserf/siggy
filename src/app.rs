@@ -919,15 +919,36 @@ impl App {
         SETTINGS.get(index).is_some_and(|def| (def.get)(self))
     }
 
-    /// Persist current settings to the config file.
+    /// Persist current settings to the config file the app was started with
+    /// (`-c <path>` or the default, #754), plus in-app keybinding rebinds.
     pub(crate) fn save_settings(&self) {
         if self.is_demo {
             return;
         }
+        self.save_config_settings();
+        // Persist in-app keybinding rebinds
+        let overrides = self.keybindings.diff_from_profile();
+        keybindings::save_overrides(&overrides);
+    }
+
+    fn save_config_settings(&self) {
         // The account is deliberately not copied from `self.account`: that
         // may come from `-a` / SIGGY_ACCOUNT, which must not be persisted
         // (#719). save() keeps whatever account is already on disk.
-        let mut config = crate::config::Config::load(None).unwrap_or_default();
+        // Re-reading the startup path means save() writes back to it.
+        let path = &self.settings_overlay.config_path;
+        let mut config = match crate::config::Config::load_at(path) {
+            Ok(c) => c,
+            Err(e) => {
+                // Don't clobber a file we couldn't parse (e.g. hand-edited
+                // while running) with defaults.
+                crate::debug_log::logf(format_args!(
+                    "settings save skipped: could not load {}: {e}",
+                    path.display()
+                ));
+                return;
+            }
+        };
         config.theme = self.theme.name.clone();
         config.keybinding_profile = self.keybindings.profile_name.clone();
         config.settings_profile = self.settings_profiles.name.clone();
@@ -947,9 +968,6 @@ impl App {
         if let Err(e) = config.save() {
             crate::debug_log::logf(format_args!("settings save error: {e}"));
         }
-        // Persist in-app keybinding rebinds
-        let overrides = self.keybindings.diff_from_profile();
-        keybindings::save_overrides(&overrides);
     }
 
     // Image lines are always cached in memory; the UI checks image_mode/show_link_previews
@@ -2159,6 +2177,7 @@ impl App {
             autocomplete: AutocompleteState::new(),
             settings_overlay: SettingsOverlayState {
                 mouse_snapshot: true,
+                config_path: config_path.to_path_buf(),
                 ..Default::default()
             },
             contacts_overlay: ContactsOverlayState::default(),
