@@ -645,8 +645,15 @@ fn expand_home(s: &str, home: Option<&Path>) -> String {
     if s == "~" {
         return home.to_string_lossy().into_owned();
     }
+    // Join segment by segment so the result uses the platform separator
+    // (on Windows `home.join("a/b")` would yield a mixed `C:\\Users\\x\\a/b`).
     match s.strip_prefix("~/") {
-        Some(rest) => home.join(rest).to_string_lossy().into_owned(),
+        Some(rest) => rest
+            .split('/')
+            .filter(|seg| !seg.is_empty())
+            .fold(home.to_path_buf(), |p, seg| p.join(seg))
+            .to_string_lossy()
+            .into_owned(),
         None => s.to_string(),
     }
 }
@@ -1062,8 +1069,12 @@ mod tests {
         assert_eq!(collapse_home(Path::new("signal-cli"), Some(home)), None);
         assert_eq!(collapse_home(Path::new("/home/alice/x"), None), None);
 
-        assert_eq!(expand_home("~/dl/sig", Some(home)), "/home/alice/dl/sig");
-        assert_eq!(expand_home("~", Some(home)), "/home/alice");
+        // Compare as paths: on Windows the joined separator is `\\`.
+        assert_eq!(
+            Path::new(&expand_home("~/dl/sig", Some(home))),
+            Path::new("/home/alice/dl/sig")
+        );
+        assert_eq!(Path::new(&expand_home("~", Some(home))), home);
         assert_eq!(expand_home("~bob/x", Some(home)), "~bob/x");
         assert_eq!(expand_home("/srv/dl", Some(home)), "/srv/dl");
         assert_eq!(expand_home("signal-cli", Some(home)), "signal-cli");
