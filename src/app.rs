@@ -924,8 +924,10 @@ impl App {
         if self.is_demo {
             return;
         }
+        // The account is deliberately not copied from `self.account`: that
+        // may come from `-a` / SIGGY_ACCOUNT, which must not be persisted
+        // (#719). save() keeps whatever account is already on disk.
         let mut config = crate::config::Config::load(None).unwrap_or_default();
-        config.account = self.account.clone();
         config.theme = self.theme.name.clone();
         config.keybinding_profile = self.keybindings.profile_name.clone();
         config.settings_profile = self.settings_profiles.name.clone();

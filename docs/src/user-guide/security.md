@@ -50,7 +50,8 @@ the database file rather than leaving it recoverable in free pages.
 |------|----------|----------|
 | `siggy.db` | Message history, contacts, groups | Platform config directory |
 | `siggy.db-wal` | Recent uncommitted writes | Same directory |
-| `config.toml` | Phone number, settings | Platform config directory |
+| `config.toml` | Settings (no phone number) | Platform config directory |
+| `secrets.toml` | Phone number (`0600` on Unix) | Same directory as `config.toml` |
 | `debug.log` | Debug output (opt-in, PII redacted by default) | `~/.cache/siggy/` |
 | Download directory | Received attachments | `~/signal-downloads/` or configured path |
 

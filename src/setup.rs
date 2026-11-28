@@ -187,7 +187,9 @@ pub async fn run_setup(
                             custom_path_mode = false;
                         }
                         AccountStepOutcome::Submit(account) => {
-                            working_config.account = account;
+                            // Linking persists the account to the secrets
+                            // file on save (#719).
+                            working_config.set_linked_account(account);
                             step = Step::Linking;
                         }
                     }
