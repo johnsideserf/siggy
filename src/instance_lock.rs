@@ -117,6 +117,17 @@ pub fn hold_for_process(path: &Path) -> Result<(), LockError> {
     Ok(())
 }
 
+/// Test builds only: drop this process's [`hold_for_process`] lock on
+/// `path`, closing the lockfile handle. Tests that hold a lock inside a
+/// `tempfile::tempdir()` call this before the tempdir drops, so the open
+/// handle cannot block (or silently leak) the directory's removal on
+/// Windows (#759). No-op if `path` is not held.
+#[cfg(test)]
+pub fn release_for_process(path: &Path) {
+    let mut held = PROCESS_LOCKS.lock().unwrap_or_else(|p| p.into_inner());
+    held.retain(|l| l.path() != path);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +183,9 @@ mod tests {
             InstanceLock::try_acquire(&path),
             Err(LockError::Held)
         ));
+        // Releasing frees it for everyone (and closes the handle before the
+        // tempdir drops, #759).
+        release_for_process(&path);
+        assert!(InstanceLock::try_acquire(&path).is_ok());
     }
 }

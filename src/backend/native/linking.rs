@@ -202,8 +202,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store_file = dir.path().join("store.sqlite");
         open_store(&store_file).await.expect("create fresh store");
+        let lock = store::lock_file_for(&store_file);
         let state = link_state_of_store(store_file).await;
         assert_eq!(state, LinkState::Unlinked);
+        // open_store holds the lock for the process; close it before the
+        // tempdir drops (#759).
+        crate::instance_lock::release_for_process(&lock);
     }
 
     #[tokio::test]
@@ -211,8 +215,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store_file = dir.path().join("store.sqlite");
         std::fs::write(&store_file, b"this is not a sqlite database").unwrap();
+        let lock = store::lock_file_for(&store_file);
         let state = link_state_of_store(store_file).await;
         assert_eq!(state, LinkState::Corrupt);
+        // The probe took the process lock before the open failed (#759).
+        crate::instance_lock::release_for_process(&lock);
     }
 
     // Linked requires real registration data from a completed provisioning
