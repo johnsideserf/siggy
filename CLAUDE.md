@@ -105,7 +105,36 @@ The Rust toolchain is pinned in `rust-toolchain.toml` to keep CI deterministic -
 
 CI runs automatically on every push/PR (`.github/workflows/ci.yml`). Releases are triggered by pushing a version tag.
 
+### Release checklist
+
+Every release, patch or minor, goes through a `chore(release): vX.Y.Z` PR on a
+`chore/release-vX.Y.Z` branch. That PR must:
+
+1. Bump `version` in `Cargo.toml` and run `cargo update -w`.
+2. Add a `## vX.Y.Z` entry at the top of `docs/src/changelog.md`. This file is
+   the docsite's changelog page and becomes the GitHub Release body. Start
+   with a one-line summary, then `### Added` / `### Changed` / `### Fixed`
+   sections, with a bold lead sentence and issue links for each item. Changes
+   that only affect the native backend go under
+   `### Native backend (preview, not in release builds yet)`.
+3. Credit every contributor outside the maintainers by @handle: PR authors
+   ("Thanks [@x](https://github.com/x)") and issue reporters ("Reported by
+   [@x](https://github.com/x)"). `scripts/release-credits.sh` lists who is
+   owed credit. Mark a deliberate skip with `<!-- no-credit: login reason -->`.
+4. Update the user guide (`docs/src/user-guide/`) for any new or changed
+   command, keybinding, config key or behaviour.
+5. Update the About snapshot (`INSTA_UPDATE=always cargo test about_overlay`).
+
+CI enforces 2 and 3. `scripts/check-changelog.sh` runs in the Lint job on every
+push, and `scripts/release-credits.sh --strict` runs there too whenever the
+`Cargo.toml` version isn't tagged yet, which means a release PR is open.
+`release.yml` checks the changelog entry against the tag again before
+anything builds or ships. The docsite redeploys on its own when the release
+PR merges (`docs.yml` runs on any push to master that touches `docs/`).
+
 ### Creating a Release
+
+After the release PR is merged, tag the merge commit:
 
 ```bash
 git tag v0.2.0
@@ -113,9 +142,9 @@ git push origin v0.2.0
 ```
 
 This triggers `.github/workflows/release.yml` which:
-1. Runs clippy + tests
+1. Checks the tag has a changelog entry (and warns on missing credits), then runs clippy + tests
 2. Builds binaries for 4 targets: Linux x86_64, macOS x86_64, macOS arm64, Windows x86_64
-3. Creates a GitHub Release with auto-generated changelog and attached archives
+3. Creates a GitHub Release whose body is the version's `docs/src/changelog.md` entry, followed by GitHub's generated PR list, with the archives attached
 4. Publishes to crates.io via `scripts/publish-crate.sh` (needs the `CARGO_REGISTRY_TOKEN` secret)
 
 The crates.io step refuses to run if the tag and `Cargo.toml` version disagree, and

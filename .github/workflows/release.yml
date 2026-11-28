@@ -17,8 +17,37 @@ jobs:
   check:
     name: Lint & Test
     runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # Before anything builds or ships: the tag must match Cargo.toml and
+      # have its own entry in docs/src/changelog.md. That entry becomes the
+      # GitHub Release body below.
+      - name: Changelog entry
+        run: bash scripts/check-changelog.sh "$TAG" --notes release-notes.md
+
+      # CI already enforces this on the release PR; here it only warns,
+      # because the tag is out and blocking now would not undo that.
+      - name: Release credits
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prev=$(git describe --tags --abbrev=0 HEAD^)
+          out=$(bash scripts/release-credits.sh "$prev" HEAD) || true
+          echo "$out"
+          if grep -q MISSING <<<"$out"; then
+            echo "::warning title=Release credits::some contributors are not credited in the $TAG changelog entry; see this step's log"
+          fi
+
+      - name: Upload release notes
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-notes
+          path: release-notes.md
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -107,6 +136,9 @@ jobs:
           # creates it at the workflow's checkout commit (default branch HEAD).
           # On a tag push this matches the pushed tag (a no-op create).
           tag_name: ${{ env.TAG }}
+          # Our changelog entry first, then GitHub's generated PR list and
+          # "New Contributors" section appended after it.
+          body_path: release-notes.md
           generate_release_notes: true
           files: siggy-*
 

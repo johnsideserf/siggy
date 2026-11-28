@@ -9,3 +9,4 @@
 - [ ] `cargo clippy --tests -- -D warnings` passes
 - [ ] `cargo test` passes
 - [ ] Tested manually in the TUI
+- [ ] User-facing change: docs in `docs/src/user-guide/` updated (or not needed)
