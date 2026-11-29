@@ -9,11 +9,7 @@ use rstest::{fixture, rstest};
 
 #[fixture]
 fn app() -> App {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let config_path = dir.path().join("config.toml");
-    // Leak the tempdir so it lives as long as the test process. Tests are
-    // short-lived and the OS reclaims temp dirs on exit anyway.
-    std::mem::forget(dir);
+    let config_path = crate::test_support::test_tempdir().join("config.toml");
     let db = Database::open_in_memory().unwrap();
     let mut app = App::new("+10000000000".to_string(), db, &config_path);
     app.set_connected();
@@ -5042,11 +5038,9 @@ fn attachment_without_filename_uses_content_type(mut app: App) {
 
 // --- #762: image decode/downscale is deferred off the UI thread ---
 
-/// Write a small real PNG into a leaked tempdir and return its path.
+/// Write a small real PNG into a tempdir that outlives the test and return its path.
 fn write_tmp_png(name: &str) -> String {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join(name);
-    std::mem::forget(dir);
+    let path = crate::test_support::test_tempdir().join(name);
     image::RgbImage::from_pixel(8, 8, image::Rgb([200, 30, 30]))
         .save(&path)
         .expect("write png");
@@ -6746,11 +6740,9 @@ fn conversation_ids_key_db_rows_by_e164_uuid_and_base64(mut app: App) {
 /// can reopen the same file and assert what a fresh process would load.
 /// Returns the app plus the DB path for reloading.
 fn app_with_file_db() -> (App, std::path::PathBuf) {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let db_path = dir.path().join("siggy-test.db");
-    let config_path = dir.path().join("config.toml");
-    // Leaked like the app() fixture: the OS reclaims temp dirs on exit.
-    std::mem::forget(dir);
+    let dir = crate::test_support::test_tempdir();
+    let db_path = dir.join("siggy-test.db");
+    let config_path = dir.join("config.toml");
     let db = Database::open(&db_path).expect("open file db");
     let mut app = App::new("+10000000000".to_string(), db, &config_path);
     app.set_connected();
