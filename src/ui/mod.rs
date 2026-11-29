@@ -754,6 +754,37 @@ mod snapshot_tests {
         insta::assert_snapshot!(output);
     }
 
+    /// About with a finished update check (#753). The report is injected,
+    /// so no fetch runs; versions are fixed so only the header line tracks
+    /// CARGO_PKG_VERSION.
+    #[test]
+    fn test_about_overlay_update_available() {
+        use crate::update_check::{InstallMethod, UpdateReport, parse_version};
+        let mut app = demo_app();
+        app.media.update_check.result = Some(Ok(UpdateReport {
+            current: parse_version("1.15.0").unwrap(),
+            latest: parse_version("v1.16.0").unwrap(),
+            release_url: "https://github.com/johnsideserf/siggy/releases/tag/v1.16.0".into(),
+            method: InstallMethod::InstallScript,
+            detection_line: "Detected: install.sh (binary at /home/alice/.local/bin/siggy; \
+                             a best guess, ~/.local/bin is also used for manual installs)"
+                .into(),
+        }));
+        app.open_overlay(OverlayKind::About);
+        let output = render_to_string(&mut app, 100, 30);
+        insta::assert_snapshot!(output);
+    }
+
+    #[test]
+    fn test_about_overlay_update_check_disabled() {
+        let mut app = demo_app();
+        app.media.update_check.enabled = false;
+        app.open_overlay(OverlayKind::About);
+        let output = render_to_string(&mut app, 100, 30);
+        assert!(output.contains("Press any key to close"));
+        assert!(!output.contains("check for updates"));
+    }
+
     // --- Phase 4: Edge cases ---
 
     #[test]

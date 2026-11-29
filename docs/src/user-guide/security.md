@@ -124,6 +124,13 @@ characters before being handed to the OS notifier.
 Copied message content is automatically cleared from the system clipboard after
 30 seconds (configurable via `clipboard_clear_seconds` in config).
 
+### Update check
+
+Update check: one request to GitHub when you press it, nothing else. Install
+detection is local only. siggy never contacts GitHub at startup or in the
+background; see [Checking for updates](features.md#checking-for-updates).
+Set `update_check = false` to remove the action entirely.
+
 ### Session lock
 
 `Ctrl-L` (or `/lock`) blanks the chat behind a passphrase prompt for the

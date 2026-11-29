@@ -230,6 +230,7 @@ Theme authors can override siggy's derived colors by shipping a `siggy.toml`
 - **Responsive layout** -- Resizable sidebar that auto-hides on narrow terminals (<60 columns)
 - **Incognito mode** -- `--incognito` uses in-memory storage; nothing persists after exit
 - **Demo mode** -- Try the UI without signal-cli (`--demo`)
+- **Update check** -- `/update` or `u` in `/about` shows whether a newer release exists and the upgrade command. One request to GitHub when you press it, nothing else. Install detection is local only
 
 ## Commands
 

@@ -7398,3 +7398,263 @@ fn reaction_emoji_picker_enter_closes(mut app: App) {
     press_key(&mut app, KeyModifiers::NONE, KeyCode::Enter);
     assert!(!app.has_overlay());
 }
+
+// --- Manual update check (#753): fake fetchers only, never the network ---
+
+mod update_check_tests {
+    use super::*;
+    use crate::config::InstallMethodSetting;
+    use crate::update_check::{CHECKING_MESSAGE, DISABLED_MESSAGE, FetchError, Fetcher};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    const CURRENT: &str = env!("CARGO_PKG_VERSION");
+
+    fn release_json(tag: &str) -> String {
+        format!(
+            r#"{{"tag_name":"{tag}","html_url":"https://github.com/johnsideserf/siggy/releases/tag/{tag}"}}"#
+        )
+    }
+
+    /// Fake fetcher returning `result`, plus a count of how often it ran.
+    fn counting_fetcher(result: Result<String, FetchError>) -> (Fetcher, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let fetcher: Fetcher = Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            result.clone()
+        });
+        (fetcher, calls)
+    }
+
+    fn install_fake(app: &mut App, result: Result<String, FetchError>) -> Arc<AtomicUsize> {
+        let (fetcher, calls) = counting_fetcher(result);
+        app.media.update_check.fetcher = fetcher;
+        // Fixed method so the upgrade command is deterministic.
+        app.media.update_check.install_method = InstallMethodSetting::Brew;
+        calls
+    }
+
+    fn wait_for_check(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !app.poll_update_check() {
+            assert!(Instant::now() < deadline, "update check never finished");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn run_update_command(app: &mut App) {
+        app.input.buffer = "/update".to_string();
+        app.input.cursor = app.input.buffer.len();
+        app.handle_input();
+    }
+
+    #[rstest]
+    fn up_to_date_via_command_opens_about(mut app: App) {
+        let calls = install_fake(&mut app, Ok(release_json(&format!("v{CURRENT}"))));
+        run_update_command(&mut app);
+        assert!(app.is_overlay(OverlayKind::About));
+        assert_eq!(app.status_message, CHECKING_MESSAGE);
+        assert!(app.media.update_check.is_checking());
+
+        wait_for_check(&mut app);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            app.status_message,
+            format!("You're up to date (v{CURRENT})")
+        );
+        let Some(Ok(report)) = &app.media.update_check.result else {
+            panic!("expected a report");
+        };
+        assert!(!report.update_available());
+        assert_eq!(
+            report.detection_line,
+            "install_method set in config (\"brew\")"
+        );
+        assert!(app.is_overlay(OverlayKind::About));
+    }
+
+    #[rstest]
+    fn newer_release_via_about_key(mut app: App) {
+        let calls = install_fake(&mut app, Ok(release_json("v999.0.0")));
+        app.open_overlay(OverlayKind::About);
+        press_key(&mut app, KeyModifiers::NONE, KeyCode::Char('u'));
+        assert!(app.is_overlay(OverlayKind::About), "u must not close About");
+        assert_eq!(app.status_message, CHECKING_MESSAGE);
+
+        wait_for_check(&mut app);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            app.status_message,
+            format!("v999.0.0 available (you have v{CURRENT})")
+        );
+        let Some(Ok(report)) = &app.media.update_check.result else {
+            panic!("expected a report");
+        };
+        assert!(report.update_available());
+        assert_eq!(
+            report.release_url,
+            "https://github.com/johnsideserf/siggy/releases/tag/v999.0.0"
+        );
+        assert_eq!(
+            app.media.update_check.copy_text(),
+            Some("brew upgrade siggy")
+        );
+        assert!(app.is_overlay(OverlayKind::About));
+
+        // Any other key still closes About.
+        press_key(&mut app, KeyModifiers::NONE, KeyCode::Char('x'));
+        assert!(!app.has_overlay());
+    }
+
+    #[rstest]
+    #[case(Err(FetchError::RateLimited), "rate limit")]
+    #[case(Err(FetchError::Offline("connection failed".into())), "offline")]
+    #[case(Ok("<html>".to_string()), "unexpected response")]
+    fn errors_give_a_one_line_status(
+        mut app: App,
+        #[case] fetched: Result<String, FetchError>,
+        #[case] needle: &str,
+    ) {
+        install_fake(&mut app, fetched);
+        app.check_for_updates(true);
+        wait_for_check(&mut app);
+        assert!(
+            app.status_message.starts_with("Update check failed"),
+            "{}",
+            app.status_message
+        );
+        assert!(
+            app.status_message.contains(needle),
+            "{}",
+            app.status_message
+        );
+        assert!(!app.status_message.contains('\n'));
+        assert!(matches!(app.media.update_check.result, Some(Err(_))));
+        assert_eq!(app.media.update_check.copy_text(), None);
+        // `c` without a successful result just closes the overlay.
+        press_key(&mut app, KeyModifiers::NONE, KeyCode::Char('c'));
+        assert!(!app.has_overlay());
+    }
+
+    #[rstest]
+    fn auto_detection_line_is_reported(mut app: App) {
+        install_fake(&mut app, Ok(release_json("v999.0.0")));
+        app.media.update_check.install_method = InstallMethodSetting::Auto;
+        app.check_for_updates(false);
+        assert!(!app.has_overlay());
+        wait_for_check(&mut app);
+        let Some(Ok(report)) = &app.media.update_check.result else {
+            panic!("expected a report");
+        };
+        assert!(
+            report.detection_line.starts_with("Detected: ")
+                || report
+                    .detection_line
+                    .starts_with("Couldn't detect your install method"),
+            "{}",
+            report.detection_line
+        );
+    }
+
+    #[rstest]
+    fn disabled_hides_and_blocks_everything(mut app: App) {
+        let calls = install_fake(&mut app, Ok(release_json("v999.0.0")));
+        app.media.update_check.enabled = false;
+
+        run_update_command(&mut app);
+        assert_eq!(app.status_message, DISABLED_MESSAGE);
+        assert!(
+            !app.has_overlay(),
+            "/update must not open About when disabled"
+        );
+
+        app.open_overlay(OverlayKind::About);
+        press_key(&mut app, KeyModifiers::NONE, KeyCode::Char('u'));
+        assert!(!app.has_overlay(), "u is just 'any key' when disabled");
+        assert!(!app.media.update_check.is_checking());
+
+        // Hidden from autocomplete...
+        app.input.buffer = "/up".to_string();
+        app.input.cursor = 3;
+        app.update_autocomplete();
+        let visible: Vec<&str> = app
+            .autocomplete
+            .command_candidates
+            .iter()
+            .map(|&i| crate::input::COMMANDS[i].name)
+            .collect();
+        assert!(!visible.contains(&"/update"), "{visible:?}");
+        // ...and from the palette.
+        app.palette.query = "update".to_string();
+        app.refresh_palette_filter();
+        assert!(!app.palette.filtered.iter().any(|item| matches!(
+            item,
+            PaletteItem::Command { name, .. } if *name == "/update"
+        )));
+
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[rstest]
+    fn enabled_shows_in_autocomplete_and_palette(mut app: App) {
+        app.input.buffer = "/upd".to_string();
+        app.input.cursor = 4;
+        app.update_autocomplete();
+        assert!(
+            app.autocomplete
+                .command_candidates
+                .iter()
+                .any(|&i| crate::input::COMMANDS[i].name == "/update")
+        );
+        app.palette.query = "update".to_string();
+        app.refresh_palette_filter();
+        assert!(app.palette.filtered.iter().any(|item| matches!(
+            item,
+            PaletteItem::Command { name, .. } if *name == "/update"
+        )));
+    }
+
+    #[test]
+    fn construction_and_startup_never_fetch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("config.toml");
+        let db = Database::open_in_memory().unwrap();
+        let mut app = App::new("+10000000000".to_string(), db, &config_path);
+        // App::new spawned nothing: the default (real) fetcher was never run.
+        assert!(!app.media.update_check.is_checking());
+        assert!(app.media.update_check.result.is_none());
+
+        let (fetcher, calls) = counting_fetcher(Ok(release_json("v999.0.0")));
+        app.media.update_check.fetcher = fetcher;
+
+        // The startup steps run_app performs on App, then a burst of normal
+        // backend events, main-loop polls and a rendered frame.
+        let config = crate::config::Config::default();
+        app.apply_settings_from_config(&config);
+        app.media.update_check.enabled = config.update_check;
+        app.media.update_check.install_method = config.install_method;
+        app.load_from_db().unwrap();
+        app.set_connected();
+        app.handle_signal_event(SignalEvent::ContactList(vec![]));
+        app.handle_signal_event(SignalEvent::GroupList(vec![]));
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        for _ in 0..3 {
+            assert!(!app.poll_update_check());
+            assert!(!app.poll_preview_fetch());
+            terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        }
+        // Opening and closing About (without `u`) doesn't check either.
+        app.open_overlay(OverlayKind::About);
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        press_key(&mut app, KeyModifiers::NONE, KeyCode::Esc);
+
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!app.media.update_check.is_checking());
+        assert!(app.media.update_check.result.is_none());
+    }
+}

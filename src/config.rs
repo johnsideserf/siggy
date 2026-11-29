@@ -81,6 +81,23 @@ impl ImageMode {
     }
 }
 
+/// How siggy was installed, for the "Check for updates" upgrade hint (#753).
+/// Persisted in `install_method`. `Auto` detects it locally from the binary's
+/// path; any other value skips detection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InstallMethodSetting {
+    /// Detect from the running binary's location (local only).
+    #[default]
+    Auto,
+    /// Homebrew: suggest `brew upgrade siggy`.
+    Brew,
+    /// crates.io: suggest `cargo install siggy --locked`.
+    Cargo,
+    /// Show the release link and the README install options.
+    Manual,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     /// Effective account, phone number in E.164 format (e.g., +15551234567).
@@ -272,6 +289,17 @@ pub struct Config {
     #[serde(default = "default_settings_profile")]
     pub settings_profile: String,
 
+    /// Show the manual "Check for updates" action (About overlay `u`,
+    /// `/update`). False hides it everywhere, e.g. for distro packages whose
+    /// package manager owns updates (#753). Never checks on its own.
+    #[serde(default = "default_true")]
+    pub update_check: bool,
+
+    /// Install method used for the upgrade hint: auto / brew / cargo /
+    /// manual. Non-auto values skip local detection (#753).
+    #[serde(default)]
+    pub install_method: InstallMethodSetting,
+
     /// REMOVED (#656): this was passed to signal-cli as `--proxy`, a flag
     /// that does not exist in any signal-cli version, so it never worked.
     /// Still deserialized so startup can refuse to run with it set instead
@@ -393,6 +421,8 @@ impl Default for Config {
             theme: default_theme(),
             keybinding_profile: default_keybinding_profile(),
             settings_profile: default_settings_profile(),
+            update_check: true,
+            install_method: InstallMethodSetting::Auto,
             proxy: String::new(),
         }
     }
@@ -821,6 +851,30 @@ mod tests {
         // when the key is absent, and save() always writes the key.
         let cfg: Config = toml::from_str("theme = \"Nord\"\n").unwrap();
         assert_eq!(cfg.theme, "Nord");
+    }
+
+    #[test]
+    fn update_check_keys_default_when_absent() {
+        let cfg: Config = toml::from_str("theme = \"Nord\"\n").unwrap();
+        assert!(cfg.update_check);
+        assert_eq!(cfg.install_method, InstallMethodSetting::Auto);
+    }
+
+    #[test]
+    fn update_check_keys_parse() {
+        let cfg: Config =
+            toml::from_str("update_check = false\ninstall_method = \"brew\"\n").unwrap();
+        assert!(!cfg.update_check);
+        assert_eq!(cfg.install_method, InstallMethodSetting::Brew);
+        for (raw, want) in [
+            ("auto", InstallMethodSetting::Auto),
+            ("cargo", InstallMethodSetting::Cargo),
+            ("manual", InstallMethodSetting::Manual),
+        ] {
+            let cfg: Config = toml::from_str(&format!("install_method = \"{raw}\"\n")).unwrap();
+            assert_eq!(cfg.install_method, want);
+        }
+        assert!(toml::from_str::<Config>("install_method = \"pacman\"\n").is_err());
     }
 
     #[test]
