@@ -90,6 +90,10 @@ Trivial docs-only changes (CLAUDE.md tweaks, typo fixes) may be committed direct
 
 If an addition is genuinely unavoidable (rare), bump `BASELINE` in the script and justify the increase in the PR body.
 
+## Test temp dirs
+
+CI runs the tests through `scripts/check-test-tmpdir.sh`, which gives `cargo test` a fresh temp dir and fails if anything is left in it (#761). Never `std::mem::forget` a `TempDir`. For a dir that must last the whole test (e.g. an `App`'s config path), use `crate::test_support::test_tempdir()`, which is removed when the test thread ends. Run the script locally before pushing test changes: `bash scripts/check-test-tmpdir.sh` (extra args go to `cargo test`).
+
 ## Toolchain
 
 The Rust toolchain is pinned in `rust-toolchain.toml` to keep CI deterministic - a new stable Rust release cannot break CI without a PR.
