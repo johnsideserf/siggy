@@ -129,6 +129,12 @@ settings overlay), it moves the account into `secrets.toml` and removes it from
 wins and the `config.toml` value is dropped. Either case writes one line to the
 debug log.
 
+**Downgrading.** siggy v1.15.1 and older can't read `secrets.toml` or `~/...`
+paths, so after the move they open the setup wizard. Your files are left
+alone. To run an older version, quit the wizard, copy the `account` line from
+`secrets.toml` back into `config.toml`, and write any `~/...` path out in
+full.
+
 A config file with a name other than `config.toml` gets its own secrets file
 next to it: `work.toml` pairs with `work.secrets.toml`. This keeps the
 [multiple accounts](#multiple-accounts) setup separate.
