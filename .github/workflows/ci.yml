@@ -65,8 +65,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # Runs the tests with a fresh temp dir and fails if they leave
+      # anything in it (#761). bash on every OS, including Windows.
       - name: Test
-        run: cargo test --locked
+        shell: bash
+        run: bash scripts/check-test-tmpdir.sh
 
   # MSRV canary (#668): Cargo.toml declares rust-version so users on an old
   # toolchain get a clean "requires rustc X" error instead of an E0658 deep
@@ -130,7 +133,7 @@ jobs:
           status=0
           cargo clippy --locked --tests --no-default-features --features native-backend -- -D warnings || status=1
           if [ "$status" -eq 0 ]; then
-            cargo test --locked --no-default-features --features native-backend || status=1
+            bash scripts/check-test-tmpdir.sh --no-default-features --features native-backend || status=1
           fi
           if [ "$status" -ne 0 ]; then
             echo "::warning title=Native lane failed::the native-backend lane broke (it has built green since #642 U9); worth a look even though the lane stays informational until Phase 3 (#643)."
