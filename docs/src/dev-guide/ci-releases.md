@@ -10,7 +10,7 @@ CI runs automatically on every push and pull request via
 | Job | What it runs |
 |---|---|
 | Lint | `cargo fmt --check`, `cargo clippy --locked --tests -- -D warnings`, `scripts/check-app-field-count.sh`, `scripts/check-changelog.sh`, and `scripts/release-credits.sh --strict` on release PRs |
-| Test | `cargo test --locked` on Linux, macOS and Windows |
+| Test | `cargo test --locked` on Linux, macOS and Windows, through `scripts/check-test-tmpdir.sh`, which fails if the run leaves anything in a fresh temp dir |
 | MSRV | `cargo check --locked` on the `rust-version` declared in `Cargo.toml` |
 | Native lane | clippy and tests with `--no-default-features --features native-backend` (informational) |
 | Fuzz | 60 seconds per `cargo fuzz` target |
