@@ -10,14 +10,12 @@ use std::path::Path;
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
-use ratatui::text::Line;
 
 use crate::app::{
     App, OverlayKind, PASTE_CLEANUP_DELAY_SECS, WireQuote, show_desktop_notification,
 };
 use crate::conversation_store::{Conversation, DisplayMessage, Quote, db_warn, short_name};
 use crate::db::Database;
-use crate::image_render;
 use crate::signal::types::{
     Contact, Group, IdentityInfo, LinkPreview, Mention, MessageStatus, PollData, PollVote,
     Reaction, ReceiptKind, SignalEvent, SignalMessage, StyleType,
@@ -334,7 +332,6 @@ struct ContactIdentity {
 /// per attachment.
 struct ResolvedEntry {
     body: String,
-    image_lines: Option<Vec<Line<'static>>>,
     image_path: Option<String>,
     mention_ranges: Vec<(usize, usize)>,
     style_ranges: Vec<(usize, usize, StyleType)>,
@@ -505,7 +502,6 @@ fn resolve_incoming(app: &App, msg: &SignalMessage) -> Option<ResolvedMessage> {
         };
         entries.push(ResolvedEntry {
             body: resolved,
-            image_lines: None,
             image_path: None,
             mention_ranges: ranges,
             style_ranges: resolved_styles,
@@ -528,16 +524,11 @@ fn resolve_incoming(app: &App, msg: &SignalMessage) -> Option<ResolvedMessage> {
             .map(|p| format!("({})", path_to_file_uri(p)))
             .unwrap_or_default();
         if is_image {
-            let rendered = att.local_path.as_deref().and_then(|p| {
-                image_render::render_image_with_limits(
-                    Path::new(p),
-                    app.image.image_max_width,
-                    app.image.image_max_height,
-                )
-            });
+            // Rendering is deferred to `App::ensure_active_images`, which
+            // decodes on a blocking thread once the message is on screen
+            // (#762): decoding here froze the UI during photo-heavy syncs.
             entries.push(ResolvedEntry {
                 body: format!("[image: {label}]{path_info}"),
-                image_lines: rendered,
                 image_path: att.local_path.clone(),
                 mention_ranges: Vec::new(),
                 style_ranges: Vec::new(),
@@ -557,7 +548,6 @@ fn resolve_incoming(app: &App, msg: &SignalMessage) -> Option<ResolvedMessage> {
                 .unwrap_or_default();
             entries.push(ResolvedEntry {
                 body: format!("[voice \u{25b6} {label}{duration}]{path_info}"),
-                image_lines: None,
                 image_path: None,
                 mention_ranges: Vec::new(),
                 style_ranges: Vec::new(),
@@ -568,7 +558,6 @@ fn resolve_incoming(app: &App, msg: &SignalMessage) -> Option<ResolvedMessage> {
         } else {
             entries.push(ResolvedEntry {
                 body: format!("[attachment: {label}]{path_info}"),
-                image_lines: None,
                 image_path: None,
                 mention_ranges: Vec::new(),
                 style_ranges: Vec::new(),
@@ -760,7 +749,7 @@ fn append_entries(app: &mut App, r: &ResolvedMessage) -> bool {
             timestamp: r.timestamp,
             body: entry.body.clone(),
             is_system: false,
-            image_lines: entry.image_lines.clone(),
+            image_lines: None,
             image_path: entry.image_path.clone(),
             status: r.msg_status,
             timestamp_ms: r.msg_ts_ms,
@@ -818,23 +807,17 @@ fn persist_message_extras(app: &mut App, r: &ResolvedMessage) {
             .rev()
             .find(|m| m.timestamp_ms == r.msg_ts_ms && !m.body.starts_with('['))
     {
-        let (img_lines, img_path) = if app.image.show_link_previews
+        // The preview image itself is rendered in the background by
+        // `App::ensure_active_images` (#762); only record its path here.
+        let img_path = if app.image.show_link_previews
             && app.image.image_mode != crate::domain::ImageMode::None
-            && let Some(ref p) = preview.image_path
         {
-            (
-                image_render::render_image_with_limits(
-                    Path::new(p),
-                    app.image.preview_image_max_width,
-                    app.image.image_max_height,
-                ),
-                Some(p.clone()),
-            )
+            preview.image_path.clone()
         } else {
-            (None, None)
+            None
         };
         dm.preview = Some(preview.clone());
-        dm.preview_image_lines = img_lines;
+        dm.preview_image_lines = None;
         dm.preview_image_path = img_path;
     }
     db_warn(
