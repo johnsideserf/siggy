@@ -46,4 +46,29 @@ mod tests {
         assert_ne!(a, b);
         assert!(a.is_dir() && b.is_dir());
     }
+
+    /// `scripts/check-test-tmpdir.sh` sets `SIGGY_TEST_EXPECT_TMPDIR` to the
+    /// fresh dir it hands the run. Fail if the tests don't actually use it
+    /// (e.g. Windows ignoring the TMP/TEMP override), because then the leak
+    /// guard would pass without checking anything. No-op when unset.
+    #[test]
+    fn test_tempdirs_land_in_the_dir_the_leak_guard_watches() {
+        let Some(expected) = std::env::var_os("SIGGY_TEST_EXPECT_TMPDIR") else {
+            return;
+        };
+        let expected = std::fs::canonicalize(&expected).expect("guard dir exists");
+        let actual = std::fs::canonicalize(std::env::temp_dir()).expect("temp_dir exists");
+        assert_eq!(
+            actual, expected,
+            "std::env::temp_dir() ignores the guard's temp dir"
+        );
+
+        let dir = std::fs::canonicalize(test_tempdir()).unwrap();
+        assert!(
+            dir.starts_with(&expected),
+            "{} is outside {}",
+            dir.display(),
+            expected.display()
+        );
+    }
 }

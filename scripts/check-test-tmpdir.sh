@@ -28,7 +28,10 @@ if command -v cygpath >/dev/null 2>&1; then
   native_dir=$(cygpath -m "$dir")
 fi
 
-TMPDIR=$native_dir TMP=$native_dir TEMP=$native_dir cargo test --locked "$@"
+# SIGGY_TEST_EXPECT_TMPDIR lets a unit test (test_support.rs) fail if the
+# tests don't actually see this dir, so the guard can't pass vacuously.
+TMPDIR=$native_dir TMP=$native_dir TEMP=$native_dir SIGGY_TEST_EXPECT_TMPDIR=$native_dir \
+  cargo test --locked "$@"
 
 leftover=$(find "$dir" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')
 if [ "$leftover" -ne 0 ]; then
