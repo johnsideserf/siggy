@@ -1,5 +1,71 @@
 # Changelog
 
+## v1.16.0
+
+Minor release: the account moves out of `config.toml` into its own
+`secrets.toml` ([#719](https://github.com/johnsideserf/siggy/issues/719)),
+plus a manual "Check for updates" action
+([#753](https://github.com/johnsideserf/siggy/issues/753)) and fixes for
+the emoji picker, `--config` saves and UI freezes while syncing photos.
+
+### Added
+
+- **Your phone number now lives in `secrets.toml`, not `config.toml`.**
+  `config.toml` can go into a public dotfiles repo: the account moves to a
+  separate `secrets.toml` (owner-only, `0600` on Unix), paths under your
+  home directory are written as `~/...`, and the default download directory
+  is no longer written out, so your system username stays out too. Existing
+  configs keep working, and the account moves over the next time siggy
+  saves settings. A config with another name gets its own file
+  (`work.toml` → `work.secrets.toml`), and `-a` / `SIGGY_ACCOUNT` are never
+  written to disk. After the move, v1.15.1 and older open the setup wizard;
+  see [Configuration](https://siggy.chat/user-guide/configuration.html#account-and-secretstoml)
+  for how to go back. Reported by
+  [@aleabodo](https://github.com/aleabodo)
+  ([#719](https://github.com/johnsideserf/siggy/issues/719)).
+- **Check for updates, only when you ask.** Press `u` in the About overlay
+  or run `/update` to see whether a newer release is out, with the upgrade
+  command for how you installed siggy. It sends a single request to
+  GitHub's releases API and nothing else, and never runs on its own. Distro
+  packagers can hide it with `update_check = false`
+  ([#753](https://github.com/johnsideserf/siggy/issues/753)).
+
+### Fixed
+
+- **The emoji picker closes on Esc and Tab cycles its categories.** Esc and
+  picking an emoji left the picker on screen, and Tab switched
+  conversations behind it. Reported by [@iabraham](https://github.com/iabraham)
+  ([#733](https://github.com/johnsideserf/siggy/issues/733)).
+- **Settings save to the file you started with.** With `-c work.toml`,
+  settings changes went to the default `config.toml` instead, which broke
+  the multiple-accounts setup
+  ([#754](https://github.com/johnsideserf/siggy/issues/754)).
+- **No more freezes while syncing a backlog with photos.** Received and
+  sent images were decoded on the UI thread, about 95 ms per photo, so a
+  sync after time away could lock up keys for seconds. They now render in
+  the background, only once they're on screen
+  ([#762](https://github.com/johnsideserf/siggy/issues/762)).
+- **siggy no longer leaves an empty `siggy-paste-*` folder in your temp
+  directory on every run.** It's created on the first pasted image and
+  removed on exit ([#750](https://github.com/johnsideserf/siggy/issues/750)).
+- **Sending in `--demo` no longer shows a "FOREIGN KEY constraint failed"
+  error** ([#748](https://github.com/johnsideserf/siggy/issues/748)).
+
+### Changed
+
+- `cargo test` no longer leaves about 530 temp folders behind, and CI now
+  fails if a test run leaves anything in a fresh temp dir. Thanks
+  [@MikeFTV](https://github.com/MikeFTV)
+  ([#761](https://github.com/johnsideserf/siggy/issues/761),
+  [#765](https://github.com/johnsideserf/siggy/pull/765)).
+- Releases now fail CI unless the changelog entry and contributor credits
+  are complete.
+
+### Native backend (preview, not in release builds yet)
+
+- Native store tests no longer touch the real data directory
+  ([#759](https://github.com/johnsideserf/siggy/issues/759)).
+
 ## v1.15.1
 
 Patch release for a false "signal-cli looks outdated" hint
