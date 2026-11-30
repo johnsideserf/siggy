@@ -3581,9 +3581,10 @@ fn save_settings_writes_the_config_the_app_was_started_with() {
     );
     assert_eq!(app.settings_overlay.config_path, work);
     app.nerd_fonts = true;
-    // The config half of save_settings: the other half (keybinding
-    // overrides) writes under the real dirs::config_dir().
-    app.save_config_settings();
+    // The full save_settings: keybinding overrides follow -c too (#758),
+    // so this stays inside the tempdir.
+    assert!(app.keybindings_path().starts_with(dir.path()));
+    app.save_settings();
 
     let written = crate::config::Config::load_from(&work, None).unwrap();
     assert!(written.nerd_fonts, "toggle not written to work.toml");
@@ -3595,6 +3596,47 @@ fn save_settings_writes_the_config_the_app_was_started_with() {
     assert!(!std::fs::read_to_string(&work).unwrap().contains("+1000"));
     assert!(!dir.path().join("work.secrets.toml").exists());
     assert!(!dir.path().join("secrets.toml").exists());
+    // No rebinds: no keybindings file for either config.
+    assert!(!dir.path().join("work.keybindings.toml").exists());
+    assert!(!dir.path().join("keybindings.toml").exists());
+}
+
+/// #758: an in-app rebind under `-c work.toml` is saved to
+/// work.keybindings.toml next to it, not a shared keybindings.toml.
+#[test]
+fn save_settings_writes_rebinds_next_to_the_dash_c_config() {
+    use crate::keybindings::{
+        BindingMode, KeyAction, keybindings_path_for, load_overrides_from, parse_key_combo,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work.toml");
+    let mut app = App::new(
+        "+10000000000".to_string(),
+        Database::open_in_memory().unwrap(),
+        &work,
+    );
+    let paired = dir.path().join("work.keybindings.toml");
+    assert_eq!(app.keybindings_path(), paired);
+    assert!(app.keybindings_path().starts_with(dir.path()));
+
+    let ctrl_q = parse_key_combo("ctrl+q").unwrap();
+    app.keybindings
+        .rebind(BindingMode::Global, KeyAction::Quit, ctrl_q.clone());
+    app.save_settings();
+
+    assert!(
+        paired.exists(),
+        "rebind not written to work.keybindings.toml"
+    );
+    assert!(!dir.path().join("keybindings.toml").exists());
+    let loaded = load_overrides_from(&keybindings_path_for(&work));
+    assert!(
+        loaded
+            .global
+            .iter()
+            .any(|(a, combos)| *a == KeyAction::Quit && combos == &vec![ctrl_q.clone()]),
+        "Quit rebind missing from {loaded:?}"
+    );
 }
 
 /// #754: `-c` pointing at a file that doesn't exist yet: the first settings

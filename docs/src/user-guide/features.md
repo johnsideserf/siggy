@@ -496,8 +496,9 @@ Toggle via `/settings` > "Sidebar on right".
 
 All keybindings are fully configurable. Choose from three built-in profiles
 (Default, Emacs, Minimal) or create your own. Override individual keys via
-`~/.config/siggy/keybindings.toml`, or rebind keys live in the app with
-`/keybindings` (alias `/kb`).
+`~/.config/siggy/keybindings.toml` (`<name>.keybindings.toml` when started
+with `-c <name>.toml`), or rebind keys live in the app with `/keybindings`
+(alias `/kb`).
 
 See [Keybindings](keybindings.md) for full details on profiles, customization,
 and the TOML format.

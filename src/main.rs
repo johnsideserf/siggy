@@ -1612,7 +1612,8 @@ async fn run_app<B: backend::Backend>(
     app.theme_picker.available_themes = theme::all_themes();
     app.theme = theme::find_theme(&config.theme);
     let mut kb = keybindings::find_profile(&config.keybinding_profile);
-    let overrides = keybindings::load_overrides();
+    // Rebinds are paired with the config file (#758), like its secrets file.
+    let overrides = keybindings::load_overrides_from(&app.keybindings_path());
     kb.apply_overrides(&overrides);
     app.keybindings = kb;
     app.keybindings_overlay.available_profiles = keybindings::all_profile_names();
