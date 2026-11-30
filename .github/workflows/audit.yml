@@ -1,0 +1,60 @@
+name: Security audit
+
+# RustSec advisory check for Cargo.lock and fuzz/Cargo.lock (#778).
+#
+# Deliberately a separate workflow and NOT in the required-check set
+# (branch ruleset 13341653 pins Lint + the three Test jobs): a newly
+# published advisory must never block unrelated PRs. It runs when the
+# dependency set changes, and weekly so that advisories published
+# against an unchanged lockfile still surface (a failed scheduled run
+# notifies the repo owner).
+#
+# Known advisories that can't be fixed yet are ignored in
+# .cargo/audit.toml, each with the issue that tracks it.
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "fuzz/Cargo.toml"
+      - "fuzz/Cargo.lock"
+      - ".cargo/audit.toml"
+      - ".github/workflows/audit.yml"
+  push:
+    branches: [master]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "fuzz/Cargo.toml"
+      - "fuzz/Cargo.lock"
+      - ".cargo/audit.toml"
+      - ".github/workflows/audit.yml"
+  schedule:
+    - cron: "17 6 * * 1" # Mondays 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # Prebuilt binary: seconds instead of compiling cargo-audit.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      # Fails on vulnerabilities; unmaintained/unsound/yanked are printed
+      # as warnings only.
+      - name: Audit Cargo.lock
+        run: cargo audit
+
+      - name: Audit fuzz/Cargo.lock
+        if: ${{ !cancelled() }}
+        run: cargo audit --file fuzz/Cargo.lock

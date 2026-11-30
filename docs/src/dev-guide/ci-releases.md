@@ -17,6 +17,21 @@ CI runs automatically on every push and pull request via
 
 CI must pass before merging any PR.
 
+### Security audit
+
+`.github/workflows/audit.yml` runs `cargo audit` against the RustSec
+advisory database for `Cargo.lock` and `fuzz/Cargo.lock`. It runs on PRs
+and master pushes that change dependencies, and weekly so that new
+advisories against an unchanged lockfile still surface. It fails on
+vulnerabilities and only warns on unmaintained, unsound or yanked crates.
+It isn't a required check, so a newly published advisory doesn't block
+unrelated PRs.
+
+Run it locally with `cargo install cargo-audit` and then `cargo audit`.
+Advisories that can't be fixed yet are listed in `.cargo/audit.toml`, each
+with the issue that tracks the real fix. Remove the entry when you close
+that issue.
+
 ## Release pipeline
 
 Releases are triggered by pushing a version tag. The workflow is defined in

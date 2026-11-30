@@ -1,0 +1,19 @@
+# cargo-audit configuration, read by `cargo audit` locally and by
+# .github/workflows/audit.yml (#778).
+#
+# Every ignored advisory must name the issue that tracks its real fix.
+# Removing the entry is part of closing that issue. Don't add an ignore
+# without one.
+
+[advisories]
+ignore = [
+    # Bundled SQLite < 3.54 (CVE-2026-119375). Fix is libsqlite3-sys >= 0.39,
+    # blocked by presage-store-sqlite's libsqlite3-sys 0.36 pin (one
+    # `links = "sqlite3"` per lockfile). Tracked in #776.
+    "RUSTSEC-2026-0459",
+    # libcrux-sha3 / libcrux-secrets, native backend only (not in release
+    # builds). Fixed by bumping the pinned presage rev. Tracked in #777.
+    "RUSTSEC-2026-0207",
+    "RUSTSEC-2026-0208",
+    "RUSTSEC-2026-0212",
+]
