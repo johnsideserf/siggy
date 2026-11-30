@@ -86,6 +86,13 @@ use signal::types::LinkState;
 /// Keyboard polling interval for the main event loop.
 const POLL_TIMEOUT: Duration = Duration::from_millis(50);
 
+/// Minimum gap between redraws triggered by backend events while the initial
+/// sync burst is active. Throttled so a backlog isn't spent re-rendering
+/// (#326); 150ms rather than the original 500ms so the screen keeps moving
+/// while a budgeted drain works through the backlog (#769). Key and mouse
+/// input still redraw immediately.
+const SYNC_REDRAW_INTERVAL: Duration = Duration::from_millis(150);
+
 /// How long to wait for the startup contact sync before giving up on the
 /// loading spinner. If the contact list never comes back (e.g. signal-cli is
 /// not properly linked), the app would otherwise spin on "Loading..." forever
@@ -1801,8 +1808,8 @@ async fn run_app<B: backend::Backend>(
         // The counter advances whenever loading=true regardless of sync state
         // (see #426 -- otherwise the spinner appears frozen during the initial
         // sync burst). The redraw, however, only fires outside sync so the
-        // 500ms sync redraw throttle in drain_events still applies (see #326).
-        // During sync the spinner therefore animates at ~2fps (one frame per
+        // sync redraw throttle (SYNC_REDRAW_INTERVAL, #326/#769) still applies.
+        // During sync the spinner therefore animates at ~6-7fps (one frame per
         // throttled redraw), and at 12.5fps after sync ends.
         if app.loading && last_spinner_tick.elapsed() >= Duration::from_millis(80) {
             app.spinner_tick = app.spinner_tick.wrapping_add(1);
@@ -1838,7 +1845,16 @@ async fn run_app<B: backend::Backend>(
         // Drain all queued terminal events in one pass so a flood of mouse-move events
         // (with EnableMouseCapture, terminals send one per pixel of motion) doesn't
         // multiply the per-tick bookkeeping below into a busy loop. See issue #408.
-        let mut had_terminal_event = event::poll(POLL_TIMEOUT)?;
+        //
+        // When the backend still has a backlog queued (its drain is budgeted,
+        // #769), don't idle: check the terminal without waiting and go
+        // straight back to draining.
+        let poll_timeout = if backend.has_pending_events() {
+            Duration::ZERO
+        } else {
+            POLL_TIMEOUT
+        };
+        let mut had_terminal_event = event::poll(poll_timeout)?;
         while had_terminal_event {
             diag_term_event = diag_term_event.wrapping_add(1);
             match event::read()? {
@@ -1901,8 +1917,8 @@ async fn run_app<B: backend::Backend>(
         if backend.drain_events(&mut app) {
             diag_signal_event = diag_signal_event.wrapping_add(1);
             if app.sync.active {
-                // During sync: throttle redraws to 500ms to keep UI responsive
-                if last_sync_redraw.elapsed() >= std::time::Duration::from_millis(500) {
+                // During sync: throttle redraws to keep UI responsive
+                if last_sync_redraw.elapsed() >= SYNC_REDRAW_INTERVAL {
                     needs_redraw = true;
                     last_sync_redraw = Instant::now();
                 }

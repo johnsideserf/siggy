@@ -17,7 +17,7 @@ use crate::handlers;
 use crate::input;
 use crate::link;
 use crate::signal::client::SignalClient;
-use crate::signal::types::LinkState;
+use crate::signal::types::{LinkState, SignalEvent};
 
 use super::Backend;
 
@@ -26,6 +26,114 @@ use super::Backend;
 /// exists (`--check`).
 pub const ENGINE_NAME: &str = "signal-cli";
 
+/// Most events one [`drain_budgeted`] call handles before yielding back to
+/// the main loop (#769). Keeps a sync backlog from starving key handling and
+/// redraws; the rest is picked up on the next loop iteration.
+const DRAIN_MAX_EVENTS: usize = 500;
+
+/// Wall-clock budget for one [`drain_budgeted`] call (#769). Half a 60 Hz
+/// frame: long enough to amortise the batch commit, short enough that a
+/// keypress during sync is handled without a visible stall.
+const DRAIN_MAX_TIME: Duration = Duration::from_millis(8);
+
+/// Per-call limits for [`drain_budgeted`]. Whichever runs out first ends the
+/// call.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DrainBudget {
+    pub max_events: usize,
+    /// `None` means no time limit.
+    pub max_time: Option<Duration>,
+}
+
+impl DrainBudget {
+    /// The budget the main loop drains with.
+    pub(crate) const DEFAULT: Self = Self {
+        max_events: DRAIN_MAX_EVENTS,
+        max_time: Some(DRAIN_MAX_TIME),
+    };
+}
+
+/// What one [`drain_budgeted`] call did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DrainOutcome {
+    /// Events handed to `App::handle_signal_event`.
+    pub handled: usize,
+    /// The channel is empty and its sender is gone (signal-cli exited).
+    pub disconnected: bool,
+}
+
+/// Drain up to `budget` worth of events from `rx` into `app`, without
+/// blocking.
+///
+/// All DB writes of one call share a single transaction (#489), but the
+/// transaction is only opened once the first event has actually arrived, so
+/// an idle loop tick touches no SQLite state (#769). Stops at the event or
+/// time limit, at an empty channel, or at disconnect; the caller decides what
+/// a disconnect means.
+pub(crate) fn drain_budgeted(
+    rx: &mut tokio::sync::mpsc::Receiver<SignalEvent>,
+    app: &mut App,
+    budget: DrainBudget,
+) -> DrainOutcome {
+    use tokio::sync::mpsc::error::TryRecvError;
+
+    let started = Instant::now();
+    let mut outcome = DrainOutcome {
+        handled: 0,
+        disconnected: false,
+    };
+    // Budget checks run between events, so every call with a non-empty
+    // queue makes progress even on a zero budget.
+    while outcome.handled == 0
+        || (outcome.handled < budget.max_events
+            && budget.max_time.is_none_or(|t| started.elapsed() < t))
+    {
+        match rx.try_recv() {
+            Ok(ev) => {
+                if outcome.handled == 0 {
+                    app.db.begin_batch();
+                }
+                app.handle_signal_event(ev);
+                outcome.handled += 1;
+            }
+            Err(TryRecvError::Disconnected) => {
+                outcome.disconnected = true;
+                break;
+            }
+            Err(TryRecvError::Empty) => break,
+        }
+    }
+    if outcome.handled > 0 {
+        app.db.commit_batch();
+    }
+    outcome
+}
+
+/// User-facing reason for a signal-cli disconnect: its last stderr line if
+/// any, else its exit status, else a generic message.
+fn disconnect_message(stderr: &str, exit_info: Option<Option<i32>>) -> String {
+    if let Some(last_line) = stderr.lines().last().filter(|l| !l.is_empty()) {
+        format!("signal-cli: {last_line}")
+    } else if let Some(code) = exit_info {
+        match code {
+            Some(c) => format!("signal-cli exited with code {c}"),
+            None => "signal-cli killed by signal".to_string(),
+        }
+    } else {
+        "signal-cli disconnected".to_string()
+    }
+}
+
+/// Record a disconnect on `app`. Only the first reason sticks.
+fn apply_disconnect(app: &mut App, msg: String) {
+    if app.connection_error.is_some() {
+        return;
+    }
+    debug_log::logf(format_args!("disconnect: {msg}"));
+    app.connection_error = Some(msg);
+    app.connected = false;
+}
+
 pub struct SignalCliBackend<'a> {
     client: &'a mut SignalClient,
 }
@@ -33,6 +141,18 @@ pub struct SignalCliBackend<'a> {
 impl<'a> SignalCliBackend<'a> {
     pub fn new(client: &'a mut SignalClient) -> Self {
         Self { client }
+    }
+
+    /// The event channel closed: record why on `app.connection_error` (once)
+    /// and mark the app disconnected, preferring signal-cli's last stderr
+    /// line, then its exit status.
+    fn record_disconnect(&mut self, app: &mut App) {
+        if app.connection_error.is_some() {
+            return;
+        }
+        let stderr = self.client.stderr_output();
+        let exit_info = self.client.try_child_exit();
+        apply_disconnect(app, disconnect_message(&stderr, exit_info));
     }
 
     /// Probe whether the configured account is registered as a linked device
@@ -568,44 +688,15 @@ impl Backend for SignalCliBackend<'_> {
     }
 
     fn drain_events(&mut self, app: &mut App) -> bool {
-        let mut changed = false;
-        // Batch every DB write from this drain into one transaction. During
-        // the initial sync burst this turns thousands of per-message
-        // autocommits into a single commit per loop iteration (#489).
-        app.db.begin_batch();
-        loop {
-            match self.client.event_rx.try_recv() {
-                Ok(ev) => {
-                    app.handle_signal_event(ev);
-                    changed = true;
-                }
-                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                    if app.connection_error.is_none() {
-                        let stderr = self.client.stderr_output();
-                        let exit_info = self.client.try_child_exit();
-                        let msg = if let Some(last_line) =
-                            stderr.lines().last().filter(|l| !l.is_empty())
-                        {
-                            format!("signal-cli: {last_line}")
-                        } else if let Some(code) = exit_info {
-                            match code {
-                                Some(c) => format!("signal-cli exited with code {c}"),
-                                None => "signal-cli killed by signal".to_string(),
-                            }
-                        } else {
-                            "signal-cli disconnected".to_string()
-                        };
-                        debug_log::logf(format_args!("disconnect: {msg}"));
-                        app.connection_error = Some(msg);
-                        app.connected = false;
-                    }
-                    break;
-                }
-                Err(_) => break,
-            }
+        let outcome = drain_budgeted(&mut self.client.event_rx, app, DrainBudget::DEFAULT);
+        if outcome.disconnected {
+            self.record_disconnect(app);
         }
-        app.db.commit_batch();
-        changed
+        outcome.handled > 0
+    }
+
+    fn has_pending_events(&self) -> bool {
+        !self.client.event_rx.is_empty()
     }
 
     fn supports_reconnect(&self) -> bool {
@@ -639,6 +730,153 @@ impl Backend for SignalCliBackend<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::Database;
+    use crate::signal::types::SignalMessage;
+    use tokio::sync::mpsc;
+
+    fn test_app() -> App {
+        let config_path = crate::test_support::test_tempdir().join("config.toml");
+        let db = Database::open_in_memory().unwrap();
+        let mut app = App::new("+10000000000".to_string(), db, &config_path);
+        app.set_connected();
+        app
+    }
+
+    /// Message `i` from `+1555000000{i % 3}`, with a strictly increasing
+    /// timestamp so DB order equals send order.
+    fn message(i: usize) -> SignalEvent {
+        SignalEvent::MessageReceived(SignalMessage {
+            source: format!("+1555000000{}", i % 3),
+            timestamp: chrono::DateTime::from_timestamp_millis(1_700_000_000_000 + i as i64)
+                .unwrap(),
+            body: Some(format!("msg {i}")),
+            ..Default::default()
+        })
+    }
+
+    /// Bodies stored in the DB for every test conversation, in send order.
+    fn stored_bodies(app: &App) -> Vec<String> {
+        let mut rows: Vec<(i64, String)> = (0..3)
+            .flat_map(|c| {
+                app.db
+                    .load_messages_page(&format!("+1555000000{c}"), 10_000, 0)
+                    .unwrap()
+            })
+            .map(|m| (m.timestamp_ms, m.body))
+            .collect();
+        rows.sort();
+        rows.into_iter().map(|(_, b)| b).collect()
+    }
+
+    const SMALL_BUDGET: DrainBudget = DrainBudget {
+        max_events: 10,
+        max_time: None,
+    };
+
+    #[test]
+    fn budgeted_drain_stops_early_and_preserves_order() {
+        let mut app = test_app();
+        let (tx, mut rx) = mpsc::channel(100);
+        for i in 0..25 {
+            tx.try_send(message(i)).unwrap();
+        }
+
+        let first = drain_budgeted(&mut rx, &mut app, SMALL_BUDGET);
+        assert_eq!(first.handled, 10);
+        assert!(!first.disconnected);
+        assert!(!rx.is_empty(), "a budgeted drain must leave the backlog");
+        assert!(!app.db.in_transaction(), "each call commits its batch");
+        let expected: Vec<String> = (0..10).map(|i| format!("msg {i}")).collect();
+        assert_eq!(stored_bodies(&app), expected);
+
+        let mut calls = 1;
+        while !rx.is_empty() {
+            drain_budgeted(&mut rx, &mut app, SMALL_BUDGET);
+            calls += 1;
+        }
+        assert_eq!(calls, 3);
+        assert_eq!(app.db.batches_begun(), 3, "one transaction per call");
+        let expected: Vec<String> = (0..25).map(|i| format!("msg {i}")).collect();
+        assert_eq!(stored_bodies(&app), expected);
+    }
+
+    #[test]
+    fn zero_time_budget_still_makes_progress() {
+        let mut app = test_app();
+        let (tx, mut rx) = mpsc::channel(10);
+        tx.try_send(message(0)).unwrap();
+        tx.try_send(message(1)).unwrap();
+        let budget = DrainBudget {
+            max_events: usize::MAX,
+            max_time: Some(Duration::ZERO),
+        };
+        let out = drain_budgeted(&mut rx, &mut app, budget);
+        assert_eq!(out.handled, 1, "an expired clock still handles one event");
+    }
+
+    #[test]
+    fn empty_drain_opens_no_transaction() {
+        let mut app = test_app();
+        let (_tx, mut rx) = mpsc::channel::<SignalEvent>(10);
+        let before = app.db.batches_begun();
+        let out = drain_budgeted(&mut rx, &mut app, DrainBudget::DEFAULT);
+        assert_eq!(out.handled, 0);
+        assert!(!out.disconnected);
+        assert_eq!(app.db.batches_begun(), before, "idle tick must not BEGIN");
+        assert!(!app.db.in_transaction());
+    }
+
+    #[test]
+    fn disconnected_channel_reports_disconnect_after_backlog() {
+        let mut app = test_app();
+        let (tx, mut rx) = mpsc::channel(10);
+        tx.try_send(message(0)).unwrap();
+        drop(tx);
+
+        let out = drain_budgeted(&mut rx, &mut app, DrainBudget::DEFAULT);
+        assert_eq!(
+            out,
+            DrainOutcome {
+                handled: 1,
+                disconnected: true
+            }
+        );
+        assert!(!app.db.in_transaction());
+
+        // The same path drain_events takes on disconnect.
+        apply_disconnect(&mut app, disconnect_message("", Some(Some(1))));
+        assert_eq!(
+            app.connection_error.as_deref(),
+            Some("signal-cli exited with code 1")
+        );
+        assert!(!app.connected);
+
+        // A later disconnect keeps the first reason.
+        let again = drain_budgeted(&mut rx, &mut app, DrainBudget::DEFAULT);
+        assert!(again.disconnected);
+        apply_disconnect(&mut app, disconnect_message("boom", None));
+        assert_eq!(
+            app.connection_error.as_deref(),
+            Some("signal-cli exited with code 1")
+        );
+    }
+
+    #[test]
+    fn disconnect_message_prefers_stderr_then_exit_status() {
+        assert_eq!(
+            disconnect_message("warn\nfatal: bad\n", Some(Some(2))),
+            "signal-cli: fatal: bad"
+        );
+        assert_eq!(
+            disconnect_message("", Some(Some(2))),
+            "signal-cli exited with code 2"
+        );
+        assert_eq!(
+            disconnect_message("", Some(None)),
+            "signal-cli killed by signal"
+        );
+        assert_eq!(disconnect_message("", None), "signal-cli disconnected");
+    }
 
     /// Mocked-probe mapping (plan U5 test scenarios): `link_state()`
     /// delegates to this, so these pin `--check`'s registration input

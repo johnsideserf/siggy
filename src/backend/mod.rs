@@ -124,6 +124,7 @@ impl ReconnectPolicy {
 /// - send path: [`dispatch`](Backend::dispatch)
 /// - main-loop plumbing carried over from the retired `MessagingBackend`
 ///   enum: [`startup`](Backend::startup), [`drain_events`](Backend::drain_events),
+///   [`has_pending_events`](Backend::has_pending_events),
 ///   [`supports_reconnect`](Backend::supports_reconnect),
 ///   [`reconnect_policy`](Backend::reconnect_policy),
 ///   [`try_reconnect`](Backend::try_reconnect),
@@ -164,6 +165,15 @@ pub trait Backend {
     /// if any event was handled. Detects engine disconnect and records it on
     /// `app.connection_error`.
     fn drain_events(&mut self, app: &mut App) -> bool;
+
+    /// Whether events are already queued for the next
+    /// [`drain_events`](Backend::drain_events) call. A budgeted drain (#769)
+    /// can leave a backlog behind; the main loop then polls the terminal
+    /// without waiting so the backlog isn't slowed by idle timeouts. Engines
+    /// that drain everything each call keep the default.
+    fn has_pending_events(&self) -> bool {
+        false
+    }
 
     /// Whether the main loop's reconnect supervisor applies to this backend.
     /// Preserves the old `matches!(backend, MessagingBackend::Signal(_))`
