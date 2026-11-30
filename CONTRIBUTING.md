@@ -13,6 +13,13 @@ cargo build
 cargo test
 ```
 
+Debug builds compile dependencies with optimisations (`[profile.dev.package."*"]`
+in `Cargo.toml`), so `cargo run` stays responsive, images included. The
+first clean build takes about 3x longer because of this; after that the
+dependencies are cached, and siggy's own crate still builds unoptimised, so
+incremental rebuilds and debugging are unaffected. Measure performance with
+`cargo build --release`, since siggy's own code is not optimised in debug.
+
 Use `--demo` mode to test the UI without a Signal account:
 
 ```sh
