@@ -45,6 +45,17 @@ pub struct ImageRenderResult {
     pub pre_native_png: Option<(String, String, u32, u32)>,
     /// Pre-encoded full Sixel for sixel_cache: (path, sixel_string)
     pub pre_sixel: Option<(String, String)>,
+    /// Source pixel size of the decoded image, to fill `image_dims` if no
+    /// header probe got there first (#767).
+    pub dims: Option<(u32, u32)>,
+}
+
+/// Result of a background header-only dimension probe (#767).
+pub struct ImageDimsResult {
+    pub conv_id: String,
+    pub path: String,
+    /// `None` when the header couldn't be read.
+    pub dims: Option<(u32, u32)>,
 }
 
 /// A clickable link region detected in the rendered buffer.
@@ -114,6 +125,14 @@ pub struct ImageState {
     /// When unchanged and no render just completed, the per-tick scan is
     /// skipped to avoid idle CPU churn (#492).
     pub scan_signature: Option<(String, usize, usize, ImageMode, bool, u32)>,
+    /// Background header-probe channel (sender), see [`ImageDimsResult`]
+    pub image_dims_tx: mpsc::Sender<ImageDimsResult>,
+    /// Background header-probe channel (receiver)
+    pub image_dims_rx: mpsc::Receiver<ImageDimsResult>,
+    /// Image paths whose dimensions are being probed, or whose probe failed
+    /// (kept so an unreadable file isn't re-probed on every scan). A path
+    /// leaves the set when its dims land on the message (#767).
+    pub image_dims_probed: HashSet<String>,
 }
 
 impl ImageState {
@@ -123,6 +142,7 @@ impl ImageState {
         image_render_rx: mpsc::Receiver<ImageRenderResult>,
     ) -> Self {
         use crate::image_render;
+        let (image_dims_tx, image_dims_rx) = mpsc::channel();
         Self {
             image_mode: ImageMode::Halfblock,
             show_link_previews: true,
@@ -149,7 +169,28 @@ impl ImageState {
             image_render_rx,
             image_render_in_flight: HashSet::new(),
             scan_signature: None,
+            image_dims_tx,
+            image_dims_rx,
+            image_dims_probed: HashSet::new(),
         }
+    }
+
+    /// Width cap in cells the background render uses for an attachment
+    /// (`is_preview = false`) or a link preview thumbnail: the configured max,
+    /// narrowed to the chat pane (`render_width_cap`, 0 = not drawn yet). The
+    /// chat pane sizes its placeholders with the same number (#767).
+    pub fn effective_max_width(&self, is_preview: bool) -> u32 {
+        let pane_width_cap = if self.render_width_cap > 0 {
+            self.render_width_cap
+        } else {
+            self.image_max_width
+        };
+        let configured = if is_preview {
+            self.preview_image_max_width
+        } else {
+            self.image_max_width
+        };
+        configured.min(pane_width_cap).max(1)
     }
 
     /// Bound the encode caches so they can't grow without limit (#492). Called

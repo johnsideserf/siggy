@@ -65,6 +65,8 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
             preview: None,
             preview_image_lines: None,
             preview_image_path: None,
+            image_dims: None,
+            preview_image_dims: None,
         }
     };
 

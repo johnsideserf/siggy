@@ -686,6 +686,8 @@ mod snapshot_tests {
                 preview: None,
                 preview_image_lines: None,
                 preview_image_path: None,
+                image_dims: None,
+                preview_image_dims: None,
             });
         }
         let output = render_to_string(&mut app, 100, 30);

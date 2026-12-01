@@ -186,6 +186,12 @@ pub struct DisplayMessage {
     pub preview_image_lines: Option<Vec<Line<'static>>>,
     /// Local filesystem path for native protocol link preview thumbnail
     pub preview_image_path: Option<String>,
+    /// Source pixel size of the attached image, read from its header off the
+    /// UI thread. Sizes the placeholder drawn until `image_lines` lands so the
+    /// layout doesn't jump (#767). Survives `image_lines` eviction (#492).
+    pub image_dims: Option<(u32, u32)>,
+    /// Same as `image_dims`, for the link preview thumbnail.
+    pub preview_image_dims: Option<(u32, u32)>,
 }
 
 impl DisplayMessage {

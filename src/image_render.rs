@@ -555,23 +555,8 @@ pub fn render_halfblock_from_image(
     max_height_cells: u32,
 ) -> Option<Vec<Line<'static>>> {
     let start = Instant::now();
-    let cap_width = max_width.max(1);
-    let cap_height = max_height_cells.max(1).saturating_mul(2);
-
     let (orig_w, orig_h) = img.dimensions();
-    if orig_w == 0 || orig_h == 0 {
-        return None;
-    }
-
-    // Calculate target size preserving aspect ratio
-    let scale = f64::min(
-        cap_width as f64 / orig_w as f64,
-        cap_height as f64 / orig_h as f64,
-    )
-    .min(1.0); // never upscale
-
-    let new_w = ((orig_w as f64 * scale).round() as u32).max(1);
-    let new_h = ((orig_h as f64 * scale).round() as u32).max(1);
+    let (new_w, new_h) = halfblock_pixel_size(orig_w, orig_h, max_width, max_height_cells)?;
 
     let resized = img.resize_exact(new_w, new_h, image::imageops::FilterType::Triangle);
     let rgba = resized.to_rgba8();
@@ -604,6 +589,63 @@ pub fn render_halfblock_from_image(
         ));
     }
     Some(lines)
+}
+
+/// Pixel size [`render_halfblock_from_image`] resizes a `src_w`×`src_h` image
+/// to: fit `max_width` columns by `max_height_cells` rows (two pixel rows per
+/// cell), aspect ratio preserved, never upscaled. `None` for a zero-sized source.
+fn halfblock_pixel_size(
+    src_w: u32,
+    src_h: u32,
+    max_width: u32,
+    max_height_cells: u32,
+) -> Option<(u32, u32)> {
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+    let cap_width = max_width.max(1);
+    let cap_height = max_height_cells.max(1).saturating_mul(2);
+
+    let scale = f64::min(
+        cap_width as f64 / src_w as f64,
+        cap_height as f64 / src_h as f64,
+    )
+    .min(1.0); // never upscale
+
+    let new_w = ((src_w as f64 * scale).round() as u32).max(1);
+    let new_h = ((src_h as f64 * scale).round() as u32).max(1);
+    Some((new_w, new_h))
+}
+
+/// Terminal cells `(cols, rows)` that the halfblock render of a `src_w`×`src_h`
+/// image takes, excluding the 2-column indent each line carries (#767).
+///
+/// Shares [`halfblock_pixel_size`] with [`render_halfblock_from_image`], so a
+/// placeholder sized from this can't drift from the real render. `None` when
+/// the image will never render: zero-sized, or over the `MAX_INPUT_DIM` cap
+/// that [`decode_image_limited`] enforces.
+pub fn halfblock_cell_size(
+    src_w: u32,
+    src_h: u32,
+    max_width: u32,
+    max_height_cells: u32,
+) -> Option<(u32, u32)> {
+    if src_w > MAX_INPUT_DIM || src_h > MAX_INPUT_DIM {
+        return None;
+    }
+    let (w, h) = halfblock_pixel_size(src_w, src_h, max_width, max_height_cells)?;
+    Some((w, h.div_ceil(2)))
+}
+
+/// Read only an image file's header and return its pixel dimensions, without
+/// decoding the pixels (#767). Blocking file I/O: call it off the UI thread.
+pub fn probe_image_dims(path: &Path) -> Option<(u32, u32)> {
+    ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
 }
 
 /// Threshold (ms) above which decode / resize emit an always-on warning,
@@ -1008,6 +1050,84 @@ mod tests {
         let png_path = encode_native_png(f.path(), 40, 12).expect("png path");
         let png_img = encode_native_png_from_image(&img, 40, 12).expect("png img");
         assert_eq!(png_path, png_img);
+    }
+
+    #[test]
+    fn halfblock_cell_size_matches_actual_render() {
+        // #767: the placeholder is sized from halfblock_cell_size, so it must
+        // predict the real render exactly or the layout still jumps.
+        let sources: &[(u32, u32)] = &[
+            (1, 1),
+            (2, 1),
+            (1, 2),
+            (3, 7),
+            (8, 8),
+            (39, 61),
+            (40, 60),
+            (41, 59),
+            (100, 100),
+            (640, 480),
+            (480, 640),
+            (1920, 1080),
+            (3000, 2000),
+            (8000, 3),
+            (3, 8000),
+            (8192, 1),
+            (1, 8192),
+            (1000, 1),
+            (1, 1000),
+            (333, 777),
+        ];
+        let caps: &[(u32, u32)] = &[
+            (0, 0),
+            (1, 1),
+            (2, 1),
+            (7, 3),
+            (10, 30),
+            (30, 30),
+            (40, 30),
+            (40, 8),
+            (80, 50),
+            (200, 100),
+        ];
+        for &(w, h) in sources {
+            let img = DynamicImage::ImageRgba8(image::RgbaImage::new(w, h));
+            for &(max_w, max_h) in caps {
+                let (cols, rows) = halfblock_cell_size(w, h, max_w, max_h)
+                    .unwrap_or_else(|| panic!("no size for {w}x{h} cap {max_w}x{max_h}"));
+                let lines = render_halfblock_from_image(&img, max_w, max_h).expect("render");
+                let ctx = format!("src {w}x{h} cap {max_w}x{max_h}");
+                assert_eq!(lines.len() as u32, rows, "rows: {ctx}");
+                for line in &lines {
+                    assert_eq!(line.width().saturating_sub(2) as u32, cols, "cols: {ctx}");
+                }
+                assert!(cols <= max_w.max(1), "over width cap: {ctx}");
+                assert!(rows <= max_h.max(1), "over height cap: {ctx}");
+                // Never upscaled: an image under the cap keeps its pixel size.
+                assert!(cols <= w && rows <= h.div_ceil(2), "upscaled: {ctx}");
+            }
+        }
+    }
+
+    #[test]
+    fn halfblock_cell_size_none_when_image_will_not_render() {
+        // #767: no placeholder for an image decode_image_limited will reject,
+        // or one with no pixels.
+        assert!(halfblock_cell_size(MAX_INPUT_DIM + 1, 10, 40, 30).is_none());
+        assert!(halfblock_cell_size(10, MAX_INPUT_DIM + 1, 40, 30).is_none());
+        assert!(halfblock_cell_size(0, 10, 40, 30).is_none());
+        assert!(halfblock_cell_size(10, 0, 40, 30).is_none());
+        assert!(halfblock_cell_size(MAX_INPUT_DIM, MAX_INPUT_DIM, 40, 30).is_some());
+    }
+
+    #[test]
+    fn probe_image_dims_reads_header() {
+        let f = write_test_png(37, 11);
+        assert_eq!(probe_image_dims(f.path()), Some((37, 11)));
+        assert_eq!(
+            probe_image_dims(Path::new("/nonexistent/siggy-767.png")),
+            None
+        );
     }
 
     #[test]

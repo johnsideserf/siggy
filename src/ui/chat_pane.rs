@@ -40,6 +40,36 @@ fn sixel_placeholder_line(line: &Line<'static>) -> Line<'static> {
     Line::from(Span::raw(" ".repeat(line.width())))
 }
 
+/// Lines standing in for an image whose background render hasn't landed yet
+/// (#767): exactly as many rows, and as wide, as the halfblock render of a
+/// `dims` image will be, so the layout doesn't jump when it arrives. The first
+/// row carries a short label; every row keeps the render's 2-column indent.
+/// `None` when the image will never render (see
+/// [`image_render::halfblock_cell_size`]), so no space is reserved for it.
+fn image_placeholder_lines(
+    dims: (u32, u32),
+    max_width: u32,
+    max_height_cells: u32,
+    style: Style,
+) -> Option<Vec<Line<'static>>> {
+    const LABEL: &str = "... loading image";
+    let (cols, rows) =
+        image_render::halfblock_cell_size(dims.0, dims.1, max_width, max_height_cells)?;
+    let cols = cols as usize;
+    let lines = (0..rows)
+        .map(|row| {
+            // LABEL is ASCII, so chars == display columns.
+            let text: String = if row == 0 {
+                LABEL.chars().take(cols).collect()
+            } else {
+                String::new()
+            };
+            Line::from(Span::styled(format!("  {text:<cols$}"), style))
+        })
+        .collect();
+    Some(lines)
+}
+
 /// Blank rows reserved below a Sixel image, beyond its own placeholder rows.
 ///
 /// A Sixel graphic is positioned at a cell origin but sized in pixels. When the
@@ -368,6 +398,28 @@ fn draw_messages(frame: &mut Frame, app: &mut App, area: Rect) {
     let use_sixel = use_native && app.image.image_protocol == ImageProtocol::Sixel;
     let mut image_records: Vec<(usize, usize, String)> = Vec::new();
 
+    // Placeholders for not-yet-rendered images (#767) are sized with the same
+    // width caps the background render uses.
+    let image_max_width = app.image.effective_max_width(false);
+    let preview_image_max_width = app.image.effective_max_width(true);
+    let placeholder_style = Style::default().fg(theme.fg_muted);
+    // A placeholder is as tall as the rendered state, including the Sixel
+    // guard rows that follow a Sixel image.
+    let push_placeholder = |lines: &mut Vec<Line<'static>>,
+                            line_msg_idx: &mut Vec<Option<usize>>,
+                            placeholder: Vec<Line<'static>>,
+                            msg_index: usize| {
+        let guard_rows = if use_sixel { SIXEL_GUARD_ROWS } else { 0 };
+        for line in placeholder {
+            lines.push(line);
+            line_msg_idx.push(Some(msg_index));
+        }
+        for _ in 0..guard_rows {
+            lines.push(Line::from(""));
+            line_msg_idx.push(Some(msg_index));
+        }
+    };
+
     for (i, msg) in visible.iter().enumerate() {
         let msg_index = start + i;
 
@@ -555,8 +607,24 @@ fn draw_messages(frame: &mut Frame, app: &mut App, area: Rect) {
             }
 
             // Render inline image preview if available (skip for deleted, skip if images disabled)
+            let images_on = app.image.image_mode != crate::domain::ImageMode::None;
             if !msg.is_deleted
-                && app.image.image_mode != crate::domain::ImageMode::None
+                && images_on
+                && msg.image_lines.is_none()
+                && let Some(dims) = msg.image_dims
+                && let Some(placeholder) = image_placeholder_lines(
+                    dims,
+                    image_max_width,
+                    app.image.image_max_height,
+                    placeholder_style,
+                )
+            {
+                // Not rendered yet (or evicted, #492): reserve its rows (#767).
+                // No image record, so nothing is overlaid on the placeholder.
+                push_placeholder(&mut lines, &mut line_msg_idx, placeholder, msg_index);
+            }
+            if !msg.is_deleted
+                && images_on
                 && let Some(ref image_lines) = msg.image_lines
             {
                 let first_idx = lines.len();
@@ -619,9 +687,19 @@ fn draw_messages(frame: &mut Frame, app: &mut App, area: Rect) {
                 line_msg_idx.push(Some(msg_index));
 
                 // Render link preview thumbnail (only when images enabled)
-                if app.image.image_mode != crate::domain::ImageMode::None
-                    && let Some(ref img_lines) = msg.preview_image_lines
+                if images_on
+                    && msg.preview_image_lines.is_none()
+                    && let Some(dims) = msg.preview_image_dims
+                    && let Some(placeholder) = image_placeholder_lines(
+                        dims,
+                        preview_image_max_width,
+                        app.image.image_max_height,
+                        placeholder_style,
+                    )
                 {
+                    push_placeholder(&mut lines, &mut line_msg_idx, placeholder, msg_index);
+                }
+                if images_on && let Some(ref img_lines) = msg.preview_image_lines {
                     let first_idx = lines.len();
                     let count = img_lines.len();
                     for line in img_lines {
