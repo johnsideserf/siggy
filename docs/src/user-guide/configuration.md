@@ -18,6 +18,16 @@ siggy -c /path/to/config.toml
 Settings changes are saved back to that file. If it doesn't exist yet, siggy
 creates it the first time it saves.
 
+Two more files sit next to the config file and follow `-c` with it:
+
+| Config file | Secrets file | Keybinding overrides |
+|---|---|---|
+| `config.toml` | `secrets.toml` | `keybindings.toml` |
+| `work.toml` | `work.secrets.toml` | `work.keybindings.toml` |
+
+See [Account and secrets.toml](#account-and-secretstoml) and
+[Per-key overrides](keybindings.md#per-key-overrides).
+
 ## Config fields
 
 All fields are optional. Here is a complete example with defaults:
@@ -275,3 +285,16 @@ Each account keeps a separate message history. `db_path` accepts an absolute
 path too. Without `db_path` the default `siggy.db` is used, so existing
 single-account setups are unaffected. The non-interactive `--list` honors the
 selected config's `db_path` as well.
+
+Keybinding overrides are per config file too. Keys you rebind while running
+with `-c work.toml` are saved to `work.keybindings.toml` next to it, and only
+that config loads them. The default `config.toml` keeps using
+`keybindings.toml`.
+
+**Upgrading.** siggy v1.16.0 and older shared one `keybindings.toml` between
+all configs. If you use `-c` and had rebinds there, copy them over once per
+config, since siggy does not fall back to the shared file:
+
+```sh
+cp ~/.config/siggy/keybindings.toml ~/.config/siggy/work.keybindings.toml
+```

@@ -1741,7 +1741,7 @@ pub fn handle_keybindings_key(app: &mut App, code: KeyCode) {
                     .get(app.keybindings_overlay.profile_index)
                 {
                     let mut kb = keybindings::find_profile(name);
-                    let overrides = keybindings::load_overrides();
+                    let overrides = keybindings::load_overrides_from(&app.keybindings_path());
                     kb.apply_overrides(&overrides);
                     app.keybindings = kb;
                     app.save_settings();

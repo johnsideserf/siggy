@@ -926,9 +926,16 @@ impl App {
             return;
         }
         self.save_config_settings();
-        // Persist in-app keybinding rebinds
+        // Persist in-app keybinding rebinds next to the config file (#758).
         let overrides = self.keybindings.diff_from_profile();
-        keybindings::save_overrides(&overrides);
+        keybindings::save_overrides_to(&self.keybindings_path(), &overrides);
+    }
+
+    /// The keybinding overrides file paired with the config file the app was
+    /// started with: `keybindings.toml` for the default `config.toml`,
+    /// `<stem>.keybindings.toml` for `-c <stem>.toml` (#758).
+    pub(crate) fn keybindings_path(&self) -> std::path::PathBuf {
+        keybindings::keybindings_path_for(&self.settings_overlay.config_path)
     }
 
     fn save_config_settings(&self) {

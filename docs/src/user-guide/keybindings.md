@@ -26,7 +26,12 @@ Or switch profiles live in the app via `/keybindings` or `/settings` > Keybindin
 ### Per-key overrides
 
 Create `~/.config/siggy/keybindings.toml` to override individual keys on top
-of your active profile:
+of your active profile. Keys you rebind in the app with `/keybindings` are
+saved to the same file.
+
+The file is paired with your config file. With `-c work.toml`, siggy uses
+`work.keybindings.toml` in the same directory instead, so each
+[account](configuration.md#multiple-accounts) keeps its own rebinds:
 
 ```toml
 [global]

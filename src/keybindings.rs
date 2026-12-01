@@ -2,12 +2,14 @@
 //!
 //! [`KeyBindings`] resolves a (`KeyModifiers`, `KeyCode`, [`BindingMode`])
 //! triple to a [`KeyAction`]. Built-in profiles ship with the binary;
-//! [`KeyBindingOverrides`] is loaded from / saved to `keybindings.toml` so
-//! users can rebind without recompiling.
+//! [`KeyBindingOverrides`] is loaded from / saved to the overrides file paired
+//! with the config file ([`keybindings_path_for`]) so users can rebind without
+//! recompiling.
 
 use crossterm::event::{KeyCode, KeyModifiers};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------------------
 // Core types
@@ -295,7 +297,8 @@ impl KeyBindings {
     }
 }
 
-/// User overrides loaded from / saved to `keybindings.toml`.
+/// User overrides loaded from / saved to `keybindings.toml` (or
+/// `<stem>.keybindings.toml` for a `-c <stem>.toml` config).
 #[derive(Debug, Default)]
 pub struct KeyBindingOverrides {
     pub global: Vec<(KeyAction, Vec<KeyCombo>)>,
@@ -885,16 +888,26 @@ fn parse_toml_section(
     Ok(())
 }
 
-/// Load overrides from `~/.config/siggy/keybindings.toml`.
-pub fn load_overrides() -> KeyBindingOverrides {
-    let path = match dirs::config_dir() {
-        Some(d) => d.join("siggy").join("keybindings.toml"),
-        None => return KeyBindingOverrides::default(),
+/// The overrides file paired with `config_path`, named like the secrets file
+/// (`Config::secrets_path_for`): `keybindings.toml` for the default
+/// `config.toml`, `<stem>.keybindings.toml` for any other config file, in the
+/// same directory. Each `-c` config keeps its own rebinds (#758).
+pub fn keybindings_path_for(config_path: &Path) -> PathBuf {
+    let dir = config_path.parent().unwrap_or_else(|| Path::new(""));
+    let name = match config_path.file_stem().and_then(|s| s.to_str()) {
+        Some("config") | None => "keybindings.toml".to_string(),
+        Some(stem) => format!("{stem}.keybindings.toml"),
     };
+    dir.join(name)
+}
+
+/// Load overrides from `path` (see [`keybindings_path_for`]). A missing or
+/// unreadable file yields no overrides.
+pub fn load_overrides_from(path: &Path) -> KeyBindingOverrides {
     if !path.exists() {
         return KeyBindingOverrides::default();
     }
-    match std::fs::read_to_string(&path) {
+    match std::fs::read_to_string(path) {
         Ok(contents) => parse_overrides_toml(&contents).unwrap_or_else(|e| {
             crate::debug_log::logf(format_args!("keybindings.toml parse error: {e}"));
             KeyBindingOverrides::default()
@@ -906,16 +919,12 @@ pub fn load_overrides() -> KeyBindingOverrides {
     }
 }
 
-/// Save overrides to `~/.config/siggy/keybindings.toml`.
-/// If there are no overrides, removes the file.
-pub fn save_overrides(overrides: &KeyBindingOverrides) {
-    let path = match dirs::config_dir() {
-        Some(d) => d.join("siggy").join("keybindings.toml"),
-        None => return,
-    };
+/// Save overrides to `path` (see [`keybindings_path_for`]).
+/// If there are no overrides, removes that file.
+pub fn save_overrides_to(path: &Path, overrides: &KeyBindingOverrides) {
     if overrides.is_empty() {
         // No overrides — remove the file if it exists
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path);
         return;
     }
     fn section_to_toml(entries: &[(KeyAction, Vec<KeyCombo>)]) -> String {
@@ -963,10 +972,10 @@ pub fn save_overrides(overrides: &KeyBindingOverrides) {
         content.push_str(&section_to_toml(&overrides.insert));
         content.push('\n');
     }
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Err(e) = std::fs::write(&path, content) {
+    if let Err(e) = std::fs::write(path, content) {
         crate::debug_log::logf(format_args!("keybindings.toml write error: {e}"));
     }
 }
@@ -1321,6 +1330,69 @@ send_message = "enter"
             kb.resolve(KeyModifiers::NONE, KeyCode::Tab, BindingMode::Insert),
             Some(KeyAction::NextConversation)
         );
+    }
+
+    fn quit_on_ctrl_q() -> KeyBindingOverrides {
+        KeyBindingOverrides {
+            global: vec![(KeyAction::Quit, vec![parse_key_combo("ctrl+q").unwrap()])],
+            normal: vec![],
+            insert: vec![],
+        }
+    }
+
+    /// #758: overrides pair with the config file like secrets do. The
+    /// default config keeps today's `keybindings.toml`.
+    #[test]
+    fn keybindings_path_pairs_with_the_config_file() {
+        let dir = std::path::Path::new("some").join("dir");
+        assert_eq!(
+            keybindings_path_for(&dir.join("config.toml")),
+            dir.join("keybindings.toml")
+        );
+        assert_eq!(
+            keybindings_path_for(&dir.join("work.toml")),
+            dir.join("work.keybindings.toml")
+        );
+        assert_eq!(
+            keybindings_path_for(std::path::Path::new("work.toml")),
+            std::path::Path::new("work.keybindings.toml")
+        );
+    }
+
+    /// #758: overrides saved for work.toml load back for work.toml and are
+    /// not seen by personal.toml in the same directory.
+    #[test]
+    fn overrides_round_trip_per_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = keybindings_path_for(&dir.path().join("work.toml"));
+        let personal = keybindings_path_for(&dir.path().join("personal.toml"));
+
+        save_overrides_to(&work, &quit_on_ctrl_q());
+        assert!(work.exists());
+
+        let loaded = load_overrides_from(&work);
+        assert_eq!(loaded.global.len(), 1);
+        assert_eq!(loaded.global[0].0, KeyAction::Quit);
+        assert_eq!(loaded.global[0].1, vec![parse_key_combo("ctrl+q").unwrap()]);
+
+        assert!(load_overrides_from(&personal).is_empty());
+        assert!(!personal.exists());
+    }
+
+    /// #758: saving no overrides deletes only this config's paired file.
+    #[test]
+    fn saving_empty_overrides_deletes_only_the_paired_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = keybindings_path_for(&dir.path().join("work.toml"));
+        let shared = keybindings_path_for(&dir.path().join("config.toml"));
+        save_overrides_to(&work, &quit_on_ctrl_q());
+        save_overrides_to(&shared, &quit_on_ctrl_q());
+
+        save_overrides_to(&work, &KeyBindingOverrides::default());
+
+        assert!(!work.exists(), "work.keybindings.toml should be removed");
+        assert!(shared.exists(), "keybindings.toml must be untouched");
+        assert_eq!(load_overrides_from(&shared).global.len(), 1);
     }
 
     #[test]
