@@ -133,6 +133,28 @@ pub(crate) fn truncate(s: &str, max_width: usize) -> String {
     }
 }
 
+const ASCII_PRIVACY_SYMBOLS: &str = "01{}[]<>/\\|_+=*#$@%&";
+// The film used custom horizontally mirrored katakana. Half-width Unicode
+// katakana is the closest terminal-safe equivalent and stays one cell wide.
+const KATAKANA_PRIVACY_SYMBOLS: &str =
+    "ｦｧｨｩｪｫｬｭｮｯｰｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾅﾆﾇﾈﾉﾊﾋﾌﾍﾎﾏﾐﾑﾒﾓﾔﾕﾖﾗﾘﾙﾚﾛﾜﾝ0123456789Z";
+
+fn scramble_frame(frame: &mut Frame, use_katakana: bool) {
+    let symbols = if use_katakana {
+        KATAKANA_PRIVACY_SYMBOLS
+    } else {
+        ASCII_PRIVACY_SYMBOLS
+    };
+    let palette: Vec<char> = symbols.chars().collect();
+    for (index, cell) in frame.buffer_mut().content.iter_mut().enumerate() {
+        let seed = (index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let symbol = palette[((seed >> 32) as usize) % palette.len()];
+        // Clear styles and skip flags so the original layout cannot show through.
+        cell.reset();
+        cell.set_char(symbol);
+    }
+}
+
 /// Build a centered separator line: `───── label ─────`
 pub(crate) fn build_separator(label: &str, width: usize, style: Style) -> Line<'static> {
     let pad_total = width.saturating_sub(label.len());
@@ -363,6 +385,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_forward(frame, app, size);
     }
 
+    if app.lock.privacy_scrambled {
+        scramble_frame(frame, app.lock.privacy_use_katakana);
+        app.image.link_regions.clear();
+        app.image.link_url_map.clear();
+        app.image.visible_images.clear();
+        app.image.kitty_pending_transmits.clear();
+        return;
+    }
+
     // Collect link regions from the rendered buffer for OSC 8 injection
     let area = frame.area();
     app.image.link_regions = collect_link_regions(frame.buffer_mut(), area, app.theme.link);
@@ -567,6 +598,25 @@ mod snapshot_tests {
         assert_eq!(app.active_conversation.as_deref(), Some("+15550001111"));
         let output = render_to_string(&mut app, 100, 30);
         insta::assert_snapshot!(output);
+    }
+
+    #[rstest]
+    #[case(false, ASCII_PRIVACY_SYMBOLS)]
+    #[case(true, KATAKANA_PRIVACY_SYMBOLS)]
+    fn privacy_scrambles_every_cell(#[case] use_katakana: bool, #[case] palette: &str) {
+        let mut app = demo_app();
+        app.lock.privacy_scrambled = true;
+        app.lock.privacy_use_katakana = use_katakana;
+        let scrambled = render_to_string(&mut app, 100, 30);
+
+        assert_eq!(scrambled.lines().count(), 30);
+        for row in scrambled.lines() {
+            assert_eq!(row.chars().count(), 100);
+            assert!(row.chars().all(|symbol| palette.contains(symbol)));
+        }
+
+        app.sidebar_visible = !app.sidebar_visible;
+        assert_eq!(render_to_string(&mut app, 100, 30), scrambled);
     }
 
     // Scrolled-state render coverage (#496 / #503): every other snapshot renders

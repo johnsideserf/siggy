@@ -29,6 +29,10 @@ pub enum LockPhase {
 #[derive(Default)]
 pub struct LockState {
     pub phase: LockPhase,
+    /// Whether the rendered frame is currently privacy-scrambled.
+    pub privacy_scrambled: bool,
+    /// Whether privacy scrambling uses half-width katakana instead of ASCII.
+    pub privacy_use_katakana: bool,
     /// In-progress passphrase being typed on the lock screen. Cleared on
     /// phase transition.
     pub input_buffer: String,
@@ -47,6 +51,10 @@ pub struct LockState {
 impl LockState {
     pub fn is_locked(&self) -> bool {
         self.phase != LockPhase::Unlocked
+    }
+
+    pub fn hides_activity(&self) -> bool {
+        self.is_locked() || self.privacy_scrambled
     }
 }
 

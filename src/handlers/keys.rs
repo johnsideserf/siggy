@@ -799,8 +799,12 @@ pub fn handle_normal_key(
 }
 
 /// Handle a global keybinding (active in both Normal and Insert mode). Returns
-/// true if the key was consumed. When locked, all keys route to the lock screen.
+/// true if the key was consumed. Privacy reveal consumes the first key.
+/// When locked, subsequent keys route to the lock screen.
 pub fn handle_global_key(app: &mut App, modifiers: KeyModifiers, code: KeyCode) -> bool {
+    if std::mem::take(&mut app.lock.privacy_scrambled) {
+        return true;
+    }
     if app.lock.is_locked() {
         return app.handle_lock_key(code);
     }
@@ -869,6 +873,10 @@ pub fn handle_global_key(app: &mut App, modifiers: KeyModifiers, code: KeyCode) 
         }
         Some(KeyAction::Lock) => {
             app.lock_now();
+            true
+        }
+        Some(KeyAction::Privacy) => {
+            app.lock.privacy_scrambled = true;
             true
         }
         // Overlay-open / toggle actions, mirroring the matching slash commands
