@@ -17,6 +17,7 @@ compile_error!(
 );
 
 mod app;
+mod attachment_cleanup;
 mod audio;
 mod autocomplete;
 mod backend;

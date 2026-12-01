@@ -1257,6 +1257,7 @@ fn link_preview_placeholder_reserves_rendered_height(mut app: App) {
         title: Some("Example".to_string()),
         description: None,
         image_path: Some(path.clone()),
+        image_created_by_siggy: false,
     });
     m.preview_image_path = Some(path.clone());
     conv.messages.push(m);
@@ -4243,6 +4244,7 @@ fn pending_preview(url: &str) -> crate::signal::types::LinkPreview {
         title: Some("Example".to_string()),
         description: Some("An example page".to_string()),
         image_path: None,
+        image_created_by_siggy: false,
     }
 }
 
@@ -5359,6 +5361,7 @@ fn message_with_image_attachment(mut app: App) {
         content_type: "image/jpeg".to_string(),
         filename: Some("photo.jpg".to_string()),
         local_path: None,
+        created_by_siggy: false,
     }];
     app.handle_signal_event(SignalEvent::MessageReceived(msg));
     let conv = &app.store.conversations["+1"];
@@ -5377,6 +5380,7 @@ fn message_with_non_image_attachment(mut app: App) {
         content_type: "application/pdf".to_string(),
         filename: Some("doc.pdf".to_string()),
         local_path: None,
+        created_by_siggy: false,
     }];
     app.handle_signal_event(SignalEvent::MessageReceived(msg));
     let conv = &app.store.conversations["+1"];
@@ -5395,6 +5399,7 @@ fn message_with_body_and_attachment(mut app: App) {
         content_type: "image/png".to_string(),
         filename: Some("img.png".to_string()),
         local_path: None,
+        created_by_siggy: false,
     }];
     app.handle_signal_event(SignalEvent::MessageReceived(msg));
     let conv = &app.store.conversations["+1"];
@@ -5412,6 +5417,7 @@ fn attachment_without_filename_uses_content_type(mut app: App) {
         content_type: "application/x-thing".to_string(),
         filename: None,
         local_path: None,
+        created_by_siggy: false,
     }];
     app.handle_signal_event(SignalEvent::MessageReceived(msg));
     let conv = &app.store.conversations["+1"];
@@ -5440,6 +5446,7 @@ fn incoming_image_msg(path: &str) -> SignalMessage {
         content_type: "image/png".to_string(),
         filename: Some("pic.png".to_string()),
         local_path: Some(path.to_string()),
+        created_by_siggy: false,
     }];
     msg
 }
@@ -5473,6 +5480,7 @@ fn incoming_link_preview_image_defers_render(mut app: App) {
         title: Some("Example".to_string()),
         description: None,
         image_path: Some(path.clone()),
+        image_created_by_siggy: false,
     }];
     app.handle_signal_event(SignalEvent::MessageReceived(msg));
 
@@ -5553,6 +5561,7 @@ fn audio_attachment_renders_as_voice(mut app: App) {
         content_type: "audio/ogg".to_string(),
         filename: None,
         local_path: None,
+        created_by_siggy: false,
     }];
     app.handle_signal_event(SignalEvent::MessageReceived(msg));
     let conv = &app.store.conversations["+1"];
@@ -6056,6 +6065,7 @@ fn action_menu_shows_open_attachment(mut app: App) {
         content_type: "application/pdf".to_string(),
         filename: Some("doc.pdf".to_string()),
         local_path: Some("/tmp/doc.pdf".to_string()),
+        created_by_siggy: false,
     }];
     app.handle_signal_event(SignalEvent::MessageReceived(msg));
     app.active_conversation = Some("+1".to_string());
@@ -6090,6 +6100,7 @@ fn action_menu_shows_both_open_items(mut app: App) {
         content_type: "image/png".to_string(),
         filename: Some("photo.png".to_string()),
         local_path: Some("/tmp/photo.png".to_string()),
+        created_by_siggy: false,
     }];
     app.handle_signal_event(SignalEvent::MessageReceived(msg));
     app.active_conversation = Some("+1".to_string());
@@ -6925,6 +6936,7 @@ fn wire_quote_attached_to_body_row_not_attachment_row(mut app: App) {
         content_type: "image/png".to_string(),
         filename: Some("pic.png".to_string()),
         local_path: None,
+        created_by_siggy: false,
     }];
     app.handle_signal_event(SignalEvent::MessageReceived(m));
 
@@ -7399,6 +7411,7 @@ fn attachment_message_rows_survive_and_replay_dedups(mut app: App) {
         content_type: "application/pdf".to_string(),
         filename: Some("doc.pdf".to_string()),
         local_path: None,
+        created_by_siggy: false,
     });
     app.handle_signal_event(SignalEvent::MessageReceived(msg.clone()));
     assert_eq!(
@@ -8053,5 +8066,466 @@ mod update_check_tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(!app.media.update_check.is_checking());
         assert!(app.media.update_check.result.is_none());
+    }
+}
+
+// --- #787: attachment files of expired / remotely deleted messages ---
+//
+// siggy deletes the copy it made in download_dir when a disappearing
+// message expires or its sender remotely deletes it. Only files siggy itself
+// copied for that message (provenance, `attachment_files`) are candidates;
+// a file outside download_dir or still referenced by a surviving message is
+// kept. "Delete for me" keeps the file.
+
+mod attachment_cleanup_787 {
+    use super::*;
+    use crate::signal::types::LinkPreview;
+    use crate::test_support::test_tempdir;
+
+    /// Receive a message from "+1" at `ts` through the real event path.
+    /// `files` are attachments as `(path, created_by_siggy)`; `preview` is an
+    /// optional link-preview image the same way; `expires` is the
+    /// disappearing timer in seconds (0 = none).
+    fn receive(
+        app: &mut App,
+        ts: i64,
+        body: Option<&str>,
+        files: &[(&Path, bool)],
+        preview: Option<(&Path, bool)>,
+        expires: i64,
+    ) {
+        let mut m = make_msg_with_ts("+1", body, None, false, ts);
+        m.source_name = Some("Alice".to_string());
+        m.expires_in_seconds = expires;
+        m.attachments = files
+            .iter()
+            .enumerate()
+            .map(|(i, (p, created))| {
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                let content_type = if name.ends_with(".png") {
+                    "image/png"
+                } else {
+                    "application/pdf"
+                };
+                Attachment {
+                    id: format!("att{i}"),
+                    content_type: content_type.to_string(),
+                    filename: Some(name),
+                    local_path: Some(path_str(p)),
+                    created_by_siggy: *created,
+                }
+            })
+            .collect();
+        m.previews = preview
+            .map(|(p, created)| LinkPreview {
+                url: "https://example.com".to_string(),
+                title: Some("Example".to_string()),
+                description: None,
+                image_path: Some(path_str(p)),
+                image_created_by_siggy: created,
+            })
+            .into_iter()
+            .collect();
+        app.handle_signal_event(SignalEvent::MessageReceived(m));
+    }
+
+    /// Run the message at `ts` in "+1" past its timer, in the DB and in
+    /// memory, without waiting.
+    fn expire_now(app: &mut App, ts: i64) {
+        app.db.backdate_expiration("+1", ts).unwrap();
+        if let Some(conv) = app.store.conversations.get_mut("+1") {
+            for m in conv.messages.iter_mut().filter(|m| m.timestamp_ms == ts) {
+                m.expiration_start_ms = 1;
+            }
+        }
+    }
+
+    fn remote_delete(app: &mut App, sender: &str, ts: i64) {
+        app.handle_signal_event(SignalEvent::RemoteDeleteReceived {
+            conv_id: "+1".to_string(),
+            sender: sender.to_string(),
+            target_timestamp: ts,
+        });
+    }
+
+    /// Same shape `path_to_file_uri` writes into attachment bodies.
+    fn file_uri(p: &Path) -> String {
+        let s = p.to_string_lossy().replace('\\', "/");
+        if s.starts_with('/') {
+            format!("file://{s}")
+        } else {
+            format!("file:///{s}")
+        }
+    }
+
+    fn put_file(dir: &Path, name: &str) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, b"data").unwrap();
+        p
+    }
+
+    fn path_str(p: &Path) -> String {
+        p.to_string_lossy().into_owned()
+    }
+
+    /// Point the app's download dir at a fresh temp dir.
+    fn with_download_dir(app: &mut App) -> PathBuf {
+        let dl = test_tempdir();
+        app.media.download_dir = dl.clone();
+        dl
+    }
+
+    /// Persist one long-expired row directly (no in-memory copy).
+    fn insert_expired_row(app: &App, conv: &str, ts: i64, body: &str) {
+        app.db
+            .insert_message_full(
+                conv,
+                "Alice",
+                "2025-01-01T00:00:00Z",
+                body,
+                false,
+                None,
+                ts,
+                "+1",
+                None,
+                None,
+                None,
+                1,
+                1,
+                0,
+            )
+            .unwrap();
+    }
+
+    fn image_body(p: &Path) -> String {
+        let name = p.file_name().unwrap().to_string_lossy();
+        format!("[image: {name}]({})", file_uri(p))
+    }
+
+    #[rstest]
+    fn expired_image_file_is_deleted(mut app: App) {
+        let dl = with_download_dir(&mut app);
+        let img = put_file(&dl, "a.png");
+        let ts = 1_700_000_001_000;
+        receive(&mut app, ts, None, &[(&img, true)], None, 60);
+        assert_eq!(
+            app.db.attachment_file_owner(&path_str(&img)),
+            Some(("+1".to_string(), ts)),
+            "provenance recorded on receive"
+        );
+        expire_now(&mut app, ts);
+
+        assert!(app.sweep_expired_messages());
+
+        assert!(!img.exists(), "expired attachment copy must be deleted");
+        assert_eq!(app.db.attachment_file_owner(&path_str(&img)), None);
+    }
+
+    #[rstest]
+    fn startup_sweep_deletes_db_only_expired_row_and_file(mut app: App) {
+        let dl = with_download_dir(&mut app);
+        let img = put_file(&dl, "old.png");
+        app.db.upsert_conversation("+1", "Alice", false).unwrap();
+        insert_expired_row(&app, "+1", 1000, &image_body(&img));
+        app.db
+            .record_attachment_files("+1", 1000, &[path_str(&img)])
+            .unwrap();
+        assert_eq!(app.expiring_msg_count, 0);
+
+        app.load_from_db().unwrap();
+
+        assert!(!img.exists(), "file of a row that expired while closed");
+        assert!(
+            app.db.load_messages_page("+1", 10, 0).unwrap().is_empty(),
+            "expired row is purged"
+        );
+    }
+
+    #[rstest]
+    fn expired_link_preview_image_is_deleted(mut app: App) {
+        let dl = with_download_dir(&mut app);
+        let thumb = put_file(&dl, "preview.jpg");
+        let ts = 1_700_000_002_000;
+        receive(
+            &mut app,
+            ts,
+            Some("look https://example.com"),
+            &[],
+            Some((&thumb, true)),
+            60,
+        );
+        expire_now(&mut app, ts);
+
+        app.sweep_expired_messages();
+
+        assert!(!thumb.exists(), "link-preview image must be deleted");
+    }
+
+    /// One file, two messages: A copied it (owner), B reused it (#793).
+    /// Returns (file, ts_a, ts_b).
+    fn shared_file_setup(app: &mut App) -> (PathBuf, i64, i64) {
+        let dl = with_download_dir(app);
+        let img = put_file(&dl, "same.png");
+        let (ts_a, ts_b) = (1_700_000_003_000, 1_700_000_003_500);
+        receive(app, ts_a, None, &[(&img, true)], None, 60);
+        receive(app, ts_b, None, &[(&img, false)], None, 60);
+        (img, ts_a, ts_b)
+    }
+
+    #[rstest]
+    fn shared_file_is_kept_until_the_owner_expires_last(mut app: App) {
+        let (img, ts_a, ts_b) = shared_file_setup(&mut app);
+
+        expire_now(&mut app, ts_b);
+        app.sweep_expired_messages();
+        assert!(img.exists(), "the reuser expiring never deletes the file");
+
+        expire_now(&mut app, ts_a);
+        app.sweep_expired_messages();
+        assert!(!img.exists(), "owner expired and no reference is left");
+    }
+
+    /// Guard (conservative until #793): when the owner expires while
+    /// another message still uses the file, the file is kept, and the
+    /// reuser (no provenance) never deletes it later either.
+    #[rstest]
+    fn shared_file_is_kept_when_the_owner_expires_first(mut app: App) {
+        let (img, ts_a, ts_b) = shared_file_setup(&mut app);
+
+        expire_now(&mut app, ts_a);
+        app.sweep_expired_messages();
+        assert!(img.exists(), "still referenced by the second message");
+
+        expire_now(&mut app, ts_b);
+        app.sweep_expired_messages();
+        assert!(img.exists(), "the reuser has no provenance");
+    }
+
+    /// Guard (conservative until #793): the owner is remote-deleted by its
+    /// author while another message still uses the file, so it is kept.
+    #[rstest]
+    fn shared_file_is_kept_when_the_owner_is_remote_deleted(mut app: App) {
+        let (img, ts_a, ts_b) = shared_file_setup(&mut app);
+
+        remote_delete(&mut app, "+1", ts_a);
+
+        assert!(img.exists(), "still referenced by the second message");
+        assert_eq!(
+            app.db.attachment_file_owner(&path_str(&img)),
+            None,
+            "the owner's provenance row was consumed"
+        );
+        assert!(
+            !app.store.conversations["+1"]
+                .messages
+                .iter()
+                .find(|m| m.timestamp_ms == ts_b)
+                .unwrap()
+                .is_deleted,
+            "the second message is untouched"
+        );
+    }
+
+    /// Guard: provenance pointing outside download_dir never deletes.
+    #[rstest]
+    fn expired_provenance_outside_download_dir_keeps_file(mut app: App) {
+        let _dl = with_download_dir(&mut app);
+        let elsewhere = test_tempdir();
+        let original = put_file(&elsewhere, "mine.pdf");
+        let ts = 1_700_000_004_000;
+        receive(&mut app, ts, None, &[(&original, true)], None, 60);
+        expire_now(&mut app, ts);
+
+        app.sweep_expired_messages();
+
+        assert!(original.exists(), "the user's own file must survive");
+    }
+
+    /// Guard: a symlink inside download_dir is judged by its target.
+    #[cfg(unix)]
+    #[rstest]
+    fn symlink_in_download_dir_does_not_delete_its_target(mut app: App) {
+        let dl = with_download_dir(&mut app);
+        let elsewhere = test_tempdir();
+        let target = put_file(&elsewhere, "secret.png");
+        let link = dl.join("link.png");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let ts = 1_700_000_004_500;
+        receive(&mut app, ts, None, &[(&link, true)], None, 60);
+        expire_now(&mut app, ts);
+
+        app.sweep_expired_messages();
+
+        assert!(target.exists(), "symlink target outside download_dir kept");
+    }
+
+    /// Text + two images + a link preview from "+1" at `ts`, all copied by
+    /// siggy into `dl`. Returns the file paths.
+    fn receive_text_and_two_images(app: &mut App, dl: &Path, ts: i64) -> Vec<PathBuf> {
+        let a = put_file(dl, "one.png");
+        let b = put_file(dl, "two.png");
+        let thumb = put_file(dl, "thumb.jpg");
+        receive(
+            app,
+            ts,
+            Some("look https://example.com"),
+            &[(&a, true), (&b, true)],
+            Some((&thumb, true)),
+            0,
+        );
+        vec![a, b, thumb]
+    }
+
+    #[rstest]
+    fn remote_delete_by_author_clears_all_rows_and_files(mut app: App) {
+        let dl = with_download_dir(&mut app);
+        let ts = 1_700_000_005_000;
+        let files = receive_text_and_two_images(&mut app, &dl, ts);
+        let rows = app.store.conversations["+1"]
+            .messages
+            .iter()
+            .filter(|m| m.timestamp_ms == ts)
+            .count();
+        assert_eq!(rows, 3, "text row + one row per image");
+
+        remote_delete(&mut app, "+1", ts);
+
+        for m in app.store.conversations["+1"]
+            .messages
+            .iter()
+            .filter(|m| m.timestamp_ms == ts)
+        {
+            assert!(m.is_deleted, "every row of the message is deleted");
+            assert_eq!(m.body, "[deleted]");
+            assert!(m.image_path.is_none() && m.image_lines.is_none());
+            assert!(m.preview.is_none() && m.preview_image_path.is_none());
+        }
+        for f in &files {
+            assert!(!f.exists(), "{} must be deleted", f.display());
+        }
+        for m in app.db.load_messages_page("+1", 10, 0).unwrap() {
+            assert!(m.preview.is_none(), "DB link_preview cleared");
+        }
+    }
+
+    #[rstest]
+    fn remote_delete_by_non_author_deletes_nothing(mut app: App) {
+        let dl = with_download_dir(&mut app);
+        let ts = 1_700_000_006_000;
+        let files = receive_text_and_two_images(&mut app, &dl, ts);
+
+        remote_delete(&mut app, "+2", ts);
+
+        for f in &files {
+            assert!(f.exists(), "{} must be kept", f.display());
+        }
+        assert!(
+            app.store.conversations["+1"]
+                .messages
+                .iter()
+                .all(|m| !m.is_deleted)
+        );
+    }
+
+    /// How an attack message goes away: its author remote-deletes it, or
+    /// its disappearing timer runs out.
+    fn make_it_go_away(app: &mut App, ts: i64, by_remote_delete: bool) {
+        if by_remote_delete {
+            remote_delete(app, "+1", ts);
+        } else {
+            expire_now(app, ts);
+            app.sweep_expired_messages();
+        }
+    }
+
+    /// Attack (b): the sender sends a real attachment named like a file the
+    /// user already has in download_dir. `parse_attachment` reuses it
+    /// (#793), so the message points at the user's file, but siggy did not
+    /// create it: deleting the message must keep the file.
+    #[rstest]
+    #[case::remote_delete(true)]
+    #[case::expiry(false)]
+    fn attack_reused_existing_file_is_kept(mut app: App, #[case] by_remote_delete: bool) {
+        let dl = with_download_dir(&mut app);
+        let secret = put_file(&dl, "secret.pdf"); // the user's, unreferenced
+        let ts = 1_700_000_008_000;
+        receive(&mut app, ts, None, &[(&secret, false)], None, 60);
+
+        make_it_go_away(&mut app, ts, by_remote_delete);
+
+        assert!(secret.exists(), "a reused file is not siggy's to delete");
+    }
+
+    /// Attack (a): a TEXT body shaped like an attachment row, naming an
+    /// unreferenced user file in download_dir.
+    #[rstest]
+    #[case::remote_delete(true)]
+    #[case::expiry(false)]
+    fn attack_forged_attachment_body_is_kept(mut app: App, #[case] by_remote_delete: bool) {
+        let dl = with_download_dir(&mut app);
+        let secret = put_file(&dl, "secret.pdf");
+        let ts = 1_700_000_009_000;
+        let forged = format!("[attachment: secret.pdf]({})", file_uri(&secret));
+        receive(&mut app, ts, Some(&forged), &[], None, 60);
+
+        make_it_go_away(&mut app, ts, by_remote_delete);
+
+        assert!(secret.exists(), "a body is never a deletion candidate");
+    }
+
+    /// Provenance is written once: a replay of the owning message and a
+    /// later message claiming the same path don't move ownership.
+    #[rstest]
+    fn provenance_is_recorded_once_and_not_stolen(mut app: App) {
+        let dl = with_download_dir(&mut app);
+        let img = put_file(&dl, "pic.png");
+        let (ts_a, ts_b) = (1_700_000_010_000, 1_700_000_010_500);
+        receive(&mut app, ts_a, None, &[(&img, true)], None, 0);
+        // Replay of the very same message (worst case: still flagged).
+        receive(&mut app, ts_a, None, &[(&img, true)], None, 0);
+        let rows = app.store.conversations["+1"]
+            .messages
+            .iter()
+            .filter(|m| m.timestamp_ms == ts_a)
+            .count();
+        assert_eq!(rows, 1, "replay is deduplicated");
+        // A different message claiming the same path.
+        receive(&mut app, ts_b, None, &[(&img, true)], None, 0);
+        assert_eq!(
+            app.db.attachment_file_owner(&path_str(&img)),
+            Some(("+1".to_string(), ts_a)),
+            "first owner wins"
+        );
+
+        remote_delete(&mut app, "+1", ts_b);
+        assert!(img.exists(), "B is not the owner and A still uses it");
+
+        remote_delete(&mut app, "+1", ts_a);
+        assert!(!img.exists(), "the owner's delete removes it");
+    }
+
+    /// Guard: "delete for me" keeps the downloaded file (passes on master).
+    #[rstest]
+    #[case('y')]
+    #[case('l')]
+    fn local_delete_keeps_file(mut app: App, #[case] key: char) {
+        let dl = with_download_dir(&mut app);
+        let ts = 1_700_000_007_000;
+        let files = receive_text_and_two_images(&mut app, &dl, ts);
+        app.active_conversation = Some("+1".to_string());
+        let idx = app.store.conversations["+1"]
+            .messages
+            .iter()
+            .position(|m| m.image_path.is_some())
+            .unwrap();
+        app.scroll.focused_index = Some(idx);
+        app.open_overlay(OverlayKind::DeleteConfirm);
+
+        app.handle_overlay_key(KeyCode::Char(key));
+
+        assert!(app.store.conversations["+1"].messages[idx].is_deleted);
+        for f in &files {
+            assert!(f.exists(), "{} must be kept", f.display());
+        }
     }
 }

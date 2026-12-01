@@ -54,11 +54,33 @@ the database file rather than leaving it recoverable in free pages.
 | `secrets.toml` | Phone number (`0600` on Unix) | Same directory as `config.toml` |
 | `keybindings.toml` | Keybinding overrides (`<name>.keybindings.toml` for `-c <name>.toml`) | Same directory as `config.toml` |
 | `debug.log` | Debug output (opt-in, PII redacted by default) | `~/.cache/siggy/` |
-| Download directory | Received attachments | `~/signal-downloads/` or configured path |
+| Download directory | Received attachments (removed when the message expires or the sender deletes it, see below) | `~/signal-downloads/` or configured path |
 
 Platform config directories:
 - **Linux / macOS**: `~/.config/siggy/`
 - **Windows**: `%APPDATA%\siggy\`
+
+### Disappearing and deleted messages
+
+When a disappearing message expires, or its sender deletes it for everyone,
+siggy removes the message from its database and deletes the copy of each
+attachment it saved in the download directory for that message (images,
+files, voice notes, link-preview images). This applies to attachments
+received from this version on. A message that expired while siggy was closed
+is cleaned up the next time siggy starts.
+
+siggy only deletes a file it created itself for that message. It does
+**not** delete:
+
+- attachments downloaded by an earlier siggy version;
+- a file that was already in the download directory, even if a received
+  attachment has the same name;
+- copies you made elsewhere (only files inside the download directory count);
+- a file that another message still uses;
+- signal-cli's own attachment store in its data directory.
+
+"Delete for me" keeps the downloaded file. If the message was a disappearing
+one, the file is still deleted when its timer runs out.
 
 ### File permissions
 

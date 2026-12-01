@@ -134,6 +134,37 @@ Unread count = incoming messages with `rowid > last_read_rowid`, excluding
 system messages and your own sent messages. `/unread` moves the marker back
 so the newest incoming message counts as unread again.
 
+### `attachment_files`
+
+Provenance for attachment cleanup (v18, #787): one row per file siggy itself
+copied into the download directory, keyed to the message it was copied for.
+
+```sql
+CREATE TABLE attachment_files (
+    path            TEXT NOT NULL PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    timestamp_ms    INTEGER NOT NULL
+);
+
+CREATE INDEX idx_attachment_files_msg ON attachment_files(conversation_id, timestamp_ms);
+```
+
+- A row is written only when `parse_attachment` actually copied the file for
+  this message (`Attachment::created_by_siggy`, or
+  `LinkPreview::image_created_by_siggy` for preview images), and only when the
+  message is newly persisted, not on a replay. `INSERT OR IGNORE`: the first
+  owner of a path keeps it.
+- When the message expires or its sender remotely deletes it, its rows are
+  removed (`take_attachment_files`, once no live row of the message is left)
+  and their paths become the only cleanup candidates. A candidate is deleted
+  only if it is also a regular file inside the download directory and no
+  surviving message row still references it.
+- Message bodies are never a source of candidates: they are sender-controlled,
+  and a received attachment can reuse an existing file of the same name.
+- Files received before v18 have no row, so they are never deleted.
+- No foreign key: no other table cascades from `conversations`. Deleting a
+  conversation or "delete for me" leaves the rows in place.
+
 ## Migrations
 
 Migrations are version-based and run sequentially in `Database::migrate()`:
@@ -156,6 +187,8 @@ Migrations are version-based and run sequentially in `Database::migrate()`:
 | 14 | Add `mute_expires_at` column to `conversations` (timed mutes) |
 | 15 | Add `archived` column to `conversations` (archive) |
 | 16 | Add `entry_seq` column to `messages` (backfilled per message key) and a partial unique index on incoming rows `(conversation_id, sender_id, timestamp_ms, entry_seq)` for replay deduplication |
+| 17 | Create `native_journal` table (native backend receive journal; unused under signal-cli) |
+| 18 | Create `attachment_files` table and its `(conversation_id, timestamp_ms)` index (attachment provenance for cleanup) |
 
 Each migration is wrapped in a transaction. The `schema_version` table tracks
 the current version.

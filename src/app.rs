@@ -2382,6 +2382,11 @@ impl App {
     const PAGE_SIZE: usize = 100;
 
     pub fn load_from_db(&mut self) -> anyhow::Result<()> {
+        // Messages that expired while siggy was closed (or outside any
+        // loaded page) lose their rows and attachment files before anything
+        // loads (#787). The in-memory sweep only runs when a loaded message
+        // has a timer, so it would never reach these.
+        self.purge_expired_rows(Utc::now().timestamp_millis());
         let conv_data = self.db.load_conversations(Self::PAGE_SIZE)?;
         let order = self.db.load_conversation_order()?;
 
@@ -3098,15 +3103,58 @@ impl App {
 
         self.expiring_msg_count = self.expiring_msg_count.saturating_sub(removed_count);
 
-        // Clean up DB
-        let removed = removed_count > 0;
-        if let Ok(n) = self.db.delete_expired_messages(now_ms)
-            && n > 0
-        {
-            return true;
-        }
+        // Clean up DB, then the expired messages' attachment files.
+        let purged = self.purge_expired_rows(now_ms);
+        removed_count > 0 || purged
+    }
 
-        removed
+    /// Delete every expired row from the DB, including rows never loaded
+    /// into memory, then the files siggy recorded as copied for those
+    /// messages (#787). The cleanup runs after the DELETE so the reference
+    /// scan no longer counts the expired rows. Returns true if any DB row was
+    /// deleted.
+    fn purge_expired_rows(&mut self, now_ms: i64) -> bool {
+        let msgs = match self.db.delete_expired_messages(now_ms) {
+            Ok(msgs) => msgs,
+            Err(e) => {
+                crate::debug_log::logf(format_args!("delete_expired_messages: {e}"));
+                Vec::new()
+            }
+        };
+        let mut candidates = Vec::new();
+        for (conv_id, ts) in &msgs {
+            match self.db.take_attachment_files(conv_id, *ts) {
+                Ok(paths) => candidates.extend(paths),
+                Err(e) => crate::debug_log::logf(format_args!("take_attachment_files: {e}")),
+            }
+        }
+        self.remove_attachment_files(candidates);
+        !msgs.is_empty()
+    }
+
+    /// Delete the attachment files siggy copied into `download_dir` for
+    /// messages that expired or were remotely deleted (#787). The single
+    /// hook for that cleanup (the thumbnail cache, #788, extends it).
+    /// `candidates` come only from provenance (`attachment_files`), never
+    /// from message bodies. A file goes only if it is also a regular file
+    /// inside the download dir and no surviving message references it; see
+    /// `crate::attachment_cleanup`.
+    /// Decoded copies of deleted images are evicted from the image caches.
+    pub fn remove_attachment_files(&mut self, candidates: Vec<String>) {
+        let removed = crate::attachment_cleanup::remove_unreferenced(
+            candidates,
+            &self.media.download_dir,
+            &self.db,
+        );
+        if removed.is_empty() {
+            return;
+        }
+        let removed = crate::attachment_cleanup::removed_set(&removed);
+        crate::attachment_cleanup::evict(&mut self.image.native_image_cache, &removed);
+        crate::attachment_cleanup::evict(&mut self.image.sixel_cache, &removed);
+        self.image
+            .iterm2_crop_cache
+            .retain(|(path, _, _), _| !removed.contains(&path.replace('\\', "/")));
     }
 
     /// Active mute state for a conversation, or `None` if unmuted or the timed mute has expired.
@@ -4454,7 +4502,7 @@ pub(crate) fn is_in_rect(col: u16, row: u16, rect: Rect) -> bool {
 
 /// Extract a local file path from a file:/// URI. On Unix the third slash is the
 /// root path separator, so it must be preserved; on Windows it's just the scheme.
-fn file_uri_to_path(uri: &str) -> String {
+pub(crate) fn file_uri_to_path(uri: &str) -> String {
     let uri = uri.trim();
     if let Some(rest) = uri.strip_prefix("file:///") {
         #[cfg(windows)]

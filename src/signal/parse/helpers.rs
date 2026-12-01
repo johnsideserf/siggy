@@ -108,9 +108,12 @@ pub(super) fn parse_attachment(
         return None;
     }
 
+    // Set only when `std::fs::copy` into `dest` succeeds below (#787).
+    let mut created_by_siggy = false;
     // Try to find the source file: explicit "file" field, or signal-cli's attachment dir
     let local_path = if dest.exists() {
-        // Already copied previously
+        // Already there (copied previously, or a file of the same name that
+        // isn't this message's, #793): reused, so not created by siggy.
         Some(dest.to_string_lossy().to_string())
     } else {
         // Find source: "file" field from JSON, or signal-cli's attachment storage
@@ -129,7 +132,10 @@ pub(super) fn parse_attachment(
                     std::fs::set_permissions(download_dir, std::fs::Permissions::from_mode(0o700));
             }
             match std::fs::copy(&src, &dest) {
-                Ok(_) => Some(dest.to_string_lossy().to_string()),
+                Ok(_) => {
+                    created_by_siggy = true;
+                    Some(dest.to_string_lossy().to_string())
+                }
                 Err(_) => Some(src.to_string_lossy().to_string()),
             }
         } else {
@@ -142,6 +148,7 @@ pub(super) fn parse_attachment(
         content_type,
         filename: Some(effective_name),
         local_path,
+        created_by_siggy,
     })
 }
 
@@ -169,15 +176,17 @@ pub(super) fn parse_link_previews(
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string());
-            let image_path = p
+            let image = p
                 .get("image")
-                .and_then(|img| parse_attachment(img, download_dir))
-                .and_then(|att| att.local_path);
+                .and_then(|img| parse_attachment(img, download_dir));
+            let image_created_by_siggy = image.as_ref().is_some_and(|a| a.created_by_siggy);
+            let image_path = image.and_then(|att| att.local_path);
             Some(LinkPreview {
                 url,
                 title,
                 description,
                 image_path,
+                image_created_by_siggy,
             })
         })
         .collect()
@@ -349,5 +358,98 @@ mod tests {
         assert_eq!(sticker_relative_path("ABCDEF", 0), None); // uppercase
         assert_eq!(sticker_relative_path("", 0), None);
         assert_eq!(sticker_relative_path("abcdef", -1), None);
+    }
+
+    // #787 provenance: `created_by_siggy` is true only for a fresh copy.
+    // (This file is also compiled into the lib target, which has no
+    // `test_support`; each TempDir guard is dropped at the end of its test.)
+
+    fn att_json(src: &std::path::Path, filename: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": "abcdefgh12345678",
+            "contentType": "application/pdf",
+            "filename": filename,
+            "file": src.to_string_lossy(),
+        })
+    }
+
+    #[test]
+    fn parse_attachment_fresh_copy_is_created_by_siggy() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dl = tempfile::tempdir().unwrap();
+        let src = src_dir.path().join("blob");
+        std::fs::write(&src, b"pdf").unwrap();
+
+        let att = parse_attachment(&att_json(&src, "doc.pdf"), dl.path()).unwrap();
+
+        let dest = dl.path().join("doc.pdf");
+        assert!(att.created_by_siggy);
+        assert_eq!(att.local_path.as_deref(), Some(&*dest.to_string_lossy()));
+        assert!(dest.is_file());
+    }
+
+    #[test]
+    fn parse_attachment_reusing_existing_dest_is_not_created_by_siggy() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dl = tempfile::tempdir().unwrap();
+        let src = src_dir.path().join("blob");
+        std::fs::write(&src, b"attacker").unwrap();
+        let existing = dl.path().join("secret.pdf");
+        std::fs::write(&existing, b"user's own").unwrap();
+
+        let att = parse_attachment(&att_json(&src, "secret.pdf"), dl.path()).unwrap();
+
+        assert!(!att.created_by_siggy, "reused file is not ours to delete");
+        assert_eq!(
+            att.local_path.as_deref(),
+            Some(&*existing.to_string_lossy())
+        );
+        assert_eq!(std::fs::read(&existing).unwrap(), b"user's own");
+    }
+
+    #[test]
+    fn parse_attachment_copy_failure_is_not_created_by_siggy() {
+        let dl = tempfile::tempdir().unwrap();
+        // A directory as the source: it exists, but fs::copy refuses it,
+        // so local_path falls back to the source.
+        let src_dir = tempfile::tempdir().unwrap();
+
+        let att = parse_attachment(&att_json(src_dir.path(), "dir.pdf"), dl.path()).unwrap();
+
+        assert!(!att.created_by_siggy);
+        assert_eq!(
+            att.local_path.as_deref(),
+            Some(&*src_dir.path().to_string_lossy())
+        );
+    }
+
+    #[test]
+    fn parse_attachment_without_file_is_not_created_by_siggy() {
+        let dl = tempfile::tempdir().unwrap();
+        let missing = dl.path().join("nope").join("missing");
+
+        let att = parse_attachment(&att_json(&missing, "x.pdf"), dl.path()).unwrap();
+
+        assert!(!att.created_by_siggy);
+    }
+
+    #[test]
+    fn link_preview_image_carries_the_copy_flag() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dl = tempfile::tempdir().unwrap();
+        let src = src_dir.path().join("thumb");
+        std::fs::write(&src, b"jpg").unwrap();
+        let data = serde_json::json!({
+            "previews": [{"url": "https://e.x", "image": {
+                "id": "img1", "contentType": "image/jpeg",
+                "filename": "thumb.jpg", "file": src.to_string_lossy(),
+            }}]
+        });
+
+        let first = parse_link_previews(&data, dl.path());
+        let again = parse_link_previews(&data, dl.path());
+
+        assert!(first[0].image_created_by_siggy);
+        assert!(!again[0].image_created_by_siggy, "second parse reuses it");
     }
 }

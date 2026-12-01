@@ -218,6 +218,7 @@ fn map_data_message(
                 title: p.title.clone().filter(|t| !t.is_empty()),
                 description: p.description.clone().filter(|d| !d.is_empty()),
                 image_path: None, // attachment fetch is Phase 3
+                image_created_by_siggy: false,
             })
             .collect(),
     })]
@@ -396,6 +397,7 @@ fn map_attachment(ap: &proto::AttachmentPointer) -> Attachment {
         // Download happens in the Phase 3 attachment unit; a pointer-only
         // row renders as a placeholder like signal-cli rows with no file.
         local_path: None,
+        created_by_siggy: false,
     }
 }
 
