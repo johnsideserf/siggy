@@ -73,6 +73,16 @@ git push origin vX.Y.Z
 | `aarch64-apple-darwin` | `macos-latest` | `.tar.gz` |
 | `x86_64-pc-windows-msvc` | `windows-latest` | `.zip` |
 
+   The x86_64 Linux binary must run on any x86-64 CPU. The build job sets
+   `CFLAGS_x86_64_unknown_linux_gnu` / `CXXFLAGS_x86_64_unknown_linux_gnu`
+   to `-march=x86-64 -mtune=generic`, because the gcc on `ubuntu-latest`
+   (26.04) defaults to BMI/AVX2. That default leaked into the bundled SQLite
+   in v1.15.1 and v1.16.0, which crashed with SIGILL on pre-Haswell CPUs
+   ([#783](https://github.com/johnsideserf/siggy/issues/783)).
+   `scripts/check-x86-64-baseline.sh` fails the build if the C compiler
+   targets anything newer (before the build), or if the binary contains
+   BLSR (after it).
+
 3. **Package**: creates archives (`tar.gz` on Unix, `zip` on Windows).
 4. **Release**: creates a GitHub Release whose notes are the version's
    changelog entry followed by GitHub's generated PR list and "New
