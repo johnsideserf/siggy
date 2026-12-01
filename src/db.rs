@@ -288,9 +288,21 @@ const MIGRATIONS: &[Migration] = &[
 
 pub struct Database {
     conn: Connection,
+    /// How many times [`Self::begin_batch`] ran, so tests can pin that an
+    /// empty drain opens no transaction (#769).
+    #[cfg(test)]
+    batches_begun: std::cell::Cell<usize>,
 }
 
 impl Database {
+    fn from_conn(conn: Connection) -> Self {
+        Self {
+            conn,
+            #[cfg(test)]
+            batches_begun: std::cell::Cell::new(0),
+        }
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA journal_mode=WAL;")?;
@@ -307,7 +319,7 @@ impl Database {
         // the main loop may hold a drain batch, so both sides must queue
         // rather than error. Drain batches are short; 5s is generous.
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        let db = Self { conn };
+        let db = Self::from_conn(conn);
         db.migrate()?;
         Ok(db)
     }
@@ -315,7 +327,7 @@ impl Database {
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA foreign_keys=ON;")?;
-        let db = Self { conn };
+        let db = Self::from_conn(conn);
         db.migrate()?;
         Ok(db)
     }
@@ -325,6 +337,8 @@ impl Database {
     /// best-effort because the writes inside carry their own error handling
     /// (`db_warn_visible`) and must still execute if batching fails.
     pub fn begin_batch(&self) {
+        #[cfg(test)]
+        self.batches_begun.set(self.batches_begun.get() + 1);
         if let Err(e) = self.conn.execute_batch("BEGIN IMMEDIATE;") {
             crate::debug_log::logf(format_args!("begin_batch failed: {e}"));
         }
@@ -335,6 +349,21 @@ impl Database {
         if let Err(e) = self.conn.execute_batch("COMMIT;") {
             crate::debug_log::logf(format_args!("commit_batch failed: {e}"));
         }
+    }
+
+    /// Whether a transaction is currently open on this connection (i.e. the
+    /// connection is not in autocommit mode). Lets tests pin that a drain
+    /// leaves no batch open, or never opens one (#769). Only the signal-cli
+    /// drain tests use these, hence the feature gate.
+    #[cfg(all(test, feature = "signal-cli-backend"))]
+    pub fn in_transaction(&self) -> bool {
+        !self.conn.is_autocommit()
+    }
+
+    /// Number of [`Self::begin_batch`] calls so far (#769 tests).
+    #[cfg(all(test, feature = "signal-cli-backend"))]
+    pub fn batches_begun(&self) -> usize {
+        self.batches_begun.get()
     }
 
     /// Filesystem path of the open database, `None` for in-memory DBs.
@@ -1519,7 +1548,7 @@ mod tests {
         for m in MIGRATIONS.iter().filter(|m| m.version <= k) {
             conn.execute_batch(m.sql).unwrap();
         }
-        Database { conn }
+        Database::from_conn(conn)
     }
 
     // #502: migrations were only ever tested against fresh databases. These

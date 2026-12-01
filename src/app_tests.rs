@@ -3114,7 +3114,7 @@ fn spinner_pauses_during_sync(app: App) {
     // Default state on a fresh App: loading=true AND sync.active=true
     // (SyncState::new initializes active=true). The fix for #326 requires
     // the spinner to pause in this overlap window so its 50ms tick rate
-    // doesn't bypass the 500ms sync redraw throttle in main's event loop.
+    // doesn't bypass the sync redraw throttle in main's event loop.
     assert!(app.loading);
     assert!(app.sync.active);
     assert!(
