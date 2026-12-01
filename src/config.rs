@@ -121,7 +121,7 @@ pub struct Config {
     pub privacy_timeout_seconds: u64,
 
     /// Whether the terminal frame starts scrambled on launch
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub privacy_start_scrambled: bool,
 
     /// Use Matrix-style half-width katakana for privacy scrambling
@@ -338,7 +338,7 @@ impl Default for Config {
             clipboard_clear_seconds: default_clipboard_clear_seconds(),
             lock_timeout: 0,
             privacy_timeout_seconds: 0,
-            privacy_start_scrambled: true,
+            privacy_start_scrambled: false,
             privacy_use_katakana: false,
             db_path: None,
             image_mode: Some(ImageMode::Halfblock),
@@ -599,16 +599,16 @@ mod tests {
     }
 
     #[test]
-    fn privacy_starts_scrambled_by_default_but_can_be_disabled() {
-        assert!(Config::default().privacy_start_scrambled);
+    fn privacy_start_scrambled_is_opt_in() {
+        assert!(!Config::default().privacy_start_scrambled);
         assert!(!Config::default().privacy_use_katakana);
         assert!(
-            toml::from_str::<Config>("")
+            !toml::from_str::<Config>("")
                 .unwrap()
                 .privacy_start_scrambled
         );
         assert!(
-            !toml::from_str::<Config>("privacy_start_scrambled = false")
+            toml::from_str::<Config>("privacy_start_scrambled = true")
                 .unwrap()
                 .privacy_start_scrambled
         );

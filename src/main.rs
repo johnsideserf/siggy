@@ -1806,8 +1806,7 @@ async fn run_app<B: backend::Backend>(
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     needs_redraw = true;
                     last_activity = Instant::now();
-                    app.lock.privacy_scrambled = false;
-                    if app.keybindings_overlay.capturing {
+                    if app.keybindings_overlay.capturing && !app.lock.privacy_scrambled {
                         app.handle_keybinding_capture(key.modifiers, key.code);
                     } else if !app.handle_global_key(key.modifiers, key.code) {
                         let (overlay_handled, send_request) = app.handle_overlay_key(key.code);
@@ -1825,7 +1824,7 @@ async fn run_app<B: backend::Backend>(
                         }
                     }
                 }
-                Event::Mouse(mouse) => {
+                Event::Mouse(mouse) if !app.lock.privacy_scrambled => {
                     // Only redraw for clicks and scroll, not bare mouse moves
                     if !matches!(mouse.kind, event::MouseEventKind::Moved) {
                         needs_redraw = true;
@@ -1834,7 +1833,7 @@ async fn run_app<B: backend::Backend>(
                         backend.dispatch(&mut app, req).await;
                     }
                 }
-                Event::Paste(text) => {
+                Event::Paste(text) if !app.lock.privacy_scrambled => {
                     needs_redraw = true;
                     if let Some(req) = app.handle_paste(text) {
                         backend.dispatch(&mut app, req).await;
@@ -1979,11 +1978,10 @@ async fn run_app<B: backend::Backend>(
         }
 
         // Terminal bell on new messages in background conversations. Suppress
-        // entirely while the session is locked -- the bell would advertise
-        // activity even though the screen is supposed to be opaque.
+        // while the session is locked or the display is scrambled.
         if app.notifications.pending_bell {
             app.notifications.pending_bell = false;
-            if !app.lock.is_locked() {
+            if !app.lock.hides_activity() {
                 execute!(terminal.backend_mut(), Print("\x07"))?;
             }
         }
@@ -2007,7 +2005,7 @@ async fn run_app<B: backend::Backend>(
         // Emitting SetTitle every tick (~20Hz) is a write+flush per iteration the terminal
         // has to parse, which compounds with mouse-move event storms. See issue #408.
         let unread = app.store.total_unread();
-        let title = if app.lock.is_locked() {
+        let title = if app.lock.hides_activity() {
             "siggy".to_string()
         } else if unread > 0 {
             format!("siggy ({unread})")

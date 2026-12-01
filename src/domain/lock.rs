@@ -53,6 +53,10 @@ impl LockState {
     pub fn is_locked(&self) -> bool {
         self.phase != LockPhase::Unlocked
     }
+
+    pub fn hides_activity(&self) -> bool {
+        self.is_locked() || self.privacy_scrambled
+    }
 }
 
 /// Path to the passphrase hash file, alongside the TOML config.

@@ -139,32 +139,19 @@ const ASCII_PRIVACY_SYMBOLS: &str = "01{}[]<>/\\|_+=*#$@%&";
 const KATAKANA_PRIVACY_SYMBOLS: &str =
     "ｦｧｨｩｪｫｬｭｮｯｰｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾅﾆﾇﾈﾉﾊﾋﾌﾍﾎﾏﾐﾑﾒﾓﾔﾕﾖﾗﾘﾙﾚﾛﾜﾝ0123456789Z";
 
-fn privacy_symbol(index: usize, symbol: &str, use_katakana: bool) -> Option<char> {
-    if symbol.trim().is_empty() {
-        return None;
-    }
-    let seed = symbol.bytes().fold(index as u64, |seed, byte| {
-        seed.wrapping_mul(31).wrapping_add(u64::from(byte))
-    });
+fn scramble_frame(frame: &mut Frame, use_katakana: bool) {
     let symbols = if use_katakana {
         KATAKANA_PRIVACY_SYMBOLS
     } else {
         ASCII_PRIVACY_SYMBOLS
     };
-    let symbol_index = ((seed ^ (seed >> 16)) as usize) % symbols.chars().count();
-    Some(
-        symbols
-            .chars()
-            .nth(symbol_index)
-            .expect("privacy symbol palette is non-empty"),
-    )
-}
-
-fn scramble_frame(frame: &mut Frame, use_katakana: bool) {
+    let palette: Vec<char> = symbols.chars().collect();
     for (index, cell) in frame.buffer_mut().content.iter_mut().enumerate() {
-        if let Some(symbol) = privacy_symbol(index, cell.symbol(), use_katakana) {
-            cell.set_char(symbol);
-        }
+        let seed = (index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let symbol = palette[((seed >> 32) as usize) % palette.len()];
+        // Clear styles and skip flags so the original layout cannot show through.
+        cell.reset();
+        cell.set_char(symbol);
     }
 }
 
@@ -464,21 +451,6 @@ mod tests {
         assert_eq!(truncate(input, max), expected);
     }
 
-    #[test]
-    fn privacy_symbols_hide_text_but_preserve_blanks() {
-        assert_eq!(privacy_symbol(0, " ", false), None);
-        let scrambled = privacy_symbol(4, "hello", false).expect("text should be scrambled");
-        assert!(ASCII_PRIVACY_SYMBOLS.contains(scrambled));
-        assert_ne!(scrambled, 'h');
-        assert_eq!(privacy_symbol(4, "hello", false), Some(scrambled));
-    }
-
-    #[test]
-    fn katakana_privacy_symbols_are_opt_in() {
-        let scrambled = privacy_symbol(4, "hello", true).expect("text should be scrambled");
-        assert!(KATAKANA_PRIVACY_SYMBOLS.contains(scrambled));
-    }
-
     // --- status_symbol ---
 
     #[rstest]
@@ -633,16 +605,23 @@ mod snapshot_tests {
         insta::assert_snapshot!(output);
     }
 
-    #[test]
-    fn privacy_scrambles_the_rendered_frame() {
+    #[rstest]
+    #[case(false, ASCII_PRIVACY_SYMBOLS)]
+    #[case(true, KATAKANA_PRIVACY_SYMBOLS)]
+    fn privacy_scrambles_every_cell(#[case] use_katakana: bool, #[case] palette: &str) {
         let mut app = demo_app();
-        let normal = render_to_string(&mut app, 100, 30);
         app.lock.privacy_scrambled = true;
+        app.lock.privacy_use_katakana = use_katakana;
         let scrambled = render_to_string(&mut app, 100, 30);
 
-        assert_ne!(scrambled, normal);
-        assert!(!scrambled.contains("Alice"));
-        assert!(!scrambled.contains("connected"));
+        assert_eq!(scrambled.lines().count(), 30);
+        for row in scrambled.lines() {
+            assert_eq!(row.chars().count(), 100);
+            assert!(row.chars().all(|symbol| palette.contains(symbol)));
+        }
+
+        app.sidebar_visible = !app.sidebar_visible;
+        assert_eq!(render_to_string(&mut app, 100, 30), scrambled);
     }
 
     // Scrolled-state render coverage (#496 / #503): every other snapshot renders

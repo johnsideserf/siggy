@@ -139,11 +139,16 @@ While locked:
 ### Display privacy mode
 
 Set `privacy_timeout_seconds = N` to replace the rendered terminal frame with
-stable Matrix-like symbols after N seconds without a keypress. It starts
-scrambled by default; set `privacy_start_scrambled = false` to show the first
-frame normally. Press any key to reveal it again, or press `F12` to scramble it
-immediately. This changes only the display;
-message text remains intact in memory and SQLite, so use `--incognito` when
+stable Matrix-like symbols after N seconds without a keypress. Set
+`privacy_start_scrambled = true` to start with a scrambled display, or press
+`F12` to scramble it immediately. The first keypress only reveals the screen.
+While scrambled, Siggy ignores mouse and paste events, suppresses new desktop
+notifications and terminal bells, and hides the unread count in the window
+title.
+
+The scramble fills every cell, including spaces, with a pattern independent of
+the original content and layout.
+Message text remains intact in memory and SQLite, so use `--incognito` when
 local persistence is also a concern.
 
 The scramble uses ASCII symbols by default. Set `privacy_use_katakana = true`
