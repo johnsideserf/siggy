@@ -1117,6 +1117,39 @@ fn ensure_active_images_evicts_pre_window_image_lines(mut app: App) {
     assert!(conv.messages[79].image_lines.is_some());
 }
 
+#[rstest]
+#[tokio::test]
+async fn ensure_active_images_queues_newest_first(mut app: App) {
+    // #767: with more image messages in the scan window than the in-flight
+    // cap, the slots go to the newest (bottom, nearest the viewport) ones,
+    // not the oldest messages at the top of the scan window.
+    let conv_id = "+1";
+    app.store
+        .get_or_create_conversation(conv_id, "Alice", false, &app.db);
+    if let Some(conv) = app.store.conversations.get_mut(conv_id) {
+        for i in 0..20i64 {
+            let mut m = outgoing_sending_msg(1000 + i, "[image: x.png]");
+            // Nonexistent path: the background decode fails fast, so no file
+            // is needed. Only the queueing order is under test.
+            m.image_path = Some(format!("/nonexistent/siggy-767-{i}.png"));
+            conv.messages.push(m);
+        }
+    }
+    app.active_conversation = Some(conv_id.to_string());
+    app.image.image_mode = crate::domain::ImageMode::Halfblock;
+    app.scroll.offset = 0;
+
+    app.ensure_active_images();
+
+    let cap = crate::image_render::max_render_concurrency();
+    let expected: std::collections::HashSet<(String, i64, bool)> = (0..cap as i64)
+        .map(|k| (conv_id.to_string(), 1019 - k, false))
+        .collect();
+    let in_flight: std::collections::HashSet<(String, i64, bool)> =
+        app.image.image_render_in_flight.iter().cloned().collect();
+    assert_eq!(in_flight, expected, "newest {cap} images queued first");
+}
+
 // --- list_overlay nav adoption (#499) ---
 
 fn ident(number: &str, safety: &str) -> crate::signal::types::IdentityInfo {
