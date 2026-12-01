@@ -7,9 +7,10 @@
 
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Instant;
 
-use image::{GenericImageView, ImageReader, Limits};
+use image::{DynamicImage, GenericImageView, ImageReader, Limits};
 use ratatui::{
     style::{Color, Style},
     text::{Line, Span},
@@ -102,16 +103,94 @@ pub fn wrap_for_tmux(seq: &str) -> String {
     out
 }
 
+/// Largest input dimension we'll attempt to decode. Anything over this is
+/// treated as a broken / hostile image and silently skipped. See issue #408.
+const MAX_INPUT_DIM: u32 = 8192;
+
+/// Upper bound on background image renders in flight at once (#767).
+///
+/// One per available core, clamped to 2..=6: at least two so a slow image
+/// can't stall the queue, at most six because each task holds a fully decoded
+/// image (~36 MB for a 12 MP photo). Measured on 16 cores with 12 such photos:
+/// 6 and 8 finish in the same time, 8 adds ~90 MB of peak memory. Computed once.
+pub fn max_render_concurrency() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 6)
+    })
+}
+
+/// Decode an image file, guessing the format from its contents, refusing any
+/// image wider or taller than `MAX_INPUT_DIM`.
+///
+/// The size cap is defensive: a pathological link-preview og:image (e.g. a
+/// 30000×30000 promotional poster) can pin a `spawn_blocking` thread for
+/// minutes inside the resize step. See issue #408. Decode once and pass the
+/// result to [`render_halfblock_from_image`] / [`encode_native_png_from_image`]
+/// rather than decoding per output (#767).
+pub fn decode_image_limited(path: &Path) -> Option<DynamicImage> {
+    let start = Instant::now();
+    crate::debug_log::logf(format_args!("decode_image start: path={}", path.display()));
+
+    let mut reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_INPUT_DIM);
+    limits.max_image_height = Some(MAX_INPUT_DIM);
+    reader.limits(limits);
+    let img = match reader.decode() {
+        Ok(img) => img,
+        Err(e) => {
+            crate::debug_log::logf(format_args!(
+                "render_image decode failed: path={} err={e} elapsed_ms={}",
+                path.display(),
+                start.elapsed().as_millis()
+            ));
+            return None;
+        }
+    };
+
+    let elapsed_ms = start.elapsed().as_millis();
+    let (w, h) = img.dimensions();
+    crate::debug_log::logf(format_args!(
+        "decode_image done: path={} elapsed_ms={elapsed_ms} src={w}x{h}",
+        path.display()
+    ));
+    if elapsed_ms > SLOW_DECODE_WARN_MS {
+        // Always-on warning regardless of --debug: a pathologically slow
+        // decode is the symptom of a hostile or broken file, and the user
+        // needs the path + size to triage even without opting into the
+        // full debug log. See issue #444.
+        crate::debug_log::warnf(format_args!(
+            "slow image decode: path={} elapsed_ms={elapsed_ms} src={w}x{h}",
+            path.display()
+        ));
+    }
+    Some(img)
+}
+
 /// Pre-resize an image and encode as PNG for native terminal protocol rendering.
 ///
 /// Returns `(base64_data, pixel_width, pixel_height)` sized to look good at the
 /// given cell dimensions. Assumes ~8px per cell width and ~16px per cell height.
+/// Returns `None` if the file can't be decoded or exceeds `MAX_INPUT_DIM`.
 pub fn encode_native_png(
     path: &Path,
     cell_width: u32,
     cell_height: u32,
 ) -> Option<(String, u32, u32)> {
-    let img = image::open(path).ok()?;
+    let img = decode_image_limited(path)?;
+    encode_native_png_from_image(&img, cell_width, cell_height)
+}
+
+/// [`encode_native_png`] for an already-decoded image.
+pub fn encode_native_png_from_image(
+    img: &DynamicImage,
+    cell_width: u32,
+    cell_height: u32,
+) -> Option<(String, u32, u32)> {
     let (orig_w, orig_h) = img.dimensions();
     if orig_w == 0 || orig_h == 0 {
         return None;
@@ -449,42 +528,33 @@ pub fn kitty_id_color(image_id: u32) -> Color {
 /// character (▀) with the top pixel as foreground and bottom pixel as background.
 ///
 /// Returns `None` if the image cannot be loaded or decoded, or if the source
-/// image exceeds `MAX_INPUT_DIM` on either axis. The size cap is defensive:
-/// a pathological link-preview og:image (e.g. a 30000×30000 promotional poster)
-/// can pin a `spawn_blocking` thread for minutes inside the resize step. See
-/// issue #408.
+/// image exceeds `MAX_INPUT_DIM` on either axis (see [`decode_image_limited`]).
+///
+/// Test-only since #767: the app decodes once with [`decode_image_limited`]
+/// and calls [`render_halfblock_from_image`] directly.
+#[cfg(test)]
 pub fn render_image_with_limits(
     path: &Path,
     max_width: u32,
     max_height_cells: u32,
 ) -> Option<Vec<Line<'static>>> {
-    /// Largest input dimension we'll attempt to decode. Anything over this
-    /// is treated as a broken / hostile image and silently skipped.
-    const MAX_INPUT_DIM: u32 = 8192;
-
-    let start = Instant::now();
     crate::debug_log::logf(format_args!(
         "render_image start: path={} max_width={max_width} max_height_cells={max_height_cells}",
         path.display()
     ));
+    let img = decode_image_limited(path)?;
+    render_halfblock_from_image(&img, max_width, max_height_cells)
+}
 
-    let mut reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_INPUT_DIM);
-    limits.max_image_height = Some(MAX_INPUT_DIM);
-    reader.limits(limits);
-    let img = match reader.decode() {
-        Ok(img) => img,
-        Err(e) => {
-            crate::debug_log::logf(format_args!(
-                "render_image decode failed: path={} err={e} elapsed_ms={}",
-                path.display(),
-                start.elapsed().as_millis()
-            ));
-            return None;
-        }
-    };
-
+/// [`render_image_with_limits`] for an already-decoded image: resize to fit
+/// `max_width` columns × `max_height_cells` rows (never upscaling) and build
+/// the halfblock lines.
+pub fn render_halfblock_from_image(
+    img: &DynamicImage,
+    max_width: u32,
+    max_height_cells: u32,
+) -> Option<Vec<Line<'static>>> {
+    let start = Instant::now();
     let cap_width = max_width.max(1);
     let cap_height = max_height_cells.max(1).saturating_mul(2);
 
@@ -513,9 +583,10 @@ pub fn render_image_with_limits(
     // image actually is so a user repro (run with --debug) is diagnosable.
     let total_px = rgba.pixels().len().max(1);
     let transparent_px = rgba.pixels().filter(|p| p[3] < 128).count();
+    // No path here (the image is already decoded); decode_image_limited logged
+    // it with the same src dims, which is how these lines correlate.
     crate::debug_log::logf(format_args!(
-        "render_image alpha: path={} transparent_px={transparent_px}/{total_px} ({}%)",
-        path.display(),
+        "render_image alpha: src={orig_w}x{orig_h} transparent_px={transparent_px}/{total_px} ({}%)",
         transparent_px * 100 / total_px
     ));
 
@@ -523,31 +594,19 @@ pub fn render_image_with_limits(
 
     let elapsed_ms = start.elapsed().as_millis();
     crate::debug_log::logf(format_args!(
-        "render_image done: path={} elapsed_ms={elapsed_ms} src={}x{} out={}x{}",
-        path.display(),
-        orig_w,
-        orig_h,
-        new_w,
-        new_h
+        "render_image done: elapsed_ms={elapsed_ms} src={orig_w}x{orig_h} out={new_w}x{new_h}"
     ));
     if elapsed_ms > SLOW_DECODE_WARN_MS {
-        // Always-on warning regardless of --debug: a pathologically slow
-        // decode is the symptom of a hostile or broken file, and the user
-        // needs the path + size to triage even without opting into the
-        // full debug log. See issue #444.
+        // Always-on (#444): the resize of a near-cap image is the other slow
+        // step. The path is in the preceding decode_image log line.
         crate::debug_log::warnf(format_args!(
-            "slow image decode: path={} elapsed_ms={elapsed_ms} src={}x{} out={}x{}",
-            path.display(),
-            orig_w,
-            orig_h,
-            new_w,
-            new_h
+            "slow image resize: elapsed_ms={elapsed_ms} src={orig_w}x{orig_h} out={new_w}x{new_h}"
         ));
     }
     Some(lines)
 }
 
-/// Threshold (ms) above which `render_image` emits an always-on warning,
+/// Threshold (ms) above which decode / resize emit an always-on warning,
 /// independent of the --debug flag. 5s is roughly the point at which the
 /// user notices a stall and starts wondering what is hung.
 const SLOW_DECODE_WARN_MS: u128 = 5_000;
@@ -898,6 +957,63 @@ mod tests {
                 line.width()
             );
         }
+    }
+
+    #[test]
+    fn decode_image_limited_rejects_image_over_max_dim() {
+        // #767: one axis over MAX_INPUT_DIM is a hostile/broken image.
+        let f = write_test_png(MAX_INPUT_DIM + 1, 1);
+        assert!(decode_image_limited(f.path()).is_none());
+        let ok = write_test_png(MAX_INPUT_DIM, 1);
+        assert!(decode_image_limited(ok.path()).is_some());
+    }
+
+    #[test]
+    fn encode_native_png_rejects_image_over_max_dim() {
+        // #767: the native PNG path used to call image::open with no size
+        // limit, bypassing the #408 cap.
+        let f = write_test_png(1, MAX_INPUT_DIM + 1);
+        assert!(encode_native_png(f.path(), 40, 20).is_none());
+    }
+
+    /// A non-uniform image so resize/filter differences would show up.
+    fn gradient_png(w: u32, h: u32) -> tempfile::NamedTempFile {
+        use std::io::Write;
+        let img = image::RgbaImage::from_fn(w, h, |x, y| {
+            image::Rgba([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8, 255])
+        });
+        let mut bytes: Vec<u8> = Vec::new();
+        img.write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        let mut f = tempfile::Builder::new().suffix(".png").tempfile().unwrap();
+        f.write_all(&bytes).unwrap();
+        f.flush().unwrap();
+        f
+    }
+
+    #[test]
+    fn from_image_paths_match_path_wrappers() {
+        // #767: decoding once and rendering both outputs from the same
+        // DynamicImage must produce exactly what the per-path functions did.
+        let f = gradient_png(300, 200);
+        let img = decode_image_limited(f.path()).expect("decode");
+
+        let via_path = render_image_with_limits(f.path(), 40, 12).expect("render path");
+        let via_img = render_halfblock_from_image(&img, 40, 12).expect("render img");
+        assert_eq!(via_path, via_img);
+
+        let png_path = encode_native_png(f.path(), 40, 12).expect("png path");
+        let png_img = encode_native_png_from_image(&img, 40, 12).expect("png img");
+        assert_eq!(png_path, png_img);
+    }
+
+    #[test]
+    fn max_render_concurrency_is_clamped() {
+        let n = max_render_concurrency();
+        assert!((2..=6).contains(&n), "cap {n} out of 2..=6");
     }
 
     #[test]

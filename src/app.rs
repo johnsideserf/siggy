@@ -1069,9 +1069,15 @@ impl App {
 
         // Collect work items to avoid borrow conflicts:
         // (timestamp, path, max_width, max_height_cells, is_preview)
+        //
+        // Scan newest-first (#767). The chat pane renders bottom-up and `end`
+        // sits just below the viewport bottom, so walking the window in
+        // reverse fills the in-flight slots with on-screen images before the
+        // off-screen ones above the viewport.
         let mut work: Vec<(i64, String, u32, u32, bool)> = Vec::new();
-        for msg in &conv.messages[start..end] {
-            if self.image.image_render_in_flight.len() + work.len() >= 4 {
+        let cap = image_render::max_render_concurrency();
+        for msg in conv.messages[start..end].iter().rev() {
+            if self.image.image_render_in_flight.len() + work.len() >= cap {
                 break;
             }
             if msg.body.starts_with("[image:")
@@ -1170,13 +1176,17 @@ impl App {
             let tx = self.image.image_render_tx.clone();
             let cid = id.clone();
             tokio::task::spawn_blocking(move || {
-                let lines =
-                    image_render::render_image_with_limits(Path::new(&path), max_width, max_height);
+                // Decode once (size-capped, #408) and derive every output from
+                // the same image (#767).
+                let img = image_render::decode_image_limited(Path::new(&path));
+                let lines = img.as_ref().and_then(|img| {
+                    image_render::render_halfblock_from_image(img, max_width, max_height)
+                });
 
                 // Pre-encode PNG (all native protocols) and Sixel alongside halfblock
                 // so caches are populated before the image first appears in the viewport.
                 // Without this, Kitty/iTerm2 would encode synchronously on first scroll-in.
-                let (pre_native_png, pre_sixel) = if is_native {
+                let (pre_native_png, pre_sixel) = if is_native && let Some(img) = img.as_ref() {
                     let cell_w = lines
                         .as_ref()
                         .and_then(|l| l.first())
@@ -1184,7 +1194,7 @@ impl App {
                         .unwrap_or(0);
                     let cell_h = lines.as_ref().map(|l| l.len() as u32).unwrap_or(0);
                     if cell_w > 0 && cell_h > 0 {
-                        let png = image_render::encode_native_png(Path::new(&path), cell_w, cell_h);
+                        let png = image_render::encode_native_png_from_image(img, cell_w, cell_h);
                         let sixel = if is_sixel {
                             png.as_ref().and_then(|p| {
                                 image_render::encode_sixel(
