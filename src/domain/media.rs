@@ -2,7 +2,8 @@
 //!
 //! Holds the media-related values copied from `Config` at startup (where
 //! attachments are downloaded, how voice messages are played) plus the
-//! outgoing link-preview draft produced by `/preview` (#267).
+//! outgoing link-preview draft produced by `/preview` (#267), and the manual
+//! update check (#753), the other user-triggered background HTTP fetch.
 
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -43,4 +44,7 @@ pub struct MediaState {
     pub preview_rx: Option<mpsc::Receiver<Result<LinkPreview, String>>>,
     /// The voice message currently playing, if any (#618).
     pub playing: Option<PlayingVoice>,
+    /// "Check for updates" config, fetcher, in-flight check and last result
+    /// (#753). Nested here to keep the `App` field-count ratchet flat.
+    pub update_check: crate::update_check::UpdateCheckState,
 }

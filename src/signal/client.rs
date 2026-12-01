@@ -27,6 +27,8 @@ use crate::signal::types::*;
 /// Maximum age for pending RPC entries before they are considered stale.
 const PENDING_REQUEST_TTL: Duration = Duration::from_secs(60);
 
+// Compiled but unused under the native feature: see the impl note below.
+#[cfg_attr(feature = "native-backend", allow(dead_code))]
 pub struct SignalClient {
     child: Child,
     stdin_tx: mpsc::Sender<String>,
@@ -36,11 +38,11 @@ pub struct SignalClient {
     stderr_buffer: Arc<Mutex<String>>,
 }
 
-// Under the native feature the signal-cli adapter (this impl's main caller)
-// is compiled out, but SignalClient itself stays: the one-shot CLI modes
-// (--receive/--send/--watch) still drive it directly under either feature
-// until U12/U13 migrate them through the boundary. Allow the orphaned
-// methods rather than cfg-ing them one by one; drop with that migration.
+// Under the native feature the signal-cli adapter and the signal-cli
+// headless engine (backend::headless, #686) are compiled out, leaving
+// SignalClient with no caller in the binary. It stays compiled because the
+// lib target re-exports `signal`; allow the orphaned items rather than
+// cfg-ing them one by one.
 #[cfg_attr(feature = "native-backend", allow(dead_code))]
 impl SignalClient {
     pub async fn spawn(config: &Config) -> Result<Self> {
@@ -427,7 +429,10 @@ impl SignalClient {
         if stop {
             params["stop"] = serde_json::json!(true);
         }
-        self.send_rpc("sendTypingIndicator", params).await?;
+        // signal-cli's JSON-RPC method is `sendTyping` (the CLI subcommand name);
+        // `sendTypingIndicator` does not exist and surfaced as a spurious
+        // "signal-cli looks outdated" hint on every keystroke burst (#732).
+        self.send_rpc("sendTyping", params).await?;
         Ok(())
     }
 
@@ -1286,6 +1291,57 @@ mod wire_tests {
                 "account": "+15550000000",
                 "groupId": ["Z0VlVnFLbE..."],
             })
+        );
+    }
+
+    /// #732 regression guard: every method name passed to `send_rpc` must be a
+    /// real signal-cli JSON-RPC method. A misspelled method fails at runtime
+    /// with "Method not implemented", which siggy surfaces as a misleading
+    /// "signal-cli looks outdated" hint. The allowlist is the set of
+    /// `getName()` values of signal-cli's commands (checked against v0.14.10).
+    #[test]
+    fn send_rpc_methods_exist_in_signal_cli() {
+        const SIGNAL_CLI_METHODS: &[&str] = &[
+            "block",
+            "getUserStatus",
+            "joinGroup",
+            "listContacts",
+            "listGroups",
+            "listIdentities",
+            "quitGroup",
+            "remoteDelete",
+            "send",
+            "sendMessageRequestResponse",
+            "sendPinMessage",
+            "sendPollCreate",
+            "sendPollTerminate",
+            "sendPollVote",
+            "sendReaction",
+            "sendReceipt",
+            "sendSyncRequest",
+            "sendTyping",
+            "sendUnpinMessage",
+            "trust",
+            "unblock",
+            "updateContact",
+            "updateGroup",
+            "updateProfile",
+            "version",
+        ];
+        let src = include_str!("client.rs");
+        let needle = concat!("send_rpc", "(\"");
+        let mut seen = 0;
+        for chunk in src.split(needle).skip(1) {
+            let method = chunk.split('"').next().unwrap_or_default();
+            assert!(
+                SIGNAL_CLI_METHODS.contains(&method),
+                "send_rpc calls `{method}`, which is not a signal-cli JSON-RPC method"
+            );
+            seen += 1;
+        }
+        assert!(
+            seen > 10,
+            "expected to find the send_rpc call sites, found {seen}"
         );
     }
 }

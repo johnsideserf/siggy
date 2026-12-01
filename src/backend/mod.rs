@@ -20,6 +20,7 @@
 //! [`ACTIVE_ENGINE_NAME`] (flow gap G7).
 
 pub mod demo;
+pub mod headless;
 #[cfg(test)]
 pub mod mock;
 #[cfg(feature = "native-backend")]
@@ -194,11 +195,7 @@ mod tests {
     use crate::db::Database;
 
     fn test_app() -> App {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let config_path = dir.path().join("config.toml");
-        // Leak the tempdir so it lives as long as the test process, matching
-        // the app_tests fixture. The OS reclaims temp dirs on exit.
-        std::mem::forget(dir);
+        let config_path = crate::test_support::test_tempdir().join("config.toml");
         let db = Database::open_in_memory().unwrap();
         App::new("+10000000000".to_string(), db, &config_path)
     }

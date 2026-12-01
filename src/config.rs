@@ -1,13 +1,16 @@
 //! TOML configuration at the platform-specific user config dir.
 //!
-//! Held as [`Config`]; persists account (E.164 phone), `signal_cli_path`,
-//! `download_dir`, and assorted UI preferences. Includes silent migrations:
-//! the legacy `~/.config/signal-tui/` -> `~/.config/siggy/` rename and the
-//! `inline_images` / `native_images` -> `image_mode` field collapse.
+//! Held as [`Config`]; persists `signal_cli_path`, `download_dir`, and
+//! assorted UI preferences. The account (E.164 phone) lives in a separate
+//! 0600 secrets file next to config.toml (#719), see
+//! [`Config::secrets_path_for`]. Includes silent migrations: the legacy
+//! `~/.config/signal-tui/` -> `~/.config/siggy/` rename, the
+//! `inline_images` / `native_images` -> `image_mode` field collapse, and
+//! moving a legacy config.toml `account` into the secrets file on save.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Notification preview detail level. Drives whether desktop notification
 /// bodies show the message text, just the sender, or nothing beyond
@@ -78,18 +81,69 @@ impl ImageMode {
     }
 }
 
+/// How siggy was installed, for the "Check for updates" upgrade hint (#753).
+/// Persisted in `install_method`. `Auto` detects it locally from the binary's
+/// path; any other value skips detection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InstallMethodSetting {
+    /// Detect from the running binary's location (local only).
+    #[default]
+    Auto,
+    /// Homebrew: suggest `brew upgrade siggy`.
+    Brew,
+    /// crates.io: suggest `cargo install siggy --locked`.
+    Cargo,
+    /// Show the release link and the README install options.
+    Manual,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
-    /// Phone number in E.164 format (e.g., +15551234567)
-    #[serde(default)]
+    /// Effective account, phone number in E.164 format (e.g., +15551234567).
+    /// Resolved as `-a` > `SIGGY_ACCOUNT` > secrets file > legacy config.toml
+    /// value (#719). Still read from config.toml for old configs, but never
+    /// written there: `save()` persists [`Config::persisted_account`] to the
+    /// secrets file instead.
+    #[serde(default, skip_serializing)]
     pub account: String,
 
-    /// Path to signal-cli binary
-    #[serde(default = "default_signal_cli_path")]
+    /// The account as stored on disk (secrets file, else legacy config.toml).
+    /// This, not `account`, is what `save()` writes, so an account supplied
+    /// only via `-a` / `SIGGY_ACCOUNT` is never persisted. pub(crate) only so
+    /// struct-update syntax keeps working outside this module.
+    #[serde(skip)]
+    pub(crate) persisted_account: String,
+
+    /// Legacy `account` found in config.toml at load; drives the one-time
+    /// migration log line on the next save.
+    #[serde(skip)]
+    pub(crate) legacy_account: String,
+
+    /// The file this config was loaded from (`-c <path>` or the default),
+    /// so `save()` writes back to it rather than to the default config
+    /// (#754). Clones carry it. `None` (e.g. `Config::default()`) saves to
+    /// the default path.
+    #[serde(skip)]
+    pub(crate) source_path: Option<PathBuf>,
+
+    /// Path to signal-cli binary. A leading `~/` expands to the home dir on
+    /// load; home-relative paths are written back as `~/...`.
+    #[serde(
+        default = "default_signal_cli_path",
+        serialize_with = "ser_signal_cli_path",
+        deserialize_with = "de_signal_cli_path"
+    )]
     pub signal_cli_path: String,
 
-    /// Directory for downloaded attachments
-    #[serde(default = "default_download_dir")]
+    /// Directory for downloaded attachments. Omitted from the file when it is
+    /// the default; `~` handling as for `signal_cli_path`.
+    #[serde(
+        default = "default_download_dir",
+        serialize_with = "ser_download_dir",
+        deserialize_with = "de_download_dir",
+        skip_serializing_if = "is_default_download_dir"
+    )]
     pub download_dir: PathBuf,
 
     /// Terminal bell for 1:1 messages in background conversations
@@ -247,6 +301,17 @@ pub struct Config {
     #[serde(default = "default_settings_profile")]
     pub settings_profile: String,
 
+    /// Show the manual "Check for updates" action (About overlay `u`,
+    /// `/update`). False hides it everywhere, e.g. for distro packages whose
+    /// package manager owns updates (#753). Never checks on its own.
+    #[serde(default = "default_true")]
+    pub update_check: bool,
+
+    /// Install method used for the upgrade hint: auto / brew / cargo /
+    /// manual. Non-auto values skip local detection (#753).
+    #[serde(default)]
+    pub install_method: InstallMethodSetting,
+
     /// REMOVED (#656): this was passed to signal-cli as `--proxy`, a flag
     /// that does not exist in any signal-cli version, so it never worked.
     /// Still deserialized so startup can refuse to run with it set instead
@@ -329,6 +394,9 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             account: String::new(),
+            persisted_account: String::new(),
+            legacy_account: String::new(),
+            source_path: None,
             signal_cli_path: default_signal_cli_path(),
             download_dir: default_download_dir(),
             notify_direct: true,
@@ -368,6 +436,8 @@ impl Default for Config {
             theme: default_theme(),
             keybinding_profile: default_keybinding_profile(),
             settings_profile: default_settings_profile(),
+            update_check: true,
+            install_method: InstallMethodSetting::Auto,
             proxy: String::new(),
         }
     }
@@ -386,17 +456,71 @@ impl Config {
             }
         };
 
-        if config_path.exists() {
-            let contents = std::fs::read_to_string(&config_path)
+        Self::load_at(&config_path)
+    }
+
+    /// Load the config at an already-resolved path, reading `SIGGY_ACCOUNT`
+    /// from the environment exactly as startup does. Used to re-read the
+    /// `-c` / default config before saving settings (#754).
+    pub fn load_at(config_path: &Path) -> Result<Self> {
+        Self::load_from(config_path, std::env::var(ACCOUNT_ENV).ok())
+    }
+
+    /// Load the config at `config_path` plus its secrets file. `env_account`
+    /// is the `SIGGY_ACCOUNT` value (passed in so tests never read the real
+    /// environment); a blank value is ignored.
+    pub fn load_from(config_path: &Path, env_account: Option<String>) -> Result<Self> {
+        let mut config = if config_path.exists() {
+            let contents = std::fs::read_to_string(config_path)
                 .with_context(|| format!("Failed to read config from {}", config_path.display()))?;
             let mut config: Config = toml::from_str(&contents).with_context(|| {
                 format!("Failed to parse config from {}", config_path.display())
             })?;
             config.migrate_legacy_image_mode();
-            Ok(config)
+            config
         } else {
-            Ok(Config::default())
+            Config::default()
+        };
+
+        config.legacy_account = std::mem::take(&mut config.account);
+        let secrets = Secrets::read(&Self::secrets_path_for(config_path))?.unwrap_or_default();
+        config.persisted_account = if secrets.account.is_empty() {
+            config.legacy_account.clone()
+        } else {
+            secrets.account
+        };
+        config.account = match env_account.map(|a| a.trim().to_string()) {
+            Some(a) if !a.is_empty() => a,
+            _ => config.persisted_account.clone(),
+        };
+        config.source_path = Some(config_path.to_path_buf());
+        Ok(config)
+    }
+
+    /// Apply the `-a/--account` CLI flag: highest precedence, session-only.
+    pub fn apply_cli_account(&mut self, cli_account: Option<String>) {
+        if let Some(acct) = cli_account {
+            self.account = acct;
         }
+    }
+
+    /// Record an account the user just linked (setup wizard): it becomes both
+    /// the effective account and the one `save()` persists.
+    pub fn set_linked_account(&mut self, account: String) {
+        self.persisted_account = account.clone();
+        self.account = account;
+    }
+
+    /// The secrets file paired with `config_path`: `secrets.toml` for the
+    /// default `config.toml`, `<stem>.secrets.toml` for any other config file
+    /// so side-by-side multi-account configs (#260) never share one.
+    pub fn secrets_path_for(config_path: &Path) -> PathBuf {
+        let dir = config_path.parent().unwrap_or_else(|| Path::new(""));
+        let name = match config_path.file_stem().and_then(|s| s.to_str()) {
+            Some("config") | None => "secrets.toml".to_string(),
+            Some(stem) => format!("{stem}.secrets.toml"),
+        };
+        dir.join(name)
     }
 
     /// Backfill `image_mode` from the legacy `inline_images` / `native_images`
@@ -415,19 +539,64 @@ impl Config {
         });
     }
 
-    /// Serialize this config to TOML and write it to the default config path.
+    /// Serialize this config to TOML and write it back to the file it was
+    /// loaded from (`-c <path>` or the default), see [`Config::save_target`].
     pub fn save(&self) -> Result<()> {
-        let config_path = Self::default_config_path();
-        if let Some(parent) = config_path.parent() {
+        self.save_to(&self.save_target())
+    }
+
+    /// Where `save()` writes: the path this config was loaded from, or the
+    /// default config path for a config that was never loaded (#754).
+    pub fn save_target(&self) -> PathBuf {
+        self.source_path
+            .clone()
+            .unwrap_or_else(Self::default_config_path)
+    }
+
+    /// Write config.toml (never containing `account`) and, when there is a
+    /// persisted account, the paired secrets file. The secrets file is
+    /// written first so a failure in between can't drop a migrating account.
+    pub fn save_to(&self, config_path: &Path) -> Result<()> {
+        if let Some(parent) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).with_context(|| {
                 format!("Failed to create config directory {}", parent.display())
             })?;
             Self::set_dir_permissions(parent);
         }
+
+        let secrets_path = Self::secrets_path_for(config_path);
+        if !self.persisted_account.is_empty() {
+            let on_disk = Secrets::read(&secrets_path)?.unwrap_or_default();
+            if on_disk.account != self.persisted_account {
+                let mut secrets = on_disk;
+                secrets.account = self.persisted_account.clone();
+                let contents =
+                    toml::to_string_pretty(&secrets).context("Failed to serialize secrets")?;
+                write_private(&secrets_path, &contents).with_context(|| {
+                    format!("Failed to write secrets to {}", secrets_path.display())
+                })?;
+            }
+        }
+        if !self.legacy_account.is_empty() {
+            if self.legacy_account == self.persisted_account {
+                crate::debug_log::logf(format_args!(
+                    "config: moved `account` from {} to {}",
+                    config_path.display(),
+                    secrets_path.display()
+                ));
+            } else {
+                crate::debug_log::logf(format_args!(
+                    "config: `account` in {} differs from {}; keeping the secrets file value and dropping the config value",
+                    config_path.display(),
+                    secrets_path.display()
+                ));
+            }
+        }
+
         let contents = toml::to_string_pretty(self).context("Failed to serialize config")?;
-        std::fs::write(&config_path, contents)
+        std::fs::write(config_path, contents)
             .with_context(|| format!("Failed to write config to {}", config_path.display()))?;
-        Self::set_file_permissions(&config_path);
+        Self::set_file_permissions(config_path);
         Ok(())
     }
 
@@ -481,6 +650,113 @@ impl Config {
             .join("siggy")
             .join("config.toml")
     }
+}
+
+/// Contents of the secrets file (#719): values kept out of config.toml so
+/// that file can be shared (e.g. in a dotfiles repo) without leaking them.
+/// Written 0600. Add future secret fields here.
+#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+struct Secrets {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    account: String,
+}
+
+impl Secrets {
+    fn read(path: &Path) -> Result<Option<Self>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let contents = std::fs::read_to_string(path)
+            .with_context(|| format!("Failed to read secrets from {}", path.display()))?;
+        let secrets = toml::from_str(&contents)
+            .with_context(|| format!("Failed to parse secrets from {}", path.display()))?;
+        Ok(Some(secrets))
+    }
+}
+
+/// Write `contents` to `path`, creating it 0600 on unix so the secret is
+/// never briefly world-readable, and tightening an existing file too.
+fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    Config::set_file_permissions(path);
+    file.write_all(contents.as_bytes())
+}
+
+/// Environment variable that supplies the account without persisting it.
+pub const ACCOUNT_ENV: &str = "SIGGY_ACCOUNT";
+
+/// Rewrite `path` as `~` / `~/...` when it lies under `home`, so saved
+/// configs don't carry the system username (#719). `None` when it doesn't
+/// (or isn't valid UTF-8), in which case the caller writes it verbatim.
+fn collapse_home(path: &Path, home: Option<&Path>) -> Option<String> {
+    let rel = path.strip_prefix(home?).ok()?;
+    if rel.as_os_str().is_empty() {
+        return Some("~".to_string());
+    }
+    let parts: Option<Vec<&str>> = rel.components().map(|c| c.as_os_str().to_str()).collect();
+    Some(format!("~/{}", parts?.join("/")))
+}
+
+/// Inverse of [`collapse_home`]: expand a leading `~` / `~/` to `home`.
+/// `~user` forms and anything else pass through untouched.
+fn expand_home(s: &str, home: Option<&Path>) -> String {
+    let Some(home) = home else {
+        return s.to_string();
+    };
+    if s == "~" {
+        return home.to_string_lossy().into_owned();
+    }
+    // Join segment by segment so the result uses the platform separator
+    // (on Windows `home.join("a/b")` would yield a mixed `C:\Users\x\a/b`).
+    match s.strip_prefix("~/") {
+        Some(rest) => rest
+            .split('/')
+            .filter(|seg| !seg.is_empty())
+            .fold(home.to_path_buf(), |p, seg| p.join(seg))
+            .to_string_lossy()
+            .into_owned(),
+        None => s.to_string(),
+    }
+}
+
+fn ser_home_path<S: serde::Serializer>(path: &Path, s: S) -> Result<S::Ok, S::Error> {
+    match collapse_home(path, dirs::home_dir().as_deref()) {
+        Some(short) => s.serialize_str(&short),
+        None => path.serialize(s),
+    }
+}
+
+fn ser_download_dir<S: serde::Serializer>(path: &Path, s: S) -> Result<S::Ok, S::Error> {
+    ser_home_path(path, s)
+}
+
+fn ser_signal_cli_path<S: serde::Serializer>(path: &str, s: S) -> Result<S::Ok, S::Error> {
+    ser_home_path(Path::new(path), s)
+}
+
+fn de_download_dir<'de, D: serde::Deserializer<'de>>(d: D) -> Result<PathBuf, D::Error> {
+    let raw = PathBuf::deserialize(d)?;
+    Ok(match raw.to_str() {
+        Some(s) => PathBuf::from(expand_home(s, dirs::home_dir().as_deref())),
+        None => raw,
+    })
+}
+
+fn de_signal_cli_path<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let raw = String::deserialize(d)?;
+    Ok(expand_home(&raw, dirs::home_dir().as_deref()))
+}
+
+fn is_default_download_dir(path: &Path) -> bool {
+    path == default_download_dir()
 }
 
 /// Path to the legacy `signal-tui` config directory, if `dirs::config_dir()`
@@ -593,6 +869,30 @@ mod tests {
     }
 
     #[test]
+    fn update_check_keys_default_when_absent() {
+        let cfg: Config = toml::from_str("theme = \"Nord\"\n").unwrap();
+        assert!(cfg.update_check);
+        assert_eq!(cfg.install_method, InstallMethodSetting::Auto);
+    }
+
+    #[test]
+    fn update_check_keys_parse() {
+        let cfg: Config =
+            toml::from_str("update_check = false\ninstall_method = \"brew\"\n").unwrap();
+        assert!(!cfg.update_check);
+        assert_eq!(cfg.install_method, InstallMethodSetting::Brew);
+        for (raw, want) in [
+            ("auto", InstallMethodSetting::Auto),
+            ("cargo", InstallMethodSetting::Cargo),
+            ("manual", InstallMethodSetting::Manual),
+        ] {
+            let cfg: Config = toml::from_str(&format!("install_method = \"{raw}\"\n")).unwrap();
+            assert_eq!(cfg.install_method, want);
+        }
+        assert!(toml::from_str::<Config>("install_method = \"pacman\"\n").is_err());
+    }
+
+    #[test]
     fn a_config_without_a_theme_key_defaults_to_omarchy() {
         let cfg: Config = toml::from_str("").unwrap();
         assert_eq!(cfg.theme, "Omarchy");
@@ -616,6 +916,412 @@ mod tests {
             toml::from_str::<Config>("privacy_use_katakana = true")
                 .unwrap()
                 .privacy_use_katakana
+        );
+    }
+
+    // --- secrets.toml split (#719) ---
+
+    fn write(path: &Path, contents: &str) {
+        std::fs::write(path, contents).unwrap();
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn secrets_path_sits_next_to_the_default_config() {
+        let p = Config::secrets_path_for(Path::new("/x/siggy/config.toml"));
+        assert_eq!(p, Path::new("/x/siggy/secrets.toml"));
+    }
+
+    #[test]
+    fn secrets_path_is_per_config_for_named_configs() {
+        // Multi-account setups (#260) keep work.toml / personal.toml in the
+        // same dir; they must not share one secrets file.
+        let p = Config::secrets_path_for(Path::new("/x/siggy/work.toml"));
+        assert_eq!(p, Path::new("/x/siggy/work.secrets.toml"));
+    }
+
+    #[test]
+    fn account_is_loaded_from_secrets_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        write(&cfg_path, "theme = \"Nord\"\n");
+        write(
+            &dir.path().join("secrets.toml"),
+            "account = \"+15550001111\"\n",
+        );
+        let c = Config::load_from(&cfg_path, None).unwrap();
+        assert_eq!(c.account, "+15550001111");
+        assert_eq!(c.theme, "Nord");
+    }
+
+    #[test]
+    fn secrets_toml_loads_even_without_config_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        write(
+            &dir.path().join("secrets.toml"),
+            "account = \"+15550001111\"\n",
+        );
+        let c = Config::load_from(&cfg_path, None).unwrap();
+        assert_eq!(c.account, "+15550001111");
+    }
+
+    #[test]
+    fn env_account_overrides_secrets_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        write(
+            &dir.path().join("secrets.toml"),
+            "account = \"+15550001111\"\n",
+        );
+        let c = Config::load_from(&cfg_path, Some("+15559990000".into())).unwrap();
+        assert_eq!(c.account, "+15559990000");
+    }
+
+    #[test]
+    fn empty_env_account_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        write(
+            &dir.path().join("secrets.toml"),
+            "account = \"+15550001111\"\n",
+        );
+        let c = Config::load_from(&cfg_path, Some("  ".into())).unwrap();
+        assert_eq!(c.account, "+15550001111");
+    }
+
+    #[test]
+    fn cli_account_beats_env_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        write(
+            &dir.path().join("secrets.toml"),
+            "account = \"+15550001111\"\n",
+        );
+        let mut c = Config::load_from(&cfg_path, Some("+15559990000".into())).unwrap();
+        c.apply_cli_account(Some("+15557770000".into()));
+        assert_eq!(c.account, "+15557770000");
+        c.apply_cli_account(None);
+        assert_eq!(c.account, "+15557770000", "None must not reset the account");
+    }
+
+    #[test]
+    fn save_writes_account_only_to_secrets_toml_with_0600() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let mut c = Config::default();
+        c.set_linked_account("+15550001111".into());
+        c.save_to(&cfg_path).unwrap();
+
+        let cfg = read(&cfg_path);
+        assert!(
+            !cfg.contains("account"),
+            "config.toml leaked account:\n{cfg}"
+        );
+        assert!(!cfg.contains("+1555"), "config.toml leaked number:\n{cfg}");
+        let secrets_path = dir.path().join("secrets.toml");
+        assert!(read(&secrets_path).contains("account = \"+15550001111\""));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&secrets_path)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        let back = Config::load_from(&cfg_path, None).unwrap();
+        assert_eq!(back.account, "+15550001111");
+    }
+
+    #[test]
+    fn save_without_account_creates_no_secrets_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        Config::default().save_to(&cfg_path).unwrap();
+        assert!(cfg_path.exists());
+        assert!(!dir.path().join("secrets.toml").exists());
+    }
+
+    #[test]
+    fn legacy_account_migrates_from_config_toml_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        write(&cfg_path, "account = \"+15550001111\"\ntheme = \"Nord\"\n");
+        let c = Config::load_from(&cfg_path, None).unwrap();
+        assert_eq!(c.account, "+15550001111");
+        c.save_to(&cfg_path).unwrap();
+
+        assert!(!read(&cfg_path).contains("account"));
+        assert!(read(&dir.path().join("secrets.toml")).contains("+15550001111"));
+        let back = Config::load_from(&cfg_path, None).unwrap();
+        assert_eq!(back.account, "+15550001111");
+        assert_eq!(back.theme, "Nord");
+    }
+
+    #[test]
+    fn secrets_toml_wins_over_a_differing_legacy_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let secrets_path = dir.path().join("secrets.toml");
+        write(&cfg_path, "account = \"+15550002222\"\n");
+        write(&secrets_path, "account = \"+15550001111\"\n");
+        let c = Config::load_from(&cfg_path, None).unwrap();
+        assert_eq!(c.account, "+15550001111");
+        c.save_to(&cfg_path).unwrap();
+        assert!(!read(&cfg_path).contains("account"));
+        assert!(!read(&secrets_path).contains("+15550002222"));
+        assert!(read(&secrets_path).contains("+15550001111"));
+    }
+
+    #[test]
+    fn env_only_account_is_not_persisted_by_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let c = Config::load_from(&cfg_path, Some("+15559990000".into())).unwrap();
+        c.save_to(&cfg_path).unwrap();
+        assert!(!dir.path().join("secrets.toml").exists());
+        assert!(!read(&cfg_path).contains("+1555"));
+    }
+
+    #[test]
+    fn cli_or_env_account_leaves_existing_secrets_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let secrets_path = dir.path().join("secrets.toml");
+        write(&secrets_path, "account = \"+15550001111\"\n");
+        let mut c = Config::load_from(&cfg_path, Some("+15559990000".into())).unwrap();
+        c.apply_cli_account(Some("+15557770000".into()));
+        c.save_to(&cfg_path).unwrap();
+        assert_eq!(read(&secrets_path), "account = \"+15550001111\"\n");
+        assert!(!read(&cfg_path).contains("+1555"));
+    }
+
+    #[test]
+    fn linked_account_is_persisted_even_with_an_env_override() {
+        // The setup wizard links an account and must persist it.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let mut c = Config::load_from(&cfg_path, Some("+15559990000".into())).unwrap();
+        c.set_linked_account("+15550001111".into());
+        c.save_to(&cfg_path).unwrap();
+        assert!(read(&dir.path().join("secrets.toml")).contains("+15550001111"));
+    }
+
+    // --- save() honours the loaded path, i.e. `-c` (#754) ---
+    //
+    // Every test that calls save() first asserts save_target(), so a
+    // regression panics before anything can be written to the real
+    // default config.
+
+    #[test]
+    fn named_config_saves_to_its_own_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work.toml");
+        let sibling = dir.path().join("config.toml");
+        write(&work, "theme = \"Nord\"\n");
+        write(&sibling, "theme = \"Dracula\"\n");
+
+        let mut c = Config::load_from(&work, None).unwrap();
+        assert_eq!(c.save_target(), work);
+        assert_ne!(c.save_target(), Config::default_config_path());
+        c.theme = "Gruvbox".into();
+        c.save().unwrap();
+
+        assert!(read(&work).contains("Gruvbox"));
+        assert_eq!(read(&sibling), "theme = \"Dracula\"\n");
+    }
+
+    #[test]
+    fn named_config_legacy_account_migrates_to_its_own_secrets_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work.toml");
+        let sibling = dir.path().join("config.toml");
+        let sibling_secrets = dir.path().join("secrets.toml");
+        write(&work, "account = \"+15550001111\"\ntheme = \"Nord\"\n");
+        write(&sibling, "theme = \"Dracula\"\n");
+        write(&sibling_secrets, "account = \"+15550002222\"\n");
+
+        let c = Config::load_from(&work, None).unwrap();
+        assert_eq!(c.save_target(), work);
+        c.save().unwrap();
+
+        assert!(!read(&work).contains("account"));
+        assert!(read(&dir.path().join("work.secrets.toml")).contains("+15550001111"));
+        assert_eq!(read(&sibling), "theme = \"Dracula\"\n");
+        assert_eq!(read(&sibling_secrets), "account = \"+15550002222\"\n");
+        let back = Config::load_from(&work, None).unwrap();
+        assert_eq!(back.account, "+15550001111");
+        assert_eq!(back.theme, "Nord");
+    }
+
+    #[test]
+    fn a_clone_saves_to_the_originals_path() {
+        // The setup wizard saves a clone (`working_config`) of the config
+        // main loaded.
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work.toml");
+        let original = Config::load_from(&work, None).unwrap();
+        let mut working = original.clone();
+        assert_eq!(working.save_target(), work);
+        working.set_linked_account("+15550001111".into());
+        working.save().unwrap();
+        assert!(work.exists());
+        assert!(read(&dir.path().join("work.secrets.toml")).contains("+15550001111"));
+        assert!(!dir.path().join("config.toml").exists());
+        assert!(!dir.path().join("secrets.toml").exists());
+    }
+
+    #[test]
+    fn default_config_still_targets_the_default_path() {
+        // Guard: a Config that was never loaded keeps saving to the default.
+        assert_eq!(
+            Config::default().save_target(),
+            Config::default_config_path()
+        );
+    }
+
+    #[test]
+    fn save_creates_a_named_config_that_does_not_exist_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("accounts").join("new.toml");
+        let c = Config::load_from(&fresh, None).unwrap();
+        assert_eq!(c.save_target(), fresh);
+        c.save().unwrap();
+        assert!(fresh.exists());
+        assert!(!dir.path().join("accounts").join("config.toml").exists());
+    }
+
+    #[test]
+    fn old_config_without_secrets_toml_loads_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        write(
+            &cfg_path,
+            "account = \"+15550001111\"\nsignal_cli_path = \"/opt/signal-cli/bin/signal-cli\"\n\
+             download_dir = \"/srv/dl\"\ntheme = \"Nord\"\nsidebar_width = 30\n",
+        );
+        let c = Config::load_from(&cfg_path, None).unwrap();
+        assert_eq!(c.account, "+15550001111");
+        assert_eq!(c.signal_cli_path, "/opt/signal-cli/bin/signal-cli");
+        assert_eq!(c.download_dir, PathBuf::from("/srv/dl"));
+        assert_eq!(c.theme, "Nord");
+        assert_eq!(c.sidebar_width, 30);
+        assert!(
+            !dir.path().join("secrets.toml").exists(),
+            "load must not write"
+        );
+    }
+
+    #[test]
+    fn named_configs_keep_separate_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            &dir.path().join("secrets.toml"),
+            "account = \"+15550001111\"\n",
+        );
+        let work = dir.path().join("work.toml");
+        write(&work, "account = \"+15552220000\"\n");
+        let c = Config::load_from(&work, None).unwrap();
+        assert_eq!(c.account, "+15552220000");
+        c.save_to(&work).unwrap();
+        assert!(read(&dir.path().join("work.secrets.toml")).contains("+15552220000"));
+        assert!(read(&dir.path().join("secrets.toml")).contains("+15550001111"));
+    }
+
+    // --- home-dir leak (#719) ---
+
+    #[test]
+    fn default_download_dir_is_not_serialized() {
+        let toml = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(!toml.contains("download_dir"), "{toml}");
+        if let Some(home) = dirs::home_dir() {
+            assert!(
+                !toml.contains(&*home.to_string_lossy()),
+                "default config leaked the home dir:\n{toml}"
+            );
+        }
+    }
+
+    #[test]
+    fn collapse_and_expand_home_are_inverse() {
+        let home = Path::new("/home/alice");
+        assert_eq!(
+            collapse_home(Path::new("/home/alice/dl/sig"), Some(home)),
+            Some("~/dl/sig".to_string())
+        );
+        assert_eq!(
+            collapse_home(Path::new("/home/alice"), Some(home)),
+            Some("~".into())
+        );
+        assert_eq!(
+            collapse_home(Path::new("/home/alicex/dl"), Some(home)),
+            None
+        );
+        assert_eq!(collapse_home(Path::new("/srv/dl"), Some(home)), None);
+        assert_eq!(collapse_home(Path::new("signal-cli"), Some(home)), None);
+        assert_eq!(collapse_home(Path::new("/home/alice/x"), None), None);
+
+        // Compare as paths: on Windows the joined separator is `\`.
+        assert_eq!(
+            Path::new(&expand_home("~/dl/sig", Some(home))),
+            Path::new("/home/alice/dl/sig")
+        );
+        assert_eq!(Path::new(&expand_home("~", Some(home))), home);
+        assert_eq!(expand_home("~bob/x", Some(home)), "~bob/x");
+        assert_eq!(expand_home("/srv/dl", Some(home)), "/srv/dl");
+        assert_eq!(expand_home("signal-cli", Some(home)), "signal-cli");
+        assert_eq!(expand_home("~/x", None), "~/x");
+    }
+
+    #[test]
+    fn home_relative_paths_round_trip_as_tilde() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let c = Config {
+            download_dir: home.join("Downloads").join("signal"),
+            signal_cli_path: home
+                .join(".local")
+                .join("bin")
+                .join("signal-cli")
+                .to_string_lossy()
+                .into_owned(),
+            ..Config::default()
+        };
+        let toml = toml::to_string_pretty(&c).unwrap();
+        assert!(
+            toml.contains("download_dir = \"~/Downloads/signal\""),
+            "{toml}"
+        );
+        assert!(
+            toml.contains("signal_cli_path = \"~/.local/bin/signal-cli\""),
+            "{toml}"
+        );
+        assert!(!toml.contains(&*home.to_string_lossy()), "{toml}");
+
+        let back: Config = toml::from_str(&toml).unwrap();
+        assert_eq!(back.download_dir, c.download_dir);
+        assert_eq!(back.signal_cli_path, c.signal_cli_path);
+    }
+
+    #[test]
+    fn tilde_paths_in_config_load_absolute() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let c: Config =
+            toml::from_str("download_dir = \"~/dl\"\nsignal_cli_path = \"~/bin/signal-cli\"\n")
+                .unwrap();
+        assert_eq!(c.download_dir, home.join("dl"));
+        assert_eq!(
+            PathBuf::from(&c.signal_cli_path),
+            home.join("bin").join("signal-cli")
         );
     }
 }

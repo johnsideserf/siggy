@@ -9,11 +9,7 @@ use rstest::{fixture, rstest};
 
 #[fixture]
 fn app() -> App {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let config_path = dir.path().join("config.toml");
-    // Leak the tempdir so it lives as long as the test process. Tests are
-    // short-lived and the OS reclaims temp dirs on exit anyway.
-    std::mem::forget(dir);
+    let config_path = crate::test_support::test_tempdir().join("config.toml");
     let db = Database::open_in_memory().unwrap();
     let mut app = App::new("+10000000000".to_string(), db, &config_path);
     app.set_connected();
@@ -3566,6 +3562,78 @@ fn settings_round_trip_through_table(mut app: App) {
     assert!(!fresh.notifications.notify_group);
 }
 
+/// #754: an App started with `-c work.toml` must read settings from and
+/// write them to work.toml, not the default config.toml next to it. The
+/// App's account ("+10000000000", standing in for `-a` / SIGGY_ACCOUNT)
+/// must still not be persisted anywhere.
+#[test]
+fn save_settings_writes_the_config_the_app_was_started_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work.toml");
+    let sibling = dir.path().join("config.toml");
+    std::fs::write(&work, "theme = \"Nord\"\nsidebar_width = 30\n").unwrap();
+    std::fs::write(&sibling, "theme = \"Dracula\"\n").unwrap();
+
+    let mut app = App::new(
+        "+10000000000".to_string(),
+        Database::open_in_memory().unwrap(),
+        &work,
+    );
+    assert_eq!(app.settings_overlay.config_path, work);
+    app.nerd_fonts = true;
+    // The config half of save_settings: the other half (keybinding
+    // overrides) writes under the real dirs::config_dir().
+    app.save_config_settings();
+
+    let written = crate::config::Config::load_from(&work, None).unwrap();
+    assert!(written.nerd_fonts, "toggle not written to work.toml");
+    assert_eq!(
+        std::fs::read_to_string(&sibling).unwrap(),
+        "theme = \"Dracula\"\n",
+        "sibling config.toml must be untouched"
+    );
+    assert!(!std::fs::read_to_string(&work).unwrap().contains("+1000"));
+    assert!(!dir.path().join("work.secrets.toml").exists());
+    assert!(!dir.path().join("secrets.toml").exists());
+}
+
+/// #754: `-c` pointing at a file that doesn't exist yet: the first settings
+/// save creates it there.
+#[test]
+fn save_settings_creates_a_missing_dash_c_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let fresh = dir.path().join("accounts").join("new.toml");
+    let mut app = App::new(
+        "+10000000000".to_string(),
+        Database::open_in_memory().unwrap(),
+        &fresh,
+    );
+    app.nerd_fonts = true;
+    app.save_config_settings();
+    let written = crate::config::Config::load_from(&fresh, None).unwrap();
+    assert!(written.nerd_fonts);
+    assert!(!dir.path().join("accounts").join("config.toml").exists());
+}
+
+/// A config that stopped parsing after startup (hand-edited while running)
+/// is left alone rather than overwritten with defaults, and nothing is
+/// written to a sibling or default config instead.
+#[test]
+fn save_settings_leaves_an_unparseable_config_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work.toml");
+    std::fs::write(&work, "theme = \n").unwrap();
+    let mut app = App::new(
+        "+10000000000".to_string(),
+        Database::open_in_memory().unwrap(),
+        &work,
+    );
+    app.nerd_fonts = true;
+    app.save_config_settings();
+    assert_eq!(std::fs::read_to_string(&work).unwrap(), "theme = \n");
+    assert!(!dir.path().join("config.toml").exists());
+}
+
 #[rstest]
 fn group_add_filter_excludes_existing_members(mut app: App) {
     app.store
@@ -4966,6 +5034,127 @@ fn attachment_without_filename_uses_content_type(mut app: App) {
             .iter()
             .any(|m| m.body.contains("[attachment: application/x-thing]"))
     );
+}
+
+// --- #762: image decode/downscale is deferred off the UI thread ---
+
+/// Write a small real PNG into a tempdir that outlives the test and return its path.
+fn write_tmp_png(name: &str) -> String {
+    let path = crate::test_support::test_tempdir().join(name);
+    image::RgbImage::from_pixel(8, 8, image::Rgb([200, 30, 30]))
+        .save(&path)
+        .expect("write png");
+    path.to_string_lossy().into_owned()
+}
+
+fn incoming_image_msg(path: &str) -> SignalMessage {
+    let mut msg = make_msg("+1", None, None, false);
+    msg.attachments = vec![Attachment {
+        id: "a1".to_string(),
+        content_type: "image/png".to_string(),
+        filename: Some("pic.png".to_string()),
+        local_path: Some(path.to_string()),
+    }];
+    msg
+}
+
+#[rstest]
+fn incoming_image_attachment_defers_render(mut app: App) {
+    app.image.image_mode = crate::domain::ImageMode::Halfblock;
+    let path = write_tmp_png("pic.png");
+    app.handle_signal_event(SignalEvent::MessageReceived(incoming_image_msg(&path)));
+
+    let msg = app.store.conversations["+1"]
+        .messages
+        .iter()
+        .find(|m| m.body.starts_with("[image:"))
+        .expect("image message stored");
+    assert_eq!(msg.image_path.as_deref(), Some(path.as_str()));
+    assert!(
+        msg.image_lines.is_none(),
+        "image must not be rendered synchronously on receive"
+    );
+}
+
+#[rstest]
+fn incoming_link_preview_image_defers_render(mut app: App) {
+    app.image.image_mode = crate::domain::ImageMode::Halfblock;
+    app.image.show_link_previews = true;
+    let path = write_tmp_png("preview.png");
+    let mut msg = make_msg("+1", Some("see https://example.com"), None, false);
+    msg.previews = vec![crate::signal::types::LinkPreview {
+        url: "https://example.com".to_string(),
+        title: Some("Example".to_string()),
+        description: None,
+        image_path: Some(path.clone()),
+    }];
+    app.handle_signal_event(SignalEvent::MessageReceived(msg));
+
+    let dm = &app.store.conversations["+1"].messages[0];
+    let preview = dm.preview.as_ref().expect("preview attached");
+    assert_eq!(preview.image_path.as_deref(), Some(path.as_str()));
+    assert_eq!(dm.preview_image_path.as_deref(), Some(path.as_str()));
+    assert!(
+        dm.preview_image_lines.is_none(),
+        "preview image must not be rendered synchronously on receive"
+    );
+}
+
+#[rstest]
+fn outgoing_image_attachment_defers_render(mut app: App) {
+    app.image.image_mode = crate::domain::ImageMode::Halfblock;
+    app.store
+        .get_or_create_conversation("+1", "Alice", false, &app.db);
+    app.active_conversation = Some("+1".to_string());
+    let path = write_tmp_png("sent.png");
+    app.pending_attachment = Some(std::path::PathBuf::from(&path));
+    app.input.buffer = "caption".to_string();
+    app.input.cursor = app.input.buffer.len();
+
+    let req = app.handle_input();
+    assert!(matches!(req, Some(SendRequest::Message { .. })));
+
+    let msg = app.store.conversations["+1"]
+        .messages
+        .last()
+        .expect("outgoing message stored");
+    assert!(msg.body.starts_with("[image: sent.png]"));
+    assert_eq!(msg.image_path.as_deref(), Some(path.as_str()));
+    assert!(
+        msg.image_lines.is_none(),
+        "sent image must not be rendered synchronously"
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn background_render_picks_up_incoming_image(mut app: App) {
+    app.image.image_mode = crate::domain::ImageMode::Halfblock;
+    let path = write_tmp_png("bg.png");
+    app.handle_signal_event(SignalEvent::MessageReceived(incoming_image_msg(&path)));
+    app.join_conversation("+1");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        app.ensure_active_images();
+        let msg = app.store.conversations["+1"]
+            .messages
+            .iter()
+            .find(|m| m.body.starts_with("[image:"))
+            .expect("image message stored");
+        if msg.image_lines.is_some() {
+            assert!(
+                msg.image_lines.as_ref().is_some_and(|l| !l.is_empty()),
+                "background render produced lines"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background render did not complete within 5s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }
 
 #[rstest]
@@ -6570,11 +6759,9 @@ fn conversation_ids_key_db_rows_by_e164_uuid_and_base64(mut app: App) {
 /// can reopen the same file and assert what a fresh process would load.
 /// Returns the app plus the DB path for reloading.
 fn app_with_file_db() -> (App, std::path::PathBuf) {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let db_path = dir.path().join("siggy-test.db");
-    let config_path = dir.path().join("config.toml");
-    // Leaked like the app() fixture: the OS reclaims temp dirs on exit.
-    std::mem::forget(dir);
+    let dir = crate::test_support::test_tempdir();
+    let db_path = dir.join("siggy-test.db");
+    let config_path = dir.join("config.toml");
     let db = Database::open(&db_path).expect("open file db");
     let mut app = App::new("+10000000000".to_string(), db, &config_path);
     app.set_connected();
@@ -7001,4 +7188,484 @@ fn contact_sync_without_prior_uuid_conversation_rekeys_nothing(mut app: App) {
         app.store.conversations.is_empty(),
         "re-key never conjures conversations from nothing"
     );
+}
+
+// --- #748: demo conversations must exist in the DB ---
+
+#[rstest]
+fn demo_conversations_are_persisted_to_db(mut app: App) {
+    app.is_demo = true;
+    app.populate_demo_data(chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
+
+    let in_db: std::collections::HashSet<String> = app
+        .db
+        .load_conversations(0)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    for id in &app.store.conversation_order {
+        assert!(in_db.contains(id), "demo conversation {id} missing from DB");
+    }
+}
+
+#[rstest]
+fn demo_send_does_not_raise_db_error(mut app: App) {
+    app.is_demo = true;
+    app.populate_demo_data(chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
+    let conv_id = app.active_conversation.clone().expect("demo opens a chat");
+
+    app.input.buffer = "hello".to_string();
+    app.input.cursor = app.input.buffer.len();
+    let req = app.handle_input();
+
+    assert!(matches!(req, Some(SendRequest::Message { .. })));
+    assert!(
+        !app.status_message.contains("DB error"),
+        "unexpected status: {}",
+        app.status_message
+    );
+    let last = app.store.conversations[&conv_id].messages.last().unwrap();
+    assert_eq!(last.body, "hello");
+}
+
+// --- #750: paste temp dir must not leak ---
+
+#[rstest]
+fn app_new_does_not_create_paste_temp_dir(app: App) {
+    assert!(
+        !app.paste_temp_path.exists(),
+        "App::new must not create {} eagerly",
+        app.paste_temp_path.display()
+    );
+}
+
+#[rstest]
+fn dropping_app_removes_paste_temp_dir_and_files(mut app: App) {
+    let img_data = arboard::ImageData {
+        width: 1,
+        height: 1,
+        bytes: std::borrow::Cow::Owned(vec![255, 0, 0, 255]),
+    };
+    app.active_conversation = Some("test-conv".to_string());
+    app.handle_clipboard_image(img_data);
+    let file = app
+        .pending_attachment
+        .clone()
+        .expect("paste attaches a file");
+    let dir = app.paste_temp_path.to_path_buf();
+    assert!(file.exists() && file.starts_with(&dir));
+
+    drop(app);
+
+    assert!(!dir.exists(), "{} should be removed on drop", dir.display());
+}
+
+// --- #733: emoji picker Esc/Enter/Tab ---
+
+/// Route a key press exactly like the main loop does: global keybindings
+/// first, then the active overlay if the global layer didn't consume it.
+fn press_key(app: &mut App, modifiers: KeyModifiers, code: KeyCode) -> Option<SendRequest> {
+    if app.handle_global_key(modifiers, code) {
+        return None;
+    }
+    app.handle_overlay_key(code).1
+}
+
+/// Two conversations with +1 active, so a conversation switch is observable.
+fn two_conversations(app: &mut App) {
+    app.store
+        .get_or_create_conversation("+1", "Alice", false, &app.db);
+    app.store
+        .get_or_create_conversation("+2", "Bob", false, &app.db);
+    app.active_conversation = Some("+1".to_string());
+}
+
+fn open_input_emoji_picker(app: &mut App) {
+    app.emoji_picker
+        .open(crate::domain::EmojiPickerSource::Input, None);
+    app.open_overlay(OverlayKind::EmojiPicker);
+}
+
+#[rstest]
+fn emoji_picker_esc_closes_input_picker(mut app: App) {
+    open_input_emoji_picker(&mut app);
+    press_key(&mut app, KeyModifiers::NONE, KeyCode::Esc);
+    assert!(!app.is_overlay(OverlayKind::EmojiPicker));
+    assert!(!app.has_overlay());
+}
+
+#[rstest]
+fn emoji_picker_enter_inserts_and_closes(mut app: App) {
+    open_input_emoji_picker(&mut app);
+    let expected = app
+        .emoji_picker
+        .selected_emoji()
+        .expect("first category has emoji")
+        .to_string();
+    press_key(&mut app, KeyModifiers::NONE, KeyCode::Enter);
+    assert_eq!(app.input.buffer, expected);
+    assert_eq!(app.input.cursor, expected.len());
+    assert!(!app.is_overlay(OverlayKind::EmojiPicker));
+    assert!(!app.has_overlay());
+}
+
+#[rstest]
+fn emoji_picker_tab_cycles_category_not_conversation(mut app: App) {
+    two_conversations(&mut app);
+    open_input_emoji_picker(&mut app);
+    press_key(&mut app, KeyModifiers::NONE, KeyCode::Tab);
+    assert_eq!(app.emoji_picker.category_index, 1);
+    assert_eq!(app.active_conversation.as_deref(), Some("+1"));
+    assert!(app.is_overlay(OverlayKind::EmojiPicker));
+}
+
+#[rstest]
+fn emoji_picker_backtab_cycles_category_not_conversation(mut app: App) {
+    two_conversations(&mut app);
+    open_input_emoji_picker(&mut app);
+    press_key(&mut app, KeyModifiers::SHIFT, KeyCode::BackTab);
+    assert_eq!(
+        app.emoji_picker.category_index,
+        crate::domain::CATEGORIES.len() - 1
+    );
+    assert_eq!(app.active_conversation.as_deref(), Some("+1"));
+    assert!(app.is_overlay(OverlayKind::EmojiPicker));
+}
+
+#[rstest]
+fn tab_without_overlay_switches_conversation(mut app: App) {
+    two_conversations(&mut app);
+    press_key(&mut app, KeyModifiers::NONE, KeyCode::Tab);
+    assert_eq!(app.active_conversation.as_deref(), Some("+2"));
+    press_key(&mut app, KeyModifiers::SHIFT, KeyCode::BackTab);
+    assert_eq!(app.active_conversation.as_deref(), Some("+1"));
+}
+
+#[rstest]
+fn tab_switches_past_message_request_overlay(mut app: App) {
+    // MessageRequest auto-opens on unaccepted conversations; it must not
+    // trap Tab/Shift+Tab cycling (#733 design decision).
+    two_conversations(&mut app);
+    app.store.conversations.get_mut("+2").unwrap().accepted = false;
+    press_key(&mut app, KeyModifiers::NONE, KeyCode::Tab);
+    assert_eq!(app.active_conversation.as_deref(), Some("+2"));
+    assert!(app.is_overlay(OverlayKind::MessageRequest));
+    press_key(&mut app, KeyModifiers::NONE, KeyCode::Tab);
+    assert_eq!(app.active_conversation.as_deref(), Some("+1"));
+    assert!(!app.has_overlay());
+    press_key(&mut app, KeyModifiers::SHIFT, KeyCode::BackTab);
+    assert!(app.is_overlay(OverlayKind::MessageRequest));
+    press_key(&mut app, KeyModifiers::SHIFT, KeyCode::BackTab);
+    assert_eq!(app.active_conversation.as_deref(), Some("+1"));
+}
+
+#[rstest]
+fn tab_in_settings_toggles_setting_not_conversation(mut app: App) {
+    two_conversations(&mut app);
+    app.open_overlay(OverlayKind::Settings);
+    app.settings_overlay.index = 0;
+    let before = (SETTINGS[0].get)(&app);
+    press_key(&mut app, KeyModifiers::NONE, KeyCode::Tab);
+    assert_eq!(
+        (SETTINGS[0].get)(&app),
+        !before,
+        "Tab must toggle the setting"
+    );
+    assert_eq!(app.active_conversation.as_deref(), Some("+1"));
+    assert!(app.is_overlay(OverlayKind::Settings));
+}
+
+#[rstest]
+fn tab_switches_and_clears_sidebar_filter(mut app: App) {
+    // Documented (#240): Tab/Shift+Tab switching clears the sidebar filter.
+    two_conversations(&mut app);
+    for (modifiers, code, expected) in [
+        (KeyModifiers::NONE, KeyCode::Tab, "+2"),
+        (KeyModifiers::SHIFT, KeyCode::BackTab, "+1"),
+    ] {
+        app.open_overlay(OverlayKind::SidebarFilter);
+        app.sidebar_filter.query = "b".to_string();
+        press_key(&mut app, modifiers, code);
+        assert_eq!(app.active_conversation.as_deref(), Some(expected));
+        assert!(!app.is_overlay(OverlayKind::SidebarFilter));
+        assert!(app.sidebar_filter.query.is_empty());
+    }
+}
+
+#[rstest]
+fn reaction_emoji_picker_esc_returns_to_reaction_picker(mut app: App) {
+    app.open_overlay(OverlayKind::ReactionPicker);
+    press_key(&mut app, KeyModifiers::NONE, KeyCode::Char('e'));
+    assert!(app.is_overlay(OverlayKind::EmojiPicker));
+    press_key(&mut app, KeyModifiers::NONE, KeyCode::Esc);
+    assert!(app.is_overlay(OverlayKind::ReactionPicker));
+}
+
+#[rstest]
+fn reaction_emoji_picker_enter_closes(mut app: App) {
+    app.open_overlay(OverlayKind::ReactionPicker);
+    press_key(&mut app, KeyModifiers::NONE, KeyCode::Char('e'));
+    press_key(&mut app, KeyModifiers::NONE, KeyCode::Enter);
+    assert!(!app.has_overlay());
+}
+
+// --- Manual update check (#753): fake fetchers only, never the network ---
+
+mod update_check_tests {
+    use super::*;
+    use crate::config::InstallMethodSetting;
+    use crate::update_check::{CHECKING_MESSAGE, DISABLED_MESSAGE, FetchError, Fetcher};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    const CURRENT: &str = env!("CARGO_PKG_VERSION");
+
+    fn release_json(tag: &str) -> String {
+        format!(
+            r#"{{"tag_name":"{tag}","html_url":"https://github.com/johnsideserf/siggy/releases/tag/{tag}"}}"#
+        )
+    }
+
+    /// Fake fetcher returning `result`, plus a count of how often it ran.
+    fn counting_fetcher(result: Result<String, FetchError>) -> (Fetcher, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let fetcher: Fetcher = Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            result.clone()
+        });
+        (fetcher, calls)
+    }
+
+    fn install_fake(app: &mut App, result: Result<String, FetchError>) -> Arc<AtomicUsize> {
+        let (fetcher, calls) = counting_fetcher(result);
+        app.media.update_check.fetcher = fetcher;
+        // Fixed method so the upgrade command is deterministic.
+        app.media.update_check.install_method = InstallMethodSetting::Brew;
+        calls
+    }
+
+    fn wait_for_check(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !app.poll_update_check() {
+            assert!(Instant::now() < deadline, "update check never finished");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn run_update_command(app: &mut App) {
+        app.input.buffer = "/update".to_string();
+        app.input.cursor = app.input.buffer.len();
+        app.handle_input();
+    }
+
+    #[rstest]
+    fn up_to_date_via_command_opens_about(mut app: App) {
+        let calls = install_fake(&mut app, Ok(release_json(&format!("v{CURRENT}"))));
+        run_update_command(&mut app);
+        assert!(app.is_overlay(OverlayKind::About));
+        assert_eq!(app.status_message, CHECKING_MESSAGE);
+        assert!(app.media.update_check.is_checking());
+
+        wait_for_check(&mut app);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            app.status_message,
+            format!("You're up to date (v{CURRENT})")
+        );
+        let Some(Ok(report)) = &app.media.update_check.result else {
+            panic!("expected a report");
+        };
+        assert!(!report.update_available());
+        assert_eq!(
+            report.detection_line,
+            "install_method set in config (\"brew\")"
+        );
+        assert!(app.is_overlay(OverlayKind::About));
+    }
+
+    #[rstest]
+    fn newer_release_via_about_key(mut app: App) {
+        let calls = install_fake(&mut app, Ok(release_json("v999.0.0")));
+        app.open_overlay(OverlayKind::About);
+        press_key(&mut app, KeyModifiers::NONE, KeyCode::Char('u'));
+        assert!(app.is_overlay(OverlayKind::About), "u must not close About");
+        assert_eq!(app.status_message, CHECKING_MESSAGE);
+
+        wait_for_check(&mut app);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            app.status_message,
+            format!("v999.0.0 available (you have v{CURRENT})")
+        );
+        let Some(Ok(report)) = &app.media.update_check.result else {
+            panic!("expected a report");
+        };
+        assert!(report.update_available());
+        assert_eq!(
+            report.release_url,
+            "https://github.com/johnsideserf/siggy/releases/tag/v999.0.0"
+        );
+        assert_eq!(
+            app.media.update_check.copy_text(),
+            Some("brew upgrade siggy")
+        );
+        assert!(app.is_overlay(OverlayKind::About));
+
+        // Any other key still closes About.
+        press_key(&mut app, KeyModifiers::NONE, KeyCode::Char('x'));
+        assert!(!app.has_overlay());
+    }
+
+    #[rstest]
+    #[case(Err(FetchError::RateLimited), "rate limit")]
+    #[case(Err(FetchError::Offline("connection failed".into())), "offline")]
+    #[case(Ok("<html>".to_string()), "unexpected response")]
+    fn errors_give_a_one_line_status(
+        mut app: App,
+        #[case] fetched: Result<String, FetchError>,
+        #[case] needle: &str,
+    ) {
+        install_fake(&mut app, fetched);
+        app.check_for_updates(true);
+        wait_for_check(&mut app);
+        assert!(
+            app.status_message.starts_with("Update check failed"),
+            "{}",
+            app.status_message
+        );
+        assert!(
+            app.status_message.contains(needle),
+            "{}",
+            app.status_message
+        );
+        assert!(!app.status_message.contains('\n'));
+        assert!(matches!(app.media.update_check.result, Some(Err(_))));
+        assert_eq!(app.media.update_check.copy_text(), None);
+        // `c` without a successful result just closes the overlay.
+        press_key(&mut app, KeyModifiers::NONE, KeyCode::Char('c'));
+        assert!(!app.has_overlay());
+    }
+
+    #[rstest]
+    fn auto_detection_line_is_reported(mut app: App) {
+        install_fake(&mut app, Ok(release_json("v999.0.0")));
+        app.media.update_check.install_method = InstallMethodSetting::Auto;
+        app.check_for_updates(false);
+        assert!(!app.has_overlay());
+        wait_for_check(&mut app);
+        let Some(Ok(report)) = &app.media.update_check.result else {
+            panic!("expected a report");
+        };
+        assert!(
+            report.detection_line.starts_with("Detected: ")
+                || report
+                    .detection_line
+                    .starts_with("Couldn't detect your install method"),
+            "{}",
+            report.detection_line
+        );
+    }
+
+    #[rstest]
+    fn disabled_hides_and_blocks_everything(mut app: App) {
+        let calls = install_fake(&mut app, Ok(release_json("v999.0.0")));
+        app.media.update_check.enabled = false;
+
+        run_update_command(&mut app);
+        assert_eq!(app.status_message, DISABLED_MESSAGE);
+        assert!(
+            !app.has_overlay(),
+            "/update must not open About when disabled"
+        );
+
+        app.open_overlay(OverlayKind::About);
+        press_key(&mut app, KeyModifiers::NONE, KeyCode::Char('u'));
+        assert!(!app.has_overlay(), "u is just 'any key' when disabled");
+        assert!(!app.media.update_check.is_checking());
+
+        // Hidden from autocomplete...
+        app.input.buffer = "/up".to_string();
+        app.input.cursor = 3;
+        app.update_autocomplete();
+        let visible: Vec<&str> = app
+            .autocomplete
+            .command_candidates
+            .iter()
+            .map(|&i| crate::input::COMMANDS[i].name)
+            .collect();
+        assert!(!visible.contains(&"/update"), "{visible:?}");
+        // ...and from the palette.
+        app.palette.query = "update".to_string();
+        app.refresh_palette_filter();
+        assert!(!app.palette.filtered.iter().any(|item| matches!(
+            item,
+            PaletteItem::Command { name, .. } if *name == "/update"
+        )));
+
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[rstest]
+    fn enabled_shows_in_autocomplete_and_palette(mut app: App) {
+        app.input.buffer = "/upd".to_string();
+        app.input.cursor = 4;
+        app.update_autocomplete();
+        assert!(
+            app.autocomplete
+                .command_candidates
+                .iter()
+                .any(|&i| crate::input::COMMANDS[i].name == "/update")
+        );
+        app.palette.query = "update".to_string();
+        app.refresh_palette_filter();
+        assert!(app.palette.filtered.iter().any(|item| matches!(
+            item,
+            PaletteItem::Command { name, .. } if *name == "/update"
+        )));
+    }
+
+    #[test]
+    fn construction_and_startup_never_fetch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("config.toml");
+        let db = Database::open_in_memory().unwrap();
+        let mut app = App::new("+10000000000".to_string(), db, &config_path);
+        // App::new spawned nothing: the default (real) fetcher was never run.
+        assert!(!app.media.update_check.is_checking());
+        assert!(app.media.update_check.result.is_none());
+
+        let (fetcher, calls) = counting_fetcher(Ok(release_json("v999.0.0")));
+        app.media.update_check.fetcher = fetcher;
+
+        // The startup steps run_app performs on App, then a burst of normal
+        // backend events, main-loop polls and a rendered frame.
+        let config = crate::config::Config::default();
+        app.apply_settings_from_config(&config);
+        app.media.update_check.enabled = config.update_check;
+        app.media.update_check.install_method = config.install_method;
+        app.load_from_db().unwrap();
+        app.set_connected();
+        app.handle_signal_event(SignalEvent::ContactList(vec![]));
+        app.handle_signal_event(SignalEvent::GroupList(vec![]));
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        for _ in 0..3 {
+            assert!(!app.poll_update_check());
+            assert!(!app.poll_preview_fetch());
+            terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        }
+        // Opening and closing About (without `u`) doesn't check either.
+        app.open_overlay(OverlayKind::About);
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        press_key(&mut app, KeyModifiers::NONE, KeyCode::Esc);
+
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!app.media.update_check.is_checking());
+        assert!(app.media.update_check.result.is_none());
+    }
 }

@@ -47,6 +47,49 @@ use crate::theme::{self, Theme};
 /// If signal-cli never confirms, the file is deleted after this many seconds.
 pub const PASTE_CLEANUP_SENTINEL_SECS: u64 = 3600;
 
+/// Per-`App` directory for clipboard-paste temp files (#750).
+///
+/// The directory is created lazily by the first paste
+/// (`handle_clipboard_image`), not at construction, and removed with
+/// everything in it when the owning `App` drops. Previously every `App::new`
+/// created it eagerly and nothing ever removed it, leaking one empty
+/// `siggy-paste-<pid>-<n>` dir per siggy run (and ~500 per `cargo test`).
+#[derive(Debug)]
+pub struct PasteTempDir(PathBuf);
+
+impl PasteTempDir {
+    /// A unique, PID-scoped path under the system temp dir. Not created.
+    fn new() -> Self {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(std::env::temp_dir().join(format!("siggy-paste-{}-{}", std::process::id(), unique)))
+    }
+}
+
+impl std::ops::Deref for PasteTempDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for PasteTempDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PasteTempDir {
+    fn drop(&mut self) {
+        // Best-effort; NotFound (nothing was ever pasted) is the common case.
+        match std::fs::remove_dir_all(&self.0) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => crate::debug_log::logf(format_args!("paste temp dir cleanup failed: {e}")),
+        }
+    }
+}
+
 /// How long after send confirmation to wait before deleting a paste temp file.
 pub(crate) const PASTE_CLEANUP_DELAY_SECS: u64 = 10;
 
@@ -606,8 +649,9 @@ pub struct App {
     pub file_picker: FilePickerState,
     /// File selected for sending as attachment
     pub pending_attachment: Option<PathBuf>,
-    /// Directory for temporary clipboard paste files (PID-scoped to avoid conflicts)
-    pub paste_temp_path: PathBuf,
+    /// Directory for temporary clipboard paste files (PID-scoped to avoid
+    /// conflicts). Created on first paste, removed when the App drops (#750).
+    pub paste_temp_path: PasteTempDir,
     /// Paste temp files pending deletion: send token → (path, delete_after)
     /// Populated when a paste attachment send is dispatched; deletion deferred 10s after
     /// the backend confirms or fails the send, to avoid deleting before it reads the file.
@@ -875,13 +919,36 @@ impl App {
         SETTINGS.get(index).is_some_and(|def| (def.get)(self))
     }
 
-    /// Persist current settings to the config file.
+    /// Persist current settings to the config file the app was started with
+    /// (`-c <path>` or the default, #754), plus in-app keybinding rebinds.
     pub(crate) fn save_settings(&self) {
         if self.is_demo {
             return;
         }
-        let mut config = crate::config::Config::load(None).unwrap_or_default();
-        config.account = self.account.clone();
+        self.save_config_settings();
+        // Persist in-app keybinding rebinds
+        let overrides = self.keybindings.diff_from_profile();
+        keybindings::save_overrides(&overrides);
+    }
+
+    fn save_config_settings(&self) {
+        // The account is deliberately not copied from `self.account`: that
+        // may come from `-a` / SIGGY_ACCOUNT, which must not be persisted
+        // (#719). save() keeps whatever account is already on disk.
+        // Re-reading the startup path means save() writes back to it.
+        let path = &self.settings_overlay.config_path;
+        let mut config = match crate::config::Config::load_at(path) {
+            Ok(c) => c,
+            Err(e) => {
+                // Don't clobber a file we couldn't parse (e.g. hand-edited
+                // while running) with defaults.
+                crate::debug_log::logf(format_args!(
+                    "settings save skipped: could not load {}: {e}",
+                    path.display()
+                ));
+                return;
+            }
+        };
         config.theme = self.theme.name.clone();
         config.keybinding_profile = self.keybindings.profile_name.clone();
         config.settings_profile = self.settings_profiles.name.clone();
@@ -901,9 +968,6 @@ impl App {
         if let Err(e) = config.save() {
             crate::debug_log::logf(format_args!("settings save error: {e}"));
         }
-        // Persist in-app keybinding rebinds
-        let overrides = self.keybindings.diff_from_profile();
-        keybindings::save_overrides(&overrides);
     }
 
     // Image lines are always cached in memory; the UI checks image_mode/show_link_previews
@@ -1346,6 +1410,55 @@ impl App {
         }
     }
 
+    /// Start a manual update check (#753): the About overlay's `u` key and
+    /// `/update` both land here, and nothing else calls it. `open_about`
+    /// opens the About overlay so the result has somewhere to show.
+    /// Blocked (status message only) when `update_check = false`.
+    pub fn check_for_updates(&mut self, open_about: bool) {
+        if !self.media.update_check.enabled {
+            self.status_message = crate::update_check::DISABLED_MESSAGE.to_string();
+            return;
+        }
+        if open_about && !self.is_overlay(OverlayKind::About) {
+            self.open_overlay(OverlayKind::About);
+        }
+        self.status_message = self.media.update_check.start();
+    }
+
+    /// Drain the background update check, if one is running (#753).
+    /// Returns true when a result was applied (so the caller can redraw).
+    pub fn poll_update_check(&mut self) -> bool {
+        match self.media.update_check.poll() {
+            Some(status) => {
+                self.status_message = status;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// About overlay keys: `u` checks for updates, `c` copies the upgrade
+    /// command once a check has succeeded, anything else closes.
+    pub(crate) fn handle_about_key(&mut self, code: KeyCode) {
+        let enabled = self.media.update_check.enabled;
+        match code {
+            KeyCode::Char('u') if enabled => self.check_for_updates(false),
+            KeyCode::Char('c') if enabled => {
+                match self.media.update_check.copy_text().map(str::to_string) {
+                    Some(text) => self.copy_text_to_clipboard(&text),
+                    None => self.close_overlay(),
+                }
+            }
+            _ => self.close_overlay(),
+        }
+    }
+
+    /// Whether a slash command is offered in autocomplete and the palette.
+    /// `/update` is hidden when `update_check = false` (#753).
+    pub(crate) fn command_visible(&self, cmd: &crate::input::CommandInfo) -> bool {
+        cmd.name != crate::input::UPDATE_COMMAND || self.media.update_check.enabled
+    }
+
     /// Kill and reap the voice player child, if one is playing (#618).
     /// Returns true when something was actually stopped.
     pub(crate) fn stop_voice_playback(&mut self) -> bool {
@@ -1429,6 +1542,9 @@ impl App {
             }
         }
         for cmd in crate::input::COMMANDS {
+            if !self.command_visible(cmd) {
+                continue;
+            }
             let haystack = format!("{} {}", cmd.name, cmd.description);
             if let Some(score) = list_overlay::fuzzy_score(&query, &haystack) {
                 scored.push((
@@ -2113,6 +2229,7 @@ impl App {
             autocomplete: AutocompleteState::new(),
             settings_overlay: SettingsOverlayState {
                 mouse_snapshot: true,
+                config_path: config_path.to_path_buf(),
                 ..Default::default()
             },
             contacts_overlay: ContactsOverlayState::default(),
@@ -2134,22 +2251,7 @@ impl App {
             file_picker: FilePickerState::default(),
             pending_attachment: None,
             pending_paste_cleanups: HashMap::new(),
-            paste_temp_path: {
-                static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let dir = std::env::temp_dir().join(format!(
-                    "siggy-paste-{}-{}",
-                    std::process::id(),
-                    unique
-                ));
-                // Best-effort: clean any stale files from a previous run with the same PID,
-                // then recreate. Errors here are non-fatal; handle_clipboard_image re-checks.
-                let _ = std::fs::remove_dir_all(&dir);
-                if let Err(e) = std::fs::create_dir_all(&dir) {
-                    crate::debug_log::logf(format_args!("paste temp dir init failed: {e}"));
-                }
-                dir
-            },
+            paste_temp_path: PasteTempDir::new(),
             reply_target: None,
             editing_message: None,
             search: SearchState::default(),
@@ -3113,6 +3215,9 @@ impl App {
             let prefix = buf.to_lowercase();
             let mut candidates = Vec::new();
             for (i, cmd) in COMMANDS.iter().enumerate() {
+                if !self.command_visible(cmd) {
+                    continue;
+                }
                 if cmd.name.starts_with(&prefix)
                     || (!cmd.alias.is_empty() && cmd.alias.starts_with(&prefix))
                 {
@@ -4039,9 +4144,13 @@ impl App {
             self.status_message = "No message to copy".to_string();
             return;
         };
+        self.copy_text_to_clipboard(&text);
+    }
 
+    /// Put `text` on the system clipboard, arming the auto-clear timer.
+    pub(crate) fn copy_text_to_clipboard(&mut self, text: &str) {
         match arboard::Clipboard::new() {
-            Ok(mut clipboard) => match clipboard.set_text(&text) {
+            Ok(mut clipboard) => match clipboard.set_text(text) {
                 Ok(()) => {
                     self.status_message = "Copied to clipboard".to_string();
                     if self.notifications.clipboard_clear_seconds > 0 {

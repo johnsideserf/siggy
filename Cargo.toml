@@ -1,6 +1,6 @@
 [package]
 name = "siggy"
-version = "1.15.0"
+version = "1.16.0"
 edition = "2024"
 # Verified floor of the default (signal-cli-backend) dependency tree, enforced
 # by the CI msrv job. Without this, users on older toolchains get an opaque
@@ -51,7 +51,7 @@ tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", features = ["serde"] }
-dirs = "6"
+dirs = "7"
 uuid = { version = "1", features = ["v4"] }
 anyhow = "1"
 toml = "1.1"
@@ -65,11 +65,10 @@ base64 = "0.23"
 arboard = { version = "3", features = ["wayland-data-control"] }
 open = "5"
 notify-rust = "4"
-argon2 = "0.5"
-rand_core = { version = "0.6", features = ["getrandom"] }
+argon2 = "0.6"
 
 emojis = "0.9"
-icy_sixel = "0.6"
+icy_sixel = "0.7"
 ureq = "3.3.0"
 
 # BEGIN CRATES-IO-STRIP
@@ -97,8 +96,16 @@ optional = true
 
 [dev-dependencies]
 insta = "1"
-rstest = "0.26"
+rstest = "0.28"
 tempfile = "3"
+
+# Optimise dependencies in dev builds (#766). Without this, `cargo run` and
+# `cargo test` take ~5.4 s instead of ~0.3 s to decode and downscale a 12 MP
+# photo, and ~10 ms instead of ~2 ms to draw a frame. siggy's own crate stays
+# at opt-level 0, so incremental rebuilds and debugging are unchanged; the
+# cost is a slower first (clean) build. Release builds are unaffected.
+[profile.dev.package."*"]
+opt-level = 2
 
 # BEGIN CRATES-IO-STRIP
 # Required by the libsignal dependency tree whenever presage is in the graph

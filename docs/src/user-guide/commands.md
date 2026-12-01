@@ -30,6 +30,7 @@ All commands start with `/`. Type `/` in Insert mode to open the autocomplete po
 | `/verify` | `/v` | | Verify contact identity keys |
 | `/profile` | | | Edit your Signal profile |
 | `/about` | | | Show app info (version, license, etc.) |
+| `/update` | | | Check GitHub for a newer release (one request, only when you run it) |
 | `/contacts` | `/c` | | Browse synced contacts |
 | `/settings` | | | Open settings overlay |
 | `/lock` | | | Lock the session |

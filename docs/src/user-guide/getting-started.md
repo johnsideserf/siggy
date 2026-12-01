@@ -67,7 +67,7 @@ Once launched, the interface has three areas:
 - **Chat area** (center) -- shows messages for the selected conversation
 - **Input bar** (bottom) -- type messages and commands here
 
-Use `Tab` / `Shift+Tab` to switch between conversations, or type `/join <name>` to
+Use `Tab` / `Shift+Tab` to switch between conversations (when no popup is open), or type `/join <name>` to
 jump to a specific contact or group.
 
 Press `Esc` to enter Normal mode for vim-style scrolling and navigation. The default

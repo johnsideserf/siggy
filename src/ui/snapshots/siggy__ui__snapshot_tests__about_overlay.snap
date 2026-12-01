@@ -13,7 +13,7 @@ expression: output
                      ││● [08:25] <you> That's what everyone says...                                │
                      ││[0╭ About ─────────────────────────────────────────╮tomatic                 │
                      ││  │                                                │                        │
-                     ││[0│  siggy v1.15.0                                 │t too                   │
+                     ││[0│  siggy v1.16.0                                 │t too                   │
                      ││✓ │                                                │                        │
                      ││[0│  A terminal Signal messenger client            │                        │
                      ││[0│                                                │/localmarket.example.com│
@@ -21,7 +21,7 @@ expression: output
                      ││  │  License: AGPL-3.0                             │ry Saturday…            │
                      ││  │  github.com/johnsideserf/siggy                 │                        │
                      ││○ │                                                │                        │
-                     ││✓ │  Press any key to close                        │owded.                  │
+                     ││✓ │  u: check for updates  any other key: close    │owded.                  │
                      ││○ ╰────────────────────────────────────────────────╯                        │
                      ││○ [08:52] <Alice> I'll pick you up at 8:45                                  │
                      ││○ [08:55] <you> (edited) Actually make it 8:30, I want to browse early      │

@@ -12,7 +12,6 @@ use chrono::Utc;
 use crate::app::{App, GroupMenuState, OverlayKind, SendRequest, WireQuote};
 use crate::conversation_store::{DisplayMessage, Quote, db_warn};
 use crate::domain::EmojiPickerSource;
-use crate::image_render;
 use crate::input::{self, InputAction};
 use crate::mute::MuteState;
 use crate::signal::types::{IdentityInfo, Mention, MessageStatus, PollData, PollOption, StyleType};
@@ -150,6 +149,10 @@ pub fn handle_input(app: &mut App) -> Option<SendRequest> {
             app.open_overlay(OverlayKind::About);
             None
         }
+        InputAction::CheckUpdate => {
+            app.check_for_updates(true);
+            None
+        }
         InputAction::Keybindings => {
             app.open_overlay(OverlayKind::Keybindings);
             app.keybindings_overlay.index = 0;
@@ -245,7 +248,7 @@ fn send_text(app: &mut App, raw_text: String) -> Option<SendRequest> {
         .unwrap_or(false);
 
     let display_markup = crate::compose::parse_markup(&text);
-    let (display_body, outgoing_image_lines, outgoing_image_path) =
+    let (display_body, outgoing_image_path) =
         build_outgoing_attachment_body(app, &display_markup.body, attachment.as_deref());
     // The stripped text is a suffix of display_body (an attachment prefix may
     // precede it), so display ranges shift by the prefix length.
@@ -284,7 +287,8 @@ fn send_text(app: &mut App, raw_text: String) -> Option<SendRequest> {
         timestamp: now,
         body: display_body,
         is_system: false,
-        image_lines: outgoing_image_lines,
+        // Rendered in the background by `App::ensure_active_images` (#762).
+        image_lines: None,
         image_path: outgoing_image_path,
         status: Some(MessageStatus::Sending),
         timestamp_ms: local_ts_ms,
@@ -432,13 +436,9 @@ fn build_outgoing_attachment_body(
     app: &App,
     text: &str,
     attachment: Option<&std::path::Path>,
-) -> (
-    String,
-    Option<Vec<ratatui::text::Line<'static>>>,
-    Option<String>,
-) {
+) -> (String, Option<String>) {
     let Some(path) = attachment else {
-        return (text.to_string(), None, None);
+        return (text.to_string(), None);
     };
     let fname = path
         .file_name()
@@ -456,20 +456,12 @@ fn build_outgoing_attachment_body(
     } else {
         format!("[{prefix}: {fname}] {text}")
     };
-    let (img_lines, img_path) =
-        if is_image && app.image.image_mode != crate::domain::ImageMode::None {
-            (
-                image_render::render_image_with_limits(
-                    path,
-                    app.image.image_max_width,
-                    app.image.image_max_height,
-                ),
-                Some(path.to_string_lossy().into_owned()),
-            )
-        } else {
-            (None, None)
-        };
-    (body, img_lines, img_path)
+    let img_path = if is_image && app.image.image_mode != crate::domain::ImageMode::None {
+        Some(path.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    (body, img_path)
 }
 
 fn build_outgoing_quote(app: &App) -> (Option<Quote>, Option<i64>, Option<String>, Option<String>) {

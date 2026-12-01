@@ -50,7 +50,8 @@ the database file rather than leaving it recoverable in free pages.
 |------|----------|----------|
 | `siggy.db` | Message history, contacts, groups | Platform config directory |
 | `siggy.db-wal` | Recent uncommitted writes | Same directory |
-| `config.toml` | Phone number, settings | Platform config directory |
+| `config.toml` | Settings (no phone number) | Platform config directory |
+| `secrets.toml` | Phone number (`0600` on Unix) | Same directory as `config.toml` |
 | `debug.log` | Debug output (opt-in, PII redacted by default) | `~/.cache/siggy/` |
 | Download directory | Received attachments | `~/signal-downloads/` or configured path |
 
@@ -122,6 +123,13 @@ characters before being handed to the OS notifier.
 
 Copied message content is automatically cleared from the system clipboard after
 30 seconds (configurable via `clipboard_clear_seconds` in config).
+
+### Update check
+
+Update check: one request to GitHub when you press it, nothing else. Install
+detection is local only. siggy never contacts GitHub at startup or in the
+background; see [Checking for updates](features.md#checking-for-updates).
+Set `update_check = false` to remove the action entirely.
 
 ### Session lock
 

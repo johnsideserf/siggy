@@ -7,13 +7,13 @@ CI runs automatically on every push and pull request via
 
 ### CI pipeline
 
-| Step | Command |
+| Job | What it runs |
 |---|---|
-| Checkout | `actions/checkout@v4` |
-| Rust toolchain | `dtolnay/rust-toolchain@stable` |
-| Cache | `Swatinem/rust-cache@v2` |
-| Lint | `cargo clippy --tests -- -D warnings` |
-| Test | `cargo test` |
+| Lint | `cargo fmt --check`, `cargo clippy --locked --tests -- -D warnings`, `scripts/check-app-field-count.sh`, `scripts/check-changelog.sh`, and `scripts/release-credits.sh --strict` on release PRs |
+| Test | `cargo test --locked` on Linux, macOS and Windows, through `scripts/check-test-tmpdir.sh`, which fails if the run leaves anything in a fresh temp dir |
+| MSRV | `cargo check --locked` on the `rust-version` declared in `Cargo.toml` |
+| Native lane | clippy and tests with `--no-default-features --features native-backend` (informational) |
+| Fuzz | 60 seconds per `cargo fuzz` target |
 
 CI must pass before merging any PR.
 
@@ -22,20 +22,49 @@ CI must pass before merging any PR.
 Releases are triggered by pushing a version tag. The workflow is defined in
 `.github/workflows/release.yml`.
 
+### Release checklist
+
+Every release, patch or minor, goes through a `chore(release): vX.Y.Z` pull
+request. That PR:
+
+1. Bumps `version` in `Cargo.toml` (and runs `cargo update -w`).
+2. Adds a `## vX.Y.Z` entry at the top of `docs/src/changelog.md`. This is
+   the [Changelog](../changelog.md) page of this site, and it becomes the
+   GitHub Release notes.
+3. Credits every contributor outside the maintainers by @handle: PR authors
+   and the people who reported the issues it fixes.
+4. Updates the [User Guide](../user-guide/installation.md) pages for any new
+   or changed command, keybinding, config key or behaviour.
+
+Two scripts enforce this in CI:
+
+- `scripts/check-changelog.sh` runs in the Lint job on every push. It fails
+  unless the `Cargo.toml` version has its own non-empty changelog entry, as
+  the newest one.
+- `scripts/release-credits.sh --strict` runs in the Lint job when the
+  `Cargo.toml` version is not tagged yet (a release PR). It lists everyone
+  who opened a PR or reported a linked issue since the last tag, and fails
+  if any of them are not mentioned by @handle in the new entry. A
+  deliberate skip is marked with `<!-- no-credit: login reason -->` in the
+  entry.
+
+Both run locally too, e.g. `scripts/release-credits.sh` before opening the
+release PR.
+
 ### Triggering a release
 
+Once the release PR is merged, tag the merge commit and push the tag:
+
 ```sh
-# 1. Update version in Cargo.toml
-# 2. Commit the version bump
-# 3. Tag and push
-git tag v0.3.0
-git push origin v0.3.0
+git tag vX.Y.Z <merge-commit>
+git push origin vX.Y.Z
 ```
 
 ### Release pipeline steps
 
-1. **Lint & Test** -- same as CI (clippy + tests)
-2. **Build** -- compiles release binaries for 4 targets:
+1. **Lint & Test**: checks the tag matches `Cargo.toml` and has a changelog
+   entry (and warns about missing credits), then runs clippy and the tests.
+2. **Build**: compiles release binaries for 4 targets:
 
 | Target | Runner | Archive |
 |---|---|---|
@@ -44,15 +73,16 @@ git push origin v0.3.0
 | `aarch64-apple-darwin` | `macos-latest` | `.tar.gz` |
 | `x86_64-pc-windows-msvc` | `windows-latest` | `.zip` |
 
-3. **Package** -- creates archives (`tar.gz` on Unix, `zip` on Windows)
-4. **Release** -- creates a GitHub Release with auto-generated changelog and
-   attached archives (via `softprops/action-gh-release@v2`)
+3. **Package**: creates archives (`tar.gz` on Unix, `zip` on Windows).
+4. **Release**: creates a GitHub Release whose notes are the version's
+   changelog entry followed by GitHub's generated PR list and "New
+   Contributors" section, with the archives attached.
+5. **Publish**: publishes the crate to crates.io (signal-cli backend only)
+   and updates the Homebrew tap.
 
 ### Version tags
 
 Use semantic versioning: `v0.1.0`, `v0.2.0`, `v1.0.0`.
-
-Remember to update the `version` field in `Cargo.toml` before creating the tag.
 
 ## Install scripts
 
@@ -77,6 +107,7 @@ Downloads the latest Windows release binary and checks for signal-cli.
 
 ## Documentation deployment
 
-Documentation is built and deployed via `.github/workflows/docs.yml`. See the
-docs workflow for details on how changes to the `docs/` directory trigger a
-rebuild and deployment to GitHub Pages.
+Documentation is built with mdBook and deployed to GitHub Pages by
+`.github/workflows/docs.yml` on every push to `master` that touches `docs/`.
+Merging a release PR (which always changes `docs/src/changelog.md`) therefore
+redeploys the site with the new changelog.

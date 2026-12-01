@@ -15,14 +15,16 @@ You can override the path with the `-c` flag:
 siggy -c /path/to/config.toml
 ```
 
+Settings changes are saved back to that file. If it doesn't exist yet, siggy
+creates it the first time it saves.
+
 ## Config fields
 
 All fields are optional. Here is a complete example with defaults:
 
 ```toml
-account = "+15551234567"
 signal_cli_path = "signal-cli"
-download_dir = "/home/user/signal-downloads"
+# download_dir = "~/signal-downloads"   # only written when changed
 notify_direct = true
 notify_group = true
 desktop_notifications = false
@@ -52,15 +54,16 @@ sidebar_on_right = false
 theme = "Default"
 keybinding_profile = "Default"
 settings_profile = "Default"
+update_check = true
+install_method = "auto"
 ```
 
 ### Field reference
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `account` | string | `""` | Phone number in E.164 format |
-| `signal_cli_path` | string | `"signal-cli"` | Path to the signal-cli binary |
-| `download_dir` | string | `~/signal-downloads/` | Directory for downloaded attachments |
+| `signal_cli_path` | string | `"signal-cli"` | Path to the signal-cli binary. A leading `~/` means your home directory |
+| `download_dir` | string | `~/signal-downloads/` | Directory for downloaded attachments. A leading `~/` means your home directory. Left out of the file while it is the default |
 | `notify_direct` | bool | `true` | Terminal bell on new direct messages |
 | `notify_group` | bool | `true` | Terminal bell on new group messages |
 | `desktop_notifications` | bool | `false` | OS-level desktop notifications for incoming messages |
@@ -92,6 +95,8 @@ settings_profile = "Default"
 | `theme` | string | `"Default"` | Color theme name |
 | `keybinding_profile` | string | `"Default"` | Keybinding profile (`Default`, `Emacs`, `Minimal`, or custom) |
 | `settings_profile` | string | `"Default"` | Settings profile preset (`Default`, `Minimal`, `Full`, or custom) |
+| `update_check` | bool | `true` | Offer the manual "Check for updates" action (`u` in About, `/update`). `false` hides it everywhere, e.g. for distro packages. siggy never checks on its own; see [Checking for updates](features.md#checking-for-updates) |
+| `install_method` | string | `"auto"` | Which upgrade command the update check suggests: `auto` (detect locally from the binary's location), `brew`, `cargo`, or `manual` (show the release link and README install options). Any value but `auto` skips detection |
 
 > **Removed: `proxy`.** Earlier versions documented a `proxy` field that was passed to
 > signal-cli as `--proxy`, a flag signal-cli does not have, so it never worked and
@@ -100,13 +105,67 @@ settings_profile = "Default"
 > To route signal-cli through a proxy, use an OS-level mechanism such as JVM proxy
 > properties (`JAVA_TOOL_OPTIONS`) or proxychains.
 
+## Account and secrets.toml
+
+Your account (phone number in E.164 format) is not stored in `config.toml`. It
+lives in a separate `secrets.toml` in the same directory, which siggy creates
+with owner-only permissions (`0600` on Unix):
+
+```toml
+# ~/.config/siggy/secrets.toml
+account = "+15551234567"
+```
+
+The setup wizard (`siggy --setup`) writes this file when you link an account.
+
+siggy picks the account from the first of these that is set:
+
+1. the `-a` / `--account` flag
+2. the `SIGGY_ACCOUNT` environment variable (ignored when empty)
+3. `secrets.toml`
+4. a legacy `account` line in `config.toml`
+
+An account given with `-a` or `SIGGY_ACCOUNT` applies to that session only.
+siggy never writes it to disk, and saving settings leaves `secrets.toml` as it was.
+
+**Upgrading.** Older versions kept `account` in `config.toml`, and siggy still
+reads it there. The next time siggy saves the config (e.g. when you close the
+settings overlay), it moves the account into `secrets.toml` and removes it from
+`config.toml`. If both files have an account and they differ, `secrets.toml`
+wins and the `config.toml` value is dropped. Either case writes one line to the
+debug log.
+
+**Downgrading.** siggy v1.15.1 and older can't read `secrets.toml` or `~/...`
+paths, so after the move they open the setup wizard. Your files are left
+alone. To run an older version, quit the wizard, copy the `account` line from
+`secrets.toml` back into `config.toml`, and write any `~/...` path out in
+full.
+
+A config file with a name other than `config.toml` gets its own secrets file
+next to it: `work.toml` pairs with `work.secrets.toml`. This keeps the
+[multiple accounts](#multiple-accounts) setup separate.
+
+### Keeping config.toml in dotfiles
+
+`config.toml` holds no phone number. Paths under your home directory are written
+as `~/...` and the default download directory is left out, so the file can be
+committed to a dotfiles repository. Keep the secrets out of it:
+
+```gitignore
+# in your dotfiles repo
+.config/siggy/secrets.toml
+.config/siggy/*.secrets.toml
+```
+
+On a new machine, either run `siggy --setup` or set `SIGGY_ACCOUNT`.
+
 ## CLI flags
 
 CLI flags override config file values for the current session:
 
 | Flag | Overrides |
 |---|---|
-| `-a +15551234567` | `account` |
+| `-a +15551234567` | Account for this session (not saved; see [Account and secrets.toml](#account-and-secretstoml)) |
 | `-c /path/to/config.toml` | Config file path |
 | `--incognito` | Uses in-memory database (no persistence) |
 | `--demo` | Launch with dummy data (no signal-cli needed) |
@@ -126,6 +185,7 @@ CLI flags override config file values for the current session:
 
 | Var | Effect |
 |---|---|
+| `SIGGY_ACCOUNT` | Account to use (E.164), overriding `secrets.toml` but not `-a`. Not saved to disk. Empty values are ignored. |
 | `SIGGY_IMAGE_PROTOCOL` | Force image protocol selection (`kitty` / `iterm2` / `sixel` / `halfblock`). Useful inside tmux where auto-detection cannot see the outer terminal. |
 
 ## Settings overlay
@@ -149,8 +209,9 @@ toggles for runtime settings:
 - Keybinding profile selector
 - Settings profile selector
 
-Changes made in the settings overlay are saved to the config file when you
-close the overlay, and persist across sessions.
+Changes made in the settings overlay are saved to the config file siggy was
+started with (the `-c` file, if you gave one) when you close the overlay, and
+persist across sessions.
 
 ## Settings profiles
 
@@ -187,20 +248,29 @@ gone. The status bar shows a bold magenta **incognito** indicator.
 ## Multiple accounts
 
 siggy runs one account per process, but you can use several accounts side by side
-by giving each its own config file (with its own `account`) and its own database
-via `db_path`, then selecting the config with `-c`:
+by giving each its own config file, secrets file (with its own `account`) and
+database (via `db_path`), then selecting the config with `-c`:
 
 ```toml
 # ~/.config/siggy/personal.toml
-account = "+15551110000"
 db_path = "personal.db"        # resolves to <data dir>/siggy/personal.db
+
+# ~/.config/siggy/personal.secrets.toml
+account = "+15551110000"
 ```
 
 ```toml
 # ~/.config/siggy/work.toml
-account = "+15552220000"
 db_path = "work.db"
+
+# ~/.config/siggy/work.secrets.toml
+account = "+15552220000"
 ```
+
+An `account` line still inside `personal.toml` or `work.toml` keeps working.
+The next time siggy saves that config, it moves the line into the matching
+`*.secrets.toml`, as it does for `config.toml`. You can also skip the secrets
+files and pass `-a` each time.
 
 ```sh
 siggy -c ~/.config/siggy/personal.toml
