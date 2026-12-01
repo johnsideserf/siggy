@@ -770,6 +770,8 @@ fn append_entries(app: &mut App, r: &ResolvedMessage) -> bool {
             preview: None,
             preview_image_lines: None,
             preview_image_path: None,
+            image_dims: None,
+            preview_image_dims: None,
         };
         let wq = entry_wire_quote.take().unwrap_or_default();
         if app
@@ -1007,6 +1009,8 @@ fn queue_trigger_reply(app: &mut App, conv_id: String, is_group: bool, text: Str
         preview: None,
         preview_image_lines: None,
         preview_image_path: None,
+        image_dims: None,
+        preview_image_dims: None,
     };
     app.on_message_added(&conv_id, echo, WireQuote::default(), false, 0);
     app.pending
@@ -1073,6 +1077,8 @@ pub(super) fn handle_system_message(
         preview: None,
         preview_image_lines: None,
         preview_image_path: None,
+        image_dims: None,
+        preview_image_dims: None,
     };
     app.on_message_added(conv_id, msg, WireQuote::default(), true, 0);
 }

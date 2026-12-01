@@ -321,6 +321,8 @@ fn send_text(app: &mut App, raw_text: String) -> Option<SendRequest> {
         preview: preview.clone(),
         preview_image_lines: None,
         preview_image_path: None,
+        image_dims: None,
+        preview_image_dims: None,
     };
     app.on_message_added(
         &conv_id,
@@ -865,6 +867,8 @@ fn create_poll(
         preview: None,
         preview_image_lines: None,
         preview_image_path: None,
+        image_dims: None,
+        preview_image_dims: None,
     };
     app.on_message_added(&conv_id, poll_msg, WireQuote::default(), false, 0);
     app.db_warn_visible(

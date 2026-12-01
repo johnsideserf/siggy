@@ -24,7 +24,9 @@ mod typing;
 
 pub use emoji_picker::{CATEGORIES, EmojiPickerAction, EmojiPickerSource, EmojiPickerState};
 pub use file_picker::{FilePickerOutcome, FilePickerState};
-pub use image::{ImageMode, ImageRenderResult, ImageState, LinkRegion, VisibleImage};
+pub use image::{
+    ImageDimsResult, ImageMode, ImageRenderResult, ImageState, LinkRegion, VisibleImage,
+};
 pub use input::InputState;
 pub use lock::{LockPhase, LockState};
 pub use lock::{hash_passphrase, load_hash, lock_hash_path, save_hash, verify_passphrase};

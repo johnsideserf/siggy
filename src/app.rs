@@ -994,14 +994,21 @@ impl App {
             if let Some(conv) = self.store.conversations.get_mut(&result.conv_id)
                 && let Some(idx) = conv.find_msg_idx(result.timestamp_ms)
             {
+                let msg = &mut conv.messages[idx];
                 if result.is_preview {
                     // Store empty vec on None to prevent infinite retry for broken images
-                    conv.messages[idx].preview_image_lines = Some(result.lines.unwrap_or_default());
+                    msg.preview_image_lines = Some(result.lines.unwrap_or_default());
                     if let Some(p) = result.image_path {
-                        conv.messages[idx].preview_image_path = Some(p);
+                        msg.preview_image_path = Some(p);
+                    }
+                    if msg.preview_image_dims.is_none() {
+                        msg.preview_image_dims = result.dims;
                     }
                 } else {
-                    conv.messages[idx].image_lines = Some(result.lines.unwrap_or_default());
+                    msg.image_lines = Some(result.lines.unwrap_or_default());
+                    if msg.image_dims.is_none() {
+                        msg.image_dims = result.dims;
+                    }
                 }
                 // Pre-populate native image caches from background task
                 if let Some((path, b64, pw, ph)) = result.pre_native_png {
@@ -1011,6 +1018,31 @@ impl App {
                     self.image.sixel_cache.insert(path, sixel);
                 }
                 drained = true;
+            }
+        }
+        // Drain finished header probes (#767). Dims land on every message in
+        // the conversation that shows that file, so its placeholder appears.
+        // A failed probe leaves the path in `image_dims_probed`: the file is
+        // unreadable, so probing it again would only fail again.
+        while let Ok(probe) = self.image.image_dims_rx.try_recv() {
+            let Some(dims) = probe.dims else {
+                continue;
+            };
+            self.image.image_dims_probed.remove(&probe.path);
+            if let Some(conv) = self.store.conversations.get_mut(&probe.conv_id) {
+                for msg in &mut conv.messages {
+                    if msg.image_dims.is_none() && msg.image_path.as_deref() == Some(&probe.path) {
+                        msg.image_dims = Some(dims);
+                        drained = true;
+                    }
+                    if msg.preview_image_dims.is_none()
+                        && msg.preview.as_ref().and_then(|p| p.image_path.as_deref())
+                            == Some(&probe.path)
+                    {
+                        msg.preview_image_dims = Some(dims);
+                        drained = true;
+                    }
+                }
             }
         }
 
@@ -1030,17 +1062,8 @@ impl App {
         }
         let is_native = self.image.image_mode == crate::domain::ImageMode::Native;
         let is_sixel = self.image.image_protocol == image_render::ImageProtocol::Sixel;
-        let pane_width_cap = if self.image.render_width_cap > 0 {
-            self.image.render_width_cap
-        } else {
-            self.image.image_max_width
-        };
-        let image_max_width = self.image.image_max_width.min(pane_width_cap).max(1);
-        let preview_image_max_width = self
-            .image
-            .preview_image_max_width
-            .min(pane_width_cap)
-            .max(1);
+        let image_max_width = self.image.effective_max_width(false);
+        let preview_image_max_width = self.image.effective_max_width(true);
 
         // Skip the viewport scan when nothing that affects it has changed since
         // the last scan. ensure_active_images runs every 50ms tick; without this
@@ -1048,7 +1071,8 @@ impl App {
         // frame (#492). The signature observes the scan's inputs directly (conv,
         // scroll, message count, image settings) so it can't miss a trigger the
         // way per-mutation dirty flags can. A completed background render
-        // (`drained`) frees an in-flight slot, so always rescan after one.
+        // (`drained`) frees an in-flight slot, so always rescan after one; a
+        // finished dims probe (#767) also sets `drained`.
         let signature = (
             id.clone(),
             self.scroll.offset,
@@ -1075,10 +1099,34 @@ impl App {
         // reverse fills the in-flight slots with on-screen images before the
         // off-screen ones above the viewport.
         let mut work: Vec<(i64, String, u32, u32, bool)> = Vec::new();
+        // Paths to read the dimensions of (#767): header-only and cheap, so
+        // not limited by the render cap. They size the placeholder drawn
+        // until the render lands.
+        let mut probes: Vec<String> = Vec::new();
+        let mut want_probe = |path: &String, dims: Option<(u32, u32)>| {
+            if dims.is_none()
+                && !self.image.image_dims_probed.contains(path)
+                && !probes.contains(path)
+            {
+                probes.push(path.clone());
+            }
+        };
         let cap = image_render::max_render_concurrency();
         for msg in conv.messages[start..end].iter().rev() {
-            if self.image.image_render_in_flight.len() + work.len() >= cap {
-                break;
+            let render_full = self.image.image_render_in_flight.len() + work.len() >= cap;
+            if msg.body.starts_with("[image:")
+                && let Some(ref p) = msg.image_path
+            {
+                want_probe(p, msg.image_dims);
+            }
+            if self.image.show_link_previews
+                && let Some(ref preview) = msg.preview
+                && let Some(ref p) = preview.image_path
+            {
+                want_probe(p, msg.preview_image_dims);
+            }
+            if render_full {
+                continue;
             }
             if msg.body.starts_with("[image:")
                 && let Some(ref p) = msg.image_path
@@ -1226,7 +1274,29 @@ impl App {
                     image_path: if is_preview { Some(path) } else { None },
                     pre_native_png,
                     pre_sixel,
+                    dims: img.as_ref().map(|img| (img.width(), img.height())),
                 });
+            });
+        }
+
+        // One blocking task per scan reads every pending header (#767); file
+        // I/O never runs on the UI thread.
+        if !probes.is_empty() {
+            self.image.image_dims_probed.extend(probes.iter().cloned());
+            let tx = self.image.image_dims_tx.clone();
+            let cid = id.clone();
+            tokio::task::spawn_blocking(move || {
+                for path in probes {
+                    let dims = image_render::probe_image_dims(Path::new(&path));
+                    let result = crate::domain::ImageDimsResult {
+                        conv_id: cid.clone(),
+                        path,
+                        dims,
+                    };
+                    if tx.send(result).is_err() {
+                        break;
+                    }
+                }
             });
         }
 

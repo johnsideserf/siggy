@@ -1150,6 +1150,297 @@ async fn ensure_active_images_queues_newest_first(mut app: App) {
     assert_eq!(in_flight, expected, "newest {cap} images queued first");
 }
 
+// --- #767: reserve space for images that haven't rendered yet ---
+
+/// Write a `w`×`h` PNG into a tempdir that outlives the test, return its path.
+fn write_sized_png(name: &str, w: u32, h: u32) -> String {
+    let path = crate::test_support::test_tempdir().join(name);
+    image::RgbImage::from_pixel(w, h, image::Rgb([40, 160, 90]))
+        .save(&path)
+        .expect("write png");
+    path.to_string_lossy().into_owned()
+}
+
+/// An image message showing `path` (dims unknown, not rendered), followed by
+/// a plain "MARKER" message, in the active conversation "+1".
+fn setup_image_then_marker(app: &mut App, path: &str) {
+    app.store
+        .get_or_create_conversation("+1", "Alice", false, &app.db);
+    let conv = app.store.conversations.get_mut("+1").unwrap();
+    let mut img = outgoing_sending_msg(1000, "[image: pic.png]");
+    img.image_path = Some(path.to_string());
+    conv.messages.push(img);
+    conv.messages.push(outgoing_sending_msg(2000, "MARKER"));
+    app.active_conversation = Some("+1".to_string());
+    app.scroll.offset = 0;
+}
+
+/// Draw the whole UI and return how many screen rows lie between the first
+/// row containing `a` and the first row containing `b`.
+fn rows_between(app: &mut App, a: &str, b: &str) -> usize {
+    let backend = ratatui::backend::TestBackend::new(90, 50);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+    let buf = terminal.backend().buffer().clone();
+    let rows: Vec<String> = (0..buf.area.height)
+        .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+        .collect();
+    let ra = rows
+        .iter()
+        .position(|r| r.contains(a))
+        .unwrap_or_else(|| panic!("{a:?} not on screen:\n{}", rows.join("\n")));
+    let rb = rows
+        .iter()
+        .position(|r| r.contains(b))
+        .unwrap_or_else(|| panic!("{b:?} not on screen:\n{}", rows.join("\n")));
+    rb - ra
+}
+
+#[rstest]
+#[case::halfblock(crate::domain::ImageMode::Halfblock, ImageProtocol::Halfblock)]
+#[case::native_kitty(crate::domain::ImageMode::Native, ImageProtocol::Kitty)]
+#[case::native_sixel(crate::domain::ImageMode::Native, ImageProtocol::Sixel)]
+fn image_placeholder_reserves_rendered_height(
+    mut app: App,
+    #[case] mode: crate::domain::ImageMode,
+    #[case] protocol: ImageProtocol,
+) {
+    // #767: before the background render lands, an image message with known
+    // dims must take exactly the rows its rendered lines will take, so the
+    // layout doesn't jump when they arrive.
+    app.image.image_mode = mode;
+    app.image.image_protocol = protocol;
+    let (w, h) = (100, 37);
+    let path = write_sized_png("placeholder.png", w, h);
+    setup_image_then_marker(&mut app, &path);
+
+    let bare = rows_between(&mut app, "pic.png", "MARKER");
+
+    app.store.conversations.get_mut("+1").unwrap().messages[0].image_dims = Some((w, h));
+    let placeholder = rows_between(&mut app, "pic.png", "MARKER");
+
+    let img = crate::image_render::decode_image_limited(std::path::Path::new(&path)).unwrap();
+    let lines = crate::image_render::render_halfblock_from_image(
+        &img,
+        app.image.effective_max_width(false),
+        app.image.image_max_height,
+    )
+    .unwrap();
+    let image_rows = lines.len();
+    app.store.conversations.get_mut("+1").unwrap().messages[0].image_lines = Some(lines);
+    let rendered = rows_between(&mut app, "pic.png", "MARKER");
+
+    assert!(
+        rendered >= bare + image_rows,
+        "rendered image grows the message (bare {bare}, rendered {rendered})"
+    );
+    assert_eq!(
+        placeholder, rendered,
+        "placeholder height must equal rendered height"
+    );
+}
+
+#[rstest]
+fn link_preview_placeholder_reserves_rendered_height(mut app: App) {
+    // #767: same as image_placeholder_reserves_rendered_height, for a link
+    // preview thumbnail (its own, narrower width cap).
+    app.image.image_mode = crate::domain::ImageMode::Halfblock;
+    app.image.show_link_previews = true;
+    let (w, h) = (300, 120);
+    let path = write_sized_png("preview-placeholder.png", w, h);
+    app.store
+        .get_or_create_conversation("+1", "Alice", false, &app.db);
+    let conv = app.store.conversations.get_mut("+1").unwrap();
+    let mut m = outgoing_sending_msg(1000, "see https://example.com");
+    m.preview = Some(crate::signal::types::LinkPreview {
+        url: "https://example.com".to_string(),
+        title: Some("Example".to_string()),
+        description: None,
+        image_path: Some(path.clone()),
+    });
+    m.preview_image_path = Some(path.clone());
+    conv.messages.push(m);
+    conv.messages.push(outgoing_sending_msg(2000, "MARKER"));
+    app.active_conversation = Some("+1".to_string());
+
+    let bare = rows_between(&mut app, "see https", "MARKER");
+    app.store.conversations.get_mut("+1").unwrap().messages[0].preview_image_dims = Some((w, h));
+    let placeholder = rows_between(&mut app, "see https", "MARKER");
+
+    let img = crate::image_render::decode_image_limited(std::path::Path::new(&path)).unwrap();
+    let lines = crate::image_render::render_halfblock_from_image(
+        &img,
+        app.image.effective_max_width(true),
+        app.image.image_max_height,
+    )
+    .unwrap();
+    let image_rows = lines.len();
+    app.store.conversations.get_mut("+1").unwrap().messages[0].preview_image_lines = Some(lines);
+    let rendered = rows_between(&mut app, "see https", "MARKER");
+
+    assert_eq!(rendered, bare + image_rows);
+    assert_eq!(placeholder, rendered);
+}
+
+#[rstest]
+fn image_over_decode_cap_gets_no_placeholder(mut app: App) {
+    // #767: decode_image_limited refuses anything over 8192px, so the image
+    // will never render; reserving space for it would leave a permanent gap.
+    app.image.image_mode = crate::domain::ImageMode::Halfblock;
+    setup_image_then_marker(&mut app, "/nonexistent/siggy-767-huge.png");
+    let bare = rows_between(&mut app, "pic.png", "MARKER");
+    app.store.conversations.get_mut("+1").unwrap().messages[0].image_dims = Some((9000, 300));
+    assert_eq!(rows_between(&mut app, "pic.png", "MARKER"), bare);
+}
+
+#[rstest]
+fn deleted_or_disabled_image_gets_no_placeholder(mut app: App) {
+    // Guard: the placeholder follows the same gates as the rendered image.
+    app.image.image_mode = crate::domain::ImageMode::Halfblock;
+    setup_image_then_marker(&mut app, "/nonexistent/siggy-767-gate.png");
+    let bare = rows_between(&mut app, "pic.png", "MARKER");
+    app.store.conversations.get_mut("+1").unwrap().messages[0].image_dims = Some((100, 100));
+    assert!(rows_between(&mut app, "pic.png", "MARKER") > bare);
+
+    app.image.image_mode = crate::domain::ImageMode::None;
+    assert_eq!(rows_between(&mut app, "pic.png", "MARKER"), bare);
+}
+
+#[rstest]
+#[tokio::test]
+async fn dims_probe_result_fills_dims_and_is_not_reprobed(mut app: App) {
+    // #767: a probe result arriving over the channel fills image_dims, frees
+    // the path, and the next scan doesn't probe it again.
+    app.image.image_mode = crate::domain::ImageMode::Halfblock;
+    let path = "/nonexistent/siggy-767-probe.png".to_string();
+    setup_image_then_marker(&mut app, &path);
+    // As if a scan had already sent the probe off.
+    app.image.image_dims_probed.insert(path.clone());
+    app.image
+        .image_dims_tx
+        .send(crate::domain::ImageDimsResult {
+            conv_id: "+1".to_string(),
+            path: path.clone(),
+            dims: Some((640, 480)),
+        })
+        .unwrap();
+
+    assert!(
+        app.ensure_active_images(),
+        "a landed probe asks for a redraw"
+    );
+    let msg = &app.store.conversations["+1"].messages[0];
+    assert_eq!(msg.image_dims, Some((640, 480)));
+    assert!(
+        !app.image.image_dims_probed.contains(&path),
+        "the scan after the drain must not probe a path that has dims"
+    );
+
+    // And a later scan (signature changed) still leaves it alone.
+    app.scroll.offset = 1;
+    app.ensure_active_images();
+    assert!(!app.image.image_dims_probed.contains(&path));
+}
+
+#[rstest]
+#[tokio::test]
+async fn failed_dims_probe_is_not_retried(mut app: App) {
+    // A failed probe keeps its path in image_dims_probed so an unreadable
+    // file isn't re-probed every scan, and asks for no redraw.
+    app.image.image_mode = crate::domain::ImageMode::Halfblock;
+    let path = "/nonexistent/siggy-767-badprobe.png".to_string();
+    setup_image_then_marker(&mut app, &path);
+    app.image.image_dims_probed.insert(path.clone());
+    app.image.scan_signature = None;
+    app.image
+        .image_dims_tx
+        .send(crate::domain::ImageDimsResult {
+            conv_id: "+1".to_string(),
+            path: path.clone(),
+            dims: None,
+        })
+        .unwrap();
+    app.ensure_active_images();
+    assert!(app.image.image_dims_probed.contains(&path));
+    assert_eq!(app.store.conversations["+1"].messages[0].image_dims, None);
+}
+
+#[rstest]
+#[tokio::test]
+async fn dims_probe_runs_off_thread_and_ignores_render_cap(mut app: App) {
+    // #767: every image in the scan window is probed (one blocking task),
+    // even past the render in-flight cap, and the real header lands on the
+    // message.
+    app.image.image_mode = crate::domain::ImageMode::Halfblock;
+    let real = write_sized_png("probe-real.png", 123, 45);
+    app.store
+        .get_or_create_conversation("+1", "Alice", false, &app.db);
+    let conv = app.store.conversations.get_mut("+1").unwrap();
+    for i in 0..20i64 {
+        let mut m = outgoing_sending_msg(1000 + i, "[image: x.png]");
+        m.image_path = Some(if i == 0 {
+            real.clone()
+        } else {
+            format!("/nonexistent/siggy-767-cap-{i}.png")
+        });
+        conv.messages.push(m);
+    }
+    app.active_conversation = Some("+1".to_string());
+
+    app.ensure_active_images();
+    assert_eq!(
+        app.image.image_dims_probed.len(),
+        20,
+        "all 20 paths probed, not just the render cap"
+    );
+
+    // The oldest message is the real file; its dims arrive asynchronously.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        app.ensure_active_images();
+        if app.store.conversations["+1"].messages[0]
+            .image_dims
+            .is_some()
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "probe did not land");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        app.store.conversations["+1"].messages[0].image_dims,
+        Some((123, 45))
+    );
+}
+
+#[rstest]
+fn render_result_fills_missing_dims(mut app: App) {
+    // #767: a finished render carries the decoded size, so a message whose
+    // probe hasn't landed still gets dims (and keeps them after eviction).
+    app.image.image_mode = crate::domain::ImageMode::Halfblock;
+    setup_image_then_marker(&mut app, "/nonexistent/siggy-767-render.png");
+    app.image
+        .image_render_tx
+        .send(ImageRenderResult {
+            conv_id: "+1".to_string(),
+            timestamp_ms: 1000,
+            is_preview: false,
+            lines: Some(Vec::new()),
+            image_path: None,
+            pre_native_png: None,
+            pre_sixel: None,
+            dims: Some((10, 20)),
+        })
+        .unwrap();
+    // Images off: drain only, no scan, no spawn.
+    app.image.image_mode = crate::domain::ImageMode::None;
+    assert!(app.ensure_active_images());
+    assert_eq!(
+        app.store.conversations["+1"].messages[0].image_dims,
+        Some((10, 20))
+    );
+}
+
 // --- list_overlay nav adoption (#499) ---
 
 fn ident(number: &str, safety: &str) -> crate::signal::types::IdentityInfo {
@@ -1418,6 +1709,8 @@ fn receipt_upgrades_outgoing_message_status(mut app: App) {
             preview: None,
             preview_image_lines: None,
             preview_image_path: None,
+            image_dims: None,
+            preview_image_dims: None,
         });
     }
 
@@ -1477,6 +1770,8 @@ fn receipt_does_not_downgrade_status(mut app: App) {
             preview: None,
             preview_image_lines: None,
             preview_image_path: None,
+            image_dims: None,
+            preview_image_dims: None,
         });
     }
 
@@ -1521,6 +1816,8 @@ fn outgoing_sending_msg(ts_ms: i64, body: &str) -> DisplayMessage {
         preview: None,
         preview_image_lines: None,
         preview_image_path: None,
+        image_dims: None,
+        preview_image_dims: None,
     }
 }
 
@@ -1615,6 +1912,8 @@ fn send_timestamp_upgrades_sending_to_sent(mut app: App) {
             preview: None,
             preview_image_lines: None,
             preview_image_path: None,
+            image_dims: None,
+            preview_image_dims: None,
         });
     }
 
@@ -1667,6 +1966,8 @@ fn send_failed_sets_failed_status(mut app: App) {
             preview: None,
             preview_image_lines: None,
             preview_image_path: None,
+            image_dims: None,
+            preview_image_dims: None,
         });
     }
 
@@ -1825,6 +2126,8 @@ fn receipt_before_send_timestamp_is_buffered_and_replayed(mut app: App) {
             preview: None,
             preview_image_lines: None,
             preview_image_path: None,
+            image_dims: None,
+            preview_image_dims: None,
         });
     }
 
@@ -2100,6 +2403,8 @@ fn handle_reaction_on_own_message(mut app: App) {
             preview: None,
             preview_image_lines: None,
             preview_image_path: None,
+            image_dims: None,
+            preview_image_dims: None,
         });
     }
 
@@ -2176,6 +2481,8 @@ fn contact_list_resolves_reactions_and_quotes(mut app: App) {
         preview: None,
         preview_image_lines: None,
         preview_image_path: None,
+        image_dims: None,
+        preview_image_dims: None,
     });
     conv.messages.push(DisplayMessage {
         sender: "Alice".to_string(),
@@ -2222,6 +2529,8 @@ fn contact_list_resolves_reactions_and_quotes(mut app: App) {
         preview: None,
         preview_image_lines: None,
         preview_image_path: None,
+        image_dims: None,
+        preview_image_dims: None,
     });
     // A message with a quote from a non-contact
     conv.messages.push(DisplayMessage {
@@ -2255,6 +2564,8 @@ fn contact_list_resolves_reactions_and_quotes(mut app: App) {
         preview: None,
         preview_image_lines: None,
         preview_image_path: None,
+        image_dims: None,
+        preview_image_dims: None,
     });
 
     // Contact list arrives — only +2 is a formal contact
