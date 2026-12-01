@@ -65,6 +65,13 @@ jobs:
     runs-on: ${{ matrix.runner }}
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
+      # Prebuilt x86_64 Linux binaries must run on any x86-64 CPU (#783).
+      # ubuntu-latest's gcc (26.04) defaults to BMI/AVX2, which leaked into
+      # the bundled SQLite and crashed pre-Haswell CPUs with SIGILL. The cc
+      # crate reads these target-specific variables, so other targets are
+      # unaffected.
+      CFLAGS_x86_64_unknown_linux_gnu: -march=x86-64 -mtune=generic
+      CXXFLAGS_x86_64_unknown_linux_gnu: -march=x86-64 -mtune=generic
     strategy:
       matrix:
         include:
@@ -96,8 +103,16 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
+      - name: Check C compiler baseline
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: bash scripts/check-x86-64-baseline.sh cc
+
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Check binary baseline
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: bash scripts/check-x86-64-baseline.sh binary target/${{ matrix.target }}/release/siggy
 
       - name: Package (Unix)
         if: matrix.archive == 'tar.gz'
