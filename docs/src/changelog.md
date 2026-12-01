@@ -1,5 +1,35 @@
 # Changelog
 
+## v1.16.1
+
+Patch release: the prebuilt x86_64 Linux binary runs on older CPUs again
+([#783](https://github.com/johnsideserf/siggy/issues/783)), plus a
+dependency refresh that clears 13 security advisories
+([#775](https://github.com/johnsideserf/siggy/issues/775)).
+
+### Fixed
+
+- **The x86_64 Linux release binary starts on pre-Haswell CPUs again.**
+  The v1.15.1 and v1.16.0 binaries crashed at launch with "illegal
+  instruction" (SIGILL) on CPUs without BMI1, such as Ivy Bridge. GitHub's
+  build machines moved to Ubuntu 26.04, whose C compiler targets newer CPUs
+  by default, and that leaked into the bundled SQLite. Release builds now
+  pin the plain x86-64 baseline, and the release fails if the binary
+  contains the offending instructions. macOS, Windows, crates.io and
+  self-built binaries were not affected. Reported by
+  [@vodkachoda](https://github.com/vodkachoda)
+  ([#783](https://github.com/johnsideserf/siggy/issues/783)).
+
+### Security
+
+- **13 RustSec advisories cleared by a lockfile refresh.** Only one of them
+  reached the release binary: `ctutils` (RUSTSEC-2026-0385, a comparison
+  that wasn't constant-time). The rest were in build-time tools, the
+  native backend preview (not in release builds) or crates siggy doesn't
+  build (`quick-xml`, `url`, `crossbeam-epoch`, `quinn-proto`,
+  `quinn-udp`). No `Cargo.toml` changes
+  ([#775](https://github.com/johnsideserf/siggy/issues/775)).
+
 ## v1.16.0
 
 Minor release: the account moves out of `config.toml` into its own
