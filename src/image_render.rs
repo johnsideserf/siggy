@@ -140,7 +140,20 @@ pub fn decode_image_limited(path: &Path) -> Option<DynamicImage> {
     limits.max_image_width = Some(MAX_INPUT_DIM);
     limits.max_image_height = Some(MAX_INPUT_DIM);
     reader.limits(limits);
-    let img = match reader.decode() {
+    // Decode through the decoder (not `reader.decode()`) so the EXIF
+    // orientation can be read and applied: phone photos are often stored
+    // sideways with a rotation tag (#792). The limits still apply, and
+    // MAX_INPUT_DIM is the same on both axes, so rotating can't exceed it.
+    use image::ImageDecoder;
+    let decoded = reader.into_decoder().and_then(|mut decoder| {
+        let orientation = decoder
+            .orientation()
+            .unwrap_or(image::metadata::Orientation::NoTransforms);
+        let mut img = DynamicImage::from_decoder(decoder)?;
+        img.apply_orientation(orientation);
+        Ok(img)
+    });
+    let img = match decoded {
         Ok(img) => img,
         Err(e) => {
             crate::debug_log::logf(format_args!(
@@ -640,12 +653,25 @@ pub fn halfblock_cell_size(
 /// Read only an image file's header and return its pixel dimensions, without
 /// decoding the pixels (#767). Blocking file I/O: call it off the UI thread.
 pub fn probe_image_dims(path: &Path) -> Option<(u32, u32)> {
-    ImageReader::open(path)
+    use image::ImageDecoder;
+    use image::metadata::Orientation;
+    let mut decoder = ImageReader::open(path)
         .ok()?
         .with_guessed_format()
         .ok()?
-        .into_dimensions()
-        .ok()
+        .into_decoder()
+        .ok()?;
+    let (w, h) = decoder.dimensions();
+    // Report the displayed size: a 90/270-degree EXIF rotation swaps the
+    // axes, exactly as `decode_image_limited` applies it (#792).
+    let swapped = matches!(
+        decoder.orientation().unwrap_or(Orientation::NoTransforms),
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    );
+    Some(if swapped { (h, w) } else { (w, h) })
 }
 
 /// Threshold (ms) above which decode / resize emit an always-on warning,
@@ -1118,6 +1144,104 @@ mod tests {
         assert!(halfblock_cell_size(0, 10, 40, 30).is_none());
         assert!(halfblock_cell_size(10, 0, 40, 30).is_none());
         assert!(halfblock_cell_size(MAX_INPUT_DIM, MAX_INPUT_DIM, 40, 30).is_some());
+    }
+
+    /// A JPEG of `w`x`h` (left half red, right half blue) carrying an EXIF
+    /// APP1 segment with the given Orientation tag (#792).
+    fn write_test_jpeg_with_orientation(
+        w: u32,
+        h: u32,
+        orientation: u16,
+    ) -> tempfile::NamedTempFile {
+        use std::io::Write;
+        let img = image::RgbImage::from_fn(w, h, |x, _| {
+            if x < w / 2 {
+                image::Rgb([255, 0, 0])
+            } else {
+                image::Rgb([0, 0, 255])
+            }
+        });
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95)
+            .encode_image(&img)
+            .unwrap();
+        // Big-endian TIFF header + IFD0 with a single Orientation (0x0112) SHORT entry.
+        let mut tiff = b"MM\x00\x2a\x00\x00\x00\x08".to_vec();
+        tiff.extend_from_slice(&1u16.to_be_bytes());
+        tiff.extend_from_slice(&0x0112u16.to_be_bytes());
+        tiff.extend_from_slice(&3u16.to_be_bytes());
+        tiff.extend_from_slice(&1u32.to_be_bytes());
+        tiff.extend_from_slice(&orientation.to_be_bytes());
+        tiff.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        let mut app1 = b"Exif\x00\x00".to_vec();
+        app1.extend_from_slice(&tiff);
+        let mut out = jpeg[..2].to_vec(); // SOI
+        out.extend_from_slice(&[0xFF, 0xE1]);
+        out.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
+        out.extend_from_slice(&app1);
+        out.extend_from_slice(&jpeg[2..]);
+        let mut f = tempfile::Builder::new().suffix(".jpg").tempfile().unwrap();
+        f.write_all(&out).unwrap();
+        f.flush().unwrap();
+        f
+    }
+
+    #[test]
+    fn decode_applies_exif_orientation() {
+        // #792: a 40x20 landscape JPEG tagged Orientation=6 (rotate 90 CW)
+        // must come out as 20x40 portrait, with the red (left) half on top.
+        let f = write_test_jpeg_with_orientation(40, 20, 6);
+        let img = decode_image_limited(f.path()).expect("decode");
+        assert_eq!(img.dimensions(), (20, 40));
+        let top = img.get_pixel(10, 5);
+        let bottom = img.get_pixel(10, 35);
+        assert!(
+            top[0] > 200 && top[2] < 60,
+            "top should be red, got {top:?}"
+        );
+        assert!(
+            bottom[2] > 200 && bottom[0] < 60,
+            "bottom should be blue, got {bottom:?}"
+        );
+    }
+
+    #[test]
+    fn decode_without_rotation_tag_keeps_dimensions() {
+        // Guard: Orientation=1 (normal) and untagged images are unchanged.
+        let f = write_test_jpeg_with_orientation(40, 20, 1);
+        assert_eq!(
+            decode_image_limited(f.path()).unwrap().dimensions(),
+            (40, 20)
+        );
+        let p = write_test_png(40, 20);
+        assert_eq!(
+            decode_image_limited(p.path()).unwrap().dimensions(),
+            (40, 20)
+        );
+    }
+
+    #[test]
+    fn probe_dims_match_oriented_decode() {
+        // #792: the placeholder (#790) is sized from probe_image_dims, so it
+        // must report the displayed (rotated) size, or the layout still jumps.
+        for o in 1..=8u16 {
+            let f = write_test_jpeg_with_orientation(40, 20, o);
+            let decoded = decode_image_limited(f.path()).unwrap().dimensions();
+            assert_eq!(probe_image_dims(f.path()), Some(decoded), "orientation {o}");
+        }
+    }
+
+    #[test]
+    fn halfblock_render_of_rotated_photo_is_portrait() {
+        // #792 end to end through the path the app uses.
+        let f = write_test_jpeg_with_orientation(400, 200, 6);
+        let lines = render_image_with_limits(f.path(), 80, 40).expect("render");
+        let cols = lines[0].width().saturating_sub(2);
+        assert!(
+            lines.len() * 2 > cols,
+            "portrait expected: {} rows x {cols} cols",
+            lines.len()
+        );
     }
 
     #[test]
