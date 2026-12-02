@@ -223,6 +223,16 @@ pub struct Config {
     #[serde(default = "default_sixel_diffusion")]
     pub sixel_diffusion: f32,
 
+    /// Keep downscaled copies of rendered images on disk so they don't have
+    /// to be decoded from the original again (#788). Turning this off stops
+    /// reads and writes but keeps existing files (`/clearcache` removes them).
+    #[serde(default = "default_true")]
+    pub image_cache: bool,
+
+    /// Size cap of the on-disk image cache, per account, in MB (#788).
+    #[serde(default = "default_image_cache_max_mb")]
+    pub image_cache_max_mb: u64,
+
     /// Command used to play voice messages inline, e.g. "mpv --no-config".
     /// Absent or empty autodetects a CLI player on PATH (mpv, ffplay,
     /// afplay, cvlc, paplay, aplay, in that order).
@@ -372,6 +382,10 @@ fn default_image_max_height() -> u32 {
     30
 }
 
+fn default_image_cache_max_mb() -> u64 {
+    200
+}
+
 fn default_sixel_max_colors() -> u16 {
     256
 }
@@ -417,6 +431,8 @@ impl Default for Config {
             image_max_height: default_image_max_height(),
             sixel_max_colors: default_sixel_max_colors(),
             sixel_diffusion: default_sixel_diffusion(),
+            image_cache: true,
+            image_cache_max_mb: default_image_cache_max_mb(),
             audio_player: None,
             inline_images: true,
             show_link_previews: true,

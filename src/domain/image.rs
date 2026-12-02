@@ -48,6 +48,63 @@ pub struct ImageRenderResult {
     /// Source pixel size of the decoded image, to fill `image_dims` if no
     /// header probe got there first (#767).
     pub dims: Option<(u32, u32)>,
+    /// The render decoded a cached thumbnail rather than the original (#788).
+    pub from_cache: bool,
+    /// The thumbnail the render used or wrote, for the UI thread to index.
+    pub thumb: Option<ThumbRecord>,
+}
+
+/// A thumbnail a render task used or wrote, for the UI thread to index in
+/// `image_thumbs` (#788, see `crate::thumb_cache`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThumbRecord {
+    pub key: String,
+    /// The original as the message refers to it (not canonicalized), so
+    /// eviction by a message's image path is an exact match.
+    pub src_path: String,
+    pub bytes: u64,
+}
+
+/// A finished thumbnail-cache background task, drained on the UI thread.
+pub enum ThumbEvent {
+    /// Startup sweep: index rows to drop (file missing, or original gone and
+    /// its file already deleted), as seen at `snapshot_ms`.
+    Swept {
+        snapshot_ms: i64,
+        stale: Vec<String>,
+    },
+    /// `/clearcache` removed this many bytes of files.
+    Cleared { freed_bytes: u64 },
+}
+
+/// Thumbnail-cache state (#788); the logic lives in `crate::thumb_cache`.
+pub struct ThumbCacheState {
+    /// This account's cache directory. `None` disables the cache entirely:
+    /// incognito, an in-memory DB (demo), and tests unless they set it.
+    pub dir: Option<std::path::PathBuf>,
+    /// `image_cache` from config.toml (the settings toggle).
+    pub enabled: bool,
+    /// `image_cache_max_mb`, in bytes.
+    pub max_bytes: u64,
+    /// Indexed size, refreshed when the settings overlay opens.
+    pub size_bytes: Option<u64>,
+    /// Results of background sweep / clear tasks.
+    pub tx: mpsc::Sender<ThumbEvent>,
+    pub rx: mpsc::Receiver<ThumbEvent>,
+}
+
+impl Default for ThumbCacheState {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            dir: None,
+            enabled: true,
+            max_bytes: 200 * 1024 * 1024,
+            size_bytes: None,
+            tx,
+            rx,
+        }
+    }
 }
 
 /// Result of a background header-only dimension probe (#767).
@@ -133,6 +190,8 @@ pub struct ImageState {
     /// (kept so an unreadable file isn't re-probed on every scan). A path
     /// leaves the set when its dims land on the message (#767).
     pub image_dims_probed: HashSet<String>,
+    /// On-disk thumbnail cache (#788): dir, settings, background results.
+    pub thumbs: ThumbCacheState,
 }
 
 impl ImageState {
@@ -172,6 +231,7 @@ impl ImageState {
             image_dims_tx,
             image_dims_rx,
             image_dims_probed: HashSet::new(),
+            thumbs: ThumbCacheState::default(),
         }
     }
 

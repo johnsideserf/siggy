@@ -54,6 +54,7 @@ the database file rather than leaving it recoverable in free pages.
 | `secrets.toml` | Phone number (`0600` on Unix) | Same directory as `config.toml` |
 | `keybindings.toml` | Keybinding overrides (`<name>.keybindings.toml` for `-c <name>.toml`) | Same directory as `config.toml` |
 | `debug.log` | Debug output (opt-in, PII redacted by default) | `~/.cache/siggy/` |
+| Image cache | Downscaled PNG copies of images siggy has shown (received, sent and link-preview images), so they display fast after a restart. One directory per account, named by a hash of the database path, never the phone number. Files are `0600`, directories `0700` on Unix. Never written in incognito mode. Thumbnails are deleted together with their message when it expires, is deleted by its sender, or its conversation is deleted, and when the original file is gone (at the next start). `/clearcache` deletes all of the account's thumbnails; turning off **Image cache** in `/settings` stops new ones but keeps existing files | `~/.cache/siggy/thumbs/<hash>/` (platform cache directory) |
 | Download directory | Received attachments (removed when the message expires or the sender deletes it, see below) | `~/signal-downloads/` or configured path |
 
 Platform config directories:
@@ -84,6 +85,11 @@ siggy only deletes a file it created itself for that message. It does
 "Delete for me" keeps the downloaded file. If the message was a disappearing
 one, the file is still deleted when its timer runs out.
 
+The image cache's thumbnails of a message's images are deleted when it
+expires or is deleted by its sender, including images siggy does not own
+(such as a photo you sent from another folder, whose original is kept).
+Deleting a conversation deletes the thumbnails of its images too.
+
 ### File permissions
 
 On **Unix** (Linux / macOS), siggy creates its sensitive files and directories
@@ -109,7 +115,8 @@ siggy --incognito
 ```
 
 Uses an in-memory database instead of on-disk SQLite. No messages, conversations,
-or read markers are written to disk. When you exit, everything is gone.
+or read markers are written to disk, and the image cache is neither read nor
+written. When you exit, everything is gone.
 
 ### Notification previews
 

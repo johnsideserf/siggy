@@ -17,6 +17,7 @@ All commands start with `/`. Type `/` in Insert mode to open the autocomplete po
 | `/archive` | | | Archive / unarchive current conversation |
 | `/unread` | | | Mark current conversation unread and close it |
 | `/triggers` | | | Reload message trigger rules from triggers.toml |
+| `/clearcache` | | | Delete this account's cached image thumbnails and show how much space was freed |
 | `/sidebar` | `/sb` | | Toggle sidebar visibility |
 | `/bell` | `/notify` | `[type]` | Toggle notifications (`direct`, `group`, or both) |
 | `/mute` | | | Mute/unmute current conversation |

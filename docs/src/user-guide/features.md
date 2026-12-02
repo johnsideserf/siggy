@@ -36,6 +36,19 @@ Received attachments are saved to the `download_dir` configured in your config f
 there, the new one is saved as `name-<id>.ext` (e.g. `photo-a1b2c3d4.jpg`) and shown
 under that name.
 
+### Image thumbnail cache
+
+siggy keeps a small PNG copy of each image it shows (received, sent and
+link-preview images) in your cache directory (`~/.cache/siggy/thumbs/` on
+Linux), one folder per account, so images appear quickly again after a restart
+instead of being decoded from the full-size photo. The cache is capped at
+`image_cache_max_mb` (200 MB by default) and drops the least recently used
+thumbnails first. It is never used in incognito mode, and a thumbnail is
+deleted together with its message when the message expires or is deleted.
+Turn it off with **Image cache** in `/settings` (`image_cache = false`); that
+keeps the existing files, and `/clearcache` deletes them. See
+[Security](security.md#files-on-disk).
+
 ## Clickable links
 
 URLs and file paths in messages are rendered as

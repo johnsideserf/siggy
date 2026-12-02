@@ -16,19 +16,19 @@ expression: output
                      │││  /contacts           Browse contacts               │too                   │
                      │││  /settings           Open settings                 │                      │
                      │││  /keybindings        Configure keybindings         │                      │
-                     │││  /lock               Lock the session              │ocalmarket.example.com│
-                     │││  /lock-reset         Change the lock passphrase    │                      │
-                     │││  /quit               Exit siggy                    │ Saturday…            │
+                     │││  /clearcache         Delete cached image thumbnails│ocalmarket.example.com│
+                     │││  /lock               Lock the session              │                      │
+                     │││  /lock-reset         Change the lock passphrase    │ Saturday…            │
+                     │││  /quit               Exit siggy                    │                      │
                      │││                                                    │                      │
-                     │││  Shortcuts                                         │                      │
-                     │││  Ctrl+p              Command palette               │ded.                  │
+                     │││  Shortcuts                                         │ded.                  │
+                     │││  Ctrl+p              Command palette               │                      │
                      │││  Tab / Shift+Tab     Next / prev conversation      │                      │
-                     │││  Up / Down           Recall input history          │                      │
-                     │││  @                   Mention autocomplete          │ to browse early      │
+                     │││  Up / Down           Recall input history          │ to browse early      │
+                     │││  @                   Mention autocomplete          │                      │
                      │││  PgUp / PgDn         Scroll messages               │                      │
-                     │││  Ctrl+Left / Ctrl+RightResize sidebar              │                      │
-                     │╰│  Ctrl+l              Lock the session              │──────────────────────╯
-                     │╭│  F12                 Scramble the display          │──────────────────────╮
-                     │││  Ctrl+c              Quit                          │                      │
+                     │╰│  Ctrl+Left / Ctrl+RightResize sidebar              │──────────────────────╯
+                     │╭│  Ctrl+l              Lock the session              │──────────────────────╮
+                     │││  F12                 Scramble the display          │                      │
                      │╰╰────────────────────────────────────────────────────╯──────────────────────╯
  [INSERT] │  ● connected │ Alice │ 7 chats

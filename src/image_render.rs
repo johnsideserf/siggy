@@ -204,8 +204,21 @@ pub fn encode_native_png_from_image(
     cell_width: u32,
     cell_height: u32,
 ) -> Option<(String, u32, u32)> {
-    let (orig_w, orig_h) = img.dimensions();
-    if orig_w == 0 || orig_h == 0 {
+    encode_native_png_sized(img, img.dimensions(), cell_width, cell_height)
+}
+
+/// [`encode_native_png_from_image`] with the output size computed from
+/// `src_dims` rather than `img`'s own size. A cached thumbnail (#788) is a
+/// rounded downscale of the original, so sizing from the original's dims
+/// keeps the output exactly as large as rendering the original would.
+pub fn encode_native_png_sized(
+    img: &DynamicImage,
+    src_dims: (u32, u32),
+    cell_width: u32,
+    cell_height: u32,
+) -> Option<(String, u32, u32)> {
+    let (orig_w, orig_h) = src_dims;
+    if orig_w == 0 || orig_h == 0 || img.width() == 0 || img.height() == 0 {
         return None;
     }
 
@@ -562,13 +575,32 @@ pub fn render_image_with_limits(
 /// [`render_image_with_limits`] for an already-decoded image: resize to fit
 /// `max_width` columns × `max_height_cells` rows (never upscaling) and build
 /// the halfblock lines.
+///
+/// Test-only since #788: the app renders through [`render_halfblock_sized`].
+#[cfg(test)]
 pub fn render_halfblock_from_image(
     img: &DynamicImage,
     max_width: u32,
     max_height_cells: u32,
 ) -> Option<Vec<Line<'static>>> {
+    render_halfblock_sized(img, img.dimensions(), max_width, max_height_cells)
+}
+
+/// [`render_halfblock_from_image`] with the cell size computed from
+/// `src_dims` rather than `img`'s own size, so rendering a cached thumbnail
+/// (#788) takes exactly the cells the original would, the same cells
+/// [`halfblock_cell_size`] reserves for its placeholder.
+pub fn render_halfblock_sized(
+    img: &DynamicImage,
+    src_dims: (u32, u32),
+    max_width: u32,
+    max_height_cells: u32,
+) -> Option<Vec<Line<'static>>> {
     let start = Instant::now();
-    let (orig_w, orig_h) = img.dimensions();
+    if img.width() == 0 || img.height() == 0 {
+        return None;
+    }
+    let (orig_w, orig_h) = src_dims;
     let (new_w, new_h) = halfblock_pixel_size(orig_w, orig_h, max_width, max_height_cells)?;
 
     let resized = img.resize_exact(new_w, new_h, image::imageops::FilterType::Triangle);
@@ -726,6 +758,40 @@ fn halfblock_lines(rgba: &image::RgbaImage) -> Vec<Line<'static>> {
     }
 
     lines
+}
+
+/// The bytes of a `w`x`h` JPEG (left half red, right half blue) carrying an
+/// EXIF APP1 segment with the given Orientation tag (#792). Shared with the
+/// thumbnail cache tests (#788).
+#[cfg(test)]
+pub(crate) fn test_jpeg_with_orientation(w: u32, h: u32, orientation: u16) -> Vec<u8> {
+    let img = image::RgbImage::from_fn(w, h, |x, _| {
+        if x < w / 2 {
+            image::Rgb([255, 0, 0])
+        } else {
+            image::Rgb([0, 0, 255])
+        }
+    });
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95)
+        .encode_image(&img)
+        .unwrap();
+    // Big-endian TIFF header + IFD0 with a single Orientation (0x0112) SHORT entry.
+    let mut tiff = b"MM\x00\x2a\x00\x00\x00\x08".to_vec();
+    tiff.extend_from_slice(&1u16.to_be_bytes());
+    tiff.extend_from_slice(&0x0112u16.to_be_bytes());
+    tiff.extend_from_slice(&3u16.to_be_bytes());
+    tiff.extend_from_slice(&1u32.to_be_bytes());
+    tiff.extend_from_slice(&orientation.to_be_bytes());
+    tiff.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    let mut app1 = b"Exif\x00\x00".to_vec();
+    app1.extend_from_slice(&tiff);
+    let mut out = jpeg[..2].to_vec(); // SOI
+    out.extend_from_slice(&[0xFF, 0xE1]);
+    out.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
+    out.extend_from_slice(&app1);
+    out.extend_from_slice(&jpeg[2..]);
+    out
 }
 
 #[cfg(test)]
@@ -1154,32 +1220,7 @@ mod tests {
         orientation: u16,
     ) -> tempfile::NamedTempFile {
         use std::io::Write;
-        let img = image::RgbImage::from_fn(w, h, |x, _| {
-            if x < w / 2 {
-                image::Rgb([255, 0, 0])
-            } else {
-                image::Rgb([0, 0, 255])
-            }
-        });
-        let mut jpeg = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95)
-            .encode_image(&img)
-            .unwrap();
-        // Big-endian TIFF header + IFD0 with a single Orientation (0x0112) SHORT entry.
-        let mut tiff = b"MM\x00\x2a\x00\x00\x00\x08".to_vec();
-        tiff.extend_from_slice(&1u16.to_be_bytes());
-        tiff.extend_from_slice(&0x0112u16.to_be_bytes());
-        tiff.extend_from_slice(&3u16.to_be_bytes());
-        tiff.extend_from_slice(&1u32.to_be_bytes());
-        tiff.extend_from_slice(&orientation.to_be_bytes());
-        tiff.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
-        let mut app1 = b"Exif\x00\x00".to_vec();
-        app1.extend_from_slice(&tiff);
-        let mut out = jpeg[..2].to_vec(); // SOI
-        out.extend_from_slice(&[0xFF, 0xE1]);
-        out.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
-        out.extend_from_slice(&app1);
-        out.extend_from_slice(&jpeg[2..]);
+        let out = super::test_jpeg_with_orientation(w, h, orientation);
         let mut f = tempfile::Builder::new().suffix(".jpg").tempfile().unwrap();
         f.write_all(&out).unwrap();
         f.flush().unwrap();

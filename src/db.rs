@@ -305,7 +305,46 @@ const MIGRATIONS: &[Migration] = &[
             COMMIT;
         ",
     },
+    // On-disk image thumbnail cache index (#788). One row per thumbnail file
+    // `<key>.png` in this account's cache dir (`crate::thumb_cache`). The
+    // file system decides hits; this table is the LRU order and size total,
+    // and maps an original (`src_path`) to its thumbnails so they can be
+    // evicted when that original's message expires or is deleted.
+    Migration {
+        version: 19,
+        sql: "
+            BEGIN;
+            CREATE TABLE image_thumbs (
+                key          TEXT PRIMARY KEY,
+                src_path     TEXT NOT NULL,
+                bytes        INTEGER NOT NULL,
+                last_used_ms INTEGER NOT NULL
+            );
+            CREATE INDEX idx_image_thumbs_src ON image_thumbs(src_path);
+            UPDATE schema_version SET version = 19;
+            COMMIT;
+        ",
+    },
 ];
+
+/// One row of the `image_thumbs` index (#788).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThumbRow {
+    pub key: String,
+    pub src_path: String,
+    pub bytes: u64,
+    pub last_used_ms: i64,
+}
+
+/// Comparison form of a thumbnail's original path: backslashes become
+/// forward slashes. A path can reach the cache index in either spelling on
+/// Windows: render tasks see `C:\x\a.png` (the message's `image_path`),
+/// while eviction by message row parses `file:///C:/x/a.png` out of the
+/// body (`path_to_file_uri` writes forward slashes). Both sides of
+/// `image_thumbs.src_path` go through this, so they match (#788).
+pub(crate) fn thumb_src_key(path: &str) -> String {
+    path.replace('\\', "/")
+}
 
 pub struct Database {
     conn: Connection,
@@ -1180,6 +1219,150 @@ impl Database {
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// `(body, link_preview)` of rows that may reference a local file and
+    /// match `filter` (a WHERE fragment over `?1`/`?2`). Feeds the thumbnail
+    /// eviction for messages that expire or are deleted (#788).
+    fn file_ref_rows(
+        &self,
+        filter: &str,
+        args: impl rusqlite::Params,
+    ) -> Result<Vec<(String, Option<String>)>> {
+        let sql = format!(
+            "SELECT body, link_preview FROM messages
+             WHERE ({filter})
+               AND (instr(body, 'file://') > 0 OR link_preview IS NOT NULL)"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(args, |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// [`Self::file_ref_rows`] of every row that has expired by `now_ms`:
+    /// the rows [`Self::delete_expired_messages`] is about to delete.
+    pub fn expired_file_ref_rows(&self, now_ms: i64) -> Result<Vec<(String, Option<String>)>> {
+        self.file_ref_rows(
+            "expires_in_seconds > 0 AND expiration_start_ms > 0
+             AND (expiration_start_ms + expires_in_seconds * 1000) < ?1",
+            params![now_ms],
+        )
+    }
+
+    /// [`Self::file_ref_rows`] of one message (all its rows).
+    pub fn message_file_ref_rows(
+        &self,
+        conv_id: &str,
+        timestamp_ms: i64,
+    ) -> Result<Vec<(String, Option<String>)>> {
+        self.file_ref_rows(
+            "conversation_id = ?1 AND timestamp_ms = ?2",
+            params![conv_id, timestamp_ms],
+        )
+    }
+
+    /// [`Self::file_ref_rows`] of a whole conversation.
+    pub fn conversation_file_ref_rows(
+        &self,
+        conv_id: &str,
+    ) -> Result<Vec<(String, Option<String>)>> {
+        self.file_ref_rows("conversation_id = ?1", params![conv_id])
+    }
+
+    // --- Image thumbnail cache index (#788) ---
+
+    /// Record that the thumbnail `key` (of the original `src_path`, `bytes`
+    /// on disk) was just written or used.
+    pub fn thumb_touch(&self, key: &str, src_path: &str, bytes: u64, now_ms: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO image_thumbs (key, src_path, bytes, last_used_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(key) DO UPDATE SET
+                 src_path = excluded.src_path,
+                 bytes = excluded.bytes,
+                 last_used_ms = excluded.last_used_ms",
+            params![key, thumb_src_key(src_path), bytes as i64, now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Sum of `bytes` over every indexed thumbnail.
+    pub fn thumb_total_bytes(&self) -> Result<u64> {
+        let total: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(bytes), 0) FROM image_thumbs",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(total.max(0) as u64)
+    }
+
+    /// Every index row, least recently used first (ties by key, so the
+    /// order is deterministic).
+    pub fn thumb_rows_lru(&self) -> Result<Vec<ThumbRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT key, src_path, bytes, last_used_ms FROM image_thumbs
+             ORDER BY last_used_ms ASC, key ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(ThumbRow {
+                    key: row.get(0)?,
+                    src_path: row.get(1)?,
+                    bytes: row.get::<_, i64>(2)?.max(0) as u64,
+                    last_used_ms: row.get(3)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Delete the index rows of `keys`.
+    pub fn thumb_delete(&self, keys: &[String]) -> Result<()> {
+        let mut stmt = self
+            .conn
+            .prepare("DELETE FROM image_thumbs WHERE key = ?1")?;
+        for key in keys {
+            stmt.execute(params![key])?;
+        }
+        Ok(())
+    }
+
+    /// Delete the index rows of `keys` not used since `snapshot_ms`: the
+    /// startup sweep's verdicts, which a render since the snapshot may have
+    /// made stale (#788).
+    pub fn thumb_delete_unused_since(&self, keys: &[String], snapshot_ms: i64) -> Result<()> {
+        let mut stmt = self
+            .conn
+            .prepare("DELETE FROM image_thumbs WHERE key = ?1 AND last_used_ms <= ?2")?;
+        for key in keys {
+            stmt.execute(params![key, snapshot_ms])?;
+        }
+        Ok(())
+    }
+
+    /// Remove and return the keys of every thumbnail of the originals in
+    /// `src_paths` (exact match after [`thumb_src_key`] normalisation).
+    pub fn thumb_take_by_src(&self, src_paths: &[String]) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("DELETE FROM image_thumbs WHERE src_path = ?1 RETURNING key")?;
+        let mut keys = Vec::new();
+        for src in src_paths {
+            let taken = stmt
+                .query_map(params![thumb_src_key(src)], |row| row.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            keys.extend(taken);
+        }
+        Ok(keys)
+    }
+
+    /// Delete every index row; returns how many bytes they accounted for.
+    pub fn thumb_clear(&self) -> Result<u64> {
+        let total = self.thumb_total_bytes()?;
+        self.conn.execute("DELETE FROM image_thumbs", [])?;
+        Ok(total)
     }
 
     /// Set the pinned state of a message.
@@ -2520,6 +2703,22 @@ mod tests {
         assert_eq!(results[1].3, "+1"); // Alice's conversation
     }
 
+    #[test]
+    fn thumb_take_by_src_matches_either_slash_spelling() {
+        // #788: on Windows a render records `C:\x\a.png` (image_path) and
+        // eviction by message row looks up `C:/x/a.png` (parsed from the
+        // body's file:/// URI). Both must hit the same index row.
+        let db = Database::open_in_memory().unwrap();
+        db.thumb_touch("k1", "C:\\x\\a.png", 10, 1).unwrap();
+        db.thumb_touch("k2", "C:/x/b.png", 10, 1).unwrap();
+        db.thumb_touch("k3", "/elsewhere/c.png", 10, 1).unwrap();
+        let mut keys = db
+            .thumb_take_by_src(&["C:/x/a.png".to_string(), "C:\\x\\b.png".to_string()])
+            .unwrap();
+        keys.sort();
+        assert_eq!(keys, vec!["k1", "k2"]);
+    }
+
     // --- #787: attachment provenance table (v18) ---
 
     #[test]
@@ -2551,7 +2750,7 @@ mod tests {
             .conn
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 18);
+        assert_eq!(v as usize, MIGRATIONS.len());
         // Old files have no provenance, so they are never cleaned up.
         let n: i64 = db
             .conn
@@ -2571,6 +2770,133 @@ mod tests {
             Some(("+1".to_string(), 1000)),
             "first owner wins"
         );
+    }
+
+    // --- #788: image thumbnail cache index (v19) ---
+
+    #[test]
+    fn upgrade_from_v18_adds_image_thumbs_and_keeps_messages() {
+        let db = db_at_version(18);
+        db.conn
+            .execute(
+                "INSERT INTO conversations (id, name, is_group) VALUES ('+1', 'Alice', 0)",
+                [],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO messages (conversation_id, sender, timestamp, body, sender_id, timestamp_ms)
+                 VALUES ('+1', 'Alice', '2026-01-01T00:00:00Z', '[image: a.png](file:///dl/a.png)', '+1', 1000)",
+                [],
+            )
+            .unwrap();
+        db.record_attachment_files("+1", 1000, &["/dl/a.png".to_string()])
+            .unwrap();
+        assert!(
+            db.conn
+                .query_row("SELECT COUNT(*) FROM image_thumbs", [], |_| Ok(()))
+                .is_err(),
+            "table does not exist before the migration"
+        );
+
+        db.migrate().unwrap();
+
+        let v: i64 = db
+            .conn
+            .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 19);
+        assert_eq!(db.thumb_total_bytes().unwrap(), 0, "starts empty");
+        assert_eq!(db.load_messages_page("+1", 10, 0).unwrap().len(), 1);
+        assert_eq!(
+            db.attachment_file_owner("/dl/a.png"),
+            Some(("+1".to_string(), 1000)),
+            "v18 data survives"
+        );
+        // The src_path index exists.
+        let idx: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_image_thumbs_src'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx, 1);
+        // The new table works on the upgraded DB.
+        db.thumb_touch("k", "/dl/a.png", 10, 5).unwrap();
+        db.thumb_touch("k", "/dl/a.png", 12, 6).unwrap();
+        assert_eq!(
+            db.thumb_rows_lru().unwrap(),
+            vec![ThumbRow {
+                key: "k".to_string(),
+                src_path: "/dl/a.png".to_string(),
+                bytes: 12,
+                last_used_ms: 6,
+            }],
+            "upsert, not a second row"
+        );
+    }
+
+    #[test]
+    fn thumb_index_lru_order_take_by_src_and_clear() {
+        let db = Database::open_in_memory().unwrap();
+        db.thumb_touch("b", "/s/2.jpg", 20, 200).unwrap();
+        db.thumb_touch("a", "/s/1.jpg", 10, 100).unwrap();
+        db.thumb_touch("c", "/s/1.jpg", 30, 100).unwrap();
+        let keys: Vec<String> = db
+            .thumb_rows_lru()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.key)
+            .collect();
+        assert_eq!(keys, vec!["a", "c", "b"], "oldest first, ties by key");
+        assert_eq!(db.thumb_total_bytes().unwrap(), 60);
+
+        let mut taken = db.thumb_take_by_src(&["/s/1.jpg".to_string()]).unwrap();
+        taken.sort();
+        assert_eq!(taken, vec!["a", "c"]);
+        // A sweep verdict loses to a use after its snapshot.
+        db.thumb_touch("b", "/s/2.jpg", 20, 300).unwrap();
+        db.thumb_delete_unused_since(&["b".to_string()], 250)
+            .unwrap();
+        assert_eq!(db.thumb_rows_lru().unwrap().len(), 1);
+        assert_eq!(db.thumb_clear().unwrap(), 20);
+        assert!(db.thumb_rows_lru().unwrap().is_empty());
+    }
+
+    #[test]
+    fn file_ref_rows_select_expired_message_and_conversation_rows() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_conversation("+1", "Alice", false).unwrap();
+        db.upsert_conversation("+2", "Bob", false).unwrap();
+        db.insert_message(
+            "+1",
+            "Alice",
+            "t",
+            "[image: a.png](file:///dl/a.png)",
+            false,
+            None,
+            1000,
+        )
+        .unwrap();
+        db.insert_message("+1", "Alice", "t", "plain text", false, None, 2000)
+            .unwrap();
+        db.insert_message(
+            "+2",
+            "Bob",
+            "t",
+            "[image: b.png](file:///dl/b.png)",
+            false,
+            None,
+            3000,
+        )
+        .unwrap();
+        assert_eq!(db.conversation_file_ref_rows("+1").unwrap().len(), 1);
+        assert_eq!(db.message_file_ref_rows("+2", 3000).unwrap().len(), 1);
+        assert!(db.message_file_ref_rows("+1", 2000).unwrap().is_empty());
+        assert!(db.expired_file_ref_rows(i64::MAX).unwrap().is_empty());
     }
 
     #[test]

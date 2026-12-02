@@ -45,6 +45,7 @@ mod signal;
 #[cfg(test)]
 mod test_support;
 mod theme;
+mod thumb_cache;
 mod trigger;
 mod ui;
 mod update_check;
@@ -1610,6 +1611,14 @@ async fn run_app<B: backend::Backend>(
         diffusion: config.sixel_diffusion.clamp(0.0, 1.0),
     };
     app.incognito = incognito;
+    // Thumbnail cache (#788): one dir per account DB, created on first write.
+    // None in incognito or with an in-memory DB, which turns it off.
+    app.image.thumbs.max_bytes = thumb_cache::mb_to_bytes(config.image_cache_max_mb);
+    app.image.thumbs.dir = if incognito {
+        None
+    } else {
+        app.db.path().and_then(|p| thumb_cache::default_dir(&p))
+    };
     app.media.download_dir = config.download_dir.clone();
     app.media.audio_player = config.audio_player.clone();
     // Update check (#753): config only. Nothing here or below starts a check.
@@ -1636,6 +1645,8 @@ async fn run_app<B: backend::Backend>(
     app.settings_profiles.name = config.settings_profile.clone();
     app.settings_profiles.available = settings_profile::all_settings_profiles();
     app.load_from_db()?;
+    // After load_from_db, whose expiry purge may already have evicted some.
+    app.start_thumb_sweep();
     app.expiring_msg_count = app
         .store
         .conversations

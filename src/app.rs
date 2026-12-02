@@ -742,8 +742,12 @@ pub struct SettingDef {
 
 /// Section boundary indices within the SETTINGS array.
 pub const SETTINGS_SECTION_DISPLAY: usize = 3;
-pub const SETTINGS_SECTION_MESSAGES: usize = 10;
-pub const SETTINGS_SECTION_INTERFACE: usize = 13;
+pub const SETTINGS_SECTION_MESSAGES: usize = 11;
+pub const SETTINGS_SECTION_INTERFACE: usize = 14;
+
+/// Index of the "Image cache" toggle, whose label also shows the cache size
+/// (#788).
+pub const SETTING_IMAGE_CACHE: usize = 10;
 
 /// Visual order of settings items (logical indices into the combined toggle+special list).
 /// Toggle indices 0..SETTINGS.len() map to SETTINGS entries.
@@ -751,13 +755,13 @@ pub const SETTINGS_SECTION_INTERFACE: usize = 13;
 /// Navigation walks this array so j/k follows the visual layout.
 pub const SETTINGS_VISUAL_ORDER: &[usize] = &[
     // Notifications
-    0, 1, 2, 16, // DM, Group, Desktop, Notification preview
+    0, 1, 2, 17, // DM, Group, Desktop, Notification preview
     // Display
-    3, 4, 5, 6, 7, 8, 9, 17, // Link previews .. Show usernames, Image mode
+    3, 4, 5, 6, 7, 8, 9, 10, 18, // Link previews .. Image cache, Image mode
     // Messages
-    10, 11, 12, // Show reactions, Verbose reactions, Send read receipts
+    11, 12, 13, // Show reactions, Verbose reactions, Send read receipts
     // Interface
-    13, 14, 15, 18, // Sidebar visible, Mouse, Sidebar on right, Customize...
+    14, 15, 16, 19, // Sidebar visible, Mouse, Sidebar on right, Customize...
 ];
 
 pub const SETTINGS: &[SettingDef] = &[
@@ -786,7 +790,7 @@ pub const SETTINGS: &[SettingDef] = &[
         save: Some(|c, v| c.desktop_notifications = v),
         load: Some(|c| c.desktop_notifications),
     },
-    // — Display (3–8) —
+    // — Display (3–10) —
     SettingDef {
         label: "Link previews",
         hint: "Show title and thumbnail for URLs",
@@ -843,7 +847,16 @@ pub const SETTINGS: &[SettingDef] = &[
         save: Some(|c, v| c.show_usernames = v),
         load: Some(|c| c.show_usernames),
     },
-    // — Messages (10–12) —
+    // SETTING_IMAGE_CACHE (#788)
+    SettingDef {
+        label: "Image cache",
+        hint: "Off keeps cached files; /clearcache deletes",
+        get: |a| a.image.thumbs.enabled,
+        set: |a, v| a.image.thumbs.enabled = v,
+        save: Some(|c, v| c.image_cache = v),
+        load: Some(|c| c.image_cache),
+    },
+    // — Messages (11–13) —
     SettingDef {
         label: "Show reactions",
         hint: "Show emoji reactions on messages",
@@ -868,7 +881,7 @@ pub const SETTINGS: &[SettingDef] = &[
         save: Some(|c, v| c.send_read_receipts = v),
         load: Some(|c| c.send_read_receipts),
     },
-    // — Interface (13–15) —
+    // — Interface (14–16) —
     SettingDef {
         label: "Sidebar visible",
         hint: "Show the conversation list sidebar",
@@ -984,13 +997,34 @@ impl App {
     /// Called each frame from the main loop. Returns true if any images were applied.
     pub fn ensure_active_images(&mut self) -> bool {
         // Always drain completed background renders (even if inline_images is off)
-        let mut drained = false;
+        let mut drained = self.drain_thumb_events();
+        let mut thumbs = Vec::new();
+        let mut unwanted_thumbs = Vec::new();
         while let Ok(result) = self.image.image_render_rx.try_recv() {
             self.image.image_render_in_flight.remove(&(
                 result.conv_id.clone(),
                 result.timestamp_ms,
                 result.is_preview,
             ));
+            let live = self
+                .store
+                .conversations
+                .get(&result.conv_id)
+                .and_then(|c| c.find_msg_idx(result.timestamp_ms).map(|i| &c.messages[i]))
+                .is_some_and(|m| !m.is_deleted);
+            // A thumbnail written for a message that expired or was deleted
+            // while it rendered is dropped, not indexed (#788).
+            if result.from_cache {
+                crate::debug_log::logf(format_args!(
+                    "image render from thumbnail cache: ts={}",
+                    result.timestamp_ms
+                ));
+            }
+            if live {
+                thumbs.extend(result.thumb);
+            } else {
+                unwanted_thumbs.extend(result.thumb);
+            }
             if let Some(conv) = self.store.conversations.get_mut(&result.conv_id)
                 && let Some(idx) = conv.find_msg_idx(result.timestamp_ms)
             {
@@ -1020,6 +1054,8 @@ impl App {
                 drained = true;
             }
         }
+        self.record_thumbs(thumbs);
+        self.discard_thumbs(unwanted_thumbs);
         // Drain finished header probes (#767). Dims land on every message in
         // the conversation that shows that file, so its placeholder appears.
         // A failed probe leaves the path in `image_dims_probed`: the file is
@@ -1217,24 +1253,41 @@ impl App {
         // Spawn background render tasks
         let cell_px = self.image.cell_px;
         let sixel_encode = self.image.sixel_encode;
+        // None in incognito or with the cache off: no reads, no writes (#788).
+        let thumb_dir = self.thumb_cache_dir();
         for (ts, path, max_width, max_height, is_preview) in work {
             self.image
                 .image_render_in_flight
                 .insert((id.clone(), ts, is_preview));
             let tx = self.image.image_render_tx.clone();
             let cid = id.clone();
+            let thumb_dir = thumb_dir.clone();
             tokio::task::spawn_blocking(move || {
                 // Decode once (size-capped, #408) and derive every output from
-                // the same image (#767).
-                let img = image_render::decode_image_limited(Path::new(&path));
-                let lines = img.as_ref().and_then(|img| {
-                    image_render::render_halfblock_from_image(img, max_width, max_height)
+                // the same image (#767): the cached thumbnail on a hit, else
+                // the original, downscaled to the thumbnail it then caches
+                // (#788). Output sizes come from the original's dims.
+                let decoded = crate::thumb_cache::decode_for_render(
+                    &path,
+                    thumb_dir.as_deref(),
+                    max_width,
+                    max_height,
+                );
+                let src_dims = decoded.as_ref().map(|d| d.src_dims);
+                let from_cache = decoded.as_ref().is_some_and(|d| d.from_cache);
+                let thumb = decoded.as_ref().and_then(|d| d.record.clone());
+                let img = decoded.map(|d| d.img);
+                let lines = img.as_ref().zip(src_dims).and_then(|(img, dims)| {
+                    image_render::render_halfblock_sized(img, dims, max_width, max_height)
                 });
 
                 // Pre-encode PNG (all native protocols) and Sixel alongside halfblock
                 // so caches are populated before the image first appears in the viewport.
                 // Without this, Kitty/iTerm2 would encode synchronously on first scroll-in.
-                let (pre_native_png, pre_sixel) = if is_native && let Some(img) = img.as_ref() {
+                let (pre_native_png, pre_sixel) = if is_native
+                    && let Some(img) = img.as_ref()
+                    && let Some(dims) = src_dims
+                {
                     let cell_w = lines
                         .as_ref()
                         .and_then(|l| l.first())
@@ -1242,7 +1295,7 @@ impl App {
                         .unwrap_or(0);
                     let cell_h = lines.as_ref().map(|l| l.len() as u32).unwrap_or(0);
                     if cell_w > 0 && cell_h > 0 {
-                        let png = image_render::encode_native_png_from_image(img, cell_w, cell_h);
+                        let png = image_render::encode_native_png_sized(img, dims, cell_w, cell_h);
                         let sixel = if is_sixel {
                             png.as_ref().and_then(|p| {
                                 image_render::encode_sixel(
@@ -1274,7 +1327,9 @@ impl App {
                     image_path: if is_preview { Some(path) } else { None },
                     pre_native_png,
                     pre_sixel,
-                    dims: img.as_ref().map(|img| (img.width(), img.height())),
+                    dims: src_dims,
+                    from_cache,
+                    thumb,
                 });
             });
         }
@@ -2977,6 +3032,10 @@ impl App {
     /// if you need to defer to an existing higher-priority overlay (e.g.
     /// auto-open paths called from `update_status` or `update_autocomplete`).
     pub fn open_overlay(&mut self, kind: OverlayKind) {
+        if kind == OverlayKind::Settings {
+            // The "Image cache (12.3 MB)" label (#788): one indexed query.
+            self.refresh_thumb_cache_size();
+        }
         self.current_overlay = Some(kind);
     }
 
@@ -3114,6 +3173,12 @@ impl App {
     /// scan no longer counts the expired rows. Returns true if any DB row was
     /// deleted.
     fn purge_expired_rows(&mut self, now_ms: i64) -> bool {
+        // The images these rows show lose their cached thumbnails (#788),
+        // whether or not siggy owns the original (e.g. an outgoing photo).
+        match self.db.expired_file_ref_rows(now_ms) {
+            Ok(rows) => self.evict_thumbs_for_rows(&rows),
+            Err(e) => crate::debug_log::logf(format_args!("expired_file_ref_rows: {e}")),
+        }
         let msgs = match self.db.delete_expired_messages(now_ms) {
             Ok(msgs) => msgs,
             Err(e) => {
@@ -3134,7 +3199,8 @@ impl App {
 
     /// Delete the attachment files siggy copied into `download_dir` for
     /// messages that expired or were remotely deleted (#787). The single
-    /// hook for that cleanup (the thumbnail cache, #788, extends it).
+    /// hook for that cleanup; the cached thumbnails of every deleted file go
+    /// too (#788).
     /// `candidates` come only from provenance (`attachment_files`), never
     /// from message bodies. A file goes only if it is also a regular file
     /// inside the download dir and no surviving message references it; see
@@ -3149,6 +3215,7 @@ impl App {
         if removed.is_empty() {
             return;
         }
+        self.evict_thumbs_for(&removed);
         let removed = crate::attachment_cleanup::removed_set(&removed);
         crate::attachment_cleanup::evict(&mut self.image.native_image_cache, &removed);
         crate::attachment_cleanup::evict(&mut self.image.sixel_cache, &removed);
@@ -3248,6 +3315,20 @@ impl App {
                 return None;
             }
         };
+
+        // Its images' cached thumbnails go with it (#788): every row in the
+        // DB, plus whatever is in memory only.
+        let mut image_paths = Vec::new();
+        if let Some(conv) = self.store.conversations.get(&conv_id) {
+            for m in &conv.messages {
+                crate::thumb_cache::message_image_paths(m, &mut image_paths);
+            }
+        }
+        self.evict_thumbs_for(&image_paths);
+        match self.db.conversation_file_ref_rows(&conv_id) {
+            Ok(rows) => self.evict_thumbs_for_rows(&rows),
+            Err(e) => crate::debug_log::logf(format_args!("conversation_file_ref_rows: {e}")),
+        }
 
         self.store.conversations.remove(&conv_id);
         self.store.conversation_order.retain(|id| id != &conv_id);

@@ -73,7 +73,7 @@ pub(super) const MSG_WINDOW_MULTIPLIER: usize = 10;
 
 // Popup dimensions
 pub(super) const SETTINGS_POPUP_WIDTH: u16 = 50;
-pub(super) const SETTINGS_POPUP_HEIGHT: u16 = 25;
+pub(super) const SETTINGS_POPUP_HEIGHT: u16 = 27;
 pub(super) const CONTACTS_POPUP_WIDTH: u16 = 50;
 pub(super) const CONTACTS_MAX_VISIBLE: usize = 20;
 pub(super) const PALETTE_POPUP_WIDTH: u16 = 56;
