@@ -199,6 +199,12 @@ pub const COMMANDS: &[CommandInfo] = &[
         description: "Fetch a link preview for your next message (no arg clears)",
     },
     CommandInfo {
+        name: "/clearcache",
+        alias: "",
+        args: "",
+        description: "Delete this account's cached image thumbnails",
+    },
+    CommandInfo {
         name: "/triggers",
         alias: "",
         args: "",
@@ -302,6 +308,8 @@ pub enum InputAction {
     Preview(Option<String>),
     /// Reload triggers.toml and report the rule count
     TriggersReload,
+    /// Delete this account's on-disk image thumbnail cache (#788)
+    ClearCache,
     /// Toggle the archived flag on the current conversation
     Archive,
     /// Mark the current conversation unread and close it
@@ -408,6 +416,7 @@ pub fn parse_input(input: &str) -> InputAction {
         "/archive" => InputAction::Archive,
         "/unread" => InputAction::MarkUnread,
         "/triggers" => InputAction::TriggersReload,
+        "/clearcache" => InputAction::ClearCache,
         "/help" | "/h" => InputAction::Help,
         _ => InputAction::Unknown(format!("Unknown command: {cmd}")),
     }
@@ -702,6 +711,7 @@ mod tests {
     #[case("/bell", InputAction::ToggleBell(None))]
     #[case("/emoji", InputAction::Emoji("".to_string()))]
     #[case("/e", InputAction::Emoji("".to_string()))]
+    #[case("/clearcache", InputAction::ClearCache)]
     fn command_returns_expected_action(#[case] input: &str, #[case] expected: InputAction) {
         assert_eq!(parse_input(input), expected);
     }

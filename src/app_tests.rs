@@ -1431,6 +1431,8 @@ fn render_result_fills_missing_dims(mut app: App) {
             pre_native_png: None,
             pre_sixel: None,
             dims: Some((10, 20)),
+            from_cache: false,
+            thumb: None,
         })
         .unwrap();
     // Images off: drain only, no scan, no spawn.
@@ -8086,7 +8088,7 @@ mod attachment_cleanup_787 {
     /// `files` are attachments as `(path, created_by_siggy)`; `preview` is an
     /// optional link-preview image the same way; `expires` is the
     /// disappearing timer in seconds (0 = none).
-    fn receive(
+    pub(super) fn receive(
         app: &mut App,
         ts: i64,
         body: Option<&str>,
@@ -8131,7 +8133,7 @@ mod attachment_cleanup_787 {
 
     /// Run the message at `ts` in "+1" past its timer, in the DB and in
     /// memory, without waiting.
-    fn expire_now(app: &mut App, ts: i64) {
+    pub(super) fn expire_now(app: &mut App, ts: i64) {
         app.db.backdate_expiration("+1", ts).unwrap();
         if let Some(conv) = app.store.conversations.get_mut("+1") {
             for m in conv.messages.iter_mut().filter(|m| m.timestamp_ms == ts) {
@@ -8140,7 +8142,7 @@ mod attachment_cleanup_787 {
         }
     }
 
-    fn remote_delete(app: &mut App, sender: &str, ts: i64) {
+    pub(super) fn remote_delete(app: &mut App, sender: &str, ts: i64) {
         app.handle_signal_event(SignalEvent::RemoteDeleteReceived {
             conv_id: "+1".to_string(),
             sender: sender.to_string(),
@@ -8158,25 +8160,25 @@ mod attachment_cleanup_787 {
         }
     }
 
-    fn put_file(dir: &Path, name: &str) -> PathBuf {
+    pub(super) fn put_file(dir: &Path, name: &str) -> PathBuf {
         let p = dir.join(name);
         std::fs::write(&p, b"data").unwrap();
         p
     }
 
-    fn path_str(p: &Path) -> String {
+    pub(super) fn path_str(p: &Path) -> String {
         p.to_string_lossy().into_owned()
     }
 
     /// Point the app's download dir at a fresh temp dir.
-    fn with_download_dir(app: &mut App) -> PathBuf {
+    pub(super) fn with_download_dir(app: &mut App) -> PathBuf {
         let dl = test_tempdir();
         app.media.download_dir = dl.clone();
         dl
     }
 
     /// Persist one long-expired row directly (no in-memory copy).
-    fn insert_expired_row(app: &App, conv: &str, ts: i64, body: &str) {
+    pub(super) fn insert_expired_row(app: &App, conv: &str, ts: i64, body: &str) {
         app.db
             .insert_message_full(
                 conv,
@@ -8197,7 +8199,7 @@ mod attachment_cleanup_787 {
             .unwrap();
     }
 
-    fn image_body(p: &Path) -> String {
+    pub(super) fn image_body(p: &Path) -> String {
         let name = p.file_name().unwrap().to_string_lossy();
         format!("[image: {name}]({})", file_uri(p))
     }
@@ -8541,5 +8543,614 @@ mod attachment_cleanup_787 {
         for f in &files {
             assert!(f.exists(), "{} must be kept", f.display());
         }
+    }
+}
+
+// --- #788: on-disk image thumbnail cache ---
+//
+// Renders go through the real `ensure_active_images` + background task.
+// Every test points the cache at a temp dir; `App::new` never sets one.
+
+mod thumb_cache_788 {
+    use super::attachment_cleanup_787::{
+        expire_now, image_body, insert_expired_row, path_str, put_file, receive, remote_delete,
+        with_download_dir,
+    };
+    use super::*;
+    use crate::domain::ThumbRecord;
+    use crate::test_support::test_tempdir;
+    use crate::thumb_cache::thumb_file;
+    use std::time::Duration;
+
+    const CAP_W: u32 = 10;
+    const CAP_H: u32 = 5;
+
+    fn write_jpeg(dir: &Path, name: &str, w: u32, h: u32) -> PathBuf {
+        let path = dir.join(name);
+        image::RgbImage::from_fn(w, h, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+        })
+        .save(&path)
+        .expect("write jpeg");
+        path
+    }
+
+    /// Point the cache at a fresh temp dir (not created yet) and use small
+    /// render caps. Returns the cache dir.
+    fn with_cache(app: &mut App) -> PathBuf {
+        let dir = test_tempdir().join("thumbs");
+        app.image.thumbs.dir = Some(dir.clone());
+        app.image.image_mode = crate::domain::ImageMode::Halfblock;
+        app.image.image_max_width = CAP_W;
+        app.image.image_max_height = CAP_H;
+        dir
+    }
+
+    /// One image message showing `path` at ts 1000 in the active "+1".
+    fn show_image(app: &mut App, path: &str) {
+        app.store
+            .get_or_create_conversation("+1", "Alice", false, &app.db);
+        let conv = app.store.conversations.get_mut("+1").unwrap();
+        conv.messages.clear();
+        let mut m = outgoing_sending_msg(1000, "[image: photo.jpg]");
+        m.image_path = Some(path.to_string());
+        conv.messages.push(m);
+        app.active_conversation = Some("+1".to_string());
+        app.scroll.offset = 0;
+    }
+
+    /// What one background render reported.
+    struct Rendered {
+        from_cache: bool,
+        thumb: Option<ThumbRecord>,
+        rows: usize,
+    }
+
+    /// Render the image message once through `ensure_active_images` and
+    /// the real background task, apply the result, and return what the
+    /// task reported. `mutate` runs before the result is applied.
+    fn render_with(app: &mut App, mutate: impl FnOnce(&mut App)) -> Rendered {
+        for m in &mut app.store.conversations.get_mut("+1").unwrap().messages {
+            m.image_lines = None;
+        }
+        app.image.scan_signature = None;
+        app.ensure_active_images();
+        let r = app
+            .image
+            .image_render_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("render result");
+        let out = Rendered {
+            from_cache: r.from_cache,
+            thumb: r.thumb.clone(),
+            rows: r.lines.as_ref().map_or(0, |l| l.len()),
+        };
+        mutate(app);
+        app.image.image_render_tx.send(r).unwrap();
+        app.ensure_active_images();
+        out
+    }
+
+    fn render(app: &mut App) -> Rendered {
+        render_with(app, |_| {})
+    }
+
+    fn rows(app: &App) -> Vec<crate::db::ThumbRow> {
+        app.db.thumb_rows_lru().unwrap()
+    }
+
+    /// Seed one cache entry: an index row plus a `bytes`-sized file.
+    fn seed(app: &App, dir: &Path, key: &str, src: &str, bytes: usize, last_used_ms: i64) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(thumb_file(dir, key), vec![0u8; bytes]).unwrap();
+        app.db
+            .thumb_touch(key, src, bytes as u64, last_used_ms)
+            .unwrap();
+    }
+
+    fn png_count(dir: &Path) -> usize {
+        std::fs::read_dir(dir).map_or(0, |d| {
+            d.flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".png"))
+                .count()
+        })
+    }
+
+    #[rstest]
+    fn app_new_has_no_cache_dir(app: App) {
+        // Tests (and anything that never sets a dir) can't reach ~/.cache.
+        assert!(app.image.thumbs.dir.is_none());
+        assert!(app.thumb_cache_dir().is_none());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn miss_writes_thumb_and_row_then_hit_uses_it(mut app: App) {
+        let dir = with_cache(&mut app);
+        let src = write_jpeg(&test_tempdir(), "photo.jpg", 2000, 1500);
+        show_image(&mut app, &path_str(&src));
+
+        let miss = render(&mut app);
+        assert!(!miss.from_cache);
+        let rec = miss.thumb.expect("miss writes a thumbnail");
+        let file = thumb_file(&dir, &rec.key);
+        assert_eq!(image::image_dimensions(&file).unwrap(), (80, 60));
+        let r = rows(&app);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].key, rec.key);
+        assert_eq!(r[0].src_path, path_str(&src));
+        assert_eq!(r[0].bytes, std::fs::metadata(&file).unwrap().len());
+        let first_use = r[0].last_used_ms;
+
+        let hit = render(&mut app);
+        assert!(hit.from_cache, "second render decodes the thumbnail");
+        assert_eq!(hit.thumb.unwrap().key, rec.key);
+        assert_eq!(rows(&app).len(), 1);
+        assert!(rows(&app)[0].last_used_ms >= first_use, "LRU touched");
+
+        // The cached render takes the cells the original would (and the
+        // placeholder reserved): sized from the original's dims.
+        let (_, cells_h) =
+            crate::image_render::halfblock_cell_size(2000, 1500, CAP_W, CAP_H).unwrap();
+        assert_eq!(miss.rows, cells_h as usize);
+        assert_eq!(hit.rows, cells_h as usize);
+        let msg = &app.store.conversations["+1"].messages[0];
+        assert_eq!(msg.image_dims, Some((2000, 1500)), "original dims");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn edited_original_is_a_miss_with_a_new_key(mut app: App) {
+        with_cache(&mut app);
+        let tmp = test_tempdir();
+        let src = write_jpeg(&tmp, "photo.jpg", 2000, 1500);
+        show_image(&mut app, &path_str(&src));
+        let old = render(&mut app).thumb.unwrap().key;
+
+        // New content, new size: the key changes (mtime may not).
+        write_jpeg(&tmp, "photo.jpg", 1200, 900);
+        let after = render(&mut app);
+
+        assert!(!after.from_cache, "edited original must not hit");
+        assert_ne!(after.thumb.unwrap().key, old);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn incognito_reads_and_writes_nothing(mut app: App) {
+        let dir = with_cache(&mut app);
+        app.incognito = true;
+        let src = write_jpeg(&test_tempdir(), "photo.jpg", 2000, 1500);
+        show_image(&mut app, &path_str(&src));
+
+        let r = render(&mut app);
+
+        assert!(!r.from_cache && r.thumb.is_none());
+        assert!(r.rows > 0, "the image still renders");
+        assert!(!dir.exists(), "no cache dir in incognito");
+        assert!(rows(&app).is_empty(), "no index rows in incognito");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn disabled_cache_neither_reads_nor_writes(mut app: App) {
+        let dir = with_cache(&mut app);
+        let src = write_jpeg(&test_tempdir(), "photo.jpg", 2000, 1500);
+        show_image(&mut app, &path_str(&src));
+        render(&mut app); // fills the cache
+        assert_eq!(png_count(&dir), 1);
+
+        app.image.thumbs.enabled = false;
+        let r = render(&mut app);
+
+        assert!(!r.from_cache, "disabled cache must not read the thumbnail");
+        assert!(r.thumb.is_none());
+        assert_eq!(png_count(&dir), 1, "and writes nothing new");
+        assert_eq!(rows(&app).len(), 1, "existing files are kept");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn thumb_of_a_message_deleted_mid_render_is_discarded(mut app: App) {
+        let dir = with_cache(&mut app);
+        let src = write_jpeg(&test_tempdir(), "photo.jpg", 2000, 1500);
+        show_image(&mut app, &path_str(&src));
+
+        let r = render_with(&mut app, |app| {
+            app.store
+                .conversations
+                .get_mut("+1")
+                .unwrap()
+                .messages
+                .clear();
+        });
+
+        let key = r.thumb.expect("the task wrote one").key;
+        assert!(rows(&app).is_empty(), "not indexed");
+        // The file removal runs on the blocking pool.
+        for _ in 0..500 {
+            if !thumb_file(&dir, &key).exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!thumb_file(&dir, &key).exists(), "file dropped");
+    }
+
+    #[rstest]
+    fn new_thumb_over_the_cap_evicts_lru_to_ninety_percent(mut app: App) {
+        let dir = with_cache(&mut app);
+        seed(&app, &dir, "oldest", "/s/a.jpg", 100, 1);
+        seed(&app, &dir, "older", "/s/b.jpg", 100, 2);
+        seed(&app, &dir, "mid", "/s/c.jpg", 300, 3);
+        app.image.thumbs.max_bytes = 900;
+        std::fs::write(thumb_file(&dir, "new"), vec![0u8; 500]).unwrap();
+
+        // Total 1000 > 900: trim to <= 810, least recently used first.
+        app.record_thumbs(vec![ThumbRecord {
+            key: "new".to_string(),
+            src_path: "/s/d.jpg".to_string(),
+            bytes: 500,
+        }]);
+
+        let keys: Vec<String> = rows(&app).into_iter().map(|r| r.key).collect();
+        assert_eq!(keys, vec!["mid", "new"]);
+        assert!(app.db.thumb_total_bytes().unwrap() <= 810);
+        // No runtime in this test, so the file work ran inline.
+        assert!(!thumb_file(&dir, "oldest").exists());
+        assert!(!thumb_file(&dir, "older").exists());
+        assert!(thumb_file(&dir, "mid").exists());
+        assert!(thumb_file(&dir, "new").exists());
+    }
+
+    #[rstest]
+    fn startup_sweep_removes_stale_rows_strays_and_orphans(mut app: App) {
+        let dir = with_cache(&mut app);
+        let tmp = test_tempdir();
+        let live_src = put_file(&tmp, "live.jpg");
+        let gone_src = tmp.join("gone.jpg");
+        seed(&app, &dir, "live", &path_str(&live_src), 10, 1);
+        seed(&app, &dir, "orphan", &path_str(&gone_src), 10, 2);
+        seed(&app, &dir, "nofile", &path_str(&live_src), 10, 3);
+        std::fs::remove_file(thumb_file(&dir, "nofile")).unwrap();
+        std::fs::write(thumb_file(&dir, "stray"), b"x").unwrap();
+
+        app.start_thumb_sweep();
+        app.drain_thumb_events();
+
+        let keys: Vec<String> = rows(&app).into_iter().map(|r| r.key).collect();
+        assert_eq!(keys, vec!["live"]);
+        assert!(thumb_file(&dir, "live").exists());
+        assert!(!thumb_file(&dir, "orphan").exists(), "original gone");
+        assert!(!thumb_file(&dir, "stray").exists(), "no index row");
+    }
+
+    #[rstest]
+    fn clearcache_empties_dir_and_rows_and_reports(mut app: App) {
+        let dir = with_cache(&mut app);
+        seed(&app, &dir, "a", "/s/a.jpg", 1000, 1);
+        seed(&app, &dir, "b", "/s/b.jpg", 2000, 2);
+
+        app.input.buffer = "/clearcache".to_string();
+        app.input.cursor = app.input.buffer.len();
+        app.handle_input();
+        app.drain_thumb_events();
+
+        assert!(rows(&app).is_empty());
+        assert_eq!(png_count(&dir), 0);
+        assert_eq!(app.status_message, "Image cache cleared (0.0 MB freed)");
+    }
+
+    #[rstest]
+    fn clearcache_works_with_the_cache_turned_off(mut app: App) {
+        // Turning the cache off keeps files; /clearcache is how they go.
+        let dir = with_cache(&mut app);
+        app.image.thumbs.enabled = false;
+        seed(&app, &dir, "a", "/s/a.jpg", 3 * 1024 * 1024, 1);
+
+        app.clear_thumb_cache();
+        app.drain_thumb_events();
+
+        assert_eq!(png_count(&dir), 0);
+        assert_eq!(app.status_message, "Image cache cleared (3.0 MB freed)");
+    }
+
+    // --- privacy: thumbnails go with their message (#787 / #794 hooks) ---
+
+    #[rstest]
+    fn expired_image_evicts_its_thumbnail(mut app: App) {
+        let dir = with_cache(&mut app);
+        let dl = with_download_dir(&mut app);
+        let img = put_file(&dl, "a.png");
+        let ts = 1_700_000_101_000;
+        receive(&mut app, ts, None, &[(&img, true)], None, 60);
+        seed(&app, &dir, "k-a", &path_str(&img), 10, 1);
+        seed(&app, &dir, "k-other", "/elsewhere/b.png", 10, 2);
+        expire_now(&mut app, ts);
+
+        assert!(app.sweep_expired_messages());
+
+        assert!(!img.exists(), "#787: the original goes");
+        assert!(!thumb_file(&dir, "k-a").exists(), "and its thumbnail");
+        let keys: Vec<String> = rows(&app).into_iter().map(|r| r.key).collect();
+        assert_eq!(keys, vec!["k-other"], "unrelated thumbnails stay");
+    }
+
+    /// The #794 hook itself: every file `remove_attachment_files` deletes
+    /// loses its thumbnails, with no message rows involved.
+    #[rstest]
+    fn remove_attachment_files_evicts_thumbnails_of_deleted_files(mut app: App) {
+        let dir = with_cache(&mut app);
+        let dl = with_download_dir(&mut app);
+        let img = put_file(&dl, "a.png");
+        seed(&app, &dir, "k", &path_str(&img), 10, 1);
+        seed(&app, &dir, "k-kept", "/elsewhere/b.png", 10, 2);
+
+        app.remove_attachment_files(vec![path_str(&img)]);
+
+        assert!(!img.exists());
+        assert!(!thumb_file(&dir, "k").exists());
+        let keys: Vec<String> = rows(&app).into_iter().map(|r| r.key).collect();
+        assert_eq!(keys, vec!["k-kept"]);
+    }
+
+    #[rstest]
+    fn expired_image_siggy_does_not_own_evicts_thumbnail_keeps_original(mut app: App) {
+        // E.g. a photo you sent from ~/Pictures: never deleted (#787), but
+        // our cached copy is.
+        let dir = with_cache(&mut app);
+        with_download_dir(&mut app);
+        let elsewhere = test_tempdir();
+        let img = put_file(&elsewhere, "mine.png");
+        let ts = 1_700_000_102_000;
+        receive(&mut app, ts, None, &[(&img, false)], None, 60);
+        seed(&app, &dir, "k", &path_str(&img), 10, 1);
+        expire_now(&mut app, ts);
+
+        app.sweep_expired_messages();
+
+        assert!(img.exists(), "not siggy's file");
+        assert!(!thumb_file(&dir, "k").exists());
+        assert!(rows(&app).is_empty());
+    }
+
+    /// A message that expired while siggy was closed, never loaded into
+    /// memory: the startup purge in `load_from_db` evicts its thumbnail
+    /// from the DB row alone. The image is outside the download dir with
+    /// no provenance row, so the #794 hook can't be what evicts it.
+    #[rstest]
+    fn startup_purge_evicts_thumbnail_of_db_only_expired_message(mut app: App) {
+        let dir = with_cache(&mut app);
+        with_download_dir(&mut app);
+        let img = put_file(&test_tempdir(), "sent.png");
+        app.db.upsert_conversation("+1", "Alice", false).unwrap();
+        insert_expired_row(&app, "+1", 1000, &image_body(&img));
+        seed(&app, &dir, "k", &path_str(&img), 10, 1);
+        seed(&app, &dir, "k-other", "/elsewhere/b.png", 10, 2);
+        assert!(app.store.conversations.is_empty(), "nothing loaded yet");
+
+        app.load_from_db().unwrap();
+
+        assert!(
+            app.db.load_messages_page("+1", 10, 0).unwrap().is_empty(),
+            "expired row is purged"
+        );
+        assert!(img.exists(), "not siggy's file");
+        assert!(!thumb_file(&dir, "k").exists(), "its thumbnail is deleted");
+        let keys: Vec<String> = rows(&app).into_iter().map(|r| r.key).collect();
+        assert_eq!(keys, vec!["k-other"]);
+    }
+
+    #[rstest]
+    fn expired_link_preview_image_evicts_its_thumbnail(mut app: App) {
+        let dir = with_cache(&mut app);
+        let dl = with_download_dir(&mut app);
+        let thumb = put_file(&dl, "preview.jpg");
+        let ts = 1_700_000_103_000;
+        receive(
+            &mut app,
+            ts,
+            Some("look https://example.com"),
+            &[],
+            Some((&thumb, true)),
+            60,
+        );
+        seed(&app, &dir, "k", &path_str(&thumb), 10, 1);
+        expire_now(&mut app, ts);
+
+        app.sweep_expired_messages();
+
+        assert!(!thumb_file(&dir, "k").exists());
+        assert!(rows(&app).is_empty());
+    }
+
+    #[rstest]
+    fn remote_delete_evicts_thumbnail(mut app: App) {
+        let dir = with_cache(&mut app);
+        let dl = with_download_dir(&mut app);
+        let img = put_file(&dl, "a.png");
+        let ts = 1_700_000_104_000;
+        receive(&mut app, ts, None, &[(&img, true)], None, 0);
+        seed(&app, &dir, "k", &path_str(&img), 10, 1);
+
+        remote_delete(&mut app, "+1", ts);
+
+        assert!(!thumb_file(&dir, "k").exists());
+        assert!(rows(&app).is_empty());
+    }
+
+    #[rstest]
+    fn remote_delete_of_an_image_siggy_does_not_own_evicts_thumbnail(mut app: App) {
+        let dir = with_cache(&mut app);
+        with_download_dir(&mut app);
+        let img = put_file(&test_tempdir(), "theirs.png");
+        let ts = 1_700_000_105_000;
+        receive(&mut app, ts, None, &[(&img, false)], None, 0);
+        seed(&app, &dir, "k", &path_str(&img), 10, 1);
+
+        remote_delete(&mut app, "+1", ts);
+
+        assert!(img.exists());
+        assert!(!thumb_file(&dir, "k").exists());
+    }
+
+    /// Guard: a rejected remote delete (not the author) evicts nothing.
+    #[rstest]
+    fn remote_delete_by_non_author_keeps_thumbnail(mut app: App) {
+        let dir = with_cache(&mut app);
+        let dl = with_download_dir(&mut app);
+        let img = put_file(&dl, "a.png");
+        let ts = 1_700_000_106_000;
+        receive(&mut app, ts, None, &[(&img, true)], None, 0);
+        seed(&app, &dir, "k", &path_str(&img), 10, 1);
+
+        remote_delete(&mut app, "+2", ts);
+
+        assert!(thumb_file(&dir, "k").exists());
+        assert_eq!(rows(&app).len(), 1);
+    }
+
+    #[rstest]
+    fn deleting_a_conversation_evicts_its_thumbnails(mut app: App) {
+        let dir = with_cache(&mut app);
+        let dl = with_download_dir(&mut app);
+        let img = put_file(&dl, "a.png");
+        receive(&mut app, 1_700_000_107_000, None, &[(&img, true)], None, 0);
+        seed(&app, &dir, "k", &path_str(&img), 10, 1);
+        seed(&app, &dir, "k-other", "/elsewhere/b.png", 10, 2);
+        app.active_conversation = Some("+1".to_string());
+
+        app.delete_active_conversation();
+
+        assert!(!thumb_file(&dir, "k").exists());
+        let keys: Vec<String> = rows(&app).into_iter().map(|r| r.key).collect();
+        assert_eq!(keys, vec!["k-other"]);
+    }
+
+    // --- settings ---
+
+    #[test]
+    fn image_cache_toggle_round_trips_through_config() {
+        let dir = test_tempdir();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "theme = \"Nord\"\n").unwrap();
+        let mut app = App::new(
+            "+10000000000".to_string(),
+            Database::open_in_memory().unwrap(),
+            &path,
+        );
+        assert!(app.setting_value(crate::app::SETTING_IMAGE_CACHE));
+
+        app.toggle_setting(crate::app::SETTING_IMAGE_CACHE);
+        assert!(!app.image.thumbs.enabled);
+        app.save_settings();
+
+        let written = crate::config::Config::load_from(&path, None).unwrap();
+        assert!(!written.image_cache);
+        assert_eq!(written.image_cache_max_mb, 200);
+        let mut fresh = App::new(
+            "+10000000000".to_string(),
+            Database::open_in_memory().unwrap(),
+            &path,
+        );
+        fresh.apply_settings_from_config(&written);
+        assert!(!fresh.image.thumbs.enabled);
+    }
+
+    #[test]
+    fn config_without_cache_keys_uses_defaults() {
+        let c: crate::config::Config = toml::from_str("theme = \"Nord\"\n").unwrap();
+        assert!(c.image_cache);
+        assert_eq!(c.image_cache_max_mb, 200);
+        let c: crate::config::Config =
+            toml::from_str("image_cache = false\nimage_cache_max_mb = 50\n").unwrap();
+        assert!(!c.image_cache);
+        assert_eq!(c.image_cache_max_mb, 50);
+    }
+
+    #[rstest]
+    fn settings_label_shows_the_cache_size(mut app: App) {
+        let dir = with_cache(&mut app);
+        seed(&app, &dir, "a", "/s/a.jpg", 12_897_484, 1);
+
+        app.open_overlay(OverlayKind::Settings);
+
+        let backend = ratatui::backend::TestBackend::new(100, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let text: String = (0..buf.area.height)
+            .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+            .map(|(x, y)| buf[(x, y)].symbol().to_string())
+            .collect();
+        assert!(text.contains("Image cache (12.3 MB)"), "{text}");
+    }
+
+    /// Bench (#788): cold (empty cache) vs warm renders of N large JPEGs
+    /// through the real `ensure_active_images` path on a multi-thread
+    /// runtime. Run in release:
+    /// `cargo test --release thumb_cache_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark; run explicitly in release"]
+    fn thumb_cache_bench() {
+        const N: usize = 12;
+        let tmp = test_tempdir();
+        let paths: Vec<String> = (0..N)
+            .map(|i| path_str(&write_jpeg(&tmp, &format!("bench-{i}.jpg"), 4000, 3000)))
+            .collect();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = rt.enter();
+        let mut app = App::new(
+            "+10000000000".to_string(),
+            Database::open_in_memory().unwrap(),
+            &tmp.join("config.toml"),
+        );
+        app.image.image_mode = crate::domain::ImageMode::Halfblock;
+        app.image.thumbs.dir = Some(tmp.join("cache"));
+        app.store
+            .get_or_create_conversation("+1", "Alice", false, &app.db);
+        app.active_conversation = Some("+1".to_string());
+        app.scroll.offset = 0;
+
+        let run = |app: &mut App| -> Duration {
+            let conv = app.store.conversations.get_mut("+1").unwrap();
+            conv.messages.clear();
+            for (i, p) in paths.iter().enumerate() {
+                let mut m = outgoing_sending_msg(1000 + i as i64, "[image: bench.jpg]");
+                m.image_path = Some(p.clone());
+                conv.messages.push(m);
+            }
+            app.image.scan_signature = None;
+            let start = std::time::Instant::now();
+            loop {
+                app.ensure_active_images();
+                if app.store.conversations["+1"]
+                    .messages
+                    .iter()
+                    .all(|m| m.image_lines.is_some())
+                {
+                    break start.elapsed();
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let cold = run(&mut app);
+        let warm = run(&mut app);
+        app.image.thumbs.enabled = false;
+        let uncached = run(&mut app);
+        println!(
+            "thumb_cache_bench: N={N} 4000x3000 JPEG, caps {}x{} cells, concurrency {}: \
+             cache off {} ms, cold {} ms, warm {} ms ({} thumbs)",
+            app.image.image_max_width,
+            app.image.image_max_height,
+            crate::image_render::max_render_concurrency(),
+            uncached.as_millis(),
+            cold.as_millis(),
+            warm.as_millis(),
+            rows(&app).len()
+        );
     }
 }

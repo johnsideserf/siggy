@@ -54,6 +54,15 @@ fn preview_image_path(link_preview: Option<&str>) -> Option<String> {
     preview.image_path.filter(|p| !p.is_empty())
 }
 
+/// The image/attachment path and link-preview image path of one message
+/// row, as written (not normalized). Used to evict the thumbnail cache
+/// (#788) for rows that expire or are deleted; over-matching there only
+/// drops our own cached copies, so sender-controlled bodies are fine.
+pub(crate) fn row_file_paths(body: &str, link_preview: Option<&str>, out: &mut Vec<String>) {
+    out.extend(attachment_body_path(body));
+    out.extend(preview_image_path(link_preview));
+}
+
 /// Every path a surviving row may refer to, in [`norm`] form: its
 /// attachment path, its link-preview image, and any other `file://` URI in
 /// the body. Deliberately broad, since over-matching only ever keeps a file.

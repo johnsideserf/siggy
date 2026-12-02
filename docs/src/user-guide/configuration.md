@@ -48,6 +48,8 @@ image_mode = "halfblock"
 image_max_width = 40
 preview_image_max_width = 30
 image_max_height = 30
+image_cache = true
+image_cache_max_mb = 200
 sixel_max_colors = 256
 sixel_diffusion = 0.875
 show_link_previews = true
@@ -88,6 +90,8 @@ install_method = "auto"
 | `image_max_width` | int | `40` | Maximum attachment image width in terminal cells |
 | `preview_image_max_width` | int | `30` | Maximum link preview thumbnail width in terminal cells |
 | `image_max_height` | int | `30` | Maximum image height in terminal cell rows |
+| `image_cache` | bool | `true` | Keep small copies of rendered images on disk, so they show up fast again after a restart (see [Image thumbnail cache](features.md#image-thumbnail-cache)). Also the **Image cache** toggle in `/settings`. Turning it off stops reading and writing the cache but keeps the files already there; `/clearcache` deletes them |
+| `image_cache_max_mb` | int | `200` | Size cap of the image cache per account, in MB. When it is exceeded, the least recently used thumbnails are deleted until it is under 90% of the cap |
 | `sixel_max_colors` | int | `256` | Maximum Sixel palette colors (`2`-`256`) |
 | `sixel_diffusion` | float | `0.875` | Sixel Floyd-Steinberg diffusion strength (`0.0`-`1.0`) |
 | `audio_player` | string | *(unset)* | Command for inline voice message playback, e.g. `"mpv --no-config"`. Leave unset to autodetect a player on PATH (mpv, ffplay, afplay, cvlc, paplay, aplay) |

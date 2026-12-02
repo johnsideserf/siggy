@@ -21,8 +21,8 @@ use ratatui::{
 
 use super::super::{SETTINGS_POPUP_HEIGHT, SETTINGS_POPUP_WIDTH, centered_popup};
 use crate::app::{
-    App, SETTINGS, SETTINGS_SECTION_DISPLAY, SETTINGS_SECTION_INTERFACE, SETTINGS_SECTION_MESSAGES,
-    SettingDef,
+    App, SETTING_IMAGE_CACHE, SETTINGS, SETTINGS_SECTION_DISPLAY, SETTINGS_SECTION_INTERFACE,
+    SETTINGS_SECTION_MESSAGES, SettingDef,
 };
 
 pub(in crate::ui) fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
@@ -64,9 +64,16 @@ pub(in crate::ui) fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
         } else {
             Style::default().fg(theme.fg_muted)
         };
+        let label = match app.image.thumbs.size_bytes {
+            // "Image cache (12.3 MB)": the indexed size, read on open (#788).
+            Some(bytes) if i == SETTING_IMAGE_CACHE => {
+                format!("{} ({})", def.label, crate::thumb_cache::format_mb(bytes))
+            }
+            _ => def.label.to_string(),
+        };
         lines.push(Line::from(vec![
             Span::styled(format!("    {} ", checkbox), check_style),
-            Span::styled(def.label.to_string(), style),
+            Span::styled(label, style),
         ]));
     };
 

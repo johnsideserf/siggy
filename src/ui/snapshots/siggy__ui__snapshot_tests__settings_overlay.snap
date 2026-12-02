@@ -1,24 +1,23 @@
 ---
 source: src/ui/mod.rs
-assertion_line: 698
 expression: output
 ---
  Chats               │╭ Alice ─────────────────────────────────────────────────────────────────────╮
-  ? +15550007777 (1) ││[08:00] <Alice> Good morning! How's your day going?                         │
-  • ##Family (2)     ││  ╭ Settings ──────────────────────────────────────╮                        │
-  • Carol (1)        ││● │  Notifications                                 │                        │
-    ##Rust Devs      ││  │    [x] Direct message notifications            │                        │
-    Bob              ││[0│    [x] Group message notifications             │ a run                  │
-▸   Alice            ││● │    [ ] Desktop notifications                   │bed before 7            │
-    Dave             ││[0│    Notification preview: full                  │e habit                 │
-                     ││● │  Display                                       │                        │
-                     ││[0│    [x] Link previews                           │tomatic                 │
-                     ││  │    [ ] Date separators                         │                        │
-                     ││[0│    [x] Read receipts                           │t too                   │
-                     ││✓ │    [x] Receipt colors                          │                        │
-                     ││[0│    [ ] Nerd Font icons                         │                        │
-                     ││[0│    [ ] Emoji to text                           │/localmarket.example.com│
-                     ││  │    [x] Show usernames                          │                        │
+  ? +15550007777 (1) ││[0╭ Settings ──────────────────────────────────────╮                        │
+  • ##Family (2)     ││  │  Notifications                                 │                        │
+  • Carol (1)        ││● │    [x] Direct message notifications            │                        │
+    ##Rust Devs      ││  │    [x] Group message notifications             │                        │
+    Bob              ││[0│    [ ] Desktop notifications                   │ a run                  │
+▸   Alice            ││● │    Notification preview: full                  │bed before 7            │
+    Dave             ││[0│  Display                                       │e habit                 │
+                     ││● │    [x] Link previews                           │                        │
+                     ││[0│    [ ] Date separators                         │tomatic                 │
+                     ││  │    [x] Read receipts                           │                        │
+                     ││[0│    [x] Receipt colors                          │t too                   │
+                     ││✓ │    [ ] Nerd Font icons                         │                        │
+                     ││[0│    [ ] Emoji to text                           │                        │
+                     ││[0│    [x] Show usernames                          │/localmarket.example.com│
+                     ││  │    [x] Image cache                             │                        │
                      ││  │    Image mode: halfblock                       │ry Saturday…            │
                      ││  │  Messages                                      │                        │
                      ││○ │    [x] Show reactions                          │                        │
@@ -29,7 +28,7 @@ expression: output
                      ││[0│    [x] Mouse support                           │                        │
                      ││  │    [ ] Sidebar on right                        │                        │
                      │╰──│    Customize...                                │────────────────────────╯
-                     │╭──╰────────────────────────────────────────────────╯────────────────────────╮
-                     ││  Type a message...                                                         │
+                     │╭──│  Play a sound for incoming direct messages     │────────────────────────╮
+                     ││  ╰────────────────────────────────────────────────╯                        │
                      │╰────────────────────────────────────────────────────────────────────────────╯
  [INSERT] │  ● connected │ Alice │ 7 chats

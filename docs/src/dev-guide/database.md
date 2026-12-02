@@ -165,6 +165,36 @@ CREATE INDEX idx_attachment_files_msg ON attachment_files(conversation_id, times
 - No foreign key: no other table cascades from `conversations`. Deleting a
   conversation or "delete for me" leaves the rows in place.
 
+### `image_thumbs`
+
+Index of the on-disk image thumbnail cache (v19, #788, `src/thumb_cache.rs`):
+one row per `<key>.png` in the account's cache directory
+(`<cache_dir>/siggy/thumbs/<hash of the DB path>/`).
+
+```sql
+CREATE TABLE image_thumbs (
+    key          TEXT PRIMARY KEY,
+    src_path     TEXT NOT NULL,
+    bytes        INTEGER NOT NULL,
+    last_used_ms INTEGER NOT NULL
+);
+
+CREATE INDEX idx_image_thumbs_src ON image_thumbs(src_path);
+```
+
+- `key` hashes the original's canonical path, size and mtime, the render caps
+  and a format version, so an edited original gets a new key.
+- The file system decides hits (the render task checks the file exists); this
+  table is the LRU order (`last_used_ms`, never filesystem atime) and the size
+  total for the `image_cache_max_mb` cap. Rows are written on the UI thread
+  when a render reports the thumbnail it used or wrote.
+- `src_path` is the original as the message refers to it, so the thumbnails of
+  a message's images are evicted when it expires, is remotely deleted, or its
+  conversation is deleted, and with every file `remove_attachment_files`
+  deletes.
+- A startup sweep drops rows whose file is missing, files with no row, and
+  thumbnails whose original is gone, then applies the cap.
+
 ## Migrations
 
 Migrations are version-based and run sequentially in `Database::migrate()`:
@@ -189,6 +219,7 @@ Migrations are version-based and run sequentially in `Database::migrate()`:
 | 16 | Add `entry_seq` column to `messages` (backfilled per message key) and a partial unique index on incoming rows `(conversation_id, sender_id, timestamp_ms, entry_seq)` for replay deduplication |
 | 17 | Create `native_journal` table (native backend receive journal; unused under signal-cli) |
 | 18 | Create `attachment_files` table and its `(conversation_id, timestamp_ms)` index (attachment provenance for cleanup) |
+| 19 | Create `image_thumbs` table and its `src_path` index (image thumbnail cache index) |
 
 Each migration is wrapped in a transaction. The `schema_version` table tracks
 the current version.

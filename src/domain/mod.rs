@@ -25,7 +25,8 @@ mod typing;
 pub use emoji_picker::{CATEGORIES, EmojiPickerAction, EmojiPickerSource, EmojiPickerState};
 pub use file_picker::{FilePickerOutcome, FilePickerState};
 pub use image::{
-    ImageDimsResult, ImageMode, ImageRenderResult, ImageState, LinkRegion, VisibleImage,
+    ImageDimsResult, ImageMode, ImageRenderResult, ImageState, LinkRegion, ThumbEvent, ThumbRecord,
+    VisibleImage,
 };
 pub use input::InputState;
 pub use lock::{LockPhase, LockState};

@@ -34,6 +34,7 @@ pub(in crate::ui) fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
         ("/contacts", "Browse contacts"),
         ("/settings", "Open settings"),
         ("/keybindings", "Configure keybindings"),
+        ("/clearcache", "Delete cached image thumbnails"),
         ("/lock", "Lock the session"),
         ("/lock-reset", "Change the lock passphrase"),
         ("/quit", "Exit siggy"),

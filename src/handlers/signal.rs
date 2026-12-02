@@ -1255,6 +1255,24 @@ fn handle_remote_delete(app: &mut App, conv_id: &str, sender: &str, target_times
         ));
         return;
     }
+    // Evict the cached thumbnails of every image the message showed (#788),
+    // before its paths are wiped below. Our own cache, so always safe, even
+    // for an original siggy doesn't own (e.g. an outgoing photo).
+    let mut image_paths = Vec::new();
+    if let Some(conv) = app.store.conversations.get(conv_id) {
+        for m in conv
+            .messages
+            .iter()
+            .filter(|m| m.timestamp_ms == target_timestamp)
+        {
+            crate::thumb_cache::message_image_paths(m, &mut image_paths);
+        }
+    }
+    app.evict_thumbs_for(&image_paths);
+    match app.db.message_file_ref_rows(conv_id, target_timestamp) {
+        Ok(rows) => app.evict_thumbs_for_rows(&rows),
+        Err(e) => crate::debug_log::logf(format_args!("message_file_ref_rows: {e}")),
+    }
     // One message is several rows sharing its timestamp (text body + one per
     // attachment): mark them all, not just the first match.
     if let Some(conv) = app.store.conversations.get_mut(conv_id) {

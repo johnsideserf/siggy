@@ -177,6 +177,10 @@ pub fn handle_input(app: &mut App) -> Option<SendRequest> {
             preview(app, opt_url);
             None
         }
+        InputAction::ClearCache => {
+            app.clear_thumb_cache();
+            None
+        }
         InputAction::TriggersReload => {
             app.triggers = crate::trigger::TriggerEngine::load_default();
             for warning in &app.triggers.warnings {
