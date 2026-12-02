@@ -11,9 +11,13 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 
-/// State for the messages-pane scroll viewport and message focus cursor.
+/// State for the messages-pane scroll viewport and message focus cursor,
+/// plus the help overlay's scroll position.
 #[derive(Default)]
 pub struct ScrollState {
+    /// Help overlay scroll position (#798). Not message-pane state; nested
+    /// here to keep the `App` field-count ratchet flat.
+    pub help: super::HelpOverlayState,
     /// Scroll offset for messages (`0` = bottom of conversation).
     pub offset: usize,
     /// Saved scroll positions per conversation: `(offset, focused_index)`.

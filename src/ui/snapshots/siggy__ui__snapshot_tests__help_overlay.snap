@@ -29,6 +29,6 @@ expression: output
                      │││  PgUp / PgDn         Scroll messages               │                      │
                      │╰│  Ctrl+Left / Ctrl+RightResize sidebar              │──────────────────────╯
                      │╭│  Ctrl+l              Lock the session              │──────────────────────╮
-                     │││  F12                 Scramble the display          │                      │
-                     │╰╰────────────────────────────────────────────────────╯──────────────────────╯
+                     │││  j/k ↑/↓ PgUp/PgDn scroll · any other key closes   │                      │
+                     │╰╰─────────────────────────────────────────── 1–25/56 ╯──────────────────────╯
  [INSERT] │  ● connected │ Alice │ 7 chats

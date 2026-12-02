@@ -54,6 +54,28 @@ pub struct ActionMenuState {
     pub index: usize,
 }
 
+/// Scroll state for the help overlay (#798). Held in
+/// [`ScrollState::help`](super::ScrollState) to keep the `App` field-count
+/// ratchet flat.
+pub struct HelpOverlayState {
+    /// First visible content line. Keys move it freely; the next draw clamps
+    /// it so the last page is full (and a resize can't leave it past the end).
+    pub offset: usize,
+    /// Content rows shown at the last draw (popup inner height minus the
+    /// pinned footer row). Sizes PageUp/PageDown.
+    pub content_height: usize,
+}
+
+impl Default for HelpOverlayState {
+    fn default() -> Self {
+        Self {
+            offset: 0,
+            // Until the first draw reports the real height.
+            content_height: 10,
+        }
+    }
+}
+
 /// State for the settings overlay and its Customize sub-overlay.
 #[derive(Default)]
 pub struct SettingsOverlayState {

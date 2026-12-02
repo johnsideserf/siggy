@@ -313,6 +313,15 @@ pub fn handle_mouse_event(app: &mut App, event: MouseEvent) -> Option<SendReques
 
     // When overlays are open, translate scroll to j/k navigation and Esc on outside click
     if app.has_overlay() {
+        // Help scrolls by 3 lines per wheel notch, like the message pane (#798).
+        if app.is_overlay(OverlayKind::Help) {
+            match event.kind {
+                MouseEventKind::ScrollUp => app.scroll_help(-3),
+                MouseEventKind::ScrollDown => app.scroll_help(3),
+                _ => {}
+            }
+            return None;
+        }
         match event.kind {
             MouseEventKind::ScrollUp => app.handle_overlay_key(KeyCode::Char('k')),
             MouseEventKind::ScrollDown => app.handle_overlay_key(KeyCode::Char('j')),
@@ -819,6 +828,23 @@ pub fn handle_global_key(app: &mut App, modifiers: KeyModifiers, code: KeyCode) 
     // autocomplete, ... - #733). Exempt: MessageRequest auto-opens on
     // unaccepted conversations and would otherwise trap sidebar cycling;
     // SidebarFilter is documented to be cleared by Tab switching (#240).
+    // The help overlay pages with PageUp/PageDown (global message-scroll
+    // bindings in every profile) and Ctrl+d/Ctrl+u (#798). Overlay handlers
+    // only see the KeyCode, so the Ctrl pair is translated here.
+    if app.is_overlay(OverlayKind::Help) {
+        match (modifiers, code) {
+            (_, KeyCode::PageUp | KeyCode::PageDown) => return false,
+            (KeyModifiers::CONTROL, KeyCode::Char('d')) => {
+                app.handle_help_key(KeyCode::PageDown);
+                return true;
+            }
+            (KeyModifiers::CONTROL, KeyCode::Char('u')) => {
+                app.handle_help_key(KeyCode::PageUp);
+                return true;
+            }
+            _ => {}
+        }
+    }
     let overlay_owns_tab = app.has_overlay()
         && !matches!(
             app.active_overlay(),
@@ -998,7 +1024,7 @@ pub fn handle_overlay_key(app: &mut App, code: KeyCode) -> (bool, Option<SendReq
             (true, send)
         }
         OverlayKind::Help => {
-            app.close_overlay();
+            app.handle_help_key(code);
             (true, None)
         }
         OverlayKind::Verify => {
