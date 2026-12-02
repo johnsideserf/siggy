@@ -2,8 +2,10 @@
 
 ## Continuous integration
 
-CI runs automatically on every push and pull request via
-`.github/workflows/ci.yml`.
+CI runs on every pull request against `master` or a `release/**` branch,
+and on pushes to those branches, via `.github/workflows/ci.yml`. A feature
+branch gets its CI from its pull request, so push it and open the PR to see
+results. A new push to a PR cancels that PR's run in progress.
 
 ### CI pipeline
 
@@ -13,9 +15,16 @@ CI runs automatically on every push and pull request via
 | Test | `cargo test --locked` on Linux, macOS and Windows, through `scripts/check-test-tmpdir.sh`, which fails if the run leaves anything in a fresh temp dir |
 | MSRV | `cargo check --locked` on the `rust-version` declared in `Cargo.toml` |
 | Native lane | clippy and tests with `--no-default-features --features native-backend` (informational) |
-| Fuzz | 60 seconds per `cargo fuzz` target |
 
 CI must pass before merging any PR.
+
+### Fuzzing
+
+`.github/workflows/fuzz.yml` runs every `cargo fuzz` target for 60 seconds
+on each pull request, and for 10 minutes nightly on `master` (also runnable
+by hand from the Actions tab). A crash uploads its input as a workflow
+artifact; reproduce it with `cargo +nightly fuzz run <target> <file>`. It
+isn't a required check.
 
 ### Security audit
 
