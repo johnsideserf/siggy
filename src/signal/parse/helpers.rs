@@ -47,7 +47,104 @@ pub(super) fn sticker_local_path(pack_id: &str, sticker_id: i64) -> Option<Strin
         .map(|path| path.to_string_lossy().into_owned())
 }
 
-pub(super) fn parse_attachment(
+/// Last 8 chars of an attachment id, used to make generated or clashing
+/// file names unique.
+fn short_id(id: &str) -> &str {
+    match id.char_indices().rev().nth(7) {
+        Some((i, _)) => &id[i..],
+        None => id,
+    }
+}
+
+/// Strip path separators and traversal sequences from a file name so it
+/// can't write outside the download directory.
+fn sanitize_file_name(name: &str) -> String {
+    name.replace(['/', '\\'], "_").replace("..", "_")
+}
+
+/// `download_dir.join(name)` if it resolves inside `download_dir`
+/// (defense-in-depth against traversal and symlinks pointing out).
+fn contained_path(download_dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    let dest = download_dir.join(name);
+    let canon_dir = download_dir
+        .canonicalize()
+        .unwrap_or_else(|_| download_dir.to_path_buf());
+    let canon_dest = dest.canonicalize().unwrap_or_else(|_| canon_dir.join(name));
+    canon_dest.starts_with(&canon_dir).then_some(dest)
+}
+
+/// Whether two files have the same bytes. Compares lengths first, then
+/// streams both in chunks, so large attachments are never read whole.
+fn same_content(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let (mut fa, mut fb) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
+    if fa.metadata()?.len() != fb.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut ba, mut bb) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
+    loop {
+        let n = fa.read(&mut ba)?;
+        if n == 0 {
+            // Equal lengths, so `b` must be at its end too.
+            return Ok(fb.read(&mut bb[..1])? == 0);
+        }
+        fb.read_exact(&mut bb[..n])?;
+        if ba[..n] != bb[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+/// Outcome of trying to put `src` at one candidate path.
+enum Placement {
+    /// We created the file and copied `src` into it.
+    Created,
+    /// A file with the same bytes is already there.
+    Same,
+    /// Something else holds the name: try the next candidate.
+    Taken,
+    /// Creating or writing failed: fall back to `src`.
+    Failed,
+}
+
+/// Put `src` at `dest` without ever touching a file that's already there.
+/// `create_new` makes the existence check and the create one atomic step,
+/// so a file appearing between a check and the copy can't be overwritten.
+fn place_at(src: &std::path::Path, dest: &std::path::Path) -> Placement {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut out = match opts.open(dest) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return match same_content(src, dest) {
+                Ok(true) => Placement::Same,
+                // Different bytes, or unreadable: not ours to reuse.
+                _ => Placement::Taken,
+            };
+        }
+        Err(_) => return Placement::Failed,
+    };
+    let copied = std::fs::File::open(src).and_then(|mut input| std::io::copy(&mut input, &mut out));
+    drop(out);
+    match copied {
+        Ok(_) => Placement::Created,
+        Err(_) => {
+            let _ = std::fs::remove_file(dest);
+            Placement::Failed
+        }
+    }
+}
+
+/// Most suffixed names (`-2`, `-3`, ...) tried after `<stem>-<shortid>`
+/// before giving up and pointing at signal-cli's own copy.
+const MAX_NAME_SUFFIX: u32 = 100;
+
+pub(crate) fn parse_attachment(
     value: &serde_json::Value,
     download_dir: &std::path::Path,
 ) -> Option<Attachment> {
@@ -66,12 +163,7 @@ pub(super) fn parse_attachment(
     let mut effective_name = filename.clone().unwrap_or_else(|| {
         let ext = mime_to_ext(&content_type);
         // Use last 8 chars of attachment ID for uniqueness
-        let short_id = if id.len() > 8 {
-            &id[id.len() - 8..]
-        } else {
-            &id
-        };
-        format!("{short_id}.{ext}")
+        format!("{}.{ext}", short_id(&id))
     });
 
     // Strip doubled extension (e.g. "photo.jpg.jpg" → "photo.jpg")
@@ -85,71 +177,94 @@ pub(super) fn parse_attachment(
 
     // Sanitize filename: strip path separators and traversal sequences
     // to prevent writes outside the download directory.
-    effective_name = effective_name.replace(['/', '\\'], "_").replace("..", "_");
+    effective_name = sanitize_file_name(&effective_name);
     if effective_name.is_empty() {
-        let short_id = if id.len() > 8 {
-            &id[id.len() - 8..]
-        } else {
-            &id
-        };
-        effective_name = format!("{short_id}.bin");
+        effective_name = format!("{}.bin", short_id(&id));
     }
 
-    let dest = download_dir.join(&effective_name);
+    let dest = contained_path(download_dir, &effective_name)?;
 
-    // Defense-in-depth: verify resolved path stays within download directory.
-    let canon_dir = download_dir
-        .canonicalize()
-        .unwrap_or_else(|_| download_dir.to_path_buf());
-    let canon_dest = dest
-        .canonicalize()
-        .unwrap_or_else(|_| canon_dir.join(&effective_name));
-    if !canon_dest.starts_with(&canon_dir) {
-        return None;
-    }
+    // Find source: "file" field from JSON, or signal-cli's attachment storage
+    let src = value
+        .get("file")
+        .and_then(|v| v.as_str())
+        .map(std::path::PathBuf::from)
+        .or_else(|| find_signal_cli_attachment(&id, &content_type))
+        .filter(|p| p.exists());
+    let readable_src = src.as_deref().filter(|p| {
+        std::fs::File::open(p)
+            .and_then(|f| f.metadata())
+            .is_ok_and(|m| m.is_file())
+    });
 
-    // Set only when `std::fs::copy` into `dest` succeeds below (#787).
-    let mut created_by_siggy = false;
-    // Try to find the source file: explicit "file" field, or signal-cli's attachment dir
-    let local_path = if dest.exists() {
-        // Already there (copied previously, or a file of the same name that
-        // isn't this message's, #793): reused, so not created by siggy.
-        Some(dest.to_string_lossy().to_string())
-    } else {
-        // Find source: "file" field from JSON, or signal-cli's attachment storage
-        let src = value
-            .get("file")
-            .and_then(|v| v.as_str())
-            .map(std::path::PathBuf::from)
-            .or_else(|| find_signal_cli_attachment(&id, &content_type));
-
-        if let Some(src) = src.filter(|p| p.exists()) {
-            let _ = std::fs::create_dir_all(download_dir);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ =
-                    std::fs::set_permissions(download_dir, std::fs::Permissions::from_mode(0o700));
-            }
-            match std::fs::copy(&src, &dest) {
-                Ok(_) => {
-                    created_by_siggy = true;
-                    Some(dest.to_string_lossy().to_string())
-                }
-                Err(_) => Some(src.to_string_lossy().to_string()),
-            }
-        } else {
-            None
+    let (final_name, local_path, created_by_siggy) = if let Some(readable) = readable_src {
+        let _ = std::fs::create_dir_all(download_dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(download_dir, std::fs::Permissions::from_mode(0o700));
         }
+        place_attachment(readable, &effective_name, short_id(&id), download_dir)
+    } else {
+        // No usable source (missing, a directory, or unreadable): with
+        // nothing to compare against we can't tell whether an existing
+        // `dest` is this attachment, so keep the pre-#793 behaviour: reuse
+        // it (not created by siggy), else point at the source if it exists
+        // (the old copy-failure path), else no file.
+        let local = if dest.exists() {
+            Some(dest.to_string_lossy().into_owned())
+        } else {
+            src.map(|p| p.to_string_lossy().into_owned())
+        };
+        (effective_name, local, false)
     };
 
     Some(Attachment {
         id,
         content_type,
-        filename: Some(effective_name),
+        filename: Some(final_name),
         local_path,
         created_by_siggy,
     })
+}
+
+/// Save `src` into `download_dir` under `name`, or, if a file with other
+/// bytes already holds that name (#793), under `<stem>-<shortid>.<ext>`,
+/// then `<stem>-<shortid>-2.<ext>`, ... A file with the same bytes is
+/// reused. Returns `(name shown, local_path, created_by_siggy)`, where
+/// `created_by_siggy` is true only when this call wrote the file (#787).
+fn place_attachment(
+    src: &std::path::Path,
+    name: &str,
+    short_id: &str,
+    download_dir: &std::path::Path,
+) -> (String, Option<String>, bool) {
+    let (stem, ext) = match name.rfind('.') {
+        // A leading dot (".bashrc") is part of the name, not an extension.
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    let candidates = std::iter::once(name.to_string())
+        .chain(std::iter::once(format!("{stem}-{short_id}{ext}")))
+        .chain((2..=MAX_NAME_SUFFIX).map(|n| format!("{stem}-{short_id}-{n}{ext}")));
+    let fallback = || Some(src.to_string_lossy().into_owned());
+    for candidate in candidates {
+        let candidate = sanitize_file_name(&candidate);
+        let Some(dest) = contained_path(download_dir, &candidate) else {
+            continue;
+        };
+        let local = Some(dest.to_string_lossy().into_owned());
+        match place_at(src, &dest) {
+            Placement::Created => return (candidate, local, true),
+            Placement::Same => return (candidate, local, false),
+            Placement::Taken => {}
+            Placement::Failed => return (name.to_string(), fallback(), false),
+        }
+    }
+    crate::debug_log::logf(format_args!(
+        "attachment {name}: no free name after {MAX_NAME_SUFFIX} suffixes, using source"
+    ));
+    (name.to_string(), fallback(), false)
 }
 
 /// Parse link previews from a dataMessage / sentMessage object.
@@ -388,8 +503,10 @@ mod tests {
         assert!(dest.is_file());
     }
 
+    /// #793: an existing file of the same name but other bytes is never
+    /// touched or reused; the incoming one gets its own suffixed file.
     #[test]
-    fn parse_attachment_reusing_existing_dest_is_not_created_by_siggy() {
+    fn parse_attachment_name_clash_with_user_file_gets_own_file() {
         let src_dir = tempfile::tempdir().unwrap();
         let dl = tempfile::tempdir().unwrap();
         let src = src_dir.path().join("blob");
@@ -399,12 +516,183 @@ mod tests {
 
         let att = parse_attachment(&att_json(&src, "secret.pdf"), dl.path()).unwrap();
 
+        let own = dl.path().join("secret-12345678.pdf");
+        assert!(att.created_by_siggy, "siggy wrote the suffixed file");
+        assert_eq!(att.local_path.as_deref(), Some(&*own.to_string_lossy()));
+        assert_eq!(att.filename.as_deref(), Some("secret-12345678.pdf"));
+        assert_eq!(std::fs::read(&own).unwrap(), b"attacker");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"user's own");
+    }
+
+    /// Guard: an existing file with identical bytes is reused, and since
+    /// siggy did not write it this time, it is not ours to delete.
+    #[test]
+    fn parse_attachment_reusing_identical_existing_dest_is_not_created_by_siggy() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dl = tempfile::tempdir().unwrap();
+        let src = src_dir.path().join("blob");
+        std::fs::write(&src, b"same bytes").unwrap();
+        let existing = dl.path().join("secret.pdf");
+        std::fs::write(&existing, b"same bytes").unwrap();
+
+        let att = parse_attachment(&att_json(&src, "secret.pdf"), dl.path()).unwrap();
+
         assert!(!att.created_by_siggy, "reused file is not ours to delete");
         assert_eq!(
             att.local_path.as_deref(),
             Some(&*existing.to_string_lossy())
         );
-        assert_eq!(std::fs::read(&existing).unwrap(), b"user's own");
+        assert_eq!(att.filename.as_deref(), Some("secret.pdf"));
+        assert_eq!(std::fs::read_dir(dl.path()).unwrap().count(), 1);
+    }
+
+    /// #793: two different attachments with the same filename land in two
+    /// files, each holding its own bytes.
+    #[test]
+    fn parse_attachment_same_name_different_bytes_gives_two_files() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dl = tempfile::tempdir().unwrap();
+        let src_a = src_dir.path().join("a");
+        let src_b = src_dir.path().join("b");
+        std::fs::write(&src_a, b"first photo").unwrap();
+        std::fs::write(&src_b, b"second photo").unwrap();
+        let json = |src: &std::path::Path, id: &str| {
+            serde_json::json!({
+                "id": id, "contentType": "image/jpeg",
+                "filename": "photo.jpg", "file": src.to_string_lossy(),
+            })
+        };
+
+        let a = parse_attachment(&json(&src_a, "aaaaaaaa11111111"), dl.path()).unwrap();
+        let b = parse_attachment(&json(&src_b, "bbbbbbbb22222222"), dl.path()).unwrap();
+
+        let path_a = dl.path().join("photo.jpg");
+        let path_b = dl.path().join("photo-22222222.jpg");
+        assert_eq!(a.local_path.as_deref(), Some(&*path_a.to_string_lossy()));
+        assert_eq!(b.local_path.as_deref(), Some(&*path_b.to_string_lossy()));
+        assert_eq!(b.filename.as_deref(), Some("photo-22222222.jpg"));
+        assert!(a.created_by_siggy && b.created_by_siggy);
+        assert_eq!(std::fs::read(&path_a).unwrap(), b"first photo");
+        assert_eq!(std::fs::read(&path_b).unwrap(), b"second photo");
+    }
+
+    /// Guard: replaying the same attachment reuses the file it made.
+    #[test]
+    fn parse_attachment_replay_reuses_same_file() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dl = tempfile::tempdir().unwrap();
+        let src = src_dir.path().join("blob");
+        std::fs::write(&src, b"pdf bytes").unwrap();
+
+        let first = parse_attachment(&att_json(&src, "doc.pdf"), dl.path()).unwrap();
+        let again = parse_attachment(&att_json(&src, "doc.pdf"), dl.path()).unwrap();
+
+        assert_eq!(first.local_path, again.local_path);
+        assert!(first.created_by_siggy);
+        assert!(!again.created_by_siggy);
+        assert_eq!(std::fs::read_dir(dl.path()).unwrap().count(), 1);
+    }
+
+    /// #793: the suffix chain moves on past every taken name.
+    #[test]
+    fn parse_attachment_suffix_chain_skips_taken_names() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dl = tempfile::tempdir().unwrap();
+        let src = src_dir.path().join("blob");
+        std::fs::write(&src, b"incoming").unwrap();
+        std::fs::write(dl.path().join("x.pdf"), b"one").unwrap();
+        std::fs::write(dl.path().join("x-12345678.pdf"), b"two").unwrap();
+
+        let att = parse_attachment(&att_json(&src, "x.pdf"), dl.path()).unwrap();
+
+        let want = dl.path().join("x-12345678-2.pdf");
+        assert_eq!(att.local_path.as_deref(), Some(&*want.to_string_lossy()));
+        assert_eq!(att.filename.as_deref(), Some("x-12345678-2.pdf"));
+        assert!(att.created_by_siggy);
+        assert_eq!(std::fs::read(&want).unwrap(), b"incoming");
+        assert_eq!(std::fs::read(dl.path().join("x.pdf")).unwrap(), b"one");
+        assert_eq!(
+            std::fs::read(dl.path().join("x-12345678.pdf")).unwrap(),
+            b"two"
+        );
+    }
+
+    /// When every candidate name is taken by other bytes, the attachment
+    /// points at signal-cli's own copy and nothing new is written.
+    #[test]
+    fn parse_attachment_suffix_cap_falls_back_to_source() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dl = tempfile::tempdir().unwrap();
+        let src = src_dir.path().join("blob");
+        std::fs::write(&src, b"incoming").unwrap();
+        std::fs::write(dl.path().join("x.pdf"), b"taken").unwrap();
+        std::fs::write(dl.path().join("x-12345678.pdf"), b"taken").unwrap();
+        for n in 2..=MAX_NAME_SUFFIX {
+            std::fs::write(dl.path().join(format!("x-12345678-{n}.pdf")), b"taken").unwrap();
+        }
+        let before = std::fs::read_dir(dl.path()).unwrap().count();
+
+        let att = parse_attachment(&att_json(&src, "x.pdf"), dl.path()).unwrap();
+
+        assert_eq!(att.local_path.as_deref(), Some(&*src.to_string_lossy()));
+        assert!(!att.created_by_siggy, "signal-cli's copy is not ours");
+        assert_eq!(std::fs::read_dir(dl.path()).unwrap().count(), before);
+    }
+
+    /// #793: a name without an extension gets the suffix appended.
+    #[test]
+    fn parse_attachment_no_extension_clash_appends_suffix() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dl = tempfile::tempdir().unwrap();
+        let src = src_dir.path().join("blob");
+        std::fs::write(&src, b"incoming").unwrap();
+        std::fs::write(dl.path().join("README"), b"user's").unwrap();
+
+        let att = parse_attachment(&att_json(&src, "README"), dl.path()).unwrap();
+
+        let want = dl.path().join("README-12345678");
+        assert_eq!(att.local_path.as_deref(), Some(&*want.to_string_lossy()));
+        assert!(att.created_by_siggy);
+        assert_eq!(std::fs::read(&want).unwrap(), b"incoming");
+    }
+
+    /// Guard: with no source to compare against, an existing dest is
+    /// reused as before (unchanged behaviour).
+    #[test]
+    fn parse_attachment_missing_source_reuses_existing_dest() {
+        let dl = tempfile::tempdir().unwrap();
+        let existing = dl.path().join("x.pdf");
+        std::fs::write(&existing, b"already here").unwrap();
+        let missing = dl.path().join("nope").join("missing");
+
+        let att = parse_attachment(&att_json(&missing, "x.pdf"), dl.path()).unwrap();
+
+        assert!(!att.created_by_siggy);
+        assert_eq!(
+            att.local_path.as_deref(),
+            Some(&*existing.to_string_lossy())
+        );
+        assert_eq!(std::fs::read(&existing).unwrap(), b"already here");
+    }
+
+    /// A file siggy writes is private to the user.
+    #[cfg(unix)]
+    #[test]
+    fn parse_attachment_new_file_is_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let src_dir = tempfile::tempdir().unwrap();
+        let dl = tempfile::tempdir().unwrap();
+        let src = src_dir.path().join("blob");
+        std::fs::write(&src, b"pdf").unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let att = parse_attachment(&att_json(&src, "doc.pdf"), dl.path()).unwrap();
+
+        let mode = std::fs::metadata(att.local_path.unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

@@ -73,8 +73,10 @@ siggy only deletes a file it created itself for that message. It does
 **not** delete:
 
 - attachments downloaded by an earlier siggy version;
-- a file that was already in the download directory, even if a received
-  attachment has the same name;
+- a file that was already in the download directory. A received attachment
+  with the same name never overwrites it: unless the contents are identical,
+  it is saved under a suffixed name such as `photo-a1b2c3d4.jpg`, and that
+  copy is the one deleted with the message;
 - copies you made elsewhere (only files inside the download directory count);
 - a file that another message still uses;
 - signal-cli's own attachment store in its data directory.

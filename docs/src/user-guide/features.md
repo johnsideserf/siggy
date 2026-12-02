@@ -32,7 +32,9 @@ linked devices) sync into the TUI automatically.
   (e.g. screenshots). Text clipboard contents are inserted into the input buffer
 
 Received attachments are saved to the `download_dir` configured in your config file
-(default: `~/signal-downloads/`).
+(default: `~/signal-downloads/`). If a different file of the same name is already
+there, the new one is saved as `name-<id>.ext` (e.g. `photo-a1b2c3d4.jpg`) and shown
+under that name.
 
 ## Clickable links
 
