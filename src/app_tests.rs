@@ -8439,21 +8439,35 @@ mod attachment_cleanup_787 {
     }
 
     /// Attack (b): the sender sends a real attachment named like a file the
-    /// user already has in download_dir. `parse_attachment` reuses it
-    /// (#793), so the message points at the user's file, but siggy did not
-    /// create it: deleting the message must keep the file.
+    /// user already has in download_dir. Since #793 `parse_attachment`
+    /// saves it under a suffixed name instead of reusing the user's file:
+    /// deleting the message removes the attacker's copy and keeps the user's.
     #[rstest]
     #[case::remote_delete(true)]
     #[case::expiry(false)]
     fn attack_reused_existing_file_is_kept(mut app: App, #[case] by_remote_delete: bool) {
         let dl = with_download_dir(&mut app);
         let secret = put_file(&dl, "secret.pdf"); // the user's, unreferenced
+        let src = test_tempdir().join("incoming");
+        std::fs::write(&src, b"attacker's bytes").unwrap();
+        let json = serde_json::json!({
+            "id": "abcdefgh12345678",
+            "contentType": "application/pdf",
+            "filename": "secret.pdf",
+            "file": path_str(&src),
+        });
+        let att = crate::signal::parse::helpers::parse_attachment(&json, &dl).unwrap();
+        let theirs = PathBuf::from(att.local_path.unwrap());
+        assert_ne!(theirs, secret, "the incoming file gets its own name");
+        assert!(att.created_by_siggy);
         let ts = 1_700_000_008_000;
-        receive(&mut app, ts, None, &[(&secret, false)], None, 60);
+        receive(&mut app, ts, None, &[(&theirs, true)], None, 60);
 
         make_it_go_away(&mut app, ts, by_remote_delete);
 
-        assert!(secret.exists(), "a reused file is not siggy's to delete");
+        assert!(secret.exists(), "the user's file is not siggy's to delete");
+        assert_eq!(std::fs::read(&secret).unwrap(), b"data");
+        assert!(!theirs.exists(), "the attacker's own copy is deleted");
     }
 
     /// Attack (a): a TEXT body shaped like an attachment row, naming an
