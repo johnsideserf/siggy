@@ -24,6 +24,14 @@ include = [
     "rust-toolchain.toml",
 ]
 
+# The lib target exists only for the fuzz harnesses (see src/lib.rs). Its
+# modules are also compiled into the binary, whose test run already covers
+# them, so testing the lib as well ran the same 329 tests twice. It has no
+# doctests either.
+[lib]
+test = false
+doctest = false
+
 # Backend selection (#640 U7, plan R2/KTD-1): exactly one engine per binary,
 # chosen at compile time. The two features are mutually exclusive, enforced
 # by compile_error! guards in main.rs and lib.rs -- `cargo build

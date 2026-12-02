@@ -1,0 +1,61 @@
+name: Fuzz
+
+# Fuzzing moved out of ci.yml so it no longer runs on every push.
+# - Pull requests: a 60-second smoke run per target, which catches a harness
+#   that no longer builds or a crash that's easy to hit.
+# - Nightly on master: 10 minutes per target, which is where the fuzzer
+#   finds deeper bugs.
+# Not a required check (the branch ruleset pins Lint + the three Test jobs).
+on:
+  pull_request:
+    branches: [master, "release/**"]
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [fuzz_command_parse, fuzz_input_edit, fuzz_json_rpc, fuzz_key_combo, fuzz_theme_toml]
+    env:
+      # cargo-fuzz needs nightly. RUSTUP_TOOLCHAIN overrides
+      # rust-toolchain.toml's stable pin for this job only.
+      RUSTUP_TOOLCHAIN: nightly
+      FUZZ_SECONDS: ${{ github.event_name == 'pull_request' && '60' || '600' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@nightly
+
+      # Also caches ~/.cargo/bin, so the install below is skipped on a warm cache.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+
+      - name: Install cargo-fuzz
+        # Intentionally not --locked: cargo-fuzz's bundled lockfile pins
+        # rustix v0.36.5, which uses unstable `rustc_attrs` no longer
+        # accepted by current nightly. Resolving fresh transitive deps
+        # picks a rustix that compiles.
+        run: cargo install cargo-fuzz
+
+      - name: Run ${{ matrix.target }} for ${{ env.FUZZ_SECONDS }}s
+        run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=${{ env.FUZZ_SECONDS }}
+
+      # A crash leaves its input under fuzz/artifacts/; keep it so the
+      # failure can be reproduced with `cargo fuzz run <target> <file>`.
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}/
+          if-no-files-found: ignore
