@@ -1595,6 +1595,31 @@ impl App {
         }
     }
 
+    /// Help overlay keys (#798): j/k and Up/Down move one line,
+    /// PageDown/PageUp a page, g/Home and G/End jump to the top and bottom.
+    /// Anything else closes. Ctrl+d/u reach here as PageDown/PageUp via
+    /// `handle_global_key`, the only layer that sees modifiers.
+    pub(crate) fn handle_help_key(&mut self, code: KeyCode) {
+        let page = self.scroll.help.content_height.saturating_sub(1).max(1);
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => self.scroll_help(1),
+            KeyCode::Char('k') | KeyCode::Up => self.scroll_help(-1),
+            KeyCode::PageDown => self.scroll_help(page as isize),
+            KeyCode::PageUp => self.scroll_help(-(page as isize)),
+            KeyCode::Char('g') | KeyCode::Home => self.scroll.help.offset = 0,
+            // Clamped to the last page by the next draw.
+            KeyCode::Char('G') | KeyCode::End => self.scroll.help.offset = usize::MAX,
+            _ => self.close_overlay(),
+        }
+    }
+
+    /// Move the help overlay by `delta` lines. The upper bound is applied
+    /// by the next draw, which knows the content and popup heights.
+    pub(crate) fn scroll_help(&mut self, delta: isize) {
+        let help = &mut self.scroll.help;
+        help.offset = help.offset.saturating_add_signed(delta);
+    }
+
     /// Whether a slash command is offered in autocomplete and the palette.
     /// `/update` is hidden when `update_check = false` (#753).
     pub(crate) fn command_visible(&self, cmd: &crate::input::CommandInfo) -> bool {
@@ -3035,6 +3060,11 @@ impl App {
         if kind == OverlayKind::Settings {
             // The "Image cache (12.3 MB)" label (#788): one indexed query.
             self.refresh_thumb_cache_size();
+        }
+        // Every way of opening help (/help, its keybinding, the palette)
+        // lands here, so help always opens at the top (#798).
+        if kind == OverlayKind::Help {
+            self.scroll.help.offset = 0;
         }
         self.current_overlay = Some(kind);
     }

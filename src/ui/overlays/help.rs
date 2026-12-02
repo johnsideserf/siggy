@@ -17,7 +17,9 @@ use super::super::centered_popup;
 use crate::app::App;
 use crate::keybindings::KeyAction;
 
-pub(in crate::ui) fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
+/// Takes `&mut App` to write back the clamped scroll offset and the content
+/// height (`app.scroll.help`), which the key handler pages by.
+pub(in crate::ui) fn draw_help(frame: &mut Frame, app: &mut App, area: Rect) {
     let theme = &app.theme;
     let kb = &app.keybindings;
 
@@ -167,21 +169,16 @@ pub(in crate::ui) fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
         ("||text||", "Spoiler"),
     ];
 
-    // Calculate popup size
     let key_col_width = 20;
     let desc_col_width = 28;
     let pref_width = (key_col_width + desc_col_width + 6) as u16;
-    let content_lines =
-        commands.len() + shortcuts.len() + formatting.len() + vim.len() + cli.len() + 9;
-    let pref_height = content_lines as u16 + 2;
-
-    let (popup_area, block) = centered_popup(frame, area, pref_width, pref_height, " Help ", theme);
 
     let header_style = Style::default()
         .fg(theme.accent_secondary)
         .add_modifier(Modifier::BOLD);
     let key_style = Style::default().fg(theme.accent);
     let desc_style = Style::default().fg(theme.fg_secondary);
+    let muted_style = Style::default().fg(theme.fg_muted);
 
     let mut lines: Vec<Line> = Vec::new();
 
@@ -224,12 +221,53 @@ pub(in crate::ui) fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
         push_row(&mut lines, key, desc);
     }
 
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "  Press any key to close",
-        Style::default().fg(theme.fg_muted),
-    )));
+    // Sized to the content plus a blank spacer, the pinned footer row and
+    // the borders. On a short terminal centered_popup clamps the height and
+    // the content scrolls above the footer (#798).
+    let total = lines.len();
+    let pref_height = u16::try_from(total + 4).unwrap_or(u16::MAX);
+    let (popup_area, block) = centered_popup(frame, area, pref_width, pref_height, " Help ", theme);
+    let inner = block.inner(popup_area);
+    let content_rows = inner.height.saturating_sub(1);
+    let content_height = usize::from(content_rows);
 
-    let popup = Paragraph::new(lines).block(block);
-    frame.render_widget(popup, popup_area);
+    // Clamp here, where the heights are known, and write it back so the
+    // key handler pages from the real position after a resize or `G`.
+    let offset = app
+        .scroll
+        .help
+        .offset
+        .min(total.saturating_sub(content_height));
+    app.scroll.help.offset = offset;
+    app.scroll.help.content_height = content_height;
+
+    let overflows = total > content_height;
+    let (footer, block) = if overflows {
+        let last = (offset + content_height).min(total);
+        let position = format!(" {}–{last}/{total} ", offset + 1);
+        (
+            "  j/k ↑/↓ PgUp/PgDn scroll · any other key closes",
+            block.title_bottom(Line::styled(position, muted_style).right_aligned()),
+        )
+    } else {
+        ("  Press any key to close", block)
+    };
+
+    frame.render_widget(block, popup_area);
+    let content_area = Rect {
+        height: content_rows,
+        ..inner
+    };
+    let scroll_y = u16::try_from(offset).unwrap_or(u16::MAX);
+    frame.render_widget(Paragraph::new(lines).scroll((scroll_y, 0)), content_area);
+    let footer_area = Rect {
+        y: inner.y + content_rows,
+        height: inner.height.min(1),
+        ..inner
+    };
+    // No wrap: a footer wider than the popup is cut at the border.
+    frame.render_widget(
+        Paragraph::new(Span::styled(footer, muted_style)),
+        footer_area,
+    );
 }

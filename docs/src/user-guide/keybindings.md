@@ -200,6 +200,7 @@ Mouse support is enabled by default (toggle in `/settings`).
 
 Press `/help` (alias `/h`) to see all keybindings and commands at a glance.
 The help overlay dynamically reflects your active keybinding profile.
+When it is taller than the terminal, scroll it with `j`/`k` or `↑`/`↓`, `PgUp`/`PgDn` (or `Ctrl+u`/`Ctrl+d`), `g`/`G` (or `Home`/`End`) and the mouse wheel; any other key closes it.
 
 ## Input history
 

@@ -9154,3 +9154,247 @@ mod thumb_cache_788 {
         );
     }
 }
+
+// --- #798: the help overlay scrolls instead of clipping ---
+//
+// The help text is taller than a normal terminal. The popup keeps a pinned
+// footer row and scrolls its content with j/k, PageUp/PageDown (Ctrl+d/u),
+// g/G (Home/End) and the mouse wheel; any other key closes it.
+
+mod help_scroll_798 {
+    use super::*;
+
+    /// Footer text shown while the help content overflows the popup.
+    const SCROLL_FOOTER: &str = "any other key closes";
+
+    /// Draw a frame at `width` x `height` and return the buffer rows.
+    fn draw_rows(app: &mut App, width: u16, height: u16) -> Vec<String> {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    /// A normal-size terminal on which the help content overflows.
+    fn draw(app: &mut App) -> Vec<String> {
+        draw_rows(app, 80, 24)
+    }
+
+    fn row_of(rows: &[String], needle: &str) -> Option<usize> {
+        rows.iter().position(|r| r.contains(needle))
+    }
+
+    /// Row of the pinned scroll footer; panics with the screen if it's missing.
+    fn footer_row(rows: &[String]) -> usize {
+        row_of(rows, SCROLL_FOOTER)
+            .unwrap_or_else(|| panic!("scroll footer missing:\n{}", rows.join("\n")))
+    }
+
+    /// Open help the way a user does: type `/help` and submit it.
+    fn open_help(app: &mut App) {
+        app.input.buffer = "/help".to_string();
+        app.input.cursor = app.input.buffer.len();
+        app.handle_input();
+        assert!(app.is_overlay(OverlayKind::Help));
+    }
+
+    fn key(app: &mut App, code: KeyCode) {
+        press_key(app, KeyModifiers::NONE, code);
+    }
+
+    #[rstest]
+    #[case::vim(KeyCode::Char('G'), KeyCode::Char('g'))]
+    #[case::home_end(KeyCode::End, KeyCode::Home)]
+    fn help_scrolls_to_bottom_and_back_to_top(
+        mut app: App,
+        #[case] bottom: KeyCode,
+        #[case] top: KeyCode,
+    ) {
+        open_help(&mut app);
+        let rows = draw(&mut app);
+        footer_row(&rows);
+        assert!(row_of(&rows, "Commands").is_some());
+        assert!(
+            row_of(&rows, "CLI Options").is_none(),
+            "80x24 must not fit the whole help:\n{}",
+            rows.join("\n")
+        );
+
+        key(&mut app, bottom);
+        let rows = draw(&mut app);
+        footer_row(&rows);
+        assert!(app.is_overlay(OverlayKind::Help));
+        assert!(
+            row_of(&rows, "CLI Options").is_some(),
+            "{}",
+            rows.join("\n")
+        );
+        assert!(row_of(&rows, "--setup").is_some());
+        assert!(row_of(&rows, "Commands").is_none());
+
+        key(&mut app, top);
+        let rows = draw(&mut app);
+        footer_row(&rows);
+        assert!(row_of(&rows, "Commands").is_some(), "{}", rows.join("\n"));
+        assert!(row_of(&rows, "CLI Options").is_none());
+    }
+
+    #[rstest]
+    fn help_j_and_k_scroll_by_one_line(mut app: App) {
+        open_help(&mut app);
+        let rows = draw(&mut app);
+        let part = row_of(&rows, "/part").unwrap();
+
+        key(&mut app, KeyCode::Char('j'));
+        let rows = draw(&mut app);
+        assert_eq!(row_of(&rows, "/part"), Some(part - 1));
+        assert!(row_of(&rows, "Commands").is_none());
+
+        key(&mut app, KeyCode::Down);
+        let rows = draw(&mut app);
+        assert_eq!(row_of(&rows, "/part"), Some(part - 2));
+
+        key(&mut app, KeyCode::Char('k'));
+        key(&mut app, KeyCode::Up);
+        let rows = draw(&mut app);
+        assert_eq!(row_of(&rows, "/part"), Some(part));
+        assert!(app.is_overlay(OverlayKind::Help));
+    }
+
+    /// PageUp/PageDown are global message-scroll bindings; while help is
+    /// open they must page the help instead (routed like main.rs does).
+    #[rstest]
+    #[case::page_keys(
+        (KeyModifiers::NONE, KeyCode::PageDown),
+        (KeyModifiers::NONE, KeyCode::PageUp)
+    )]
+    #[case::ctrl_d_u(
+        (KeyModifiers::CONTROL, KeyCode::Char('d')),
+        (KeyModifiers::CONTROL, KeyCode::Char('u'))
+    )]
+    fn help_page_keys_move_by_content_height_minus_one(
+        mut app: App,
+        #[case] down: (KeyModifiers, KeyCode),
+        #[case] up: (KeyModifiers, KeyCode),
+    ) {
+        open_help(&mut app);
+        let before = draw(&mut app);
+        let top = row_of(&before, "Commands").unwrap();
+        let content_height = footer_row(&before) - top;
+        // Popup interior only: the chat pane beside it differs per row.
+        let left = before[top][..before[top].find("  Commands").unwrap()]
+            .chars()
+            .count();
+        let interior = |row: &str| row.chars().skip(left).take(40).collect::<String>();
+        let last_content_row = interior(&before[top + content_height - 1]);
+
+        press_key(&mut app, down.0, down.1);
+        let rows = draw(&mut app);
+        assert!(app.is_overlay(OverlayKind::Help));
+        assert_eq!(
+            interior(&rows[top]),
+            last_content_row,
+            "the old last row should now be the first"
+        );
+        assert_eq!(app.scroll.offset, 0, "message list must not scroll");
+
+        press_key(&mut app, up.0, up.1);
+        assert_eq!(draw(&mut app), before);
+        assert!(app.is_overlay(OverlayKind::Help));
+    }
+
+    #[rstest]
+    fn help_offset_clamps_to_last_page(mut app: App) {
+        open_help(&mut app);
+        draw(&mut app);
+        for _ in 0..500 {
+            key(&mut app, KeyCode::Char('j'));
+        }
+        let rows = draw(&mut app);
+        let footer = footer_row(&rows);
+        assert!(
+            rows[footer - 1].contains("--setup"),
+            "last CLI option should sit on the last content row:\n{}",
+            rows.join("\n")
+        );
+
+        // The draw clamped the offset to the max, so one `k` moves the
+        // view up by exactly one line instead of being absorbed.
+        key(&mut app, KeyCode::Char('k'));
+        let rows = draw(&mut app);
+        assert!(rows[footer - 1].contains("--demo"), "{}", rows.join("\n"));
+        assert!(row_of(&rows, "--setup").is_none());
+    }
+
+    #[rstest]
+    fn help_reopens_at_the_top(mut app: App) {
+        open_help(&mut app);
+        draw(&mut app);
+        for _ in 0..5 {
+            key(&mut app, KeyCode::Char('j'));
+        }
+        let rows = draw(&mut app);
+        assert!(app.is_overlay(OverlayKind::Help));
+        assert!(row_of(&rows, "Commands").is_none());
+
+        key(&mut app, KeyCode::Esc);
+        assert!(!app.has_overlay());
+
+        open_help(&mut app);
+        let rows = draw(&mut app);
+        assert!(row_of(&rows, "Commands").is_some(), "{}", rows.join("\n"));
+    }
+
+    /// Guard (passes on master too): keys that aren't scroll keys close help.
+    #[rstest]
+    #[case(KeyCode::Char('x'))]
+    #[case(KeyCode::Char('q'))]
+    #[case(KeyCode::Char('?'))]
+    #[case(KeyCode::Esc)]
+    #[case(KeyCode::Enter)]
+    fn help_other_keys_close(mut app: App, #[case] code: KeyCode) {
+        open_help(&mut app);
+        draw(&mut app);
+        key(&mut app, code);
+        assert!(!app.has_overlay());
+    }
+
+    #[rstest]
+    fn help_mouse_wheel_scrolls_three_lines(mut app: App) {
+        open_help(&mut app);
+        let rows = draw(&mut app);
+        let settings = row_of(&rows, "/settings").unwrap();
+
+        app.handle_mouse_event(mouse_scroll_down(40, 12));
+        let rows = draw(&mut app);
+        assert_eq!(row_of(&rows, "/settings"), Some(settings - 3));
+
+        app.handle_mouse_event(mouse_scroll_up(40, 12));
+        let rows = draw(&mut app);
+        assert_eq!(row_of(&rows, "/settings"), Some(settings));
+        assert!(app.is_overlay(OverlayKind::Help));
+    }
+
+    /// On a terminal tall enough for everything, nothing scrolls and the
+    /// footer still reads "Press any key to close".
+    #[rstest]
+    fn help_fits_on_a_tall_terminal(mut app: App) {
+        open_help(&mut app);
+        let rows = draw_rows(&mut app, 100, 70);
+        assert!(
+            row_of(&rows, "Press any key to close").is_some(),
+            "{}",
+            rows.join("\n")
+        );
+        assert!(row_of(&rows, SCROLL_FOOTER).is_none());
+        let commands = row_of(&rows, "Commands").unwrap();
+        assert!(row_of(&rows, "--setup").is_some());
+
+        key(&mut app, KeyCode::Char('j'));
+        let rows = draw_rows(&mut app, 100, 70);
+        assert_eq!(row_of(&rows, "Commands"), Some(commands));
+    }
+}
