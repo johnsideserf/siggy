@@ -336,6 +336,16 @@ pub struct ThumbRow {
     pub last_used_ms: i64,
 }
 
+/// Comparison form of a thumbnail's original path: backslashes become
+/// forward slashes. A path can reach the cache index in either spelling on
+/// Windows: render tasks see `C:\x\a.png` (the message's `image_path`),
+/// while eviction by message row parses `file:///C:/x/a.png` out of the
+/// body (`path_to_file_uri` writes forward slashes). Both sides of
+/// `image_thumbs.src_path` go through this, so they match (#788).
+pub(crate) fn thumb_src_key(path: &str) -> String {
+    path.replace('\\', "/")
+}
+
 pub struct Database {
     conn: Connection,
     /// How many times [`Self::begin_batch`] ran, so tests can pin that an
@@ -1273,7 +1283,7 @@ impl Database {
                  src_path = excluded.src_path,
                  bytes = excluded.bytes,
                  last_used_ms = excluded.last_used_ms",
-            params![key, src_path, bytes as i64, now_ms],
+            params![key, thumb_src_key(src_path), bytes as i64, now_ms],
         )?;
         Ok(())
     }
@@ -1333,7 +1343,7 @@ impl Database {
     }
 
     /// Remove and return the keys of every thumbnail of the originals in
-    /// `src_paths` (exact match).
+    /// `src_paths` (exact match after [`thumb_src_key`] normalisation).
     pub fn thumb_take_by_src(&self, src_paths: &[String]) -> Result<Vec<String>> {
         let mut stmt = self
             .conn
@@ -1341,7 +1351,7 @@ impl Database {
         let mut keys = Vec::new();
         for src in src_paths {
             let taken = stmt
-                .query_map(params![src], |row| row.get::<_, String>(0))?
+                .query_map(params![thumb_src_key(src)], |row| row.get::<_, String>(0))?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             keys.extend(taken);
         }
@@ -2691,6 +2701,22 @@ mod tests {
         // Most recent first
         assert_eq!(results[0].3, "+2"); // Bob's conversation
         assert_eq!(results[1].3, "+1"); // Alice's conversation
+    }
+
+    #[test]
+    fn thumb_take_by_src_matches_either_slash_spelling() {
+        // #788: on Windows a render records `C:\x\a.png` (image_path) and
+        // eviction by message row looks up `C:/x/a.png` (parsed from the
+        // body's file:/// URI). Both must hit the same index row.
+        let db = Database::open_in_memory().unwrap();
+        db.thumb_touch("k1", "C:\\x\\a.png", 10, 1).unwrap();
+        db.thumb_touch("k2", "C:/x/b.png", 10, 1).unwrap();
+        db.thumb_touch("k3", "/elsewhere/c.png", 10, 1).unwrap();
+        let mut keys = db
+            .thumb_take_by_src(&["C:/x/a.png".to_string(), "C:\\x\\b.png".to_string()])
+            .unwrap();
+        keys.sort();
+        assert_eq!(keys, vec!["k1", "k2"]);
     }
 
     // --- #787: attachment provenance table (v18) ---

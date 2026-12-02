@@ -8678,7 +8678,7 @@ mod thumb_cache_788 {
         let r = rows(&app);
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].key, rec.key);
-        assert_eq!(r[0].src_path, path_str(&src));
+        assert_eq!(r[0].src_path, crate::db::thumb_src_key(&path_str(&src)));
         assert_eq!(r[0].bytes, std::fs::metadata(&file).unwrap().len());
         let first_use = r[0].last_used_ms;
 
