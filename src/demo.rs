@@ -129,6 +129,7 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
             "Fresh produce, artisan goods, and live music every Saturday 8am-1pm".to_string(),
         ),
         image_path: None,
+        image_created_by_siggy: false,
     });
     alice_msgs.push(link_msg);
 
@@ -326,6 +327,7 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
         title: Some("Async Trait Methods in Stable Rust".to_string()),
         description: Some("A deep dive into the stabilization of async fn in traits".to_string()),
         image_path: None,
+        image_created_by_siggy: false,
     });
 
     // Poll: "Which async runtime do you prefer?"

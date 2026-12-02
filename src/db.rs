@@ -284,6 +284,27 @@ const MIGRATIONS: &[Migration] = &[
             COMMIT;
         ",
     },
+    // Attachment provenance (#787): each file siggy itself copied into the
+    // download dir, keyed to the message it was copied for. Only these files
+    // are deleted when that message expires or its sender deletes it, so a
+    // sender can never aim a deletion at a file that was already there.
+    // Rows are written once, first owner wins (INSERT OR IGNORE). No FK:
+    // no other table cascades from conversations.
+    Migration {
+        version: 18,
+        sql: "
+            BEGIN;
+            CREATE TABLE attachment_files (
+                path            TEXT NOT NULL PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                timestamp_ms    INTEGER NOT NULL
+            );
+            CREATE INDEX idx_attachment_files_msg
+                ON attachment_files(conversation_id, timestamp_ms);
+            UPDATE schema_version SET version = 18;
+            COMMIT;
+        ",
+    },
 ];
 
 pub struct Database {
@@ -1070,14 +1091,95 @@ impl Database {
         Ok(())
     }
 
-    /// Mark a message as locally deleted.
+    /// Mark a message as deleted (locally or by its sender). Every row of the
+    /// message (text body + one per attachment) loses its body and link
+    /// preview, so no file reference survives (#787).
     pub fn mark_message_deleted(&self, conv_id: &str, timestamp_ms: i64) -> Result<()> {
         self.conn.execute(
-            "UPDATE messages SET is_deleted = 1, body = '[deleted]'
+            "UPDATE messages SET is_deleted = 1, body = '[deleted]', link_preview = NULL
              WHERE conversation_id = ?1 AND timestamp_ms = ?2",
             params![conv_id, timestamp_ms],
         )?;
         Ok(())
+    }
+
+    /// Record files siggy copied into the download dir for the message at
+    /// `(conv_id, timestamp_ms)` (#787). The first owner of a path wins.
+    pub fn record_attachment_files(
+        &self,
+        conv_id: &str,
+        timestamp_ms: i64,
+        paths: &[String],
+    ) -> Result<()> {
+        let mut stmt = self.conn.prepare(
+            "INSERT OR IGNORE INTO attachment_files (path, conversation_id, timestamp_ms)
+             VALUES (?1, ?2, ?3)",
+        )?;
+        for path in paths {
+            stmt.execute(params![path, conv_id, timestamp_ms])?;
+        }
+        Ok(())
+    }
+
+    /// Remove and return the provenance rows of the message at
+    /// `(conv_id, timestamp_ms)`, but only once no live row of that message
+    /// remains (expired rows are gone, remotely deleted ones are marked).
+    /// The returned paths are the cleanup candidates (#787).
+    pub fn take_attachment_files(&self, conv_id: &str, timestamp_ms: i64) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "DELETE FROM attachment_files
+             WHERE conversation_id = ?1 AND timestamp_ms = ?2
+               AND NOT EXISTS (SELECT 1 FROM messages
+                               WHERE conversation_id = ?1 AND timestamp_ms = ?2
+                                 AND is_deleted = 0)
+             RETURNING path",
+        )?;
+        let paths = stmt
+            .query_map(params![conv_id, timestamp_ms], |row| row.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(paths)
+    }
+
+    /// Test helper: make a message's disappearing timer long expired, so
+    /// expiry tests need no real waiting.
+    #[cfg(test)]
+    pub fn backdate_expiration(&self, conv_id: &str, timestamp_ms: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET expiration_start_ms = 1
+             WHERE conversation_id = ?1 AND timestamp_ms = ?2 AND expires_in_seconds > 0",
+            params![conv_id, timestamp_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Test helper: the `(conversation_id, timestamp_ms)` owning `path`.
+    #[cfg(test)]
+    pub fn attachment_file_owner(&self, path: &str) -> Option<(String, i64)> {
+        use rusqlite::OptionalExtension;
+        self.conn
+            .query_row(
+                "SELECT conversation_id, timestamp_ms FROM attachment_files WHERE path = ?1",
+                params![path],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// `(body, link_preview)` of every surviving row that may reference a
+    /// local file: the reference set the attachment cleanup checks before
+    /// deleting anything (#787).
+    pub fn attachment_reference_rows(&self) -> Result<Vec<(String, Option<String>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT body, link_preview FROM messages
+             WHERE is_deleted = 0
+               AND (instr(body, 'file://') > 0 OR link_preview IS NOT NULL)",
+        )?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// Set the pinned state of a message.
@@ -1295,14 +1397,22 @@ impl Database {
         Ok(())
     }
 
-    pub fn delete_expired_messages(&self, now_ms: i64) -> Result<usize> {
-        let deleted = self.conn.execute(
+    /// Delete every expired disappearing-message row. Returns the distinct
+    /// `(conversation_id, timestamp_ms)` of the deleted messages, so their
+    /// provenance rows can be looked up afterwards (#787).
+    pub fn delete_expired_messages(&self, now_ms: i64) -> Result<Vec<(String, i64)>> {
+        let mut stmt = self.conn.prepare(
             "DELETE FROM messages WHERE expires_in_seconds > 0
              AND expiration_start_ms > 0
-             AND (expiration_start_ms + expires_in_seconds * 1000) < ?1",
-            params![now_ms],
+             AND (expiration_start_ms + expires_in_seconds * 1000) < ?1
+             RETURNING conversation_id, timestamp_ms",
         )?;
-        Ok(deleted)
+        let mut msgs: Vec<(String, i64)> = stmt
+            .query_map(params![now_ms], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        msgs.sort_unstable();
+        msgs.dedup();
+        Ok(msgs)
     }
 
     // --- Polls ---
@@ -2408,6 +2518,80 @@ mod tests {
         // Most recent first
         assert_eq!(results[0].3, "+2"); // Bob's conversation
         assert_eq!(results[1].3, "+1"); // Alice's conversation
+    }
+
+    // --- #787: attachment provenance table (v18) ---
+
+    #[test]
+    fn upgrade_from_v17_adds_attachment_files_and_keeps_messages() {
+        let db = db_at_version(17);
+        db.conn
+            .execute(
+                "INSERT INTO conversations (id, name, is_group) VALUES ('+1', 'Alice', 0)",
+                [],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO messages (conversation_id, sender, timestamp, body, sender_id, timestamp_ms)
+                 VALUES ('+1', 'Alice', '2026-01-01T00:00:00Z', '[image: a.png](file:///dl/a.png)', '+1', 1000)",
+                [],
+            )
+            .unwrap();
+        assert!(
+            db.conn
+                .query_row("SELECT COUNT(*) FROM attachment_files", [], |_| Ok(()))
+                .is_err(),
+            "table does not exist before the migration"
+        );
+
+        db.migrate().unwrap();
+
+        let v: i64 = db
+            .conn
+            .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 18);
+        // Old files have no provenance, so they are never cleaned up.
+        let n: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM attachment_files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+        let msgs = db.load_messages_page("+1", 10, 0).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].body, "[image: a.png](file:///dl/a.png)");
+        // The new table works on the upgraded DB.
+        db.record_attachment_files("+1", 1000, &["/dl/a.png".to_string()])
+            .unwrap();
+        db.record_attachment_files("+1", 2000, &["/dl/a.png".to_string()])
+            .unwrap();
+        assert_eq!(
+            db.attachment_file_owner("/dl/a.png"),
+            Some(("+1".to_string(), 1000)),
+            "first owner wins"
+        );
+    }
+
+    #[test]
+    fn take_attachment_files_waits_for_the_last_live_row() {
+        let db = db_at_version(18);
+        db.upsert_conversation("+1", "Alice", false).unwrap();
+        db.insert_message("+1", "Alice", "t", "hi", false, None, 1000)
+            .unwrap();
+        db.record_attachment_files("+1", 1000, &["/dl/a.png".to_string()])
+            .unwrap();
+
+        assert!(
+            db.take_attachment_files("+1", 1000).unwrap().is_empty(),
+            "a live row of the message remains"
+        );
+        db.mark_message_deleted("+1", 1000).unwrap();
+        assert_eq!(
+            db.take_attachment_files("+1", 1000).unwrap(),
+            vec!["/dl/a.png".to_string()]
+        );
+        assert!(db.take_attachment_files("+1", 1000).unwrap().is_empty());
     }
 
     // --- U6 (#640): incoming-message dedup index ---

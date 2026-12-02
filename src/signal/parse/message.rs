@@ -204,6 +204,8 @@ fn parse_common_message_fields(
                 None => "sticker".to_string(),
             }),
             local_path: Some(local_path),
+            // signal-cli's own sticker cache, never ours to delete.
+            created_by_siggy: false,
         })
     });
     let sticker_body = if sticker_attachment.is_some() {

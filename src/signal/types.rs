@@ -512,6 +512,13 @@ pub struct LinkPreview {
     pub title: Option<String>,
     pub description: Option<String>,
     pub image_path: Option<String>,
+    /// True only when siggy itself copied `image_path` into the download
+    /// dir while parsing this message (see `Attachment::created_by_siggy`).
+    /// Only such a file may later be deleted with the message (#787).
+    /// Parse-time only: never written to or read from the DB's
+    /// `link_preview` JSON (provenance lives in `attachment_files`).
+    #[serde(skip)]
+    pub image_created_by_siggy: bool,
 }
 
 /// An attachment on a message
@@ -523,6 +530,15 @@ pub struct Attachment {
     pub content_type: String,
     pub filename: Option<String>,
     pub local_path: Option<String>,
+    /// True only when siggy copied the file to `local_path` (in the
+    /// download dir) while parsing THIS message. False when an existing
+    /// file was reused, when the copy failed and `local_path` points at the
+    /// source, or when there is no file. Provenance for #787: only files
+    /// siggy created for a message are deleted with it, so a sender cannot
+    /// aim a deletion at a file that was already there.
+    /// Parse-time only, never (de)serialized.
+    #[serde(skip)]
+    pub created_by_siggy: bool,
 }
 
 /// JSON-RPC request to signal-cli

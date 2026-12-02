@@ -365,6 +365,10 @@ struct ResolvedMessage {
     raw_body_for_mentions_db: Option<(String, Vec<Mention>)>,
     /// First link preview attached to this message, if any.
     preview: Option<LinkPreview>,
+    /// Files siggy copied into the download dir for this message (attachments
+    /// and link-preview images whose parse set the created-by-siggy flag).
+    /// Recorded as provenance when the message is new (#787).
+    created_files: Vec<String>,
     /// Wire-format quote fields, for DB persistence via `on_message_added`.
     wire_quote: WireQuote,
     /// Original message body used as the desktop-notification preview string.
@@ -601,6 +605,18 @@ fn resolve_incoming(app: &App, msg: &SignalMessage) -> Option<ResolvedMessage> {
         entries,
         raw_body_for_mentions_db,
         preview: msg.previews.first().cloned(),
+        created_files: msg
+            .attachments
+            .iter()
+            .filter(|a| a.created_by_siggy)
+            .filter_map(|a| a.local_path.clone())
+            .chain(
+                msg.previews
+                    .iter()
+                    .filter(|p| p.image_created_by_siggy)
+                    .filter_map(|p| p.image_path.clone()),
+            )
+            .collect(),
         wire_quote,
         notification_preview_body: msg.body.clone(),
         source_to_remember,
@@ -790,6 +806,15 @@ fn append_entries(app: &mut App, r: &ResolvedMessage) -> bool {
 /// first link preview (decoded and attached to the body row, with the
 /// preview row itself written to the DB).
 fn persist_message_extras(app: &mut App, r: &ResolvedMessage) {
+    // Provenance (#787): only reached for a newly persisted message, never a
+    // replay. First owner of a path wins.
+    if !r.created_files.is_empty() {
+        db_warn(
+            app.db
+                .record_attachment_files(&r.conv_id, r.msg_ts_ms, &r.created_files),
+            "record_attachment_files",
+        );
+    }
     if let Some((raw, mentions)) = &r.raw_body_for_mentions_db {
         db_warn(
             app.db
@@ -1230,17 +1255,37 @@ fn handle_remote_delete(app: &mut App, conv_id: &str, sender: &str, target_times
         ));
         return;
     }
-    if let Some(conv) = app.store.conversations.get_mut(conv_id)
-        && let Some(idx) = conv.find_msg_idx(target_timestamp)
-    {
-        conv.messages[idx].is_deleted = true;
-        conv.messages[idx].body = "[deleted]".to_string();
-        conv.messages[idx].reactions.clear();
+    // One message is several rows sharing its timestamp (text body + one per
+    // attachment): mark them all, not just the first match.
+    if let Some(conv) = app.store.conversations.get_mut(conv_id) {
+        for m in conv
+            .messages
+            .iter_mut()
+            .filter(|m| m.timestamp_ms == target_timestamp)
+        {
+            m.is_deleted = true;
+            m.body = "[deleted]".to_string();
+            m.reactions.clear();
+            m.image_path = None;
+            m.image_lines = None;
+            m.image_dims = None;
+            m.preview = None;
+            m.preview_image_path = None;
+            m.preview_image_lines = None;
+            m.preview_image_dims = None;
+        }
     }
     app.db_warn_visible(
         app.db.mark_message_deleted(conv_id, target_timestamp),
         "mark_message_deleted",
     );
+    // The sender deleted the message, so the files siggy copied for it go
+    // too (#787). Candidates come only from provenance, never from the
+    // (sender-controlled) bodies.
+    match app.db.take_attachment_files(conv_id, target_timestamp) {
+        Ok(candidates) => app.remove_attachment_files(candidates),
+        Err(e) => crate::debug_log::logf(format_args!("take_attachment_files: {e}")),
+    }
 }
 
 fn handle_pin_received(

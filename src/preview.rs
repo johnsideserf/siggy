@@ -70,6 +70,8 @@ fn fetch_preview(url: &str) -> Result<LinkPreview, String> {
         title,
         description,
         image_path,
+        // An outgoing draft's image is not a received attachment copy.
+        image_created_by_siggy: false,
     })
 }
 
