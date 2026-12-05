@@ -1,7 +1,8 @@
 //! Autocomplete popup rendered above the composer.
 //!
-//! Three modes (`AutocompleteMode`): slash-command listing,
-//! `@mention` member picker, and `/join` recipient picker. The popup
+//! Four modes (`AutocompleteMode`): slash-command listing,
+//! `@mention` member picker, `/join` recipient picker, and `:shortcode`
+//! emoji completion. The popup
 //! is sized to the longest candidate and clamped to the available
 //! terminal area; it floats above `input_area` and is cleared first
 //! so the chat content underneath does not bleed through.
@@ -110,6 +111,36 @@ pub(super) fn draw_autocomplete(frame: &mut Frame, app: &App, input_area: Rect) 
                 };
 
                 lines.push(Line::from(vec![Span::styled(left, style)]));
+            }
+        }
+        AutocompleteMode::Emoji => {
+            for (i, (glyph, shortcode)) in app.autocomplete.emoji_candidates.iter().enumerate() {
+                let left = format!("  {glyph}");
+                let right = format!("  :{shortcode}:");
+                let total_len = left.len() + right.len() + 2;
+                if total_len > max_content_width {
+                    max_content_width = total_len;
+                }
+
+                let is_selected = i == app.autocomplete.index;
+                let style = if is_selected {
+                    Style::default()
+                        .bg(theme.bg_selected)
+                        .fg(theme.fg)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.fg)
+                };
+                let code_style = if is_selected {
+                    Style::default().bg(theme.bg_selected).fg(theme.fg_muted)
+                } else {
+                    Style::default().fg(theme.fg_muted)
+                };
+
+                lines.push(Line::from(vec![
+                    Span::styled(left, style),
+                    Span::styled(right, code_style),
+                ]));
             }
         }
     }
