@@ -5059,9 +5059,7 @@ fn mouse_input_click_positions_cursor(mut app: App) {
 
 #[rstest]
 fn mouse_input_click_follows_scrolled_line(mut app: App) {
-    // Inner text width is (12 - 2) - 2 = 8. A 10-char line with the cursor
-    // at the end scrolls by 10 - (8 - 1) = 3, so the first visible column
-    // is buffer index 3 (#804).
+    // Width 12, prefix 2 → 8 text cells. Cursor at the end scrolls by 3 (#804).
     app.input.buffer = "abcdefghij".to_string();
     app.input.cursor = 10;
     app.mouse.input_area = Rect::new(0, 0, 12, 3);

@@ -23,13 +23,7 @@ pub fn prev_char_pos(buf: &str, pos: usize) -> usize {
     pos - buf[..pos].chars().next_back().map_or(1, |c| c.len_utf8())
 }
 
-/// Columns of a composer line to hide on the left so the cursor stays
-/// inside the box.
-///
-/// `text_width` is the number of cells available for the line text, inside
-/// the border and after the `"> "` prefix. The cursor needs a cell of its
-/// own. Scrolling only once `cursor_col` passes `text_width` draws that
-/// cell on the right outline when the line fills the input (#804).
+/// Columns to hide on the left so the cursor stays inside the composer (#804).
 pub fn composer_line_scroll(cursor_col: usize, text_width: usize) -> usize {
     cursor_col.saturating_sub(text_width.saturating_sub(1))
 }
@@ -659,8 +653,7 @@ mod tests {
         assert_eq!(prev_char_pos(s, 0), 0); // clamps at start
     }
 
-    /// #804: a cursor at the end of a full line must scroll by one so it
-    /// lands on the last inner cell, not the right border.
+    /// #804: a full line scrolls by one so the cursor stays off the right border.
     #[rstest]
     #[case(0, 10, 0)]
     #[case(9, 10, 0)]

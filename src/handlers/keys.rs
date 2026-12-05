@@ -396,10 +396,7 @@ fn handle_left_click(app: &mut App, col: u16, row: u16) {
         if col >= content_start_col {
             let text_width = (app.mouse.input_area.width.saturating_sub(2)) as usize
                 - app.mouse.input_prefix_len as usize;
-            // Same window the composer paints, so a click lands on the
-            // character under the pointer once the line has scrolled (#804).
-            // `cursor` is a byte index; this matches columns for ASCII,
-            // which is what the render path counts with `chars()`.
+            // Same horizontal window the composer paints (#804).
             let input_scroll = floor_char_boundary(
                 &app.input.buffer,
                 composer_line_scroll(app.input.cursor, text_width),
