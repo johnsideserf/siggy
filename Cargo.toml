@@ -67,7 +67,7 @@ toml = "1.1"
 # `links = "sqlite3"` constraint allows only one libsqlite3-sys in the graph
 # (spike finding, #639). Applies to both backends; revisit when presage bumps.
 rusqlite = { version = "0.38", features = ["bundled"] }
-qrcode = "0.14"
+qrcode = "0.15"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 base64 = "0.23"
 arboard = { version = "3", features = ["wayland-data-control"] }
