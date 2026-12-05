@@ -23,6 +23,17 @@ pub fn prev_char_pos(buf: &str, pos: usize) -> usize {
     pos - buf[..pos].chars().next_back().map_or(1, |c| c.len_utf8())
 }
 
+/// Columns of a composer line to hide on the left so the cursor stays
+/// inside the box.
+///
+/// `text_width` is the number of cells available for the line text, inside
+/// the border and after the `"> "` prefix. The cursor needs a cell of its
+/// own. Scrolling only once `cursor_col` passes `text_width` draws that
+/// cell on the right outline when the line fills the input (#804).
+pub fn composer_line_scroll(cursor_col: usize, text_width: usize) -> usize {
+    cursor_col.saturating_sub(text_width.saturating_sub(1))
+}
+
 /// Metadata for a slash command (used for autocomplete + help)
 pub struct CommandInfo {
     pub name: &'static str,
@@ -646,6 +657,28 @@ mod tests {
         assert_eq!(prev_char_pos(s, 5), 1); // before the emoji
         assert_eq!(prev_char_pos(s, 1), 0); // before 'a'
         assert_eq!(prev_char_pos(s, 0), 0); // clamps at start
+    }
+
+    /// #804: a cursor at the end of a full line must scroll by one so it
+    /// lands on the last inner cell, not the right border.
+    #[rstest]
+    #[case(0, 10, 0)]
+    #[case(9, 10, 0)]
+    #[case(10, 10, 1)]
+    #[case(15, 10, 6)]
+    #[case(5, 1, 5)]
+    #[case(4, 0, 4)]
+    fn composer_line_scroll_keeps_cursor_inside(
+        #[case] cursor_col: usize,
+        #[case] text_width: usize,
+        #[case] expected: usize,
+    ) {
+        let scroll = composer_line_scroll(cursor_col, text_width);
+        assert_eq!(scroll, expected);
+        if text_width > 0 {
+            let drawn_col = cursor_col - scroll;
+            assert!(drawn_col < text_width, "cursor col {drawn_col} is on the border");
+        }
     }
 
     // --- /export argument parsing ---
