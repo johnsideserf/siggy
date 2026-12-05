@@ -141,6 +141,7 @@ changes in the status bar.
 | `n` | Jump to next search result |
 | `N` | Jump to previous search result |
 | `@` | Mention autocomplete (in Insert mode) |
+| `:` | Emoji shortcode autocomplete, after at least two letters (in Insert mode) |
 
 ### Cursor movement
 

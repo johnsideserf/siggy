@@ -1553,9 +1553,12 @@ pub fn handle_autocomplete_key(app: &mut App, code: KeyCode) -> Option<SendReque
             }
         }
         KeyCode::Enter => {
-            if app.autocomplete.mode == AutocompleteMode::Mention {
+            if matches!(
+                app.autocomplete.mode,
+                AutocompleteMode::Mention | AutocompleteMode::Emoji
+            ) {
                 app.apply_autocomplete();
-                // Don't submit on Enter for mentions -- just complete
+                // Don't submit on Enter -- the message is still being composed.
             } else {
                 // Command and Join: apply + submit
                 app.apply_autocomplete();
