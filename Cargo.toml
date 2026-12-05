@@ -104,7 +104,7 @@ optional = true
 
 [dev-dependencies]
 insta = "1"
-rstest = "0.28"
+rstest = "0.29"
 tempfile = "3"
 
 # Optimise dependencies in dev builds (#766). Without this, `cargo run` and
