@@ -23,6 +23,11 @@ pub fn prev_char_pos(buf: &str, pos: usize) -> usize {
     pos - buf[..pos].chars().next_back().map_or(1, |c| c.len_utf8())
 }
 
+/// Columns to hide on the left so the cursor stays inside the composer (#804).
+pub fn composer_line_scroll(cursor_col: usize, text_width: usize) -> usize {
+    cursor_col.saturating_sub(text_width.saturating_sub(1))
+}
+
 /// Metadata for a slash command (used for autocomplete + help)
 pub struct CommandInfo {
     pub name: &'static str,
@@ -646,6 +651,27 @@ mod tests {
         assert_eq!(prev_char_pos(s, 5), 1); // before the emoji
         assert_eq!(prev_char_pos(s, 1), 0); // before 'a'
         assert_eq!(prev_char_pos(s, 0), 0); // clamps at start
+    }
+
+    /// #804: a full line scrolls by one so the cursor stays off the right border.
+    #[rstest]
+    #[case(0, 10, 0)]
+    #[case(9, 10, 0)]
+    #[case(10, 10, 1)]
+    #[case(15, 10, 6)]
+    #[case(5, 1, 5)]
+    #[case(4, 0, 4)]
+    fn composer_line_scroll_keeps_cursor_inside(
+        #[case] cursor_col: usize,
+        #[case] text_width: usize,
+        #[case] expected: usize,
+    ) {
+        let scroll = composer_line_scroll(cursor_col, text_width);
+        assert_eq!(scroll, expected);
+        if text_width > 0 {
+            let drawn_col = cursor_col - scroll;
+            assert!(drawn_col < text_width, "cursor col {drawn_col} is on the border");
+        }
     }
 
     // --- /export argument parsing ---

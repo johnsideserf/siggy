@@ -20,7 +20,7 @@ use crate::app::{
 };
 use crate::autocomplete::AutocompleteMode;
 use crate::domain::{EmojiPickerAction, EmojiPickerSource, PaletteItem};
-use crate::input::{next_char_pos, prev_char_pos};
+use crate::input::{composer_line_scroll, next_char_pos, prev_char_pos};
 use crate::keybindings::{self, BindingMode, KeyAction};
 use crate::list_overlay::{ListKeyAction, classify_list_key};
 
@@ -396,9 +396,10 @@ fn handle_left_click(app: &mut App, col: u16, row: u16) {
         if col >= content_start_col {
             let text_width = (app.mouse.input_area.width.saturating_sub(2)) as usize
                 - app.mouse.input_prefix_len as usize;
+            // Same horizontal window the composer paints (#804).
             let input_scroll = floor_char_boundary(
                 &app.input.buffer,
-                app.input.cursor.saturating_sub(text_width),
+                composer_line_scroll(app.input.cursor, text_width),
             );
             let target_col = (col - content_start_col) as usize;
             // Walk characters to find the byte offset for the target column

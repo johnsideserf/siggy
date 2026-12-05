@@ -19,6 +19,7 @@ use ratatui::{
 
 use super::truncate;
 use crate::app::{App, InputMode};
+use crate::input::composer_line_scroll;
 
 /// Topmost buffer line to render so that `cursor_line` stays visible in a
 /// composer with `visible_lines` interior rows.
@@ -149,7 +150,7 @@ pub(super) fn draw_input(frame: &mut Frame, app: &mut App, area: Rect) {
             }
 
             if i == cursor_line {
-                let char_scroll = cursor_col.saturating_sub(text_width);
+                let char_scroll = composer_line_scroll(cursor_col, text_width);
                 let visible_text: String = line_str
                     .chars()
                     .skip(char_scroll)
@@ -177,7 +178,7 @@ pub(super) fn draw_input(frame: &mut Frame, app: &mut App, area: Rect) {
         // A composer with no interior has nowhere to put a cursor, and
         // placing one outside `area` would be meaningless (#699).
         if visible_lines > 0 && text_width > 0 {
-            let line_scroll = cursor_col.saturating_sub(text_width);
+            let line_scroll = composer_line_scroll(cursor_col, text_width);
             let cursor_x = area.x + 1 + prefix_len as u16 + (cursor_col - line_scroll) as u16;
             let cursor_y = area.y + 1 + (cursor_line - vertical_scroll) as u16;
             frame.set_cursor_position((cursor_x, cursor_y));
