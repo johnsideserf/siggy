@@ -423,6 +423,7 @@ pub fn handle_insert_key(
     modifiers: KeyModifiers,
     code: KeyCode,
 ) -> Option<SendRequest> {
+    dismiss_clear_confirm(app);
     match app
         .keybindings
         .resolve(modifiers, code, BindingMode::Insert)
@@ -578,6 +579,7 @@ pub fn handle_normal_key(
     modifiers: KeyModifiers,
     code: KeyCode,
 ) -> Option<SendRequest> {
+    dismiss_clear_confirm(app);
     // Handle pending prefix key (gg, dd sequences)
     if let Some(prev) = app.pending_normal_key.take() {
         match (prev, code) {
@@ -807,6 +809,14 @@ pub fn handle_normal_key(
     }
 }
 
+/// Drop a pending "clear the draft" warning after any key other than quit.
+fn dismiss_clear_confirm(app: &mut App) {
+    if app.input.clear_confirm {
+        app.input.clear_confirm = false;
+        app.update_status();
+    }
+}
+
 /// Handle a global keybinding (active in both Normal and Insert mode). Returns
 /// true if the key was consumed. Privacy reveal consumes the first key.
 /// When locked, subsequent keys route to the lock screen.
@@ -820,9 +830,8 @@ pub fn handle_global_key(app: &mut App, modifiers: KeyModifiers, code: KeyCode) 
     let action = app
         .keybindings
         .resolve(modifiers, code, BindingMode::Global);
-    if app.input.quit_confirm && !matches!(action, Some(KeyAction::Quit)) {
-        app.input.quit_confirm = false;
-        app.update_status();
+    if !matches!(action, Some(KeyAction::Quit)) {
+        dismiss_clear_confirm(app);
     }
     // An open overlay owns Tab/Shift+Tab (emoji categories, settings,
     // autocomplete, ... - #733). Exempt: MessageRequest auto-opens on
@@ -855,10 +864,24 @@ pub fn handle_global_key(app: &mut App, modifiers: KeyModifiers, code: KeyCode) 
             false
         }
         Some(KeyAction::Quit) => {
-            if app.input.buffer.is_empty() || app.input.quit_confirm {
+            // Three steps when a draft is present (#808): warn, clear, quit.
+            // An empty composer quits on the first press.
+            if app.input.buffer.is_empty() {
+                app.input.clear_confirm = false;
                 app.should_quit = true;
+            } else if !app.input.clear_confirm {
+                app.input.clear_confirm = true;
+                app.status_message =
+                    "Unsent message. Press quit again to clear the draft.".to_string();
             } else {
-                app.input.quit_confirm = true;
+                app.input.clear_confirm = false;
+                app.input.clear_draft();
+                app.autocomplete.pending_mentions.clear();
+                app.autocomplete.clear();
+                if app.is_overlay(OverlayKind::Autocomplete) {
+                    app.close_overlay();
+                }
+                app.status_message = "Draft cleared".to_string();
             }
             true
         }

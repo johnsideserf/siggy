@@ -101,7 +101,7 @@ The tables below show the Default profile bindings.
 
 | Key | Action |
 |---|---|
-| `Ctrl+C` | Quit |
+| `Ctrl+C` | With a draft: warn, then clear, then quit. Empty composer quits |
 | `Ctrl+P` | Command palette (fuzzy finder over conversations and commands) |
 | `F12` | Scramble the display immediately |
 | `Tab` / `Shift+Tab` | Next / previous conversation (when no popup is open) |
