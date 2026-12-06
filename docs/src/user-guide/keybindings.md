@@ -177,7 +177,7 @@ Insert mode is the default on startup. You can type messages and commands direct
 | `Esc` | Switch to Normal mode |
 | `Enter` | Send message or execute command |
 | `Alt+Enter` / `Shift+Enter` | Insert newline (multi-line input) |
-| `Ctrl+W` | Delete word back |
+| `Ctrl+W` / `Ctrl+Backspace` | Delete word back |
 | `Backspace` / `Delete` | Delete characters |
 | `Up` / `Down` | Recall input history |
 | `Left` / `Right` | Move cursor |
