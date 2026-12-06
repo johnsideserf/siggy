@@ -76,6 +76,7 @@ notify-rust = "4"
 argon2 = "0.6"
 
 emojis = "0.9"
+unicode-width = "0.2"
 icy_sixel = "0.7"
 ureq = "3.3.0"
 
