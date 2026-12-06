@@ -5184,6 +5184,42 @@ fn dd_shows_delete_confirm(mut app: App) {
     assert!(app.is_overlay(OverlayKind::DeleteConfirm));
 }
 
+/// #819: the outgoing delete prompt was wider than the popup, and Paragraph
+/// truncates unless wrapping is on, so "(n)o" was clipped.
+#[rstest]
+fn delete_confirm_shows_full_outgoing_prompt(mut app: App) {
+    let mut msg = make_msg("+15550001111", Some("hello"), None, true);
+    msg.destination = Some("+15550001111".to_string());
+    app.handle_signal_event(SignalEvent::MessageReceived(msg));
+    app.active_conversation = Some("+15550001111".to_string());
+    app.scroll.focused_index = Some(0);
+    app.open_overlay(OverlayKind::DeleteConfirm);
+
+    let prompt = "Delete for everyone? (y)es / (l)ocal / (n)o";
+    // 100 fits the prompt on one row. 40 forces centered_popup to clamp
+    // the box, so the tail has to wrap instead of being truncated.
+    for (width, needle) in [(100u16, prompt), (40, "(n)o")] {
+        let backend = ratatui::backend::TestBackend::new(width, 24);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let screen: String = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            screen.contains(needle),
+            "prompt clipped at width {width}:\n{screen}"
+        );
+    }
+}
+
 #[rstest]
 fn pending_key_cancelled_by_esc(mut app: App) {
     app.mode = InputMode::Normal;
