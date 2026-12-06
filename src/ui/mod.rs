@@ -26,6 +26,7 @@ mod welcome;
 
 use autocomplete::draw_autocomplete;
 use chat_pane::draw_chat_area;
+pub(crate) use composer::{composer_prefix_cols, cursor_byte_for_click};
 // LinkRegion now lives in `domain` (#495); keep `crate::ui::LinkRegion` working
 // for existing callers by re-exporting it here.
 pub use crate::domain::LinkRegion;
