@@ -26,9 +26,17 @@ pub fn prev_char_pos(buf: &str, pos: usize) -> usize {
 /// Metadata for a slash command (used for autocomplete + help)
 pub struct CommandInfo {
     pub name: &'static str,
+    /// Space-separated aliases (`"/q /exit"`). Empty when the command has none.
     pub alias: &'static str,
     pub args: &'static str,
     pub description: &'static str,
+}
+
+impl CommandInfo {
+    /// Each alias token, skipping the empty string used by commands with none.
+    pub fn aliases(&self) -> impl Iterator<Item = &str> {
+        self.alias.split_whitespace()
+    }
 }
 
 /// The manual update check (#753). Hidden from the palette and autocomplete
@@ -230,7 +238,8 @@ pub const COMMANDS: &[CommandInfo] = &[
     },
     CommandInfo {
         name: "/quit",
-        alias: "/q",
+        // Space-separated; autocomplete and the palette match each token.
+        alias: "/q /exit",
         args: "",
         description: "Exit siggy",
     },
@@ -347,7 +356,7 @@ pub fn parse_input(input: &str) -> InputAction {
         }
         "/part" | "/p" => InputAction::Part,
         "/delete" => InputAction::DeleteConversation,
-        "/quit" | "/q" => InputAction::Quit,
+        "/quit" | "/q" | "/exit" => InputAction::Quit,
         "/lock" => InputAction::Lock,
         "/lock-reset" => InputAction::LockReset,
         "/sidebar" | "/sb" => InputAction::ToggleSidebar,
@@ -685,6 +694,7 @@ mod tests {
     #[case("/delete", InputAction::DeleteConversation)]
     #[case("/quit", InputAction::Quit)]
     #[case("/q", InputAction::Quit)]
+    #[case("/exit", InputAction::Quit)]
     #[case("/sidebar", InputAction::ToggleSidebar)]
     #[case("/sb", InputAction::ToggleSidebar)]
     #[case("/mute", InputAction::Mute(None))]

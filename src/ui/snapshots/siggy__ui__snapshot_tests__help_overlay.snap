@@ -20,15 +20,15 @@ expression: output
                      │││  /lock               Lock the session              │                      │
                      │││  /lock-reset         Change the lock passphrase    │ Saturday…            │
                      │││  /quit               Exit siggy                    │                      │
-                     │││                                                    │                      │
-                     │││  Shortcuts                                         │ded.                  │
+                     │││  /exit               Exit siggy                    │                      │
+                     │││                                                    │ded.                  │
+                     │││  Shortcuts                                         │                      │
                      │││  Ctrl+p              Command palette               │                      │
-                     │││  Tab / Shift+Tab     Next / prev conversation      │                      │
-                     │││  Up / Down           Recall input history          │ to browse early      │
+                     │││  Tab / Shift+Tab     Next / prev conversation      │ to browse early      │
+                     │││  Up / Down           Recall input history          │                      │
                      │││  @                   Mention autocomplete          │                      │
-                     │││  PgUp / PgDn         Scroll messages               │                      │
-                     │╰│  Ctrl+Left / Ctrl+RightResize sidebar              │──────────────────────╯
-                     │╭│  Ctrl+l              Lock the session              │──────────────────────╮
+                     │╰│  PgUp / PgDn         Scroll messages               │──────────────────────╯
+                     │╭│  Ctrl+Left / Ctrl+RightResize sidebar              │──────────────────────╮
                      │││  j/k ↑/↓ PgUp/PgDn scroll · any other key closes   │                      │
-                     │╰╰─────────────────────────────────────────── 1–25/56 ╯──────────────────────╯
+                     │╰╰─────────────────────────────────────────── 1–25/57 ╯──────────────────────╯
  [INSERT] │  ● connected │ Alice │ 7 chats
