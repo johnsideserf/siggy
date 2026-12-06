@@ -492,7 +492,7 @@ pub const INSERT_ACTIONS: &[KeyAction] = &[
 /// Human-readable label for a KeyAction.
 pub fn action_label(action: KeyAction) -> &'static str {
     match action {
-        KeyAction::Quit => "Quit",
+        KeyAction::Quit => "Warn, clear draft, or quit",
         KeyAction::Lock => "Lock session",
         KeyAction::Privacy => "Scramble display",
         KeyAction::NextConversation => "Next conversation",

@@ -48,11 +48,9 @@ pub fn handle_input(app: &mut App) -> Option<SendRequest> {
             None
         }
         InputAction::Quit => {
-            if app.input.buffer.is_empty() || app.input.quit_confirm {
-                app.should_quit = true;
-            } else {
-                app.input.quit_confirm = true;
-            }
+            // The command line was already consumed above, so `/quit` exits.
+            // The quit key is what clears a non-empty draft first (#808).
+            app.should_quit = true;
             None
         }
         InputAction::Lock => {

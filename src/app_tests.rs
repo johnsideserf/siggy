@@ -7049,6 +7049,54 @@ fn bound_key_dispatches_command_action(mut app: App) {
 }
 
 #[rstest]
+fn ctrl_c_warns_then_clears_then_quits(mut app: App) {
+    app.input.buffer = "hello".to_string();
+    app.input.cursor = 5;
+    app.input.history_index = Some(0);
+    app.input.history_draft = "hello".to_string();
+
+    assert!(app.handle_global_key(KeyModifiers::CONTROL, KeyCode::Char('c')));
+    assert_eq!(app.input.buffer, "hello");
+    assert!(app.input.clear_confirm);
+    assert!(!app.should_quit);
+    assert!(app.status_message.contains("clear the draft"));
+
+    assert!(app.handle_global_key(KeyModifiers::CONTROL, KeyCode::Char('c')));
+    assert!(app.input.buffer.is_empty());
+    assert_eq!(app.input.cursor, 0);
+    assert!(app.input.history_index.is_none());
+    assert!(app.input.history_draft.is_empty());
+    assert!(!app.input.clear_confirm);
+    assert!(!app.should_quit);
+    assert_eq!(app.status_message, "Draft cleared");
+
+    assert!(app.handle_global_key(KeyModifiers::CONTROL, KeyCode::Char('c')));
+    assert!(app.should_quit);
+}
+
+#[rstest]
+fn ctrl_c_warning_cancels_on_another_key(mut app: App) {
+    app.input.buffer = "hello".to_string();
+    app.handle_global_key(KeyModifiers::CONTROL, KeyCode::Char('c'));
+    assert!(app.input.clear_confirm);
+
+    app.handle_insert_key(KeyModifiers::NONE, KeyCode::Char('a'));
+    assert!(!app.input.clear_confirm);
+    assert!(app.input.buffer.starts_with('h') || app.input.buffer.contains('a'));
+
+    app.handle_global_key(KeyModifiers::CONTROL, KeyCode::Char('c'));
+    assert!(app.input.clear_confirm);
+    assert!(!app.input.buffer.is_empty());
+    assert!(!app.should_quit);
+}
+
+#[rstest]
+fn ctrl_c_quits_when_composer_is_empty(mut app: App) {
+    assert!(app.handle_global_key(KeyModifiers::CONTROL, KeyCode::Char('c')));
+    assert!(app.should_quit);
+}
+
+#[rstest]
 fn privacy_key_scrambles_display(mut app: App) {
     assert!(!app.lock.privacy_scrambled);
     let consumed = app.handle_global_key(KeyModifiers::NONE, KeyCode::F(12));
