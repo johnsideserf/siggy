@@ -110,6 +110,7 @@ menu. Available actions depend on the message type:
 | Copy | `y` | All messages |
 | Forward | `f` | Non-deleted messages |
 | Delete | `d` | Non-deleted messages |
+| Resend | `s` | Your own messages that failed to send |
 
 Navigate with `j`/`k`, press Enter to execute, or press the shortcut key
 directly. Press `Esc` to close.
@@ -428,6 +429,7 @@ is no in-app recovery -- the lock is a casual-snooping deterrent, not a
 defence against filesystem access.
 
 ### Disappearing messages
+
 
 siggy honors Signal's disappearing message timers. When a conversation has
 a timer set, messages auto-expire after the configured duration. Set the timer
