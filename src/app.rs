@@ -1712,7 +1712,7 @@ impl App {
             if !self.command_visible(cmd) {
                 continue;
             }
-            let haystack = format!("{} {}", cmd.name, cmd.description);
+            let haystack = format!("{} {} {}", cmd.name, cmd.alias, cmd.description);
             if let Some(score) = list_overlay::fuzzy_score(&query, &haystack) {
                 scored.push((
                     score,
@@ -3464,8 +3464,7 @@ impl App {
                 if !self.command_visible(cmd) {
                     continue;
                 }
-                if cmd.name.starts_with(&prefix)
-                    || (!cmd.alias.is_empty() && cmd.alias.starts_with(&prefix))
+                if cmd.name.starts_with(&prefix) || cmd.aliases().any(|a| a.starts_with(&prefix))
                 {
                     candidates.push(i);
                 }
