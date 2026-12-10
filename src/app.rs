@@ -2239,29 +2239,60 @@ impl App {
 
     /// Jump to a message by its timestamp_ms in the active conversation.
     /// Sets scroll.offset so the message is visible, and scroll.focused_index.
-    fn jump_to_message_timestamp(&mut self, target_ts: i64) {
-        let conv_id = match self.active_conversation.as_ref() {
-            Some(id) => id.clone(),
-            None => return,
+    ///
+    /// Search results come from the whole DB, but only the newest page of a
+    /// conversation is in memory, so older history is paged in until the
+    /// target is loaded (#821). Returns false (and sets a status message)
+    /// when the message can't be found.
+    fn jump_to_message_timestamp(&mut self, target_ts: i64) -> bool {
+        let Some(conv_id) = self.active_conversation.clone() else {
+            return false;
         };
-        let conv = match self.store.conversations.get(&conv_id) {
-            Some(c) => c,
-            None => return,
+        let idx = loop {
+            let Some(conv) = self.store.conversations.get(&conv_id) else {
+                return false;
+            };
+            if let Some(i) = conv.find_msg_idx(target_ts) {
+                break Some(i);
+            }
+            // Messages are sorted oldest first: once the oldest loaded one is
+            // at or before the target, paging further back can't find it.
+            let reached = conv
+                .messages
+                .first()
+                .is_some_and(|m| m.timestamp_ms <= target_ts);
+            if reached || !self.store.has_more_messages.contains(&conv_id) {
+                break None;
+            }
+            let before = conv.messages.len();
+            self.load_more_messages();
+            let after = self
+                .store
+                .conversations
+                .get(&conv_id)
+                .map_or(0, |c| c.messages.len());
+            if after <= before {
+                break None;
+            }
         };
-        let total = conv.messages.len();
-        if total == 0 {
-            return;
-        }
 
-        // Find the message index matching this timestamp
-        let idx = conv.find_msg_idx(target_ts);
-        if let Some(i) = idx {
-            // Set scroll.offset so the message is visible (roughly centered)
-            let from_bottom = total.saturating_sub(i + 1);
-            self.scroll.offset = from_bottom;
-            self.scroll.focused_index = Some(i);
-            self.mode = InputMode::Normal;
-        }
+        let Some(i) = idx else {
+            self.status_message = "Message not found in history".to_string();
+            return false;
+        };
+        let total = self
+            .store
+            .conversations
+            .get(&conv_id)
+            .map_or(0, |c| c.messages.len());
+        let from_bottom = total.saturating_sub(i + 1);
+        // Widen the render window so it reaches back to the target; the
+        // chat pane only draws the newest messages plus `window_extra`.
+        self.scroll.window_extra = self.scroll.window_extra.max(from_bottom + 1);
+        self.scroll.offset = from_bottom;
+        self.scroll.focused_index = Some(i);
+        self.mode = InputMode::Normal;
+        true
     }
 
     /// Jump to the original message quoted by the currently focused message.
@@ -2329,8 +2360,9 @@ impl App {
             } => {
                 self.close_overlay();
                 self.join_conversation(&conv_id);
-                self.jump_to_message_timestamp(timestamp_ms);
-                if let Some(msg) = status {
+                if self.jump_to_message_timestamp(timestamp_ms)
+                    && let Some(msg) = status
+                {
                     self.status_message = msg;
                 }
             }

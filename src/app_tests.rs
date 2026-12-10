@@ -3610,6 +3610,125 @@ fn search_overlay_typing_refines(mut app: App) {
     assert_eq!(app.search.results.len(), 2);
 }
 
+/// Seed `n` messages in `+1` (oldest first, timestamps 1000 + 2i), one of
+/// them "the needle message", then load the newest page the way startup does.
+fn seed_search_history(app: &mut App, n: i64, needle_idx: i64) {
+    app.db.upsert_conversation("+1", "Alice", false).unwrap();
+    for i in 0..n {
+        let body = if i == needle_idx {
+            "the needle message".to_string()
+        } else {
+            format!("filler {i}")
+        };
+        app.db
+            .insert_message(
+                "+1",
+                "Alice",
+                "2025-01-01T00:00:00Z",
+                &body,
+                false,
+                None,
+                1000 + 2 * i,
+            )
+            .unwrap();
+    }
+    app.load_from_db().unwrap();
+    app.join_conversation("+1");
+}
+
+fn search_and_select_needle(app: &mut App) {
+    app.input.buffer = "/search needle".to_string();
+    app.input.cursor = app.input.buffer.len();
+    app.handle_input();
+    assert_eq!(app.search.results.len(), 1);
+    app.handle_search_key(KeyCode::Enter);
+}
+
+fn screen_text(app: &mut App, width: u16, height: u16) -> String {
+    let backend = ratatui::backend::TestBackend::new(width, height);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+    let buf = terminal.backend().buffer().clone();
+    (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// #821: a hit older than the loaded page used to just close the overlay.
+#[rstest]
+fn search_enter_jumps_to_message_older_than_loaded_page(mut app: App) {
+    seed_search_history(&mut app, 300, 5);
+    assert!(
+        app.store.conversations["+1"]
+            .messages
+            .iter()
+            .all(|m| m.body != "the needle message"),
+        "precondition: the hit is outside the first page"
+    );
+
+    search_and_select_needle(&mut app);
+
+    let conv = &app.store.conversations["+1"];
+    let focused = app
+        .scroll
+        .focused_index
+        .map(|i| conv.messages[i].body.clone());
+    assert_eq!(focused.as_deref(), Some("the needle message"));
+    assert_eq!(app.mode, InputMode::Normal);
+    assert!(!app.is_overlay(OverlayKind::Search));
+    // 300 messages exceed the render window of a 24-row terminal, so this
+    // also checks the window is widened to reach the target.
+    let screen = screen_text(&mut app, 100, 24);
+    assert!(
+        screen.contains("the needle message"),
+        "not on screen:\n{screen}"
+    );
+}
+
+/// Guard: a hit in the loaded page still jumps and is drawn.
+#[rstest]
+fn search_enter_jumps_to_loaded_message(mut app: App) {
+    seed_search_history(&mut app, 30, 5);
+    search_and_select_needle(&mut app);
+
+    let conv = &app.store.conversations["+1"];
+    let focused = app
+        .scroll
+        .focused_index
+        .map(|i| conv.messages[i].body.clone());
+    assert_eq!(focused.as_deref(), Some("the needle message"));
+    let screen = screen_text(&mut app, 100, 24);
+    assert!(
+        screen.contains("the needle message"),
+        "not on screen:\n{screen}"
+    );
+}
+
+/// A hit that is gone from the DB (deleted since the search ran) says so
+/// instead of closing silently, and paging stops once the loaded history
+/// reaches back past the target.
+#[rstest]
+fn search_select_missing_message_reports_not_found(mut app: App) {
+    seed_search_history(&mut app, 300, 5);
+    assert_eq!(app.store.conversations["+1"].messages.len(), 100);
+
+    // Between message 150 (ts 1300) and 151 (ts 1302): one page back.
+    app.dispatch_search_action(SearchAction::Select {
+        conv_id: "+1".to_string(),
+        timestamp_ms: 1301,
+        status: Some("1/1".to_string()),
+    });
+
+    assert_eq!(app.status_message, "Message not found in history");
+    assert_eq!(app.scroll.focused_index, None);
+    assert_eq!(app.store.conversations["+1"].messages.len(), 200);
+}
+
 #[rstest]
 fn system_message_inserted_with_is_system_true(mut app: App) {
     let ts = chrono::Utc::now();
