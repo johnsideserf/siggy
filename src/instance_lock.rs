@@ -13,10 +13,13 @@
 //!
 //! Engine-agnostic and compiled in every build so it unit-tests without the
 //! `native-backend` feature (whose presage tree needs `protoc`).
-
-// Only the native engine consumes the guard today; the default build still
-// compiles (and tests) it.
-#![cfg_attr(not(feature = "native-backend"), allow(dead_code))]
+//!
+//! Both builds also take a siggy-level per-account lock (#814,
+//! [`hold_account_lock_in`]) before starting the engine. signal-cli's own
+//! account lock makes a second process *wait* rather than fail, so without
+//! it a second TUI on the same account started fine and then every send
+//! timed out. The holder writes its PID beside the lock so the refusal can
+//! say which process to close.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
@@ -117,6 +120,70 @@ pub fn hold_for_process(path: &Path) -> Result<(), LockError> {
     Ok(())
 }
 
+/// `<base>/siggy/locks/<account>.lock`: the per-account lock every engine
+/// mode takes (#814). `base` is the platform data dir in production and a
+/// tempdir in tests. Characters outside `[A-Za-z0-9+._-]` become `_`, so an
+/// account string can never escape the locks directory.
+pub fn account_lock_path_in(base: &Path, account: &str) -> PathBuf {
+    let name: String = account
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    base.join("siggy")
+        .join("locks")
+        .join(format!("{name}.lock"))
+}
+
+/// Sidecar holding the PID of the process that owns `lock`. A separate file
+/// because Windows' `LockFileEx` makes the locked file itself unreadable to
+/// other processes. It may outlive its process; it is only read while the
+/// lock is held, and the holder rewrites it on acquire.
+fn pid_file_for(lock: &Path) -> PathBuf {
+    let mut name = lock.as_os_str().to_os_string();
+    name.push(".pid");
+    PathBuf::from(name)
+}
+
+/// Take the per-account lock under `base` for the rest of the process and
+/// record our PID next to it (#814). Idempotent within one process.
+pub fn hold_account_lock_in(base: &Path, account: &str) -> Result<(), LockError> {
+    let path = account_lock_path_in(base, account);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|source| LockError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    hold_for_process(&path)?;
+    // Best effort: the PID only improves the message a second instance shows.
+    let _ = std::fs::write(pid_file_for(&path), std::process::id().to_string());
+    Ok(())
+}
+
+/// PID recorded by the current holder of the account lock under `base`, if
+/// any could be read.
+pub fn account_lock_holder_in(base: &Path, account: &str) -> Option<u32> {
+    let pid_file = pid_file_for(&account_lock_path_in(base, account));
+    std::fs::read_to_string(pid_file).ok()?.trim().parse().ok()
+}
+
+/// The refusal shown when another process holds the account lock, naming
+/// its PID when known.
+pub fn in_use_message(holder_pid: Option<u32>) -> String {
+    match holder_pid {
+        Some(pid) => format!(
+            "another siggy instance (pid {pid}) is using this account - close it and try again"
+        ),
+        None => IN_USE_HINT.to_string(),
+    }
+}
+
 /// Test builds only: drop this process's [`hold_for_process`] lock on
 /// `path`, closing the lockfile handle. Tests that hold a lock inside a
 /// `tempfile::tempdir()` call this before the tempdir drops, so the open
@@ -131,6 +198,58 @@ pub fn release_for_process(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_lock_path_stays_inside_locks_dir() {
+        let base = Path::new("/base");
+        assert_eq!(
+            account_lock_path_in(base, "+4915112345678"),
+            base.join("siggy").join("locks").join("+4915112345678.lock")
+        );
+        // Separators and other odd characters can't climb out of locks/.
+        let odd = account_lock_path_in(base, "../x/y\\z");
+        assert_eq!(
+            odd.parent(),
+            Some(base.join("siggy").join("locks").as_path())
+        );
+        assert_eq!(odd.file_name().unwrap(), ".._x_y_z.lock");
+    }
+
+    #[test]
+    fn account_lock_records_holder_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        hold_account_lock_in(dir.path(), "+1555").unwrap();
+        assert_eq!(
+            account_lock_holder_in(dir.path(), "+1555"),
+            Some(std::process::id())
+        );
+        // Idempotent within the process.
+        assert!(hold_account_lock_in(dir.path(), "+1555").is_ok());
+        release_for_process(&account_lock_path_in(dir.path(), "+1555"));
+    }
+
+    #[test]
+    fn account_lock_is_per_account_and_excludes_a_second_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        hold_account_lock_in(dir.path(), "+1555").unwrap();
+        // A second open handle (what another process gets) is refused.
+        let other = InstanceLock::try_acquire(&account_lock_path_in(dir.path(), "+1555"));
+        assert!(matches!(other, Err(LockError::Held)), "got {other:?}");
+        // A different account is independent.
+        let different = InstanceLock::try_acquire(&account_lock_path_in(dir.path(), "+1666"));
+        assert!(different.is_ok(), "got {different:?}");
+        drop(different);
+        release_for_process(&account_lock_path_in(dir.path(), "+1555"));
+    }
+
+    #[test]
+    fn in_use_message_names_the_pid_when_known() {
+        assert_eq!(
+            in_use_message(Some(4242)),
+            "another siggy instance (pid 4242) is using this account - close it and try again"
+        );
+        assert_eq!(in_use_message(None), IN_USE_HINT);
+    }
 
     #[test]
     fn second_acquire_fails_while_first_is_held() {

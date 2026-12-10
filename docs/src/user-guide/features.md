@@ -587,13 +587,14 @@ siggy --receive | while IFS=$'\t' read -r ts from group body; do
 done
 ```
 
-> **One instance per account.** signal-cli allows only one process per account
-> at a time, so `--send` and `--receive` cannot run while the siggy TUI is open
-> (or while another `--receive` is streaming). Close the running instance first.
-> If you forget, the command reports "another siggy or signal-cli instance is
-> using this account". `--check` and `--list` are unaffected: `--check` only
-> queries the signal-cli version (no account lock) and `--list` reads the cached
-> database.
+> **One instance per account.** Only one siggy can use an account at a time:
+> the TUI, `--send`, `--receive` and `--watch` each take the account. Starting
+> a second one exits straight away with "another siggy instance (pid N) is
+> using this account - close it and try again", so you know which process to
+> close. A separate `signal-cli` you run yourself is reported as "another siggy
+> or signal-cli instance is using this account". `--check` and `--list` are
+> unaffected: `--check` only queries the signal-cli version (no account lock)
+> and `--list` reads the cached database.
 
 ### Message triggers
 

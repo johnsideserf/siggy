@@ -138,6 +138,38 @@ fn native_instance_guard_or_exit(config: &Config) {
     let _ = config;
 }
 
+/// Take the siggy-level per-account lock (#814) for a mode that runs the
+/// messaging engine (TUI, `--send`, `--receive`, `--watch`). signal-cli's
+/// own account lock makes a second process wait rather than fail, so two
+/// TUIs on one account both started and then every send timed out. On
+/// refusal, returns the message to show, naming the holder's PID when
+/// known.
+///
+/// Fails open on I/O errors (unwritable data dir and the like): the lock
+/// only improves an error message, it must not stop siggy from starting.
+fn account_instance_guard(config: &Config) -> Result<(), String> {
+    if config.account.is_empty() {
+        return Ok(());
+    }
+    let base = dirs::data_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+    match instance_lock::hold_account_lock_in(&base, &config.account) {
+        Err(instance_lock::LockError::Held) => Err(instance_lock::in_use_message(
+            instance_lock::account_lock_holder_in(&base, &config.account),
+        )),
+        Ok(()) | Err(instance_lock::LockError::Io { .. }) => Ok(()),
+    }
+}
+
+/// [`account_instance_guard`] for the plain-terminal paths: print the
+/// refusal and exit 1. Not used by `--check`/`--list`, which are documented
+/// to work while the TUI is open.
+fn account_instance_guard_or_exit(config: &Config) {
+    if let Err(msg) = account_instance_guard(config) {
+        eprintln!("{msg}");
+        std::process::exit(1);
+    }
+}
+
 /// Classify a `--send` recipient: phone numbers and usernames (`@name.123`
 /// or `u:name.123`, normalized to signal-cli's `u:` form) are 1:1 targets;
 /// anything else is treated as a group id (#257, #612).
@@ -746,6 +778,7 @@ async fn main() -> Result<()> {
     // Non-interactive incoming-message stream for scripts (#257). Runs until
     // the engine stops or Ctrl-C; no TUI.
     if receive {
+        account_instance_guard_or_exit(&config);
         let result = match backend::headless::start(&config).await {
             Ok(mut engine) => run_receive_stream(&mut engine).await,
             Err(e) => Err(e),
@@ -762,6 +795,7 @@ async fn main() -> Result<()> {
     // Headless trigger mode (#615). Mutually exclusive with the TUI on the
     // same account: signal-cli allows one process per account.
     if watch {
+        account_instance_guard_or_exit(&config);
         match run_watch(&config).await {
             Ok(()) => std::process::exit(0),
             Err(e) => {
@@ -774,6 +808,7 @@ async fn main() -> Result<()> {
     // Non-interactive one-shot send for scripts/cron (#257). No TUI; exit 0 on
     // confirmed send, 1 on rejection/timeout/error.
     if let Some((recipient, body)) = send_args {
+        account_instance_guard_or_exit(&config);
         let result = match backend::headless::start(&config).await {
             Ok(mut engine) => run_send_oneshot(&mut engine, &recipient, &body).await,
             Err(e) => Err(e),
@@ -835,6 +870,7 @@ async fn main() -> Result<()> {
     // plain terminal. run_with_engine re-checks after the setup wizard, which
     // may change the account.
     if !demo_mode {
+        account_instance_guard_or_exit(&config);
         native_instance_guard_or_exit(&config);
     }
 
@@ -1010,6 +1046,18 @@ async fn run_with_engine(
     setup_handled_linking: bool,
     theme_signal: Option<ThemeSignal>,
 ) -> Result<()> {
+    // Single-instance guard (#814): a no-op when main() already took it, but
+    // the setup wizard may have just chosen a different account.
+    if let Err(msg) = account_instance_guard(config) {
+        show_error_screen(
+            terminal,
+            &format!("Failed to Start {}", backend::ACTIVE_ENGINE_NAME),
+            &msg,
+        )
+        .await?;
+        return Ok(());
+    }
+
     // Spawn signal-cli backend directly (skip the old pre-flight check that spawned
     // a throwaway JVM process). If the account isn't registered, signal-cli will exit
     // quickly and we fall back to the linking flow.
@@ -1108,8 +1156,17 @@ async fn run_with_engine(
     // clear_registration at session start), which is the native equivalent
     // of the #603 relink path.
     //
-    // Single-instance guard first (#685): a no-op when main() already took
-    // it, but the setup wizard may have just chosen a different account.
+    // Single-instance guards first (#685, #814): no-ops when main() already
+    // took them, but the setup wizard may have just chosen a different account.
+    if let Err(msg) = account_instance_guard(config) {
+        show_error_screen(
+            terminal,
+            &format!("Failed to Start {}", backend::ACTIVE_ENGINE_NAME),
+            &msg,
+        )
+        .await?;
+        return Ok(());
+    }
     if let Err(e) = backend::native::store::lock_account(&config.account) {
         show_error_screen(
             terminal,
