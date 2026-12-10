@@ -254,7 +254,7 @@ Theme authors can override siggy's derived colors by shipping a `siggy.toml`
 | `/lock` | | Lock the session |
 | `/lock-reset` | | Change the lock passphrase (needs current passphrase) |
 | `/help` | `/h` | Show help overlay |
-| `/quit` | `/q` | Exit siggy |
+| `/quit` | `/q`, `/exit` | Exit siggy |
 
 Type `/` to open the autocomplete popup. Use `Tab` to complete, arrow keys to navigate.
 
