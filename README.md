@@ -75,7 +75,7 @@ Both scripts download the latest release binary and check for signal-cli.
 
 ### From crates.io
 
-Requires Rust 1.70+.
+Requires Rust 1.90+.
 
 ```sh
 cargo install siggy
