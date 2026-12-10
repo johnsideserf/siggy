@@ -574,18 +574,27 @@ Useful for testing the UI, exploring keybindings, and taking screenshots.
 
 siggy exposes a small non-interactive CLI (no TUI) for scripting. See the CLI
 flags table in [Configuration](configuration.md) for the full list; the
-automation-relevant ones are `--check` (guard), `--send`, `--list`, and
-`--receive`. Output is plain or tab-separated stdout with scriptable exit codes.
+automation-relevant ones are `--check` (guard), `--send`, `--list`,
+`--receive` and `--watch`. Output is plain or tab-separated stdout with
+scriptable exit codes.
 
 ```sh
 # guard, then send
 siggy --check && siggy --send +15551234567 "build passed"
 
-# stream incoming messages and auto-reply to a keyword
-siggy --receive | while IFS=$'\t' read -r ts from group body; do
-  case "$body" in *ping*) siggy --send "$from" "pong";; esac
+# stream incoming messages as tab-separated rows (ts, sender, group-id, body)
+siggy --receive | while IFS= read -r line; do
+  # group-id is empty for direct messages; bash's `read` merges empty
+  # tab-separated fields, so split on a non-whitespace separator instead
+  IFS=$'\x1f' read -r ts from group body <<< "${line//$'\t'/$'\x1f'}"
+  printf '%s: %s\n' "$from" "$body" >> ~/signal.log
 done
 ```
+
+To reply automatically, use [message triggers](#message-triggers) with
+`siggy --watch` rather than calling `siggy --send` from a `--receive` loop:
+the `--send` would need the account that `--receive` is already using, so it
+is refused (see below).
 
 > **One instance per account.** Only one siggy can use an account at a time:
 > the TUI, `--send`, `--receive` and `--watch` each take the account. Starting
@@ -656,4 +665,6 @@ keeps siggy dependency-free and reuses the scheduler you already trust.
 
 `--send` exits 0 only once the message is confirmed sent, so a wrapping script
 can detect and retry failures. The account must already be linked (check with
-`siggy --check`).
+`siggy --check`). A scheduled `--send` also fails, with exit code 1, if the
+TUI or `--watch` is running on the same account at that moment, so retry
+later or schedule it for when siggy is closed.
