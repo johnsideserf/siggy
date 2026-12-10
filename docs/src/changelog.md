@@ -1,5 +1,116 @@
 # Changelog
 
+## v1.17.0
+
+Minor release: a display privacy mode, an on-disk thumbnail cache, attachments
+removed with their disappearing or deleted messages, per-config keybindings,
+faster image loading, and a batch of fixes from new contributors, including
+search results that now jump to older messages and a clear error when siggy
+is already running.
+
+### Added
+
+- **Display privacy mode.** Press `F12` (new default binding) to scramble the
+  screen at once, or set `privacy_timeout_seconds` to scramble it after a
+  period without a keypress. The first keypress only reveals the screen.
+  While scrambled, siggy hides links, images and the unread count in the
+  window title, and holds back notifications and bells. Message text is
+  untouched in memory and the database. Off by default; see
+  [Display privacy mode](https://siggy.chat/user-guide/security.html#display-privacy-mode).
+  Thanks [@Blotr](https://github.com/Blotr)
+  ([#709](https://github.com/johnsideserf/siggy/pull/709)).
+- **Image thumbnails are cached on disk.** After a restart, photos load from a
+  small downscaled copy instead of being decoded again from the full-size
+  file. On by default, capped at 200 MB (`image_cache`,
+  `image_cache_max_mb`, a toggle in `/settings`), and `/clearcache` empties
+  it. The cache lives in your user cache directory, per account, and never
+  includes your phone number in its path. See
+  [Image thumbnail cache](https://siggy.chat/user-guide/features.html#image-thumbnail-cache)
+  ([#788](https://github.com/johnsideserf/siggy/issues/788)).
+- **Ctrl+C clears a draft before it quits.** With text in the composer,
+  Ctrl+C now warns first, the second press clears the draft, and the third
+  quits. An empty composer still quits on the first press, and any other key
+  cancels the warning. Reported and contributed by
+  [@diegoQuinas](https://github.com/diegoQuinas)
+  ([#808](https://github.com/johnsideserf/siggy/issues/808)).
+
+### Changed
+
+- **Downloaded attachments are deleted with their message.** When a
+  disappearing message expires, or its sender deletes it for everyone, siggy
+  now also deletes the files it saved for that message in `download_dir`,
+  including messages that expired while siggy was closed. siggy only deletes
+  files it recorded saving itself, never a file of yours that happens to share
+  a name. "Delete for me" and deleting a conversation leave files alone, as
+  before, and attachments downloaded by older versions are never deleted. See
+  [Disappearing and deleted messages](https://siggy.chat/user-guide/security.html#disappearing-and-deleted-messages)
+  ([#787](https://github.com/johnsideserf/siggy/issues/787)).
+- **Keybinding changes are saved per config file.** With `-c work.toml`,
+  rebinds now go to `work.keybindings.toml` next to it, instead of one shared
+  `keybindings.toml` that every config read and could delete. The default
+  `config.toml` keeps using `keybindings.toml`. If you use `-c` and had
+  rebinds, copy them over once; see
+  [Multiple accounts](https://siggy.chat/user-guide/configuration.html#multiple-accounts)
+  ([#758](https://github.com/johnsideserf/siggy/issues/758)).
+- **siggy refuses to start twice on the same account.** A second siggy (TUI,
+  `--send`, `--receive` or `--watch`) now exits straight away with "another
+  siggy instance (pid N) is using this account - close it and try again".
+  Before, it started normally and then every send failed, because signal-cli
+  allows only one process per account. `--check` and `--list` still work
+  while siggy is open. Reported by
+  [@diegoQuinas](https://github.com/diegoQuinas)
+  ([#814](https://github.com/johnsideserf/siggy/issues/814)).
+- **Images load faster and no longer push the chat around.** Each photo is
+  decoded once, the ones on screen render first, and the space a photo needs
+  is reserved before it renders, so messages below it stay put
+  ([#767](https://github.com/johnsideserf/siggy/issues/767)).
+- **Typing stays responsive while a backlog syncs.** siggy handles incoming
+  events in short slices between keypresses instead of all at once
+  ([#769](https://github.com/johnsideserf/siggy/issues/769)).
+
+### Fixed
+
+- **Search jumps to older messages.** Pressing Enter on a search result older
+  than the most recent 100 messages of a chat just closed the search. siggy
+  now loads the older history and jumps to the message. Reported by
+  [@Stez827](https://github.com/Stez827)
+  ([#821](https://github.com/johnsideserf/siggy/issues/821)).
+- **Two attachments with the same filename no longer share one file.** A
+  second, different photo called `image.jpg` showed and opened the first
+  one's content, or a file of yours with that name. It is now saved under a
+  new name, and identical files are still reused
+  ([#793](https://github.com/johnsideserf/siggy/issues/793)).
+- **Photos are shown the right way up.** siggy now follows the camera's
+  rotation flag (EXIF orientation), so portrait photos no longer appear
+  sideways ([#792](https://github.com/johnsideserf/siggy/issues/792)).
+- **The help screen scrolls.** On normal-size terminals the bottom of the
+  help was cut off. It now scrolls with `j`/`k`, the arrow keys, PgUp/PgDn and
+  the mouse wheel, and any other key still closes it
+  ([#798](https://github.com/johnsideserf/siggy/issues/798)).
+- **Ctrl+Backspace deletes the previous word** instead of typing an `h`.
+  Reported and contributed by [@diegoQuinas](https://github.com/diegoQuinas)
+  ([#816](https://github.com/johnsideserf/siggy/issues/816)).
+- **The delete-message prompt shows in full.** "(n)o" was cut off. Reported
+  and contributed by [@diegoQuinas](https://github.com/diegoQuinas)
+  ([#819](https://github.com/johnsideserf/siggy/issues/819)).
+
+### Security
+
+- **serde_json updated** for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
+  RUSTSEC-2026-0659. siggy parses signal-cli's JSON output with it
+  ([#822](https://github.com/johnsideserf/siggy/pull/822)).
+- `cargo audit` now runs in CI on every dependency change and weekly
+  ([#778](https://github.com/johnsideserf/siggy/issues/778)).
+
+### Upgrading and downgrading
+
+The database moves to schema v19 (new tables for attachment files and the
+thumbnail cache). v1.16.1 still opens a v19 database and ignores the new
+tables, so you can go back. Attachments received while running an older
+version are not tracked, so they are not deleted when their message expires.
+
+<!-- no-credit: vodkachoda already credited in v1.16.1, where the #783 fix shipped -->
+
 ## v1.16.1
 
 Patch release: the prebuilt x86_64 Linux binary runs on older CPUs again
