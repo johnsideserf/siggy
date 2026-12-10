@@ -79,7 +79,7 @@ irm https://raw.githubusercontent.com/johnsideserf/siggy/master/install.ps1 | ie
 
 ### 通过 crates.io 安装
 
-需要 Rust 1.70+。
+需要 Rust 1.90+。
 
 ```sh
 cargo install siggy

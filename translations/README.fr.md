@@ -79,7 +79,7 @@ Ces deux scripts téléchargent la dernière version binaire et vérifient la pr
 
 ### Source : crates.io
 
-Nécessite Rust 1.70+.
+Nécessite Rust 1.90+.
 
 ```sh
 cargo install siggy
