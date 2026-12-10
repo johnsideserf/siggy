@@ -1,15 +1,23 @@
-<p align="center">
-  <img src="siggy-logo.png" alt="siggy" width="400">
-</p>
+<div class="siggy-hero">
+  <img class="siggy-hero-logo" src="siggy-logo.png" alt="siggy">
+  <p class="tagline">A terminal-based Signal messenger client with an IRC aesthetic.</p>
+  <p class="lede">siggy wraps <a href="https://github.com/AsamK/signal-cli">signal-cli</a> via
+  JSON-RPC, giving you a full-featured messaging interface that runs entirely in your terminal.
+  Built with <a href="https://ratatui.rs/">Ratatui</a>,
+  <a href="https://github.com/crossterm-rs/crossterm">Crossterm</a> and
+  <a href="https://tokio.rs/">Tokio</a>.</p>
+  <div class="install"><span class="p">$</span><span>cargo install siggy</span></div>
+  <div class="actions">
+    <a class="primary" href="user-guide/installation.html">Get started</a>
+    <a class="secondary" href="#try-it-without-signal">Try the demo</a>
+    <a class="secondary" href="https://github.com/johnsideserf/siggy">GitHub</a>
+  </div>
+</div>
 
-A terminal-based Signal messenger client with an IRC aesthetic.
-
-![siggy screenshot](screenshot.png)
-
-siggy wraps [signal-cli](https://github.com/AsamK/signal-cli) via JSON-RPC, giving you a
-full-featured messaging interface that runs entirely in your terminal. Built with
-[Ratatui](https://ratatui.rs/), [Crossterm](https://github.com/crossterm-rs/crossterm), and
-[Tokio](https://tokio.rs/).
+<div class="siggy-shot">
+  <div class="bar">siggy — #Rust Devs</div>
+  <img src="screenshot.png" alt="siggy showing a group chat with a pinned message, reactions, a link preview and a poll">
+</div>
 
 ## Why siggy?
 

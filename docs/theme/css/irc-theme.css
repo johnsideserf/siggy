@@ -1,856 +1,960 @@
 /* ═══════════════════════════════════════════════════════════════
- *  siggy docs — brand theme
- *  Retro IRC aesthetic with siggy brand palette (navy + blue).
- *  Overrides ALL mdBook themes — we force a single look.
+ *  siggy docs: brand theme
+ *
+ *  An IRC client, cleaned up: the sidebar is a channel list, headings
+ *  carry a "#", code blocks are terminal panes, and each page ends on
+ *  a status line. Brand palette: siggy navy (#222840, the logo
+ *  background) and siggy blue (#3966ae, the bubble).
+ *
+ *  Prose is set in IBM Plex Sans for readability; navigation, headings,
+ *  code and UI chrome use IBM Plex Mono. Both are self-hosted from
+ *  src/assets/fonts (SIL OFL 1.1), so the site makes no third-party
+ *  font requests.
+ *
+ *  Overrides every mdBook theme: the site has one light and one dark
+ *  look, switched by data-irc-mode on <html> (see js/siggy-docs.js).
  * ═══════════════════════════════════════════════════════════════ */
 
-@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:ital,wght@0,400;0,500;0,600;0,700;1,400&display=swap');
+/* ── fonts ─────────────────────────────────────────────── */
+@font-face { font-family: 'IBM Plex Sans'; font-style: normal; font-weight: 400; font-display: swap;
+    src: url('../../assets/fonts/ibm-plex-sans-latin-400-normal.woff2') format('woff2'); }
+@font-face { font-family: 'IBM Plex Sans'; font-style: italic; font-weight: 400; font-display: swap;
+    src: url('../../assets/fonts/ibm-plex-sans-latin-400-italic.woff2') format('woff2'); }
+@font-face { font-family: 'IBM Plex Sans'; font-style: normal; font-weight: 600; font-display: swap;
+    src: url('../../assets/fonts/ibm-plex-sans-latin-600-normal.woff2') format('woff2'); }
+@font-face { font-family: 'IBM Plex Sans'; font-style: normal; font-weight: 700; font-display: swap;
+    src: url('../../assets/fonts/ibm-plex-sans-latin-700-normal.woff2') format('woff2'); }
+@font-face { font-family: 'IBM Plex Mono'; font-style: normal; font-weight: 400; font-display: swap;
+    src: url('../../assets/fonts/ibm-plex-mono-latin-400-normal.woff2') format('woff2'); }
+@font-face { font-family: 'IBM Plex Mono'; font-style: italic; font-weight: 400; font-display: swap;
+    src: url('../../assets/fonts/ibm-plex-mono-latin-400-italic.woff2') format('woff2'); }
+@font-face { font-family: 'IBM Plex Mono'; font-style: normal; font-weight: 500; font-display: swap;
+    src: url('../../assets/fonts/ibm-plex-mono-latin-500-normal.woff2') format('woff2'); }
+@font-face { font-family: 'IBM Plex Mono'; font-style: normal; font-weight: 600; font-display: swap;
+    src: url('../../assets/fonts/ibm-plex-mono-latin-600-normal.woff2') format('woff2'); }
+@font-face { font-family: 'IBM Plex Mono'; font-style: normal; font-weight: 700; font-display: swap;
+    src: url('../../assets/fonts/ibm-plex-mono-latin-700-normal.woff2') format('woff2'); }
 
-/* ── palette (light — blue-tinted) ─────────────────────── */
+/* ── tokens: light ─────────────────────────────────────── */
 :root {
-    --irc-bg:         #edf0f5;
-    --irc-bg-alt:     #e2e7f0;
-    --irc-sidebar-bg: #d8dfe9;
-    --irc-code-bg:    #dce2ec;
-    --irc-panel-bg:   #c8d0dc;
+    --s-font-sans: 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
+    --s-font-mono: 'IBM Plex Mono', 'Cascadia Code', Consolas, 'Courier New', monospace;
 
-    --irc-text:       #1e2640;
-    --irc-text-dim:   #4a5570;
-    --irc-text-light: #6b7590;
+    /* brand */
+    --s-navy:        #222840;
+    --s-navy-deep:   #1a1f33;
+    --s-blue:        #3966ae;
 
-    /* accent palette — siggy brand + mIRC classics */
-    --irc-blue:       #5b7ec0;
-    --irc-green:      #2d8a4e;
-    --irc-red:        #c03030;
-    --irc-brown:      #7b5804;
-    --irc-purple:     #6b44aa;
-    --irc-teal:       #1a7a7a;
-    --irc-navy:       #2c3553;
-    --irc-magenta:    #aa3399;
+    /* surfaces */
+    --s-bg:          #ffffff;
+    --s-bg-sidebar:  #f4f6fa;
+    --s-bg-subtle:   #f1f4f9;
+    --s-bg-hover:    #e8edf6;
+    --s-bg-active:   #e1e9f7;
+    --s-border:      #dfe4ee;
+    --s-border-strong: #c9d1e0;
 
-    /* UI borders — Win95-style bevels */
-    --bevel-light:    #ffffff;
-    --bevel-dark:     #8090a8;
-    --bevel-shadow:   #4a5570;
-    --border-mid:     #a8b2c4;
+    /* ink */
+    --s-ink:         #1b2034;
+    --s-ink-soft:    #3d4560;
+    --s-muted:       #646d88;
+    --s-faint:       #8d95ad;
 
-    --link-blue:      #3a5eaa;
-    --link-visited:   #6644aa;
+    /* accent */
+    --s-accent:      #3966ae;
+    --s-accent-ink:  #2c5597;
+    --s-link:        #2c5597;
+    --s-link-hover:  #1b3c75;
+    --s-mark:        #fff1b8;
+
+    /* inline code */
+    --s-code-ink:    #2c4a86;
+    --s-code-bg:     #eef2f8;
+
+    /* terminal panes (dark in both modes: they are the TUI) */
+    --s-term-bg:     #1b2036;
+    --s-term-bar:    #232a45;
+    --s-term-border: #2e3657;
+    --s-term-ink:    #d6dcec;
+    --s-term-dim:    #7a84a3;
+
+    /* status colours */
+    --s-green:       #2f8f57;
+    --s-yellow:      #9a6b00;
+    --s-red:         #c23a4e;
+
+    --s-radius:      6px;
+    --s-content-max: 780px;
 }
 
-/* ── force our theme on ALL mdBook theme classes ───────── */
-.coal, .light, .ayu, .navy, .rust,
-html:not(.js) {
-    --bg:                 var(--irc-bg);
-    --fg:                 var(--irc-text);
-    --sidebar-bg:         var(--irc-sidebar-bg);
-    --sidebar-fg:         var(--irc-text);
-    --sidebar-active:     var(--irc-blue);
-    --sidebar-non-existant: var(--irc-text-light);
-    --sidebar-spacer:     var(--border-mid);
-    --links:              var(--link-blue);
-    --inline-code-color:  var(--irc-teal);
-    --theme-popup-bg:     var(--irc-bg);
-    --theme-popup-border: var(--border-mid);
-    --theme-hover:        var(--irc-bg-alt);
-    --icons:              var(--irc-text-dim);
-    --icons-hover:        var(--irc-text);
-    --scrollbar:          var(--border-mid);
-    --quote-bg:           var(--irc-bg-alt);
-    --quote-border:       var(--border-mid);
-    --table-border-color: var(--border-mid);
-    --table-header-bg:    var(--irc-panel-bg);
-    --table-alternate-bg: #e4e8f0;
-    --searchbar-border-color: var(--border-mid);
-    --searchbar-bg:       #ffffff;
-    --searchbar-fg:       var(--irc-text);
-    --searchbar-shadow-color: var(--bevel-dark);
-    --searchresults-header-fg: var(--irc-text-dim);
-    --searchresults-border-color: var(--border-mid);
-    --searchresults-li-bg: var(--irc-bg-alt);
-    --search-mark-bg:     #d4e0ff;
-    --warning-border:     #e07030;
-    --color-scheme:       light;
-    --sidebar-header-border-color: var(--irc-blue);
+/* ── tokens: dark ──────────────────────────────────────── */
+html[data-irc-mode="dark"] {
+    --s-bg:          #161a2b;
+    --s-bg-sidebar:  #121626;
+    --s-bg-subtle:   #1c2135;
+    --s-bg-hover:    #20263d;
+    --s-bg-active:   #26304f;
+    --s-border:      #272e48;
+    --s-border-strong: #343d5e;
 
-    --copy-button-filter: invert(45.49%);
-    --copy-button-filter-hover: invert(30%) sepia(60%) saturate(1200%) hue-rotate(195deg) brightness(90%) contrast(95%);
-    --overlay-bg: rgba(180, 190, 210, 0.5);
+    --s-ink:         #e1e6f2;
+    --s-ink-soft:    #c2c9dc;
+    --s-muted:       #8d96b2;
+    --s-faint:       #6a7392;
+
+    --s-accent:      #7fa2e6;
+    --s-accent-ink:  #9db8ee;
+    --s-link:        #8fb0ee;
+    --s-link-hover:  #b8cdf5;
+    --s-mark:        #4a4220;
+
+    --s-code-ink:    #a9c3f3;
+    --s-code-bg:     #20273f;
+
+    --s-term-bg:     #0f1322;
+    --s-term-bar:    #161b2e;
+    --s-term-border: #262d47;
+
+    --s-green:       #a6e3a1;
+    --s-yellow:      #f9e2af;
+    --s-red:         #f38ba8;
 }
 
-/* ── hide theme picker & hamburger ─────────────────────── */
+/* ── map onto mdBook's variables, whatever theme class is set ── */
+html.light, html.coal, html.navy, html.ayu, html.rust, html:not(.js) {
+    --bg:                     var(--s-bg);
+    --fg:                     var(--s-ink);
+    --sidebar-bg:             var(--s-bg-sidebar);
+    --sidebar-fg:             var(--s-ink-soft);
+    --sidebar-active:         var(--s-accent-ink);
+    --sidebar-non-existant:   var(--s-faint);
+    --sidebar-spacer:         var(--s-border);
+    --sidebar-header-border-color: var(--s-accent);
+    --links:                  var(--s-link);
+    --inline-code-color:      var(--s-code-ink);
+    --theme-popup-bg:         var(--s-bg);
+    --theme-popup-border:     var(--s-border);
+    --theme-hover:            var(--s-bg-hover);
+    --icons:                  var(--s-muted);
+    --icons-hover:            var(--s-ink);
+    --scrollbar:              var(--s-border-strong);
+    --quote-bg:               var(--s-bg-subtle);
+    --quote-border:           var(--s-border);
+    --table-border-color:     var(--s-border);
+    --table-header-bg:        var(--s-bg-subtle);
+    --table-alternate-bg:     transparent;
+    --searchbar-border-color: var(--s-border-strong);
+    --searchbar-bg:           var(--s-bg);
+    --searchbar-fg:           var(--s-ink);
+    --searchbar-shadow-color: transparent;
+    --searchresults-header-fg: var(--s-muted);
+    --searchresults-border-color: var(--s-border);
+    --searchresults-li-bg:    var(--s-bg-subtle);
+    --search-mark-bg:         var(--s-mark);
+    --warning-border:         var(--s-yellow);
+    --color-scheme:           light;
+    --copy-button-filter:     invert(60%);
+    --copy-button-filter-hover: invert(90%);
+    --overlay-bg:             rgba(20, 24, 40, 0.35);
+    --mono-font:              var(--s-font-mono);
+    --code-font-size:         0.875em;
+}
+
+html[data-irc-mode="dark"].light, html[data-irc-mode="dark"].coal,
+html[data-irc-mode="dark"].navy, html[data-irc-mode="dark"].ayu,
+html[data-irc-mode="dark"].rust, html[data-irc-mode="dark"]:not(.js) {
+    --color-scheme: dark;
+    --overlay-bg:   rgba(0, 0, 0, 0.5);
+}
+
+html {
+    background-color: var(--s-bg) !important;
+    color-scheme: light;
+}
+html[data-irc-mode="dark"] { color-scheme: dark; }
+
+/* the theme picker is replaced by our light/dark toggle */
 #mdbook-theme-toggle,
 #mdbook-theme-list {
     display: none !important;
 }
 
-/* ── global typography ─────────────────────────────────── */
-body,
-.content,
-.sidebar,
-code,
-pre,
-pre > code,
-input,
-textarea {
-    font-family: 'IBM Plex Mono', 'Cascadia Code', 'Consolas', 'Courier New', monospace !important;
-}
-
-html {
-    background-color: var(--irc-bg) !important;
-}
-
+/* ═══════════════════════════════════════════════════════════
+ *  TYPOGRAPHY
+ * ═══════════════════════════════════════════════════════════ */
 body {
-    color: var(--irc-text);
-    font-size: 14px;
+    font-family: var(--s-font-sans);
+    font-size: 1.6rem;           /* mdBook's root is 62.5%, so 16px */
     line-height: 1.7;
+    color: var(--s-ink);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
 }
 
-/* ═══════════════════════════════════════════════════════════
- *  MENU BAR — styled as IRC status/title bar
- * ═══════════════════════════════════════════════════════════ */
-#mdbook-menu-bar,
-#mdbook-menu-bar.bordered {
-    background-color: var(--irc-panel-bg) !important;
-    border-bottom: 2px solid var(--bevel-dark) !important;
-    border-top: 1px solid var(--bevel-light) !important;
+code, pre, kbd, samp,
+.sidebar, .menu-bar, #mdbook-searchbar, .siggy-status,
+.content table th {
+    font-family: var(--s-font-mono);
 }
 
-.menu-bar .icon-button {
-    color: var(--irc-text-dim);
+.content main {
+    max-width: var(--s-content-max);
+    padding-bottom: 1rem;
 }
 
-.menu-bar .icon-button:hover {
-    color: var(--irc-text);
+.content p, .content li {
+    text-wrap: pretty;
 }
 
-/* title in menu bar — replace text with logo */
-.menu-bar h1.menu-title {
-    font-size: 0;
-    color: transparent !important;
-    background: url('../src/siggy-icon.png') no-repeat left center;
-    background-size: 22px 22px;
-    height: var(--menu-bar-height);
-    min-width: 28px;
-    padding-left: 28px;
-    display: flex;
-    align-items: center;
-}
-
-.menu-bar h1.menu-title::after {
-    content: 'siggy';
-    font-size: 14px;
-    font-weight: 700;
-    color: var(--irc-navy);
-    letter-spacing: 0.02em;
-    line-height: 1;
-}
-
-/* ═══════════════════════════════════════════════════════════
- *  SIDEBAR — IRC channel list
- * ═══════════════════════════════════════════════════════════ */
-.sidebar {
-    background-color: var(--irc-sidebar-bg) !important;
-    border-right: 2px solid var(--bevel-dark);
-}
-
-.sidebar .sidebar-scrollbox {
-    background-color: var(--irc-sidebar-bg) !important;
-}
-
-/* section headers = IRC network names */
-.sidebar .chapter li.part-title {
-    color: var(--irc-navy);
-    text-transform: uppercase;
-    font-size: 0.72em;
-    font-weight: 700;
-    letter-spacing: 0.1em;
-    padding: 0.9em 0 0.35em 10px;
-    margin-top: 0.3em;
-    border-top: 1px solid var(--border-mid);
-    border-bottom: 1px solid var(--border-mid);
-    background-color: var(--irc-panel-bg);
-}
-
-/* chapter links */
-.sidebar .chapter a {
-    color: var(--irc-text);
-    border-left: 3px solid transparent;
-    padding: 0.25em 0.8em;
-    display: block;
-    transition: background-color 0.1s ease;
-    font-size: 0.9em;
-}
-
-.sidebar .chapter a:hover {
-    color: var(--irc-blue);
-    background-color: var(--irc-bg-alt);
-    border-left-color: var(--irc-blue);
-}
-
-.sidebar .chapter li.chapter-item.expanded > a,
-.sidebar .chapter a.active {
-    color: #ffffff;
-    background-color: var(--irc-blue);
-    border-left-color: var(--irc-blue);
+.content h1, .content h2, .content h3,
+.content h4, .content h5, .content h6 {
+    font-family: var(--s-font-mono);
+    color: var(--s-ink);
     font-weight: 600;
+    letter-spacing: -0.01em;
+    line-height: 1.3;
+    text-wrap: balance;
 }
 
-/* resize handle */
-.sidebar-resize-handle {
-    border-right-color: var(--border-mid) !important;
-}
-
-/* ═══════════════════════════════════════════════════════════
- *  HEADINGS
- * ═══════════════════════════════════════════════════════════ */
 .content h1 {
-    color: var(--irc-navy);
-    font-size: 1.5em;
+    font-size: 2.9rem;
     font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    border-bottom: 2px solid var(--irc-navy);
-    padding-bottom: 0.3em;
-    margin-bottom: 0.8em;
+    margin: 0.4em 0 0.7em;
+    padding-bottom: 0.5em;
+    border-bottom: 1px solid var(--s-border);
 }
 
 .content h2 {
-    color: var(--irc-green);
-    font-size: 1.2em;
-    font-weight: 700;
-    border-bottom: 1px solid var(--border-mid);
-    padding-bottom: 0.25em;
-    margin-top: 1.8em;
+    font-size: 2.15rem;
+    margin-top: 2.2em;
+    margin-bottom: 0.6em;
+}
+
+/* channel sign: ## headings read like IRC channels */
+.content h2 > a.header::before {
+    content: '#';
+    color: var(--s-accent);
+    font-weight: 500;
+    margin-right: 0.45em;
+    opacity: 0.85;
 }
 
 .content h3 {
-    color: var(--irc-brown);
-    font-size: 1.05em;
-    font-weight: 600;
+    font-size: 1.75rem;
+    margin-top: 1.8em;
 }
 
 .content h4 {
-    color: var(--irc-purple);
-    font-size: 0.95em;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.03em;
+    font-size: 1.5rem;
+    color: var(--s-ink-soft);
 }
 
-.content h5,
-.content h6 {
-    color: var(--irc-text-dim);
-    font-weight: 600;
+.content h5, .content h6 {
+    font-size: 1.4rem;
+    color: var(--s-muted);
 }
 
-/* ═══════════════════════════════════════════════════════════
- *  LINKS — classic blue underline
- * ═══════════════════════════════════════════════════════════ */
-.content a {
-    color: var(--link-blue);
-    text-decoration: underline;
-}
-
-.content a:visited {
-    color: var(--link-visited);
-}
-
-.content a:hover {
-    color: var(--irc-red);
-}
-
-/* header anchor links: no underline */
-.content a.header {
-    text-decoration: none;
+.content a.header,
+.content a.header:visited {
     color: inherit;
+    text-decoration: none;
 }
 
 .content a.header:hover {
-    color: inherit;
+    color: var(--s-accent-ink);
+}
+
+/* ── links ─────────────────────────────────────────────── */
+.content a,
+.content a:visited {
+    color: var(--s-link);
     text-decoration: underline;
+    text-decoration-color: color-mix(in srgb, var(--s-link) 35%, transparent);
+    text-decoration-thickness: 1px;
+    text-underline-offset: 0.2em;
+    transition: color 0.12s ease, text-decoration-color 0.12s ease;
+}
+
+.content a:hover {
+    color: var(--s-link-hover);
+    text-decoration-color: currentColor;
+}
+
+.content strong {
+    font-weight: 600;
+    color: var(--s-ink);
+}
+
+/* ── inline code ───────────────────────────────────────── */
+.content :not(pre) > code {
+    color: var(--s-code-ink);
+    background: var(--s-code-bg);
+    border-radius: 4px;
+    padding: 0.12em 0.38em;
+    font-size: 0.86em;
+}
+
+.content a > code {
+    color: inherit;
+}
+
+/* ── keys ──────────────────────────────────────────────── */
+kbd, .content kbd {
+    font-family: var(--s-font-mono);
+    font-size: 0.82em;
+    color: var(--s-ink);
+    background: var(--s-bg);
+    border: 1px solid var(--s-border-strong);
+    border-bottom-width: 2px;
+    border-radius: 4px;
+    padding: 0.08em 0.4em;
 }
 
 /* ═══════════════════════════════════════════════════════════
- *  INLINE CODE
- * ═══════════════════════════════════════════════════════════ */
-.content code {
-    color: var(--irc-teal);
-    background-color: var(--irc-code-bg);
-    border: 1px solid var(--border-mid);
-    border-radius: 2px;
-    padding: 0.1em 0.35em;
-    font-size: 0.9em;
-}
-
-/* ═══════════════════════════════════════════════════════════
- *  CODE BLOCKS — Win95 sunken panel + title bar
+ *  CODE BLOCKS: terminal panes
  * ═══════════════════════════════════════════════════════════ */
 .content pre {
-    background-color: #ffffff !important;
-    border: 2px solid;
-    border-color: var(--bevel-dark) var(--bevel-light) var(--bevel-light) var(--bevel-dark);
-    border-radius: 0;
-    padding: 0.8em 1em;
     position: relative;
+    background: var(--s-term-bg) !important;
+    color: var(--s-term-ink);
+    border: 1px solid var(--s-term-border);
+    border-radius: var(--s-radius);
+    padding: 1.1em 1.25em;
+    margin: 1.2em 0 1.5em;
     overflow-x: auto;
-    margin-top: 0;
+    font-size: 1.45rem;
+    line-height: 1.6;
 }
 
-/* title bar on code blocks */
-.content pre::before {
-    content: ' Terminal';
-    display: block;
-    background: linear-gradient(90deg, var(--irc-navy), #3a4a6e);
-    color: #ffffff;
-    font-size: 0.75em;
-    font-weight: 700;
-    letter-spacing: 0.04em;
-    padding: 0.2em 0.6em;
-    margin: -0.8em -1em 0.6em -1em;
-    border-bottom: 1px solid var(--bevel-dark);
+/* title bar, labelled by siggy-docs.js from the code block's language */
+.content pre[data-lang] {
+    padding-top: calc(2.4em + 0.75em);
 }
 
-.content pre > code {
-    color: var(--irc-text);
-    background: none;
-    border: none;
-    padding: 0;
-    font-size: 0.92em;
+.content pre[data-lang]::before {
+    content: attr(data-lang);
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 2.4em;
+    line-height: 2.4em;
+    padding: 0 1.1em;
+    background: var(--s-term-bar);
+    border-bottom: 1px solid var(--s-term-border);
+    color: var(--s-term-dim);
+    font-size: 0.8em;
+    letter-spacing: 0.03em;
 }
+
+.content pre > code,
+.content pre > code.hljs {
+    background: none !important;
+    color: var(--s-term-ink);
+    padding: 0 !important;
+    font-size: inherit;
+}
+
+/* copy button sits in the title bar */
+.content pre > .buttons {
+    top: 0.2em;
+    right: 0.4em;
+    z-index: 1;
+}
+
+.content pre:not([data-lang]) > .buttons {
+    top: 0.5em;
+}
+
+/* syntax colours: siggy's default TUI palette */
+.content pre .hljs-comment,
+.content pre .hljs-quote,
+.content pre .hljs-meta            { color: #7a84a3; font-style: italic; }
+.content pre .hljs-keyword,
+.content pre .hljs-selector-tag,
+.content pre .hljs-built_in,
+.content pre .hljs-type            { color: #cba6f7; }
+.content pre .hljs-string,
+.content pre .hljs-regexp,
+.content pre .hljs-addition        { color: #a6e3a1; }
+.content pre .hljs-number,
+.content pre .hljs-literal,
+.content pre .hljs-symbol          { color: #fab387; }
+.content pre .hljs-attr,
+.content pre .hljs-attribute,
+.content pre .hljs-property,
+.content pre .hljs-variable,
+.content pre .hljs-template-variable { color: #89b4fa; }
+.content pre .hljs-title,
+.content pre .hljs-section,
+.content pre .hljs-name,
+.content pre .hljs-function        { color: #f9e2af; }
+.content pre .hljs-deletion        { color: #f38ba8; }
+.content pre .hljs-punctuation,
+.content pre .hljs-operator        { color: #a6adc8; }
+.content pre .hljs-emphasis        { font-style: italic; }
+.content pre .hljs-strong          { font-weight: 700; }
 
 /* ═══════════════════════════════════════════════════════════
- *  BLOCKQUOTES
+ *  TABLES
  * ═══════════════════════════════════════════════════════════ */
-.content blockquote {
-    border-left: 3px solid var(--irc-green);
-    background-color: var(--irc-bg-alt);
-    color: var(--irc-text-dim);
-    padding: 0.6em 1em;
-    margin: 1em 0;
+.content .table-wrapper {
+    margin: 1.2em 0 1.6em;
+    border: 1px solid var(--s-border);
+    border-radius: var(--s-radius);
+    overflow-x: auto;
 }
 
-/* ═══════════════════════════════════════════════════════════
- *  TABLES — Win95 grid with header bar
- * ═══════════════════════════════════════════════════════════ */
 .content table {
     border-collapse: collapse;
     width: 100%;
-    margin: 1em 0;
-    border: 2px solid;
-    border-color: var(--bevel-dark) var(--bevel-light) var(--bevel-light) var(--bevel-dark);
+    margin: 0;
+    font-size: 0.94em;
+    border: none;
+}
+
+.content table thead,
+.content table thead tr,
+.content table thead th {
+    background: var(--s-bg-subtle);
 }
 
 .content table th {
-    color: #ffffff;
-    background: linear-gradient(90deg, var(--irc-navy), #3a4a6e);
-    border: 1px solid var(--bevel-dark);
-    padding: 0.4em 0.8em;
-    text-align: left;
+    color: var(--s-muted);
+    font-size: 0.78em;
+    font-weight: 600;
     text-transform: uppercase;
-    font-size: 0.8em;
-    font-weight: 700;
     letter-spacing: 0.06em;
+    text-align: left;
+    padding: 0.7em 1em;
+    border: none;
+    border-bottom: 1px solid var(--s-border);
 }
 
 .content table td {
-    border: 1px solid var(--border-mid);
-    padding: 0.4em 0.8em;
-    font-size: 0.93em;
+    padding: 0.6em 1em;
+    border: none;
+    border-top: 1px solid var(--s-border);
+    vertical-align: top;
 }
 
-.content table tr:nth-child(even) {
-    background-color: #e4e8f0;
+.content table tbody tr:first-child td {
+    border-top: none;
 }
 
-.content table tr:hover {
-    background-color: #d0d8ee;
+.content table tbody tr,
+.content table tbody tr:nth-child(2n) {
+    background: transparent;
+}
+
+.content table tbody tr:hover {
+    background: var(--s-bg-subtle);
 }
 
 /* ═══════════════════════════════════════════════════════════
- *  LISTS
+ *  BLOCKQUOTES, NOTES, RULES
  * ═══════════════════════════════════════════════════════════ */
+.content blockquote {
+    margin: 1.4em 0;
+    padding: 0.8em 1.2em;
+    color: var(--s-ink-soft);
+    background: var(--s-bg-subtle);
+    border: 1px solid var(--s-border);
+    border-radius: var(--s-radius);
+}
+
+.content blockquote > :first-child { margin-top: 0; }
+.content blockquote > :last-child  { margin-bottom: 0; }
+
+.content .warning {
+    color: var(--s-ink-soft);
+    background: color-mix(in srgb, var(--s-yellow) 10%, var(--s-bg));
+    border: 1px solid color-mix(in srgb, var(--s-yellow) 35%, var(--s-bg));
+    border-radius: var(--s-radius);
+}
+
+.content hr {
+    border: none;
+    border-top: 1px solid var(--s-border);
+    margin: 2.4em 0;
+}
+
+.content img {
+    max-width: 100%;
+    border-radius: var(--s-radius);
+}
+
 .content li {
-    margin-bottom: 0.15em;
+    margin-bottom: 0.3em;
 }
 
 .content li > input[type="checkbox"] {
-    accent-color: var(--irc-green);
+    accent-color: var(--s-accent);
+}
+
+::selection {
+    background: color-mix(in srgb, var(--s-accent) 30%, transparent);
 }
 
 /* ═══════════════════════════════════════════════════════════
- *  HORIZONTAL RULES
+ *  MENU BAR: the client's title bar (navy in both modes)
  * ═══════════════════════════════════════════════════════════ */
-.content hr {
+#mdbook-menu-bar,
+#mdbook-menu-bar.bordered {
+    background: var(--s-navy) !important;
+    border-bottom: 1px solid var(--s-navy-deep) !important;
+    color: #c9d1e6;
+}
+
+html[data-irc-mode="dark"] #mdbook-menu-bar,
+html[data-irc-mode="dark"] #mdbook-menu-bar.bordered {
+    background: var(--s-navy-deep) !important;
+    border-bottom-color: var(--s-border) !important;
+}
+
+#mdbook-menu-bar .icon-button,
+#mdbook-menu-bar .right-buttons a {
+    color: #9aa5c4;
+    transition: color 0.12s ease;
+}
+
+#mdbook-menu-bar .icon-button:hover,
+#mdbook-menu-bar .right-buttons a:hover {
+    color: #ffffff;
+}
+
+#mdbook-menu-bar .fa-svg svg {
+    fill: currentColor;
+}
+
+/* logo + wordmark + current channel, built by siggy-docs.js */
+.menu-bar h1.menu-title {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.7em;
+    font-size: 1.5rem;
+    font-weight: 600;
+    color: #ffffff;
+    letter-spacing: 0.01em;
+}
+
+.menu-title .siggy-brand,
+.menu-title .siggy-brand:visited {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.55em;
+    color: #ffffff;
+    text-decoration: none;
+}
+
+.menu-title .siggy-brand img {
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
+}
+
+.menu-title .siggy-crumb {
+    color: #8792b3;
+    font-weight: 400;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.menu-title .siggy-crumb b {
+    color: #a9bff0;
+    font-weight: 500;
+}
+
+/* light/dark toggle */
+.irc-dark-toggle {
+    cursor: pointer;
+}
+
+.irc-dark-toggle svg {
+    width: 17px;
+    height: 17px;
+    vertical-align: middle;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+
+/* ═══════════════════════════════════════════════════════════
+ *  SIDEBAR: the channel list
+ * ═══════════════════════════════════════════════════════════ */
+.sidebar {
+    background: var(--s-bg-sidebar) !important;
+    border-right: 1px solid var(--s-border);
+    font-size: 1.4rem;
+}
+
+.sidebar .sidebar-scrollbox {
+    background: var(--s-bg-sidebar) !important;
+    padding: 1.4rem 1rem 3rem;
+}
+
+.sidebar-resize-handle .sidebar-resize-indicator {
+    opacity: 0.4;
+}
+
+.sidebar ol.chapter li.spacer {
+    height: 0;
+    margin: 0.9rem 0 0;
     border: none;
-    height: 2px;
-    border-top: 1px solid var(--bevel-dark);
-    border-bottom: 1px solid var(--bevel-light);
-    margin: 1.5em 0;
+    background: none;
 }
 
-/* ═══════════════════════════════════════════════════════════
- *  STRONG / EMPHASIS
- * ═══════════════════════════════════════════════════════════ */
-.content strong {
-    color: var(--irc-text);
-    font-weight: 700;
+/* "networks" */
+.sidebar .chapter li.part-title {
+    color: var(--s-faint);
+    font-size: 1.15rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.12em;
+    margin: 1rem 0 0.4rem;
+    padding: 0 0.8rem;
+}
+
+.sidebar .chapter li.chapter-item {
+    margin-top: 0;
+    line-height: 1.5;
+}
+
+.sidebar .chapter a,
+.sidebar .chapter a:visited {
+    display: block;
+    color: var(--s-ink-soft);
+    padding: 0.38rem 0.8rem;
+    border-radius: 5px;
+    text-decoration: none;
+    transition: background-color 0.1s ease, color 0.1s ease;
+}
+
+/* channel names: "#installation"; chapter numbers are noise here */
+.sidebar .chapter li.chapter-item > .chapter-link-wrapper > a > strong {
+    display: none;
+}
+
+.sidebar .chapter li.chapter-item > .chapter-link-wrapper > a::before {
+    content: '#';
+    color: var(--s-faint);
+    margin-right: 0.5em;
+}
+
+.sidebar .chapter a:hover {
+    color: var(--s-ink);
+    background: var(--s-bg-hover);
+    text-decoration: none;
+}
+
+.sidebar .chapter a.active {
+    color: var(--s-accent-ink);
+    background: var(--s-bg-active);
+    font-weight: 600;
+}
+
+.sidebar .chapter li.chapter-item > .chapter-link-wrapper > a.active::before {
+    color: var(--s-accent);
+}
+
+/* on-this-page headings under the current chapter */
+.sidebar .on-this-page {
+    margin: 0.25rem 0 0.5rem 1.4rem;
+    padding-left: 0.8rem;
+    border-left: 1px solid var(--s-border-strong);
+}
+
+.sidebar .on-this-page ol.section {
+    padding-left: 0;
+}
+
+.sidebar .on-this-page ol.section ol.section {
+    padding-left: 0.9rem;
+}
+
+.sidebar .on-this-page a,
+.sidebar .on-this-page a:visited {
+    color: var(--s-muted);
+    font-size: 0.93em;
+    padding: 0.22rem 0.6rem;
+}
+
+.sidebar .on-this-page a.current-header {
+    color: var(--s-accent-ink);
+    background: transparent;
+    font-weight: 500;
 }
 
 /* ═══════════════════════════════════════════════════════════
  *  SEARCH
  * ═══════════════════════════════════════════════════════════ */
-#searchbar {
-    background-color: #ffffff !important;
-    border: 2px solid !important;
-    border-color: var(--bevel-dark) var(--bevel-light) var(--bevel-light) var(--bevel-dark) !important;
-    color: var(--irc-text) !important;
-    font-family: 'IBM Plex Mono', monospace !important;
-}
-
-#searchbar:focus {
-    border-color: var(--irc-blue) !important;
+#mdbook-searchbar {
+    background: var(--s-bg) !important;
+    color: var(--s-ink) !important;
+    border: 1px solid var(--s-border-strong) !important;
+    border-radius: var(--s-radius);
+    padding: 0.7em 1em;
+    font-size: 1.45rem;
     box-shadow: none;
-    outline: 1px dotted var(--irc-navy);
+}
+
+#mdbook-searchbar:focus {
+    outline: 2px solid color-mix(in srgb, var(--s-accent) 45%, transparent);
     outline-offset: 1px;
+    border-color: var(--s-accent) !important;
 }
 
-#searchresults a {
-    color: var(--link-blue);
+.searchresults-header {
+    font-family: var(--s-font-mono);
+    font-size: 1.3rem;
 }
 
-#searchresults .teaser {
-    color: var(--irc-text-dim);
+#mdbook-searchresults a {
+    color: var(--s-link);
 }
 
-/* ═══════════════════════════════════════════════════════════
- *  NAVIGATION ARROWS
- * ═══════════════════════════════════════════════════════════ */
-.nav-chapters {
-    color: var(--irc-text-dim);
-    transition: color 0.1s ease;
-}
-
-.nav-chapters:hover {
-    color: var(--irc-blue);
+#mdbook-searchresults .teaser {
+    color: var(--s-muted);
 }
 
 /* ═══════════════════════════════════════════════════════════
- *  HELP POPUP
+ *  PAGE NAVIGATION
  * ═══════════════════════════════════════════════════════════ */
-#mdbook-help-popup {
-    background-color: var(--irc-bg) !important;
-    border: 2px solid;
-    border-color: var(--bevel-light) var(--bevel-dark) var(--bevel-dark) var(--bevel-light) !important;
+/* the big side arrows give way to prev/next links under the page
+   (built by siggy-docs.js; mdBook's own links stay as the no-JS fallback) */
+html.siggy-js .nav-wide-wrapper,
+html.siggy-js .nav-wrapper {
+    display: none !important;
 }
 
-#mdbook-help-popup h2 {
-    color: var(--irc-navy);
+.siggy-pager {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 1.2rem;
+    margin: 4rem 0 0;
 }
 
-#mdbook-help-popup kbd {
-    background-color: var(--irc-panel-bg);
-    border: 2px solid;
-    border-color: var(--bevel-light) var(--bevel-dark) var(--bevel-dark) var(--bevel-light);
-    color: var(--irc-text);
-    font-family: 'IBM Plex Mono', monospace;
-    border-radius: 2px;
-    padding: 0.1em 0.4em;
+.content .siggy-pager a,
+.content .siggy-pager a:visited {
+    display: flex;
+    flex-direction: column;
+    gap: 0.15em;
+    padding: 1rem 1.3rem;
+    border: 1px solid var(--s-border);
+    border-radius: var(--s-radius);
+    color: var(--s-ink);
+    text-decoration: none;
+    transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+
+.content .siggy-pager a:hover {
+    border-color: var(--s-accent);
+    background: var(--s-bg-subtle);
+}
+
+.siggy-pager .next {
+    grid-column: 2;
+    text-align: right;
+}
+
+.siggy-pager small {
+    font-family: var(--s-font-mono);
+    font-size: 1.2rem;
+    color: var(--s-muted);
+}
+
+.siggy-pager span {
+    font-family: var(--s-font-mono);
+    font-weight: 600;
+    color: var(--s-accent-ink);
+}
+
+/* ── status line: the client's status bar, closing each page ── */
+.siggy-status {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3em 1.4em;
+    align-items: center;
+    margin: 2.4rem 0 0;
+    padding: 0.5rem 1rem;
+    border-radius: 5px;
+    background: var(--s-bg-subtle);
+    border: 1px solid var(--s-border);
+    color: var(--s-muted);
+    font-size: 1.25rem;
+}
+
+.siggy-status .mode {
+    color: var(--s-accent-ink);
+    font-weight: 600;
+}
+
+.siggy-status .dot {
+    color: var(--s-green);
+}
+
+.siggy-status .chan {
+    color: var(--s-ink-soft);
+}
+
+.content .siggy-status a,
+.content .siggy-status a:visited {
+    margin-left: auto;
+    color: var(--s-muted);
+    text-decoration: none;
+}
+
+.content .siggy-status a:hover {
+    color: var(--s-accent-ink);
 }
 
 /* ═══════════════════════════════════════════════════════════
- *  WARNINGS / ADMONITIONS
+ *  LANDING PAGE (introduction.md)
  * ═══════════════════════════════════════════════════════════ */
-.content .warning {
-    border-left-color: var(--irc-red);
-    background-color: #f5e8e8;
+.siggy-hero {
+    margin: 2.4rem 0 2.4rem;
+    padding: 3.2rem 3.2rem 3rem;
+    background: var(--s-navy);
+    color: #c9d1e6;
+    border-radius: 10px;
 }
 
-/* ═══════════════════════════════════════════════════════════
- *  SELECTION
- * ═══════════════════════════════════════════════════════════ */
-::selection {
-    background-color: var(--irc-blue);
-    color: #ffffff;
+html[data-irc-mode="dark"] .siggy-hero {
+    /* same navy as the logo's own background, so the PNG doesn't show a box */
+    background: var(--s-navy);
+    border: 1px solid var(--s-border-strong);
 }
 
-/* ═══════════════════════════════════════════════════════════
- *  SCROLLBAR
- * ═══════════════════════════════════════════════════════════ */
-::-webkit-scrollbar {
-    width: 16px;
-    height: 16px;
-}
-
-::-webkit-scrollbar-track {
-    background: var(--irc-bg-alt);
-    border: 1px solid var(--border-mid);
-}
-
-::-webkit-scrollbar-thumb {
-    background: var(--irc-panel-bg);
-    border: 2px solid;
-    border-color: var(--bevel-light) var(--bevel-dark) var(--bevel-dark) var(--bevel-light);
-}
-
-::-webkit-scrollbar-thumb:hover {
-    background: #b8b8b8;
-}
-
-::-webkit-scrollbar-button {
+.content .siggy-hero img.siggy-hero-logo {
     display: block;
-    height: 16px;
-    width: 16px;
-    background: var(--irc-panel-bg);
-    border: 2px solid;
-    border-color: var(--bevel-light) var(--bevel-dark) var(--bevel-dark) var(--bevel-light);
+    width: 250px;
+    max-width: 70%;
+    margin: 0 0 1.8rem -8px;
+    border-radius: 0;
 }
 
-/* ═══════════════════════════════════════════════════════════
- *  FOOTER / STATUS BAR FEEL
- * ═══════════════════════════════════════════════════════════ */
-
-/* bottom of the content area — subtle status-bar border */
-#mdbook-content.content main {
-    border-bottom: 2px solid;
-    border-bottom-color: var(--bevel-dark);
-    padding-bottom: 2em;
-    margin-bottom: 1em;
-}
-
-/* ═══════════════════════════════════════════════════════════
- *  RESPONSIVE
- * ═══════════════════════════════════════════════════════════ */
-@media (max-width: 768px) {
-    body {
-        font-size: 13px;
-    }
-
-    .content h1 {
-        font-size: 1.3em;
-    }
-
-    .content h2 {
-        font-size: 1.05em;
-    }
-
-    /* simpler code blocks on mobile */
-    .content pre::before {
-        font-size: 0.7em;
-        padding: 0.15em 0.5em;
-    }
-}
-
-/* ═══════════════════════════════════════════════════════════
- *  DARK MODE TOGGLE BUTTON
- * ═══════════════════════════════════════════════════════════ */
-.irc-dark-toggle {
-    cursor: pointer;
-    line-height: var(--menu-bar-height);
-    padding: 0 8px;
-}
-
-.irc-dark-toggle .toggle-icon {
-    font-size: 1.2em;
-}
-
-/* ═══════════════════════════════════════════════════════════
- *  DARK MODE — irssi / terminal IRC aesthetic
- *  Activated via data-irc-mode="dark" on <html>
- * ═══════════════════════════════════════════════════════════ */
-html[data-irc-mode="dark"] {
-    --irc-bg:         #1e2640;
-    --irc-bg-alt:     #252e4a;
-    --irc-sidebar-bg: #181f35;
-    --irc-code-bg:    #151c30;
-    --irc-panel-bg:   #2c3553;
-
-    --irc-text:       #d8dde8;
-    --irc-text-dim:   #8090a8;
-    --irc-text-light: #5a6a84;
-
-    --irc-blue:       #6b8ed0;
-    --irc-green:      #4dbb6a;
-    --irc-red:        #e05555;
-    --irc-brown:      #cc9944;
-    --irc-purple:     #aa77dd;
-    --irc-teal:       #44bbbb;
-    --irc-navy:       #8ba5d5;
-    --irc-magenta:    #dd66cc;
-
-    --bevel-light:    #3a4a6a;
-    --bevel-dark:     #0e1525;
-    --bevel-shadow:   #000000;
-    --border-mid:     #354060;
-
-    --link-blue:      #7099dd;
-    --link-visited:   #9988cc;
-}
-
-/* override mdBook theme vars in dark mode */
-html[data-irc-mode="dark"] .coal,
-html[data-irc-mode="dark"] .light,
-html[data-irc-mode="dark"] .ayu,
-html[data-irc-mode="dark"] .navy,
-html[data-irc-mode="dark"] .rust,
-html[data-irc-mode="dark"]:not(.js) {
-    --bg:                 var(--irc-bg);
-    --fg:                 var(--irc-text);
-    --sidebar-bg:         var(--irc-sidebar-bg);
-    --sidebar-fg:         var(--irc-text-dim);
-    --sidebar-active:     var(--irc-blue);
-    --sidebar-non-existant: var(--irc-text-light);
-    --sidebar-spacer:     var(--border-mid);
-    --links:              var(--link-blue);
-    --inline-code-color:  var(--irc-teal);
-    --theme-popup-bg:     var(--irc-bg);
-    --theme-popup-border: var(--border-mid);
-    --theme-hover:        var(--irc-bg-alt);
-    --icons:              var(--irc-text-dim);
-    --icons-hover:        var(--irc-text);
-    --scrollbar:          var(--border-mid);
-    --quote-bg:           var(--irc-bg-alt);
-    --quote-border:       var(--border-mid);
-    --table-border-color: var(--border-mid);
-    --table-header-bg:    var(--irc-panel-bg);
-    --table-alternate-bg: #222a44;
-    --searchbar-border-color: var(--border-mid);
-    --searchbar-bg:       #151c30;
-    --searchbar-fg:       var(--irc-text);
-    --searchbar-shadow-color: #0e1525;
-    --searchresults-header-fg: var(--irc-text-dim);
-    --searchresults-border-color: var(--border-mid);
-    --searchresults-li-bg: var(--irc-bg-alt);
-    --search-mark-bg:     #3a4a70;
-    --warning-border:     #ff8e00;
-    --color-scheme:       dark;
-    --sidebar-header-border-color: var(--irc-blue);
-
-    --copy-button-filter: invert(55%);
-    --copy-button-filter-hover: invert(75%);
-    --overlay-bg: rgba(0, 0, 0, 0.5);
-}
-
-/* ── dark: page background ─────────────────────────────── */
-html[data-irc-mode="dark"] {
-    background-color: var(--irc-bg) !important;
-}
-
-html[data-irc-mode="dark"] body {
-    color: var(--irc-text);
-}
-
-/* ── dark: menu bar ────────────────────────────────────── */
-html[data-irc-mode="dark"] #mdbook-menu-bar,
-html[data-irc-mode="dark"] #mdbook-menu-bar.bordered {
-    background-color: var(--irc-panel-bg) !important;
-    border-bottom-color: var(--bevel-dark) !important;
-    border-top-color: var(--bevel-light) !important;
-}
-
-html[data-irc-mode="dark"] .menu-bar h1.menu-title::after {
-    color: var(--irc-navy);
-}
-
-html[data-irc-mode="dark"] .menu-bar .icon-button {
-    color: var(--irc-text-dim);
-}
-
-html[data-irc-mode="dark"] .menu-bar .icon-button:hover {
-    color: var(--irc-text);
-}
-
-/* ── dark: sidebar ─────────────────────────────────────── */
-html[data-irc-mode="dark"] .sidebar {
-    background-color: var(--irc-sidebar-bg) !important;
-    border-right-color: var(--bevel-dark);
-}
-
-html[data-irc-mode="dark"] .sidebar .sidebar-scrollbox {
-    background-color: var(--irc-sidebar-bg) !important;
-}
-
-html[data-irc-mode="dark"] .sidebar .chapter li.part-title {
-    color: var(--irc-navy);
-    background-color: var(--irc-panel-bg);
-    border-color: var(--border-mid);
-}
-
-html[data-irc-mode="dark"] .sidebar .chapter a {
-    color: var(--irc-text-dim);
-}
-
-html[data-irc-mode="dark"] .sidebar .chapter a:hover {
-    color: var(--irc-blue);
-    background-color: var(--irc-bg-alt);
-}
-
-html[data-irc-mode="dark"] .sidebar .chapter li.chapter-item.expanded > a,
-html[data-irc-mode="dark"] .sidebar .chapter a.active {
+.siggy-hero .tagline {
+    font-family: var(--s-font-mono);
+    font-size: 2.1rem;
+    line-height: 1.4;
     color: #ffffff;
-    background-color: var(--irc-blue);
+    margin: 0 0 0.6em;
+    font-weight: 600;
+    max-width: 34ch;
 }
 
-/* ── dark: headings ────────────────────────────────────── */
-html[data-irc-mode="dark"] .content h1 {
-    color: var(--irc-navy);
-    border-bottom-color: var(--irc-navy);
+.siggy-hero .lede {
+    font-size: 1.6rem;
+    color: #aeb8d4;
+    margin: 0 0 1.8em;
+    max-width: 58ch;
 }
 
-html[data-irc-mode="dark"] .content h2 {
-    color: var(--irc-green);
-    border-bottom-color: var(--border-mid);
+.content .siggy-hero .lede a,
+.content .siggy-hero .lede a:visited {
+    color: #c7d6f7;
+    text-decoration-color: #5c6a94;
 }
 
-html[data-irc-mode="dark"] .content h3 {
-    color: var(--irc-brown);
+.siggy-hero .install {
+    display: flex;
+    align-items: center;
+    gap: 0.8em;
+    font-family: var(--s-font-mono);
+    font-size: 1.45rem;
+    background: #141829;
+    border: 1px solid #343c5c;
+    border-radius: var(--s-radius);
+    padding: 0.75em 1em;
+    color: #e1e6f2;
+    margin-bottom: 1.8rem;
+    overflow-x: auto;
+    white-space: nowrap;
 }
 
-html[data-irc-mode="dark"] .content h4 {
-    color: var(--irc-purple);
+.siggy-hero .install .p {
+    color: #6f7a9c;
+    user-select: none;
 }
 
-/* ── dark: code ────────────────────────────────────────── */
-html[data-irc-mode="dark"] .content code {
-    color: var(--irc-teal);
-    background-color: var(--irc-code-bg);
-    border-color: var(--border-mid);
+.siggy-hero .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1rem;
 }
 
-html[data-irc-mode="dark"] .content pre {
-    background-color: #121828 !important;
-    border-color: var(--bevel-dark) var(--bevel-light) var(--bevel-light) var(--bevel-dark);
+.content .siggy-hero .actions a {
+    display: inline-flex;
+    align-items: center;
+    font-family: var(--s-font-mono);
+    font-size: 1.4rem;
+    font-weight: 600;
+    padding: 0.6em 1.15em;
+    border-radius: var(--s-radius);
+    text-decoration: none;
+    transition: background-color 0.12s ease, border-color 0.12s ease;
 }
 
-html[data-irc-mode="dark"] .content pre::before {
-    background: linear-gradient(90deg, #252e4a, #354068);
-}
-
-html[data-irc-mode="dark"] .content pre > code {
-    color: var(--irc-text);
-}
-
-/* ── dark: tables ──────────────────────────────────────── */
-html[data-irc-mode="dark"] .content table {
-    border-color: var(--bevel-dark) var(--bevel-light) var(--bevel-light) var(--bevel-dark);
-}
-
-html[data-irc-mode="dark"] .content table th {
-    background: linear-gradient(90deg, #252e4a, #354068);
-    border-color: var(--bevel-dark);
-}
-
-html[data-irc-mode="dark"] .content table td {
-    border-color: var(--border-mid);
-}
-
-html[data-irc-mode="dark"] .content table tr:nth-child(even) {
-    background-color: #222a44;
-}
-
-html[data-irc-mode="dark"] .content table tr:hover {
-    background-color: #2a3558;
-}
-
-/* ── dark: links ───────────────────────────────────────── */
-html[data-irc-mode="dark"] .content a {
-    color: var(--link-blue);
-}
-
-html[data-irc-mode="dark"] .content a:visited {
-    color: var(--link-visited);
-}
-
-html[data-irc-mode="dark"] .content a:hover {
-    color: var(--irc-red);
-}
-
-/* ── dark: blockquotes ─────────────────────────────────── */
-html[data-irc-mode="dark"] .content blockquote {
-    background-color: var(--irc-bg-alt);
-    border-left-color: var(--irc-green);
-    color: var(--irc-text-dim);
-}
-
-/* ── dark: strong ──────────────────────────────────────── */
-html[data-irc-mode="dark"] .content strong {
-    color: var(--irc-text);
-}
-
-/* ── dark: search ──────────────────────────────────────── */
-html[data-irc-mode="dark"] #searchbar {
-    background-color: #151c30 !important;
-    border-color: var(--bevel-dark) var(--bevel-light) var(--bevel-light) var(--bevel-dark) !important;
-    color: var(--irc-text) !important;
-}
-
-/* ── dark: hr ──────────────────────────────────────────── */
-html[data-irc-mode="dark"] .content hr {
-    border-top-color: var(--bevel-dark);
-    border-bottom-color: var(--bevel-light);
-}
-
-/* ── dark: help popup ──────────────────────────────────── */
-html[data-irc-mode="dark"] #mdbook-help-popup {
-    background-color: var(--irc-bg) !important;
-    border-color: var(--bevel-light) var(--bevel-dark) var(--bevel-dark) var(--bevel-light) !important;
-}
-
-html[data-irc-mode="dark"] #mdbook-help-popup h2 {
-    color: var(--irc-navy);
-}
-
-html[data-irc-mode="dark"] #mdbook-help-popup kbd {
-    background-color: var(--irc-panel-bg);
-    border-color: var(--bevel-light) var(--bevel-dark) var(--bevel-dark) var(--bevel-light);
-    color: var(--irc-text);
-}
-
-/* ── dark: warnings ────────────────────────────────────── */
-html[data-irc-mode="dark"] .content .warning {
-    background-color: #2a1e30;
-}
-
-/* ── dark: selection ───────────────────────────────────── */
-html[data-irc-mode="dark"] ::selection {
-    background-color: var(--irc-blue);
+.content .siggy-hero .actions a.primary,
+.content .siggy-hero .actions a.primary:visited {
+    background: var(--s-blue);
     color: #ffffff;
+    border: 1px solid #4a78c2;
 }
 
-/* ── dark: scrollbar ───────────────────────────────────── */
-html[data-irc-mode="dark"] ::-webkit-scrollbar-track {
-    background: #151c30;
-    border-color: var(--border-mid);
+.content .siggy-hero .actions a.primary:hover {
+    background: #4473bd;
 }
 
-html[data-irc-mode="dark"] ::-webkit-scrollbar-thumb {
-    background: var(--irc-panel-bg);
-    border-color: var(--bevel-light) var(--bevel-dark) var(--bevel-dark) var(--bevel-light);
+.content .siggy-hero .actions a.secondary,
+.content .siggy-hero .actions a.secondary:visited {
+    color: #dbe2f3;
+    border: 1px solid #3d4668;
 }
 
-html[data-irc-mode="dark"] ::-webkit-scrollbar-thumb:hover {
-    background: #3a4a6a;
+.content .siggy-hero .actions a.secondary:hover {
+    background: #2b3352;
+    border-color: #4d5780;
 }
 
-html[data-irc-mode="dark"] ::-webkit-scrollbar-button {
-    background: var(--irc-panel-bg);
-    border-color: var(--bevel-light) var(--bevel-dark) var(--bevel-dark) var(--bevel-light);
+/* the screenshot, framed as a terminal window */
+.siggy-shot {
+    margin: 0 0 2.4rem;
+    border: 1px solid var(--s-term-border);
+    border-radius: var(--s-radius);
+    overflow: hidden;
+    background: var(--s-term-bg);
 }
 
-/* ── dark: status bar ──────────────────────────────────── */
-html[data-irc-mode="dark"] #mdbook-content.content main {
-    border-bottom-color: var(--bevel-dark);
+.siggy-shot .bar {
+    font-family: var(--s-font-mono);
+    font-size: 1.2rem;
+    color: var(--s-term-dim);
+    background: var(--s-term-bar);
+    border-bottom: 1px solid var(--s-term-border);
+    padding: 0.45em 1em;
+}
+
+.content .siggy-shot img {
+    display: block;
+    width: 100%;
+    border-radius: 0;
 }
 
 /* ═══════════════════════════════════════════════════════════
- *  MERMAID DIAGRAMS
+ *  MERMAID
  * ═══════════════════════════════════════════════════════════ */
 .mermaid-diagram {
-    background-color: var(--irc-bg-alt);
-    border: 2px solid;
-    border-color: var(--bevel-dark) var(--bevel-light) var(--bevel-light) var(--bevel-dark);
-    padding: 1.2em 1em;
-    margin: 1em 0;
+    background: var(--s-bg-subtle);
+    border: 1px solid var(--s-border);
+    border-radius: var(--s-radius);
+    padding: 1.6em 1em;
+    margin: 1.2em 0 1.6em;
     overflow-x: auto;
     text-align: center;
 }
@@ -861,14 +965,87 @@ html[data-irc-mode="dark"] #mdbook-content.content main {
 }
 
 /* ═══════════════════════════════════════════════════════════
- *  PRINT — strip decorative elements
+ *  HELP POPUP
+ * ═══════════════════════════════════════════════════════════ */
+#mdbook-help-popup {
+    background: var(--s-bg) !important;
+    color: var(--s-ink);
+    border: 1px solid var(--s-border-strong) !important;
+    border-radius: var(--s-radius);
+}
+
+#mdbook-help-popup h2 {
+    font-family: var(--s-font-mono);
+    color: var(--s-ink);
+}
+
+/* ═══════════════════════════════════════════════════════════
+ *  SCROLLBARS
+ * ═══════════════════════════════════════════════════════════ */
+html {
+    scrollbar-color: var(--s-border-strong) transparent;
+}
+
+.content pre {
+    scrollbar-color: var(--s-term-border) transparent;
+}
+
+/* ═══════════════════════════════════════════════════════════
+ *  RESPONSIVE
+ * ═══════════════════════════════════════════════════════════ */
+@media (max-width: 760px) {
+    body {
+        font-size: 1.55rem;
+    }
+
+    .content h1 { font-size: 2.4rem; }
+    .content h2 { font-size: 1.9rem; }
+
+    .content pre {
+        font-size: 1.3rem;
+    }
+
+    .siggy-hero {
+        padding: 2.2rem 1.8rem;
+        border-radius: 8px;
+    }
+
+    .siggy-hero .tagline { font-size: 1.8rem; }
+
+    .menu-title .siggy-crumb { display: none; }
+
+    .siggy-pager { grid-template-columns: 1fr; }
+    .siggy-pager .next { grid-column: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; }
+}
+
+/* ═══════════════════════════════════════════════════════════
+ *  PRINT
  * ═══════════════════════════════════════════════════════════ */
 @media print {
-    .content pre::before {
+    .irc-dark-toggle,
+    .siggy-pager,
+    .siggy-status {
         display: none !important;
     }
 
-    .irc-dark-toggle {
-        display: none !important;
+    .content pre {
+        background: #f4f6fa !important;
+        color: #1b2034;
+        border-color: #c9d1e0;
+    }
+
+    .content pre code,
+    .content pre code span {
+        color: #1b2034 !important;
+    }
+
+    .siggy-hero {
+        background: none;
+        color: #1b2034;
+        border: 1px solid #c9d1e0;
     }
 }
