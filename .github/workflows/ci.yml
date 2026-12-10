@@ -46,6 +46,11 @@ jobs:
       - name: Changelog entry
         run: bash scripts/check-changelog.sh
 
+      # "Requires Rust 1.NN+" in the README, translations and docsite must
+      # match Cargo.toml's rust-version, so an MSRV bump updates them too.
+      - name: MSRV in docs
+        run: bash scripts/check-msrv-docs.sh
+
       # Only on a release PR, i.e. when Cargo.toml's version is not tagged
       # yet: everyone outside the maintainers who opened a PR or reported an
       # issue since the last tag must be credited in the new entry.

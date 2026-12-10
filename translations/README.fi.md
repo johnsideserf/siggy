@@ -80,7 +80,7 @@ Molemmat skriptit lataavat uusimman julkaisubinaarin ja tarkistavat signal-cli:n
 
 ### crates.io:sta
 
-Vaatii Rustin version 1.70 tai uudemman.
+Vaatii Rustin version 1.90 tai uudemman.
 
 ```sh
 cargo install siggy

@@ -80,7 +80,7 @@ Entrambi gli script scaricano il binario dell'ultima release e verificano la pre
 
 ### Da crates.io
 
-Richiede Rust 1.70+.
+Richiede Rust 1.90+.
 
 ```sh
 cargo install siggy

@@ -5,7 +5,7 @@ Thanks for your interest in contributing! Here's how to get started.
 ## Getting started
 
 1. Fork the repo and clone your fork
-2. Install prerequisites: Rust 1.70+ and [signal-cli](https://github.com/AsamK/signal-cli)
+2. Install prerequisites: Rust 1.90+ and [signal-cli](https://github.com/AsamK/signal-cli)
 3. Build and run tests:
 
 ```sh
