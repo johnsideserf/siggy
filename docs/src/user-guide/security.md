@@ -67,8 +67,10 @@ When a disappearing message expires, or its sender deletes it for everyone,
 siggy removes the message from its database and deletes the copy of each
 attachment it saved in the download directory for that message (images,
 files, voice notes, link-preview images). This applies to attachments
-received from this version on. A message that expired while siggy was closed
-is cleaned up the next time siggy starts.
+received from v1.17.0 on. A message that expired while siggy was closed
+is cleaned up the next time siggy starts. If you go back to an older
+version for a while, attachments received in that time aren't tracked, so
+they stay when their message expires.
 
 siggy only deletes a file it created itself for that message. It does
 **not** delete:
