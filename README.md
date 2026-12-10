@@ -270,7 +270,7 @@ The app uses vim-style modal editing with two modes: **Insert** (default) and **
 
 | Key | Action |
 |---|---|
-| `Ctrl+C` | Quit |
+| `Ctrl+C` | With a draft: warn, then clear, then quit. Empty composer quits |
 | `Tab` / `Shift+Tab` | Next / previous conversation |
 | `PgUp` / `PgDn` | Scroll messages (5 lines) |
 | `Ctrl+Left` / `Ctrl+Right` | Resize sidebar |

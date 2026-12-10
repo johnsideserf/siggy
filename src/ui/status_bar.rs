@@ -4,9 +4,8 @@
 //! (`[NORMAL]` / `[INSERT]`), connection dot and label, current
 //! conversation name with `#` prefix for groups, conversation count,
 //! and a scroll-position indicator (`↑N` plus focused-message
-//! timestamp) when scrolled up. Two override paths short-circuit the
-//! normal layout: the quit-confirm prompt and the sync progress
-//! banner. The `[+]` glyph signals an auto-hidden sidebar.
+//! timestamp) when scrolled up. The sync progress banner short-circuits
+//! the normal layout. The `[+]` glyph signals an auto-hidden sidebar.
 
 use ratatui::{
     Frame,
@@ -20,21 +19,6 @@ use crate::app::{App, InputMode};
 
 pub(super) fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect, sidebar_auto_hidden: bool) {
     let theme = &app.theme;
-
-    // Override status bar with quit confirmation prompt
-    if app.input.quit_confirm {
-        let bar = Line::from(Span::styled(
-            " Unsent message in buffer. Press quit again to confirm.",
-            Style::default()
-                .fg(theme.warning)
-                .add_modifier(Modifier::BOLD),
-        ));
-        frame.render_widget(
-            Paragraph::new(bar).style(Style::default().bg(theme.statusbar_bg)),
-            area,
-        );
-        return;
-    }
 
     // Sync progress indicator (overrides normal status bar)
     if app.sync.active && app.sync.message_count > 0 {

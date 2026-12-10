@@ -71,7 +71,7 @@ pub(in crate::ui) fn draw_help(frame: &mut Frame, app: &mut App, area: Rect) {
         (resize_keys, "Resize sidebar"),
         (lock_key, "Lock the session"),
         (privacy_key, "Scramble the display"),
-        (quit_key, "Quit"),
+        (quit_key, "Warn, clear draft, or quit"),
     ];
     // Unbound in some profiles (e.g. Emacs, where Ctrl+P is line-up);
     // display_key returns "?" for unbound actions.
