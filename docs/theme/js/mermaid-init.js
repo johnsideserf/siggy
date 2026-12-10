@@ -71,6 +71,8 @@
                 container.className = 'mermaid-diagram';
                 container.id = 'mermaid-diagram-' + i;
                 container.textContent = codeEl.textContent;
+                // keep the source: once rendered, textContent is the SVG's text
+                container.setAttribute('data-mermaid-source', codeEl.textContent);
                 pre.parentElement.replaceChild(container, pre);
             });
 
@@ -90,7 +92,7 @@
                         // Clear rendered SVG, re-render from data attribute
                         var source = el.getAttribute('data-mermaid-source') || el.textContent;
                         el.removeAttribute('data-processed');
-                        el.innerHTML = source;
+                        el.textContent = source;
                     });
                     mermaid.run({ querySelector: '.mermaid-diagram' });
                 }
