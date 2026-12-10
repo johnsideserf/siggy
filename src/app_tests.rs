@@ -434,6 +434,27 @@ fn input_edit_char_insert(mut app: App) {
 }
 
 #[rstest]
+fn ctrl_backspace_deletes_word_instead_of_inserting_h(mut app: App) {
+    app.mode = InputMode::Insert;
+    app.input.buffer = "hello world".to_string();
+    app.input.cursor = app.input.buffer.len();
+
+    // Ghostty and other Linux terminals send Ctrl+Backspace as 0x08, which
+    // crossterm reports as Ctrl+H.
+    app.handle_insert_key(KeyModifiers::CONTROL, KeyCode::Char('h'));
+    assert_eq!(app.input.buffer, "hello ");
+    assert_eq!(app.input.cursor, "hello ".len());
+
+    // Kitty keyboard protocol reports the same chord as Backspace+Ctrl.
+    app.handle_insert_key(KeyModifiers::CONTROL, KeyCode::Backspace);
+    assert_eq!(app.input.buffer, "");
+    assert_eq!(app.input.cursor, 0);
+
+    app.handle_insert_key(KeyModifiers::NONE, KeyCode::Char('h'));
+    assert_eq!(app.input.buffer, "h");
+}
+
+#[rstest]
 fn input_edit_backspace(mut app: App) {
     app.input.buffer = "abc".to_string();
     app.input.cursor = 3;

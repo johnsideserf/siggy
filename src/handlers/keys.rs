@@ -466,10 +466,7 @@ pub fn handle_insert_key(
                 None
             }
         }
-        Some(KeyAction::DeleteWordBack) => {
-            app.delete_word_back();
-            None
-        }
+        Some(KeyAction::DeleteWordBack) => delete_word_back(app),
         // Actions that alternative profiles (Emacs/Minimal) may bind in Insert mode
         Some(KeyAction::ScrollDown) => {
             app.sync.user_scrolled = true;
@@ -536,6 +533,10 @@ pub fn handle_insert_key(
             None
         }
         _ => {
+            // Ctrl+Backspace arrives as Ctrl+H or Backspace+Ctrl (#816).
+            if is_ctrl_backspace(modifiers, code) {
+                return delete_word_back(app);
+            }
             let needs_ac_update = matches!(
                 code,
                 KeyCode::Backspace | KeyCode::Delete | KeyCode::Char(_)
@@ -569,6 +570,42 @@ pub fn handle_insert_key(
             None
         }
     }
+}
+
+/// Ctrl+Backspace. Legacy terminals send BS (`0x08`), which crossterm turns
+/// into `Ctrl+h`. The Kitty protocol sends `Backspace` with CONTROL instead.
+fn is_ctrl_backspace(modifiers: KeyModifiers, code: KeyCode) -> bool {
+    if !modifiers.contains(KeyModifiers::CONTROL) || modifiers.contains(KeyModifiers::ALT) {
+        return false;
+    }
+    matches!(
+        code,
+        KeyCode::Backspace | KeyCode::Char('h') | KeyCode::Char('\u{8}')
+    )
+}
+
+/// Delete the word before the cursor and refresh autocomplete / typing.
+fn delete_word_back(app: &mut App) -> Option<SendRequest> {
+    app.delete_word_back();
+    app.update_autocomplete();
+    app.typing.last_keypress = Some(Instant::now());
+    if app.input.buffer.is_empty() && app.typing.sent {
+        app.typing.sent = false;
+        app.typing.last_keypress = None;
+        return app.build_typing_request(true);
+    }
+    if !app.typing.sent
+        && !app.input.buffer.is_empty()
+        && !app.input.buffer.starts_with('/')
+        && app
+            .active_conversation
+            .as_ref()
+            .is_some_and(|id| !app.blocked_conversations.contains(id))
+    {
+        app.typing.sent = true;
+        return app.build_typing_request(false);
+    }
+    None
 }
 
 /// Handle a Normal-mode key. Dispatches to scroll, cursor/edit, or message
