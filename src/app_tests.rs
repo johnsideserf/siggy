@@ -3690,6 +3690,66 @@ fn search_enter_jumps_to_message_older_than_loaded_page(mut app: App) {
     );
 }
 
+/// Make the newest loaded message quote the message at `quote_ts` and
+/// focus it, as if the user had scrolled onto it.
+fn focus_newest_quoting(app: &mut App, quote_ts: i64) -> String {
+    let conv = app.store.conversations.get_mut("+1").unwrap();
+    let last = conv.messages.len() - 1;
+    conv.messages[last].quote = Some(Quote {
+        author: "Alice".to_string(),
+        body: "the needle message".to_string(),
+        timestamp_ms: quote_ts,
+        author_id: "+1".to_string(),
+    });
+    app.scroll.focused_index = Some(last);
+    conv.messages[last].body.clone()
+}
+
+fn focused_body(app: &App) -> Option<String> {
+    let conv = &app.store.conversations["+1"];
+    app.scroll
+        .focused_index
+        .map(|i| conv.messages[i].body.clone())
+}
+
+/// Jumping to a quote older than the loaded page pages history in, like
+/// search does (#821), instead of "Quoted message not in loaded history".
+/// Jump-back then returns to the quoting message even though paging in
+/// shifted every index.
+#[rstest]
+fn jump_to_quote_pages_in_older_quoted_message(mut app: App) {
+    seed_search_history(&mut app, 300, 5);
+    let quoting = focus_newest_quoting(&mut app, 1000 + 2 * 5);
+
+    app.jump_to_quote();
+
+    assert_eq!(focused_body(&app).as_deref(), Some("the needle message"));
+    let screen = screen_text(&mut app, 100, 24);
+    assert!(
+        screen.contains("the needle message"),
+        "not on screen:\n{screen}"
+    );
+
+    app.jump_back();
+    assert_eq!(focused_body(&app), Some(quoting));
+    assert!(app.scroll.jump_stack.is_empty());
+}
+
+/// A quoted message that is gone (deleted, or from before this device was
+/// linked) says so and leaves the cursor and jump-back stack alone.
+#[rstest]
+fn jump_to_quote_missing_message_reports_not_found(mut app: App) {
+    seed_search_history(&mut app, 300, 5);
+    // Between message 150 (ts 1300) and 151 (ts 1302): one page back.
+    let quoting = focus_newest_quoting(&mut app, 1301);
+
+    app.jump_to_quote();
+
+    assert_eq!(app.status_message, "Quoted message not found in history");
+    assert_eq!(focused_body(&app), Some(quoting));
+    assert!(app.scroll.jump_stack.is_empty());
+}
+
 /// Guard: a hit in the loaded page still jumps and is drawn.
 #[rstest]
 fn search_enter_jumps_to_loaded_message(mut app: App) {

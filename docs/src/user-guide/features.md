@@ -245,8 +245,10 @@ original quoted message. The viewport scrolls to show the original in context.
 Press `Ctrl+O` to jump back to where you were. Multiple jumps stack, so you can
 follow a chain of quotes and unwind them all.
 
-If the quoted message is not in the loaded message history, a status message
-indicates it's too far back.
+If the quoted message is older than the messages loaded so far, siggy loads
+older history until it reaches it. If it isn't in siggy's history at all (it
+was deleted, or arrived before this device was linked), the status bar says
+"Quoted message not found in history".
 
 ## Message search
 
