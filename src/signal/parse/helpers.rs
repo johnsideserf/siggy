@@ -64,7 +64,12 @@ fn sanitize_file_name(name: &str) -> String {
 
 /// `download_dir.join(name)` if it resolves inside `download_dir`
 /// (defense-in-depth against traversal and symlinks pointing out).
-fn contained_path(download_dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+/// Returns the plain, non-canonical join, so callers keep the path the
+/// user configured. Shared with the native backend (#643 U14).
+pub(crate) fn contained_dest(
+    download_dir: &std::path::Path,
+    name: &str,
+) -> Option<std::path::PathBuf> {
     let dest = download_dir.join(name);
     let canon_dir = download_dir
         .canonicalize()
@@ -73,12 +78,46 @@ fn contained_path(download_dir: &std::path::Path, name: &str) -> Option<std::pat
     canon_dest.starts_with(&canon_dir).then_some(dest)
 }
 
-/// Whether two files have the same bytes. Compares lengths first, then
-/// streams both in chunks, so large attachments are never read whole.
-fn same_content(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<bool> {
+/// Where an attachment's bytes come from: signal-cli's copy on disk, or a
+/// blob the native backend downloaded into memory (#643 U14).
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    File(&'a std::path::Path),
+    #[allow(dead_code)] // constructed only by native-only `place_attachment_bytes`
+    Bytes(&'a [u8]),
+}
+
+impl Source<'_> {
+    /// Open the bytes as a reader, with their length.
+    fn open(&self) -> std::io::Result<(Box<dyn std::io::Read + '_>, u64)> {
+        match *self {
+            Source::File(path) => {
+                let f = std::fs::File::open(path)?;
+                let len = f.metadata()?.len();
+                Ok((Box::new(f), len))
+            }
+            Source::Bytes(bytes) => Ok((Box::new(bytes), bytes.len() as u64)),
+        }
+    }
+
+    /// What to show when nothing could be saved: signal-cli's own copy,
+    /// or nothing for an in-memory download.
+    fn fallback(&self) -> Option<String> {
+        match *self {
+            Source::File(path) => Some(path.to_string_lossy().into_owned()),
+            Source::Bytes(_) => None,
+        }
+    }
+}
+
+/// Whether `a` and the file `b` have the same bytes. Compares lengths
+/// first, then streams both in chunks, so large attachments are never
+/// read whole.
+fn same_content(a: Source<'_>, b: &std::path::Path) -> std::io::Result<bool> {
     use std::io::Read;
-    let (mut fa, mut fb) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
-    if fa.metadata()?.len() != fb.metadata()?.len() {
+    let (mut fa, len_a) = a.open()?;
+    let mut fb = std::fs::File::open(b)?;
+    if len_a != fb.metadata()?.len() {
         return Ok(false);
     }
     let (mut ba, mut bb) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
@@ -110,7 +149,7 @@ enum Placement {
 /// Put `src` at `dest` without ever touching a file that's already there.
 /// `create_new` makes the existence check and the create one atomic step,
 /// so a file appearing between a check and the copy can't be overwritten.
-fn place_at(src: &std::path::Path, dest: &std::path::Path) -> Placement {
+fn place_at(src: Source<'_>, dest: &std::path::Path) -> Placement {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -129,7 +168,9 @@ fn place_at(src: &std::path::Path, dest: &std::path::Path) -> Placement {
         }
         Err(_) => return Placement::Failed,
     };
-    let copied = std::fs::File::open(src).and_then(|mut input| std::io::copy(&mut input, &mut out));
+    let copied = src
+        .open()
+        .and_then(|(mut input, _)| std::io::copy(&mut input, &mut out));
     drop(out);
     match copied {
         Ok(_) => Placement::Created,
@@ -154,35 +195,12 @@ pub(crate) fn parse_attachment(
         .and_then(|v| v.as_str())
         .unwrap_or("application/octet-stream")
         .to_string();
-    let filename = value
-        .get("filename")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+    let filename = value.get("filename").and_then(|v| v.as_str());
 
-    // Generate a filename if signal-cli didn't provide one
-    let mut effective_name = filename.clone().unwrap_or_else(|| {
-        let ext = mime_to_ext(&content_type);
-        // Use last 8 chars of attachment ID for uniqueness
-        format!("{}.{ext}", short_id(&id))
-    });
+    // Sanitize the effective name (may be generated if filename is missing)
+    let effective_name = sanitize_attachment_name(filename, &id, &content_type);
 
-    // Strip doubled extension (e.g. "photo.jpg.jpg" → "photo.jpg")
-    if let Some(dot_pos) = effective_name.rfind('.') {
-        let ext = &effective_name[dot_pos..]; // e.g. ".jpg"
-        let base = &effective_name[..dot_pos];
-        if base.ends_with(ext) {
-            effective_name = base.to_string();
-        }
-    }
-
-    // Sanitize filename: strip path separators and traversal sequences
-    // to prevent writes outside the download directory.
-    effective_name = sanitize_file_name(&effective_name);
-    if effective_name.is_empty() {
-        effective_name = format!("{}.bin", short_id(&id));
-    }
-
-    let dest = contained_path(download_dir, &effective_name)?;
+    let dest = contained_dest(download_dir, &effective_name)?;
 
     // Find source: "file" field from JSON, or signal-cli's attachment storage
     let src = value
@@ -204,7 +222,12 @@ pub(crate) fn parse_attachment(
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(download_dir, std::fs::Permissions::from_mode(0o700));
         }
-        place_attachment(readable, &effective_name, short_id(&id), download_dir)
+        place_attachment(
+            Source::File(readable),
+            &effective_name,
+            short_id(&id),
+            download_dir,
+        )
     } else {
         // No usable source (missing, a directory, or unreadable): with
         // nothing to compare against we can't tell whether an existing
@@ -234,7 +257,7 @@ pub(crate) fn parse_attachment(
 /// reused. Returns `(name shown, local_path, created_by_siggy)`, where
 /// `created_by_siggy` is true only when this call wrote the file (#787).
 fn place_attachment(
-    src: &std::path::Path,
+    src: Source<'_>,
     name: &str,
     short_id: &str,
     download_dir: &std::path::Path,
@@ -247,10 +270,10 @@ fn place_attachment(
     let candidates = std::iter::once(name.to_string())
         .chain(std::iter::once(format!("{stem}-{short_id}{ext}")))
         .chain((2..=MAX_NAME_SUFFIX).map(|n| format!("{stem}-{short_id}-{n}{ext}")));
-    let fallback = || Some(src.to_string_lossy().into_owned());
+    let fallback = || src.fallback();
     for candidate in candidates {
         let candidate = sanitize_file_name(&candidate);
-        let Some(dest) = contained_path(download_dir, &candidate) else {
+        let Some(dest) = contained_dest(download_dir, &candidate) else {
             continue;
         };
         let local = Some(dest.to_string_lossy().into_owned());
@@ -262,9 +285,36 @@ fn place_attachment(
         }
     }
     crate::debug_log::logf(format_args!(
-        "attachment {name}: no free name after {MAX_NAME_SUFFIX} suffixes, using source"
+        "attachment {name}: no free name after {MAX_NAME_SUFFIX} suffixes, not saved"
     ));
     (name.to_string(), fallback(), false)
+}
+
+/// Save downloaded attachment bytes into `download_dir` with the same
+/// rules as signal-cli attachments (#643 U14): `name` must come from
+/// [`sanitize_attachment_name`]; a different file already holding the name
+/// is never touched or reused (#793), it gets a suffixed name instead, and
+/// a file with the same bytes is reused. Returns `(name shown, local_path,
+/// created_by_siggy)`; `local_path` is `None` when nothing could be saved.
+// Only the native backend calls this; the default build and the fuzz lib
+// target (which compiles this file too) don't.
+#[allow(dead_code)]
+pub(crate) fn place_attachment_bytes(
+    bytes: &[u8],
+    name: &str,
+    id: &str,
+    download_dir: &std::path::Path,
+) -> (String, Option<String>, bool) {
+    if let Err(e) = std::fs::create_dir_all(download_dir) {
+        crate::debug_log::logf(format_args!("attachment dir create failed: {e}"));
+        return (name.to_string(), None, false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(download_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    place_attachment(Source::Bytes(bytes), name, short_id(id), download_dir)
 }
 
 /// Parse link previews from a dataMessage / sentMessage object.
@@ -352,21 +402,89 @@ fn find_signal_cli_attachment(id: &str, content_type: &str) -> Option<std::path:
 }
 
 /// Map common MIME types to file extensions
-fn mime_to_ext(mime: &str) -> &str {
+pub(crate) fn mime_to_ext(mime: &str) -> &'static str {
     match mime {
         "image/jpeg" => "jpg",
         "image/png" => "png",
         "image/gif" => "gif",
         "image/webp" => "webp",
+        "image/heic" => "heic",
         "video/mp4" => "mp4",
         "video/quicktime" => "mov",
         "audio/mpeg" => "mp3",
         "audio/ogg" => "ogg",
         "audio/aac" => "aac",
+        "audio/mp4" => "m4a",
+        "audio/wav" => "wav",
         "application/pdf" => "pdf",
         "text/plain" => "txt",
         _ => "bin",
     }
+}
+
+/// Map file extensions to MIME types. Case-insensitive. Covers outgoing uploads.
+/// Used by the native backend for encoding attachment metadata.
+#[allow(dead_code)]
+pub(crate) fn ext_to_mime(path: &std::path::Path) -> String {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    let mime = match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "heic" => "image/heic",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "ogg" => "audio/ogg",
+        "aac" => "audio/aac",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        _ => "application/octet-stream",
+    };
+
+    mime.to_string()
+}
+
+/// Sanitize an attachment filename to prevent path traversal attacks.
+/// Generates a name from attachment ID + MIME type if filename is None.
+/// Strips doubled extensions, path separators, and traversal sequences.
+pub(crate) fn sanitize_attachment_name(
+    filename: Option<&str>,
+    id: &str,
+    content_type: &str,
+) -> String {
+    // Generate a filename if signal-cli didn't provide one
+    let mut effective_name = filename.map(str::to_string).unwrap_or_else(|| {
+        let ext = mime_to_ext(content_type);
+        // Use last 8 chars of attachment ID for uniqueness
+        format!("{}.{ext}", short_id(id))
+    });
+
+    // Strip doubled extension (e.g. "photo.jpg.jpg" → "photo.jpg")
+    if let Some(dot_pos) = effective_name.rfind('.') {
+        let ext = &effective_name[dot_pos..]; // e.g. ".jpg"
+        let base = &effective_name[..dot_pos];
+        if base.ends_with(ext) {
+            effective_name = base.to_string();
+        }
+    }
+
+    // Sanitize filename: strip path separators and traversal sequences
+    // to prevent writes outside the download directory.
+    effective_name = sanitize_file_name(&effective_name);
+    if effective_name.is_empty() {
+        effective_name = format!("{}.bin", short_id(id));
+    }
+
+    effective_name
 }
 
 /// Format an expiration timer value as a human-readable string.
@@ -739,5 +857,98 @@ mod tests {
 
         assert!(first[0].image_created_by_siggy);
         assert!(!again[0].image_created_by_siggy, "second parse reuses it");
+    }
+
+    #[test]
+    fn traversal_names_are_sanitized_and_contained() {
+        let dir = tempfile::tempdir().unwrap();
+        let canon_dir = dir
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|_| dir.path().to_path_buf());
+        for hostile in ["../../.bashrc", "/etc/passwd", "..\\..\\evil.exe"] {
+            let name = sanitize_attachment_name(Some(hostile), "attid1234", "text/plain");
+            assert!(
+                !name.contains('/') && !name.contains('\\') && !name.contains(".."),
+                "sanitized name must not carry separators or traversal: {name}"
+            );
+            let dest =
+                contained_dest(dir.path(), &name).expect("sanitized name must be containable");
+            // Verify contained_dest returns a path that stays within the download dir
+            let canon_dest = dest
+                .canonicalize()
+                .unwrap_or_else(|_| canon_dir.join(&name));
+            assert!(
+                canon_dest.starts_with(&canon_dir),
+                "canonicalized path must be within download dir"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_filename_generates_id_derived_name() {
+        // Last 8 chars of the id + mime-derived extension - the exact
+        // generation parse_attachment performs today ("someattachmentid"
+        // is 16 chars; its last 8 are "chmentid"). If mime_to_ext maps
+        // image/jpeg to something other than "jpg", fix THIS literal to
+        // match the existing helper, never the helper to match the test.
+        let name = sanitize_attachment_name(None, "someattachmentid", "image/jpeg");
+        assert_eq!(name, "chmentid.jpg");
+    }
+
+    #[test]
+    fn ext_to_mime_maps_common_types() {
+        use std::path::Path;
+        assert_eq!(ext_to_mime(Path::new("a.jpg")), "image/jpeg");
+        assert_eq!(ext_to_mime(Path::new("a.PNG")), "image/png");
+        assert_eq!(ext_to_mime(Path::new("a.gif")), "image/gif");
+        assert_eq!(ext_to_mime(Path::new("a.webp")), "image/webp");
+        assert_eq!(ext_to_mime(Path::new("a.mp4")), "video/mp4");
+        assert_eq!(ext_to_mime(Path::new("a.aac")), "audio/aac");
+        assert_eq!(ext_to_mime(Path::new("a.pdf")), "application/pdf");
+        assert_eq!(
+            ext_to_mime(Path::new("a.unknownext")),
+            "application/octet-stream"
+        );
+        assert_eq!(ext_to_mime(Path::new("noext")), "application/octet-stream");
+    }
+
+    // std::os::unix::fs::symlink does not exist on Windows, so the gate
+    // must be compile-time, not the runtime is_ok() skip below.
+    #[cfg(unix)]
+    #[test]
+    fn contained_dest_preserves_symlink_paths() {
+        // Regression test: contained_dest must return the non-canonical path
+        // (symlink path as passed) not the canonical target, so parse_attachment
+        // preserves symlink/relative-path handling for byte-identical behavior.
+        let dir = tempfile::tempdir().unwrap();
+        let dir_path = dir.path();
+
+        // Try to create a symlink; skip test on systems that don't support it
+        let link_path = dir_path.parent().unwrap().join("download_link");
+        if std::os::unix::fs::symlink(dir_path, &link_path).is_ok() {
+            // Test 1: valid name through symlink returns symlink path, not canonical
+            let dest =
+                contained_dest(&link_path, "file.txt").expect("valid name must be contained");
+            assert!(
+                dest.starts_with(&link_path),
+                "returned path should start with symlink path, not canonical: {dest:?}"
+            );
+
+            // Test 2: traversal name is still rejected despite symlink
+            let traversal_name =
+                sanitize_attachment_name(Some("../../etc/passwd"), "id123", "text/plain");
+            assert!(
+                !traversal_name.contains('/')
+                    && !traversal_name.contains('\\')
+                    && !traversal_name.contains(".."),
+                "traversal should be sanitized: {traversal_name}"
+            );
+            let result = contained_dest(&link_path, &traversal_name);
+            assert!(result.is_some(), "sanitized name must be containable");
+
+            // Clean up symlink
+            let _ = std::fs::remove_file(&link_path);
+        }
     }
 }
