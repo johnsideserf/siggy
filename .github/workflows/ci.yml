@@ -48,6 +48,7 @@ jobs:
 
       # "Requires Rust 1.NN+" in the README, translations and docsite must
       # match Cargo.toml's rust-version, so an MSRV bump updates them too.
+      # On failure, `bash scripts/check-msrv-docs.sh --fix` rewrites them.
       - name: MSRV in docs
         run: bash scripts/check-msrv-docs.sh
 
