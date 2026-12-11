@@ -182,7 +182,7 @@ fn emoji_to_text(input: &str) -> String {
 
 pub(super) fn draw_chat_area(frame: &mut Frame, app: &mut App, area: Rect) -> Rect {
     let max_input_height = (area.height / 2).max(3);
-    let input_height = (app.input_line_count() as u16 + 2).clamp(3, max_input_height);
+    let input_height = super::composer::composer_outer_height(app, area.width, max_input_height);
     let chat_layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
