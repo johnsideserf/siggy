@@ -15,7 +15,7 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 pub use crate::autocomplete::AutocompleteMode;
-use crate::autocomplete::AutocompleteState;
+use crate::autocomplete::{emoji_matches, AutocompleteState};
 pub use crate::conversation_store::{Conversation, DisplayMessage, Quote};
 use crate::conversation_store::{ConversationStore, db_warn};
 use crate::db::Database;
@@ -3638,6 +3638,23 @@ impl App {
             }
         }
 
+        // `:short` in the composer (at least two characters, so a lone colon
+        // or a URL like `https://` does not open the popup).
+        if let Some(trigger_pos) = self.find_emoji_trigger() {
+            let prefix = self.input.buffer[trigger_pos + 1..self.input.cursor].to_lowercase();
+            let candidates = emoji_matches(&prefix);
+            if !candidates.is_empty() {
+                self.try_open_overlay(OverlayKind::Autocomplete);
+                self.autocomplete.mode = AutocompleteMode::Emoji;
+                self.autocomplete.emoji_candidates = candidates;
+                self.autocomplete.emoji_trigger_pos = trigger_pos;
+                if self.autocomplete.index >= self.autocomplete.emoji_candidates.len() {
+                    self.autocomplete.index = 0;
+                }
+                return;
+            }
+        }
+
         // No autocomplete match
         self.autocomplete.clear();
         if self.is_overlay(OverlayKind::Autocomplete) {
@@ -3665,6 +3682,34 @@ impl App {
             return None;
         }
         Some(at_pos)
+    }
+
+    /// Byte position of a `:` that starts an in-progress emoji shortcode.
+    ///
+    /// The colon must sit at the start of the buffer or after whitespace, and
+    /// the span up to the cursor must be two or more shortcode characters
+    /// (`[A-Za-z0-9_+-]`). A closing colon, a space, or a single character
+    /// returns `None`.
+    fn find_emoji_trigger(&self) -> Option<usize> {
+        let before_cursor = &self.input.buffer[..self.input.cursor];
+        let colon_pos = before_cursor.rfind(':')?;
+        if colon_pos > 0 {
+            let prev = before_cursor[..colon_pos].chars().next_back()?;
+            if !prev.is_whitespace() {
+                return None;
+            }
+        }
+        let after = &before_cursor[colon_pos + 1..];
+        if after.chars().count() < 2 {
+            return None;
+        }
+        if !after
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '+')
+        {
+            return None;
+        }
+        Some(colon_pos)
     }
 
     /// Handle basic cursor/editing keys (Backspace, Delete, Left, Right, Home, End, Char).
@@ -4009,6 +4054,22 @@ impl App {
                     self.input.cursor = self.input.buffer.len();
                     self.close_overlay();
                     self.autocomplete.join_candidates.clear();
+                    self.autocomplete.index = 0;
+                }
+            }
+            AutocompleteMode::Emoji => {
+                if let Some((glyph, _)) = self
+                    .autocomplete
+                    .emoji_candidates
+                    .get(self.autocomplete.index)
+                    .cloned()
+                {
+                    let before = &self.input.buffer[..self.autocomplete.emoji_trigger_pos];
+                    let after = &self.input.buffer[self.input.cursor..];
+                    self.input.buffer = format!("{before}{glyph}{after}");
+                    self.input.cursor = self.autocomplete.emoji_trigger_pos + glyph.len();
+                    self.close_overlay();
+                    self.autocomplete.emoji_candidates.clear();
                     self.autocomplete.index = 0;
                 }
             }

@@ -215,6 +215,15 @@ In group chats, type `@` to open a member autocomplete popup. Filter by name and
 press Tab to insert the mention. Works in 1:1 chats too (with the conversation
 partner). Incoming mentions are highlighted in cyan+bold.
 
+## Emoji shortcodes
+
+Type `:`, then at least two letters of a shortcode (`:joy`, `:sweat_smile`), to
+open a completion popup. Arrow keys move the selection. Tab or Enter inserts
+the emoji and leaves the rest of the message in place. A finished
+`:shortcode:` is still replaced when the message is sent. A single colon, or
+a colon inside a URL (`https://`), does not open the popup. `/emoji` at the
+start of the line still opens the full picker.
+
 ## Visible message selection
 
 ![Focused message](../focussed-message.png)
