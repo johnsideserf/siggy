@@ -78,12 +78,46 @@ pub(crate) fn contained_dest(
     canon_dest.starts_with(&canon_dir).then_some(dest)
 }
 
-/// Whether two files have the same bytes. Compares lengths first, then
-/// streams both in chunks, so large attachments are never read whole.
-fn same_content(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<bool> {
+/// Where an attachment's bytes come from: signal-cli's copy on disk, or a
+/// blob the native backend downloaded into memory (#643 U14).
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    File(&'a std::path::Path),
+    #[allow(dead_code)] // constructed only by native-only `place_attachment_bytes`
+    Bytes(&'a [u8]),
+}
+
+impl Source<'_> {
+    /// Open the bytes as a reader, with their length.
+    fn open(&self) -> std::io::Result<(Box<dyn std::io::Read + '_>, u64)> {
+        match *self {
+            Source::File(path) => {
+                let f = std::fs::File::open(path)?;
+                let len = f.metadata()?.len();
+                Ok((Box::new(f), len))
+            }
+            Source::Bytes(bytes) => Ok((Box::new(bytes), bytes.len() as u64)),
+        }
+    }
+
+    /// What to show when nothing could be saved: signal-cli's own copy,
+    /// or nothing for an in-memory download.
+    fn fallback(&self) -> Option<String> {
+        match *self {
+            Source::File(path) => Some(path.to_string_lossy().into_owned()),
+            Source::Bytes(_) => None,
+        }
+    }
+}
+
+/// Whether `a` and the file `b` have the same bytes. Compares lengths
+/// first, then streams both in chunks, so large attachments are never
+/// read whole.
+fn same_content(a: Source<'_>, b: &std::path::Path) -> std::io::Result<bool> {
     use std::io::Read;
-    let (mut fa, mut fb) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
-    if fa.metadata()?.len() != fb.metadata()?.len() {
+    let (mut fa, len_a) = a.open()?;
+    let mut fb = std::fs::File::open(b)?;
+    if len_a != fb.metadata()?.len() {
         return Ok(false);
     }
     let (mut ba, mut bb) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
@@ -115,7 +149,7 @@ enum Placement {
 /// Put `src` at `dest` without ever touching a file that's already there.
 /// `create_new` makes the existence check and the create one atomic step,
 /// so a file appearing between a check and the copy can't be overwritten.
-fn place_at(src: &std::path::Path, dest: &std::path::Path) -> Placement {
+fn place_at(src: Source<'_>, dest: &std::path::Path) -> Placement {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -134,7 +168,9 @@ fn place_at(src: &std::path::Path, dest: &std::path::Path) -> Placement {
         }
         Err(_) => return Placement::Failed,
     };
-    let copied = std::fs::File::open(src).and_then(|mut input| std::io::copy(&mut input, &mut out));
+    let copied = src
+        .open()
+        .and_then(|(mut input, _)| std::io::copy(&mut input, &mut out));
     drop(out);
     match copied {
         Ok(_) => Placement::Created,
@@ -186,7 +222,12 @@ pub(crate) fn parse_attachment(
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(download_dir, std::fs::Permissions::from_mode(0o700));
         }
-        place_attachment(readable, &effective_name, short_id(&id), download_dir)
+        place_attachment(
+            Source::File(readable),
+            &effective_name,
+            short_id(&id),
+            download_dir,
+        )
     } else {
         // No usable source (missing, a directory, or unreadable): with
         // nothing to compare against we can't tell whether an existing
@@ -216,7 +257,7 @@ pub(crate) fn parse_attachment(
 /// reused. Returns `(name shown, local_path, created_by_siggy)`, where
 /// `created_by_siggy` is true only when this call wrote the file (#787).
 fn place_attachment(
-    src: &std::path::Path,
+    src: Source<'_>,
     name: &str,
     short_id: &str,
     download_dir: &std::path::Path,
@@ -229,7 +270,7 @@ fn place_attachment(
     let candidates = std::iter::once(name.to_string())
         .chain(std::iter::once(format!("{stem}-{short_id}{ext}")))
         .chain((2..=MAX_NAME_SUFFIX).map(|n| format!("{stem}-{short_id}-{n}{ext}")));
-    let fallback = || Some(src.to_string_lossy().into_owned());
+    let fallback = || src.fallback();
     for candidate in candidates {
         let candidate = sanitize_file_name(&candidate);
         let Some(dest) = contained_dest(download_dir, &candidate) else {
@@ -244,9 +285,36 @@ fn place_attachment(
         }
     }
     crate::debug_log::logf(format_args!(
-        "attachment {name}: no free name after {MAX_NAME_SUFFIX} suffixes, using source"
+        "attachment {name}: no free name after {MAX_NAME_SUFFIX} suffixes, not saved"
     ));
     (name.to_string(), fallback(), false)
+}
+
+/// Save downloaded attachment bytes into `download_dir` with the same
+/// rules as signal-cli attachments (#643 U14): `name` must come from
+/// [`sanitize_attachment_name`]; a different file already holding the name
+/// is never touched or reused (#793), it gets a suffixed name instead, and
+/// a file with the same bytes is reused. Returns `(name shown, local_path,
+/// created_by_siggy)`; `local_path` is `None` when nothing could be saved.
+// Only the native backend calls this; the default build and the fuzz lib
+// target (which compiles this file too) don't.
+#[allow(dead_code)]
+pub(crate) fn place_attachment_bytes(
+    bytes: &[u8],
+    name: &str,
+    id: &str,
+    download_dir: &std::path::Path,
+) -> (String, Option<String>, bool) {
+    if let Err(e) = std::fs::create_dir_all(download_dir) {
+        crate::debug_log::logf(format_args!("attachment dir create failed: {e}"));
+        return (name.to_string(), None, false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(download_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    place_attachment(Source::Bytes(bytes), name, short_id(id), download_dir)
 }
 
 /// Parse link previews from a dataMessage / sentMessage object.
