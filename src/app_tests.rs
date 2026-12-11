@@ -4754,6 +4754,7 @@ fn action_menu_hint_roundtrips_through_char() {
         ActionMenuHint::EndPoll,
         ActionMenuHint::OpenAttachment,
         ActionMenuHint::OpenLink,
+        ActionMenuHint::Resend,
     ];
     for hint in all {
         let c = hint.key_char();
@@ -6398,6 +6399,134 @@ fn action_menu_respects_focused_index(mut app: App) {
         items.iter().any(|a| a.label == "Open link"),
         "focused msg has URL, should show Open link"
     );
+}
+
+fn push_outgoing(app: &mut App, conv_id: &str, body: &str, status: MessageStatus, ts: i64) {
+    app.store
+        .get_or_create_conversation(conv_id, "Alice", false, &app.db);
+    app.active_conversation = Some(conv_id.to_string());
+    let conv = app.store.conversations.get_mut(conv_id).unwrap();
+    conv.messages.push(DisplayMessage {
+        sender: "you".to_string(),
+        timestamp: chrono::Utc::now(),
+        body: body.to_string(),
+        is_system: false,
+        image_lines: None,
+        image_path: None,
+        status: Some(status),
+        timestamp_ms: ts,
+        reactions: Vec::new(),
+        mention_ranges: Vec::new(),
+        style_ranges: Vec::new(),
+        body_raw: None,
+        mentions: Vec::new(),
+        quote: None,
+        is_edited: false,
+        is_deleted: false,
+        is_pinned: false,
+        sender_id: app.account.clone(),
+        expires_in_seconds: 0,
+        expiration_start_ms: 0,
+        poll_data: None,
+        poll_votes: Vec::new(),
+        preview: None,
+        preview_image_lines: None,
+        preview_image_path: None,
+        image_dims: None,
+        preview_image_dims: None,
+    });
+    app.scroll.focused_index = Some(conv.messages.len() - 1);
+}
+
+#[rstest]
+fn action_menu_shows_resend_only_for_failed(mut app: App) {
+    push_outgoing(&mut app, "+1", "hello", MessageStatus::Failed, 1000);
+    assert!(
+        app.action_menu_items()
+            .iter()
+            .any(|a| a.key_hint == ActionMenuHint::Resend)
+    );
+    app.store.conversations.get_mut("+1").unwrap().messages[0].status = Some(MessageStatus::Sent);
+    assert!(
+        !app.action_menu_items()
+            .iter()
+            .any(|a| a.key_hint == ActionMenuHint::Resend)
+    );
+}
+
+#[rstest]
+fn resend_failed_message_flips_status_and_keeps_timestamp(mut app: App) {
+    let ts = 1700000000000_i64;
+    app.db.upsert_conversation("+1", "Alice", false).unwrap();
+    app.db
+        .insert_message(
+            "+1",
+            "you",
+            "2025-01-01T00:00:00Z",
+            "hello",
+            false,
+            Some(MessageStatus::Failed),
+            ts,
+        )
+        .unwrap();
+    push_outgoing(&mut app, "+1", "hello", MessageStatus::Failed, ts);
+
+    let req = app
+        .execute_action_by_hint(ActionMenuHint::Resend)
+        .expect("resend");
+    match req {
+        SendRequest::Message {
+            recipient,
+            body,
+            local_ts_ms,
+            attachment,
+            ..
+        } => {
+            assert_eq!(recipient, "+1");
+            assert_eq!(body, "hello");
+            assert_eq!(local_ts_ms, ts);
+            assert!(attachment.is_none());
+        }
+        _ => panic!("expected Message"),
+    }
+    assert_eq!(
+        app.store.conversations["+1"].messages[0].status,
+        Some(MessageStatus::Sending)
+    );
+    let reloaded = app.db.load_messages_page("+1", 10, 0).unwrap();
+    assert_eq!(reloaded[0].status, Some(MessageStatus::Sending));
+}
+
+#[rstest]
+fn resend_reattaches_existing_file(mut app: App) {
+    let path = write_tmp_png("again.png");
+    let uri = format!("file://{path}");
+    let body = format!("[image: again.png]({uri}) caption");
+    push_outgoing(&mut app, "+1", &body, MessageStatus::Failed, 42);
+    let req = app.execute_action_by_hint(ActionMenuHint::Resend).unwrap();
+    match req {
+        SendRequest::Message {
+            body,
+            attachment,
+            ..
+        } => {
+            assert_eq!(body, "caption");
+            assert_eq!(attachment.unwrap().to_string_lossy(), path);
+        }
+        _ => panic!("expected Message"),
+    }
+}
+
+#[rstest]
+fn resend_refuses_missing_attachment_with_no_caption(mut app: App) {
+    let body = "[attachment: gone.pdf](file:///tmp/siggy-does-not-exist-812.pdf)";
+    push_outgoing(&mut app, "+1", body, MessageStatus::Failed, 7);
+    assert!(app.execute_action_by_hint(ActionMenuHint::Resend).is_none());
+    assert_eq!(
+        app.store.conversations["+1"].messages[0].status,
+        Some(MessageStatus::Failed)
+    );
+    assert!(app.status_message.contains("missing"));
 }
 
 // --- SyncState tests ---

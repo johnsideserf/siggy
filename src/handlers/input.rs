@@ -436,6 +436,15 @@ fn try_send_edit(
     })
 }
 
+fn path_to_file_uri(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    if normalized.starts_with('/') {
+        format!("file://{normalized}")
+    } else {
+        format!("file:///{normalized}")
+    }
+}
+
 fn build_outgoing_attachment_body(
     app: &App,
     text: &str,
@@ -455,10 +464,11 @@ fn build_outgoing_attachment_body(
         .to_lowercase();
     let is_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp");
     let prefix = if is_image { "image" } else { "attachment" };
+    let uri = path_to_file_uri(&path.to_string_lossy());
     let body = if text.is_empty() {
-        format!("[{prefix}: {fname}]")
+        format!("[{prefix}: {fname}]({uri})")
     } else {
-        format!("[{prefix}: {fname}] {text}")
+        format!("[{prefix}: {fname}]({uri}) {text}")
     };
     let img_path = if is_image && app.image.image_mode != crate::domain::ImageMode::None {
         Some(path.to_string_lossy().into_owned())

@@ -964,6 +964,23 @@ impl Database {
     /// sits below Sending (2), so a failure write through it was silently
     /// dropped (#486). A failure is only valid from the Sending state, so
     /// that is the guard here.
+    /// Flip a failed outgoing message back to Sending for a resend (#812).
+    /// Only the Failed state may move, so a late failure cannot clobber a
+    /// message that already went out.
+    pub fn mark_message_sending(&self, conv_id: &str, timestamp_ms: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET status = ?3
+             WHERE conversation_id = ?1 AND timestamp_ms = ?2 AND sender = 'you' AND status = ?4",
+            params![
+                conv_id,
+                timestamp_ms,
+                MessageStatus::Sending.to_i32(),
+                MessageStatus::Failed.to_i32()
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn mark_message_failed(&self, conv_id: &str, timestamp_ms: i64) -> Result<()> {
         self.conn.execute(
             "UPDATE messages SET status = ?3

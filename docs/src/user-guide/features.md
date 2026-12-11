@@ -327,6 +327,7 @@ menu. Available actions depend on the message type:
 | Copy | `y` | All messages |
 | Forward | `f` | Non-deleted messages |
 | Delete | `d` | Non-deleted messages |
+| Resend | `s` | Your own messages that failed to send |
 
 Navigate with `j`/`k`, press Enter to execute, or press the shortcut key
 directly. Press `Esc` to close.
