@@ -2314,24 +2314,12 @@ impl App {
             .jump_stack
             .push((self.scroll.offset, self.scroll.focused_index));
 
-        // Try to find the quoted message
-        let conv_id = match self.active_conversation.as_ref() {
-            Some(id) => id.clone(),
-            None => return,
-        };
-        let found = self
-            .store
-            .conversations
-            .get(&conv_id)
-            .and_then(|c| c.find_msg_idx(quote_ts))
-            .is_some();
-
-        if found {
-            self.jump_to_message_timestamp(quote_ts);
-        } else {
+        // Pages older history in when the quote is outside the loaded page,
+        // like a search hit (#821). Paging shifts the saved index along.
+        if !self.jump_to_message_timestamp(quote_ts) {
             // Pop the saved position since we didn't actually jump
             self.scroll.jump_stack.pop();
-            self.status_message = "Quoted message not in loaded history".to_string();
+            self.status_message = "Quoted message not found in history".to_string();
         }
     }
 
@@ -2687,10 +2675,16 @@ impl App {
         if let Some(read_idx) = self.store.last_read_index.get_mut(&conv_id) {
             *read_idx += prepend_count;
         }
-        if self.active_conversation.as_ref() == Some(&conv_id)
-            && let Some(ref mut fi) = self.scroll.focused_index
-        {
-            *fi += prepend_count;
+        if self.active_conversation.as_ref() == Some(&conv_id) {
+            if let Some(ref mut fi) = self.scroll.focused_index {
+                *fi += prepend_count;
+            }
+            // Quote jump-back positions index into the same message list.
+            for (_, saved) in &mut self.scroll.jump_stack {
+                if let Some(i) = saved {
+                    *i += prepend_count;
+                }
+            }
         }
     }
 
