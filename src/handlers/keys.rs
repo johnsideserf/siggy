@@ -15,8 +15,7 @@ use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEven
 
 use crate::app::{
     ActionMenuHint, App, GroupMenuHint, GroupMenuState, InputMode, OverlayKind, PIN_DURATIONS,
-    PinPending, QUICK_REACTIONS, SETTINGS, SETTINGS_VISUAL_ORDER, SendRequest, floor_char_boundary,
-    is_in_rect,
+    PinPending, QUICK_REACTIONS, SETTINGS, SETTINGS_VISUAL_ORDER, SendRequest, is_in_rect,
 };
 use crate::autocomplete::AutocompleteMode;
 use crate::domain::{EmojiPickerAction, EmojiPickerSource, PaletteItem};
@@ -391,28 +390,15 @@ fn handle_left_click(app: &mut App, col: u16, row: u16) {
     // 3. Input area click -- position cursor and enter Insert mode
     if is_in_rect(col, row, app.mouse.input_area) {
         app.mode = InputMode::Insert;
-        // Content starts after left border (1) + prefix
-        let content_start_col = app.mouse.input_area.x + 1 + app.mouse.input_prefix_len;
-        if col >= content_start_col {
-            let text_width = (app.mouse.input_area.width.saturating_sub(2)) as usize
-                - app.mouse.input_prefix_len as usize;
-            let input_scroll = floor_char_boundary(
-                &app.input.buffer,
-                app.input.cursor.saturating_sub(text_width),
-            );
-            let target_col = (col - content_start_col) as usize;
-            // Walk characters to find the byte offset for the target column
-            let mut byte_pos = input_scroll;
-            for (col_pos, ch) in app.input.buffer[input_scroll..].chars().enumerate() {
-                if col_pos >= target_col {
-                    break;
-                }
-                byte_pos += ch.len_utf8();
-            }
-            app.input.cursor = byte_pos.min(app.input.buffer.len());
-        } else {
-            app.input.cursor = 0;
-        }
+        let prefix_cols = crate::ui::composer_prefix_cols(app);
+        app.input.cursor = crate::ui::cursor_byte_for_click(
+            &app.input.buffer,
+            app.input.cursor,
+            app.mouse.input_area,
+            prefix_cols,
+            col,
+            row,
+        );
     }
 }
 

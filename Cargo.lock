@@ -4388,6 +4388,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "unicode-width",
  "ureq",
  "uuid",
 ]

@@ -98,19 +98,6 @@ pub(crate) const PASTE_CLEANUP_DELAY_SECS: u64 = 10;
 /// other `status_message` as a highlighted transient notice (#643).
 pub(crate) const AMBIENT_STATUS_PREFIX: &str = "connected | ";
 
-/// Snap a byte position to the nearest valid char boundary at or before `pos`.
-pub(crate) fn floor_char_boundary(buf: &str, pos: usize) -> usize {
-    let pos = pos.min(buf.len());
-    if buf.is_char_boundary(pos) {
-        return pos;
-    }
-    let mut p = pos;
-    while p > 0 && !buf.is_char_boundary(p) {
-        p -= 1;
-    }
-    p
-}
-
 /// Wire-protocol quote fields needed only for DB persistence.
 ///
 /// `DisplayMessage.quote` holds the resolved author display name, which differs
