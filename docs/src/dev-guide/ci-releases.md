@@ -18,6 +18,11 @@ results. A new push to a PR cancels that PR's run in progress.
 
 CI must pass before merging any PR.
 
+When you bump `rust-version`, run `bash scripts/check-msrv-docs.sh --fix` and
+commit the result. It rewrites the version on every "Rust 1.NN+" line it
+would otherwise flag (README, CONTRIBUTING, translations, this site) and
+leaves the wording alone.
+
 ### Fuzzing
 
 `.github/workflows/fuzz.yml` runs every `cargo fuzz` target for 60 seconds
