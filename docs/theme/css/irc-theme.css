@@ -54,11 +54,14 @@
     --s-border:      #dfe4ee;
     --s-border-strong: #c9d1e0;
 
-    /* ink */
+    /* ink. --s-muted and --s-faint are used as text, so both clear
+       4.5:1 (WCAG 1.4.3) on every surface they sit on:
+         muted #646d88: bg 5.14, sidebar 4.75, subtle 4.66, pane 4.84, pane bar 4.54
+         faint #666e8b: bg 5.04, sidebar 4.66, subtle 4.57 */
     --s-ink:         #1b2034;
     --s-ink-soft:    #3d4560;
     --s-muted:       #646d88;
-    --s-faint:       #8d95ad;
+    --s-faint:       #666e8b;
 
     /* accent */
     --s-accent:      #3966ae;
@@ -77,7 +80,8 @@
     --s-term-bar:    #232a45;
     --s-term-border: #2e3657;
     --s-term-ink:    #d6dcec;
-    --s-term-dim:    #7a84a3;
+    /* text: 4.98 on the light-mode bar #232a45, 6.03 on the dark bar #161b2e */
+    --s-term-dim:    #8f99b8;
 
     /* title bar: light in light mode, navy in dark */
     --s-chrome-bg:         #ffffff;   /* = mdBook's theme-color (the page bg) */
@@ -97,7 +101,9 @@
     --s-pane-dim:    var(--s-muted);
     --s-pane-scroll: var(--s-border-strong);
 
-    /* syntax colours on --s-pane-bg (GitHub-light-like; all >= 4.5:1) */
+    /* syntax colours on --s-pane-bg #f6f8fc (GitHub-light-like; all >= 4.5:1):
+       comment 4.84, keyword 5.04, string 12.05, addition 6.95, number 7.14,
+       attr 6.95, title 4.75, deletion 9.88, punct 6.01 */
     --s-syn-comment:  var(--s-muted);
     --s-syn-keyword:  #cf222e;
     --s-syn-string:   #0a3069;
@@ -121,7 +127,9 @@
     --s-hero-install-bg:     var(--s-pane-bg);
     --s-hero-install-border: var(--s-pane-border);
     --s-hero-install-ink:    var(--s-pane-ink);
-    --s-hero-install-prompt: var(--s-pane-dim);
+    /* text ("$" prompt, translations note): 5.58 on the install box,
+       5.10 on the hero gradient's darkest stop #e9eef8 */
+    --s-hero-install-prompt: #5b6380;
     --s-hero-btn-ink:          var(--s-navy);
     --s-hero-btn-border:       var(--s-border-strong);
     --s-hero-btn-hover-bg:     var(--s-bg-hover);
@@ -134,6 +142,15 @@
 
     --s-radius:      6px;
     --s-content-max: 780px;
+
+    /* keyboard focus ring (WCAG 2.4.7 / 1.4.11): the accent, 5.27-5.70
+       on the light surfaces it can sit next to, 5.23-7.23 in dark */
+    --s-focus:       var(--s-accent);
+    --s-focus-width: 2px;
+
+    /* the sticky title bar (mdBook's 50px + 1px border) plus breathing
+       room: focused elements and #anchor jumps stop below it (2.4.11) */
+    --s-scroll-pad:  calc(var(--menu-bar-height, 50px) + 1px + 12px);
 }
 
 /* ── tokens: dark ──────────────────────────────────────── */
@@ -146,10 +163,12 @@ html[data-irc-mode="dark"] {
     --s-border:      #272e48;
     --s-border-strong: #343d5e;
 
+    /* muted #8d96b2: bg 5.87, sidebar 6.11, subtle 5.41, hover 5.08
+       faint #8089a8: bg 4.98, sidebar 5.19, subtle 4.60, pane 5.33 */
     --s-ink:         #e1e6f2;
     --s-ink-soft:    #c2c9dc;
     --s-muted:       #8d96b2;
-    --s-faint:       #6a7392;
+    --s-faint:       #8089a8;
 
     --s-accent:      #7fa2e6;
     --s-accent-ink:  #9db8ee;
@@ -204,7 +223,8 @@ html[data-irc-mode="dark"] {
     --s-hero-install-bg:     #141829;
     --s-hero-install-border: #343c5c;
     --s-hero-install-ink:    #e1e6f2;
-    --s-hero-install-prompt: #6f7a9c;
+    /* 6.70 on the install box #141829, 5.53 on the hero navy */
+    --s-hero-install-prompt: #959fbf;
     --s-hero-btn-ink:          #dbe2f3;
     --s-hero-btn-border:       #3d4668;
     --s-hero-btn-hover-bg:     #2b3352;
@@ -267,8 +287,78 @@ html[data-irc-mode="dark"].rust, html[data-irc-mode="dark"]:not(.js) {
 html {
     background-color: var(--s-bg) !important;
     color-scheme: light;
+    /* keep focus and #anchor targets clear of the sticky title bar;
+       scrollIntoView (the accordion's deep links) honours it too */
+    scroll-padding-top: var(--s-scroll-pad);
 }
 html[data-irc-mode="dark"] { color-scheme: dark; }
+
+/* mdBook's own :target offset would stack on top of the padding */
+:target {
+    scroll-margin-top: 0;
+}
+
+/* ═══════════════════════════════════════════════════════════
+ *  KEYBOARD FOCUS (WCAG 2.4.7, 1.4.11): one ring everywhere,
+ *  keyboard only (:focus-visible), both modes
+ * ═══════════════════════════════════════════════════════════ */
+a:focus-visible,
+button:focus-visible,
+summary:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+label[role="button"]:focus-visible,
+[tabindex]:focus-visible {
+    outline: var(--s-focus-width) solid var(--s-focus);
+    outline-offset: 2px;
+}
+
+/* keep the browser from also drawing its own ring on a mouse click */
+a:focus:not(:focus-visible),
+button:focus:not(:focus-visible),
+summary:focus:not(:focus-visible),
+[tabindex]:focus:not(:focus-visible) {
+    outline: none;
+}
+
+/* the skip link's target: focus lands here, nothing to draw */
+#mdbook-content main:focus {
+    outline: none;
+}
+
+/* title-bar icons: the ring sits inside the 50px bar */
+#mdbook-menu-bar .icon-button:focus-visible,
+#mdbook-menu-bar .right-buttons a:focus-visible {
+    outline-offset: -4px;
+}
+
+/* ── skip link (WCAG 2.4.1), added by siggy-docs.js ───── */
+.siggy-skip:not(:focus) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+}
+
+.siggy-skip:focus {
+    position: fixed;
+    top: 0.8rem;
+    left: 0.8rem;
+    z-index: 2000;
+    padding: 0.5em 1em;
+    font-family: var(--s-font-mono);
+    font-size: 1.4rem;
+    font-weight: 600;
+    color: var(--s-accent-ink);
+    background: var(--s-bg);
+    border: 1px solid var(--s-border-strong);
+    border-radius: var(--s-radius);
+    box-shadow: 0 2px 10px rgba(20, 24, 40, 0.18);
+    text-decoration: none;
+}
 
 /* the theme picker is replaced by our light/dark toggle */
 #mdbook-theme-toggle,
@@ -619,6 +709,23 @@ kbd, .content kbd {
     fill: currentColor;
 }
 
+/* target size (WCAG 2.5.8): the right-hand links are inline, so their
+   box was the 20px text line; as flex boxes they take the icon span's
+   full 50px line, like the left-hand buttons already do */
+#mdbook-menu-bar .right-buttons a {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 24px;
+    min-height: 24px;
+    vertical-align: top;
+}
+
+#mdbook-menu-bar .icon-button {
+    min-width: 24px;
+    min-height: 24px;
+}
+
 /* logo + wordmark + current channel, built by siggy-docs.js */
 .menu-bar h1.menu-title {
     display: flex;
@@ -818,7 +925,7 @@ kbd, .content kbd {
 }
 
 .sidebar .on-this-page .siggy-more-toggle:focus-visible {
-    outline: 2px solid color-mix(in srgb, var(--s-accent) 55%, transparent);
+    outline: var(--s-focus-width) solid var(--s-focus);
     outline-offset: 1px;
 }
 
@@ -882,8 +989,8 @@ kbd, .content kbd {
 }
 
 .siggy-acc-btn:focus-visible {
-    outline: 2px solid color-mix(in srgb, var(--s-accent) 55%, transparent);
-    outline-offset: 1px;
+    outline: var(--s-focus-width) solid var(--s-focus);
+    outline-offset: 2px;
 }
 
 /* sections: a compact list of rows while folded */
@@ -921,9 +1028,23 @@ kbd, .content kbd {
     overflow-wrap: anywhere;
 }
 
-/* the heading link would swallow the click; the summary toggles instead */
+/* siggy-docs.js unwraps the heading link (a link inside <summary> is
+   nested-interactive): the "#" channel sign moves onto the h2 itself */
+.content details.siggy-section > summary > h2::before {
+    content: '#';
+    color: var(--s-accent);
+    font-weight: 500;
+    margin-right: 0.45em;
+    opacity: 0.85;
+}
+
+/* until the unwrap runs, the link must not swallow the click */
 .content details.siggy-section > summary > h2 > a.header {
     pointer-events: none;
+}
+
+.content details.siggy-section > summary > h2 > a.header::before {
+    content: none;
 }
 
 .siggy-section-count {
@@ -957,8 +1078,9 @@ kbd, .content kbd {
     color: var(--s-accent-ink);
 }
 
+/* the row spans the column: draw the ring just inside it */
 .content details.siggy-section > summary:focus-visible {
-    outline: 2px solid color-mix(in srgb, var(--s-accent) 55%, transparent);
+    outline: var(--s-focus-width) solid var(--s-focus);
     outline-offset: -2px;
 }
 
@@ -985,7 +1107,7 @@ kbd, .content kbd {
 }
 
 #mdbook-searchbar:focus {
-    outline: 2px solid color-mix(in srgb, var(--s-accent) 45%, transparent);
+    outline: var(--s-focus-width) solid var(--s-focus);
     outline-offset: 1px;
     border-color: var(--s-accent) !important;
 }
@@ -1358,7 +1480,8 @@ html {
 }
 
 @media (prefers-reduced-motion: reduce) {
-    * { transition: none !important; }
+    *, *::before, *::after { transition: none !important; }
+    html { scroll-behavior: auto !important; }
 }
 
 /* ═══════════════════════════════════════════════════════════
