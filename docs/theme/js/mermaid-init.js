@@ -47,7 +47,8 @@
                 clusterBorder: isDark ? '#354060' : '#a8b2c4',
                 defaultLinkColor: isDark ? '#6b8ed0' : '#5b7ec0',
                 titleColor: isDark ? '#8ba5d5' : '#2c3553',
-                edgeLabelBackground: isDark ? '#1e2640' : '#edf0f5',
+                // light: the diagram panel's own fill (--s-bg-subtle), so labels don't sit in a box
+                edgeLabelBackground: isDark ? '#1e2640' : '#f1f4f9',
                 // font
                 fontFamily: "'IBM Plex Mono', 'Cascadia Code', 'Consolas', monospace",
                 fontSize: '13px',

@@ -1,5 +1,6 @@
 <div class="siggy-hero">
-  <img class="siggy-hero-logo" src="siggy-logo.png" alt="siggy">
+  <img class="siggy-hero-logo siggy-logo-light" src="siggy-logo-light.png" alt="siggy">
+  <img class="siggy-hero-logo siggy-logo-dark" src="siggy-logo.png" alt="siggy">
   <p class="tagline">A terminal-based Signal messenger client with an IRC aesthetic.</p>
   <p class="lede">siggy wraps <a href="https://github.com/AsamK/signal-cli">signal-cli</a> via
   JSON-RPC, giving you a full-featured messaging interface that runs entirely in your terminal.
