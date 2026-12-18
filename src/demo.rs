@@ -179,16 +179,16 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
         ts(10, 5),
         "Can you review my PR? It's the auth refactor",
     );
-    // "auth refactor" is bold (bytes 33..47)
-    bob_styled.style_ranges = vec![(33, 47, StyleType::Bold)];
+    // "auth refactor" is bold (bytes 31..44)
+    bob_styled.style_ranges = vec![(31, 44, StyleType::Bold)];
 
     let mut bob_code = dm(
         "Bob",
         ts(10, 8),
         "The key change is in verify_token() — switched from HMAC to Ed25519",
     );
-    // "verify_token()" is monospace (bytes 22..36)
-    bob_code.style_ranges = vec![(22, 36, StyleType::Monospace)];
+    // "verify_token()" is monospace (bytes 21..35)
+    bob_code.style_ranges = vec![(21, 35, StyleType::Monospace)];
 
     let mut bob_reply = dm(
         "you",
@@ -215,7 +215,7 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
     let mut bob_lgtm = dm("you", ts(10, 25), "LGTM, approved!");
     bob_lgtm.status = Some(MessageStatus::Delivered);
 
-    // Italicize LGTM
+    // Bold LGTM
     bob_lgtm.style_ranges = vec![(0, 4, StyleType::Bold)];
 
     let bob = Conversation {
@@ -301,8 +301,8 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
         ts(10, 32),
         "Yeah, it's so much cleaner than the pin-based approach",
     );
-    // "so much cleaner" in italic (bytes 9..24)
-    bob_group.style_ranges = vec![(9, 24, StyleType::Italic)];
+    // "so much cleaner" in italic (bytes 11..26)
+    bob_group.style_ranges = vec![(11, 26, StyleType::Italic)];
 
     let dave_group = dm("Dave", ts(10, 35), "I'm still wrapping my head around it");
 
