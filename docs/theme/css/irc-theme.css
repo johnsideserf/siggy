@@ -2,8 +2,8 @@
  *  siggy docs: brand theme
  *
  *  An IRC client, cleaned up: the sidebar is a channel list, headings
- *  carry a "#", code blocks are terminal panes, and each page ends on
- *  a status line. Brand palette: siggy navy (#222840, the logo
+ *  carry a "#", code blocks are terminal panes (light panes in light
+ *  mode), and each page ends on a status line. Brand palette: siggy navy (#222840, the logo
  *  background) and siggy blue (#3966ae, the bubble).
  *
  *  Prose is set in IBM Plex Sans for readability; navigation, headings,
@@ -71,12 +71,61 @@
     --s-code-ink:    #2c4a86;
     --s-code-bg:     #eef2f8;
 
-    /* terminal panes (dark in both modes: they are the TUI) */
+    /* terminal panes (dark in both modes: they are the TUI itself, i.e.
+       the landing page's screenshot frame) */
     --s-term-bg:     #1b2036;
     --s-term-bar:    #232a45;
     --s-term-border: #2e3657;
     --s-term-ink:    #d6dcec;
     --s-term-dim:    #7a84a3;
+
+    /* title bar: light in light mode, navy in dark */
+    --s-chrome-bg:         #ffffff;   /* = mdBook's theme-color (the page bg) */
+    --s-chrome-border:     var(--s-border);
+    --s-chrome-text:       var(--s-ink-soft);
+    --s-chrome-ink:        var(--s-navy);
+    --s-chrome-icon:       var(--s-muted);
+    --s-chrome-icon-hover: var(--s-ink);
+    --s-chrome-crumb:      var(--s-muted);
+    --s-chrome-crumb-chan: var(--s-accent-ink);
+
+    /* code blocks: light panes in light mode, terminal panes in dark */
+    --s-pane-bg:     #f6f8fc;
+    --s-pane-bar:    #edf1f8;
+    --s-pane-border: var(--s-border);
+    --s-pane-ink:    var(--s-ink);
+    --s-pane-dim:    var(--s-muted);
+    --s-pane-scroll: var(--s-border-strong);
+
+    /* syntax colours on --s-pane-bg (GitHub-light-like; all >= 4.5:1) */
+    --s-syn-comment:  var(--s-muted);
+    --s-syn-keyword:  #cf222e;
+    --s-syn-string:   #0a3069;
+    --s-syn-addition: #116329;
+    --s-syn-number:   #0550ae;
+    --s-syn-attr:     #953800;
+    --s-syn-title:    #8250df;
+    --s-syn-deletion: #82071e;
+    --s-syn-punct:    #57606a;
+
+    /* landing hero: a light tinted panel in light mode, navy in dark */
+    --s-hero-bg:          linear-gradient(180deg, #f3f6fc 0%, #e9eef8 100%);
+    --s-hero-border:      var(--s-border);
+    --s-hero-text:        var(--s-ink-soft);
+    --s-hero-title:       var(--s-navy);
+    --s-hero-lede:        var(--s-ink-soft);
+    --s-hero-link:        var(--s-link);
+    --s-hero-link-line:   color-mix(in srgb, var(--s-link) 35%, transparent);
+    --s-hero-link-hover:  var(--s-link-hover);
+    --s-hero-link-hover-line: currentColor;
+    --s-hero-install-bg:     var(--s-pane-bg);
+    --s-hero-install-border: var(--s-pane-border);
+    --s-hero-install-ink:    var(--s-pane-ink);
+    --s-hero-install-prompt: var(--s-pane-dim);
+    --s-hero-btn-ink:          var(--s-navy);
+    --s-hero-btn-border:       var(--s-border-strong);
+    --s-hero-btn-hover-bg:     var(--s-bg-hover);
+    --s-hero-btn-hover-border: var(--s-border-strong);
 
     /* status colours */
     --s-green:       #2f8f57;
@@ -114,6 +163,52 @@ html[data-irc-mode="dark"] {
     --s-term-bg:     #0f1322;
     --s-term-bar:    #161b2e;
     --s-term-border: #262d47;
+
+    --s-chrome-bg:         var(--s-navy-deep);
+    --s-chrome-border:     #272e48;
+    --s-chrome-text:       #c9d1e6;
+    --s-chrome-ink:        #ffffff;
+    --s-chrome-icon:       #9aa5c4;
+    --s-chrome-icon-hover: #ffffff;
+    --s-chrome-crumb:      #8792b3;
+    --s-chrome-crumb-chan: #a9bff0;
+
+    --s-pane-bg:     var(--s-term-bg);
+    --s-pane-bar:    var(--s-term-bar);
+    --s-pane-border: var(--s-term-border);
+    --s-pane-ink:    var(--s-term-ink);
+    --s-pane-dim:    var(--s-term-dim);
+    --s-pane-scroll: var(--s-term-border);
+
+    /* siggy's default TUI palette */
+    --s-syn-comment:  #7a84a3;
+    --s-syn-keyword:  #cba6f7;
+    --s-syn-string:   #a6e3a1;
+    --s-syn-addition: #a6e3a1;
+    --s-syn-number:   #fab387;
+    --s-syn-attr:     #89b4fa;
+    --s-syn-title:    #f9e2af;
+    --s-syn-deletion: #f38ba8;
+    --s-syn-punct:    #a6adc8;
+
+    /* same navy as the logo's own background, so the PNG doesn't show a box */
+    --s-hero-bg:          var(--s-navy);
+    --s-hero-border:      var(--s-border-strong);
+    --s-hero-text:        #c9d1e6;
+    --s-hero-title:       #ffffff;
+    --s-hero-lede:        #aeb8d4;
+    --s-hero-link:        #c7d6f7;
+    --s-hero-link-line:   #5c6a94;
+    --s-hero-link-hover:  #c7d6f7;
+    --s-hero-link-hover-line: #5c6a94;
+    --s-hero-install-bg:     #141829;
+    --s-hero-install-border: #343c5c;
+    --s-hero-install-ink:    #e1e6f2;
+    --s-hero-install-prompt: #6f7a9c;
+    --s-hero-btn-ink:          #dbe2f3;
+    --s-hero-btn-border:       #3d4668;
+    --s-hero-btn-hover-bg:     #2b3352;
+    --s-hero-btn-hover-border: #4d5780;
 
     --s-green:       #a6e3a1;
     --s-yellow:      #f9e2af;
@@ -153,8 +248,8 @@ html.light, html.coal, html.navy, html.ayu, html.rust, html:not(.js) {
     --search-mark-bg:         var(--s-mark);
     --warning-border:         var(--s-yellow);
     --color-scheme:           light;
-    --copy-button-filter:     invert(60%);
-    --copy-button-filter-hover: invert(90%);
+    --copy-button-filter:     invert(45%);
+    --copy-button-filter-hover: invert(15%);
     --overlay-bg:             rgba(20, 24, 40, 0.35);
     --mono-font:              var(--s-font-mono);
     --code-font-size:         0.875em;
@@ -165,6 +260,8 @@ html[data-irc-mode="dark"].navy, html[data-irc-mode="dark"].ayu,
 html[data-irc-mode="dark"].rust, html[data-irc-mode="dark"]:not(.js) {
     --color-scheme: dark;
     --overlay-bg:   rgba(0, 0, 0, 0.5);
+    --copy-button-filter:       invert(60%);
+    --copy-button-filter-hover: invert(90%);
 }
 
 html {
@@ -312,13 +409,13 @@ kbd, .content kbd {
 }
 
 /* ═══════════════════════════════════════════════════════════
- *  CODE BLOCKS: terminal panes
+ *  CODE BLOCKS: light panes in light mode, terminal panes in dark
  * ═══════════════════════════════════════════════════════════ */
 .content pre {
     position: relative;
-    background: var(--s-term-bg) !important;
-    color: var(--s-term-ink);
-    border: 1px solid var(--s-term-border);
+    background: var(--s-pane-bg) !important;
+    color: var(--s-pane-ink);
+    border: 1px solid var(--s-pane-border);
     border-radius: var(--s-radius);
     padding: 1.1em 1.25em;
     margin: 1.2em 0 1.5em;
@@ -341,9 +438,9 @@ kbd, .content kbd {
     height: 2.4em;
     line-height: 2.4em;
     padding: 0 1.1em;
-    background: var(--s-term-bar);
-    border-bottom: 1px solid var(--s-term-border);
-    color: var(--s-term-dim);
+    background: var(--s-pane-bar);
+    border-bottom: 1px solid var(--s-pane-border);
+    color: var(--s-pane-dim);
     font-size: 0.8em;
     letter-spacing: 0.03em;
 }
@@ -351,7 +448,7 @@ kbd, .content kbd {
 .content pre > code,
 .content pre > code.hljs {
     background: none !important;
-    color: var(--s-term-ink);
+    color: var(--s-pane-ink);
     padding: 0 !important;
     font-size: inherit;
 }
@@ -367,32 +464,32 @@ kbd, .content kbd {
     top: 0.5em;
 }
 
-/* syntax colours: siggy's default TUI palette */
+/* syntax colours: --s-syn-* (light palette / siggy's default TUI palette) */
 .content pre .hljs-comment,
 .content pre .hljs-quote,
-.content pre .hljs-meta            { color: #7a84a3; font-style: italic; }
+.content pre .hljs-meta            { color: var(--s-syn-comment); font-style: italic; }
 .content pre .hljs-keyword,
 .content pre .hljs-selector-tag,
 .content pre .hljs-built_in,
-.content pre .hljs-type            { color: #cba6f7; }
+.content pre .hljs-type            { color: var(--s-syn-keyword); }
 .content pre .hljs-string,
-.content pre .hljs-regexp,
-.content pre .hljs-addition        { color: #a6e3a1; }
+.content pre .hljs-regexp          { color: var(--s-syn-string); }
+.content pre .hljs-addition        { color: var(--s-syn-addition); }
 .content pre .hljs-number,
 .content pre .hljs-literal,
-.content pre .hljs-symbol          { color: #fab387; }
+.content pre .hljs-symbol          { color: var(--s-syn-number); }
 .content pre .hljs-attr,
 .content pre .hljs-attribute,
 .content pre .hljs-property,
 .content pre .hljs-variable,
-.content pre .hljs-template-variable { color: #89b4fa; }
+.content pre .hljs-template-variable { color: var(--s-syn-attr); }
 .content pre .hljs-title,
 .content pre .hljs-section,
 .content pre .hljs-name,
-.content pre .hljs-function        { color: #f9e2af; }
-.content pre .hljs-deletion        { color: #f38ba8; }
+.content pre .hljs-function        { color: var(--s-syn-title); }
+.content pre .hljs-deletion        { color: var(--s-syn-deletion); }
 .content pre .hljs-punctuation,
-.content pre .hljs-operator        { color: #a6adc8; }
+.content pre .hljs-operator        { color: var(--s-syn-punct); }
 .content pre .hljs-emphasis        { font-style: italic; }
 .content pre .hljs-strong          { font-weight: 700; }
 
@@ -498,30 +595,24 @@ kbd, .content kbd {
 }
 
 /* ═══════════════════════════════════════════════════════════
- *  MENU BAR: the client's title bar (navy in both modes)
+ *  MENU BAR: the client's title bar (--s-chrome-*: light / navy)
  * ═══════════════════════════════════════════════════════════ */
 #mdbook-menu-bar,
 #mdbook-menu-bar.bordered {
-    background: var(--s-navy) !important;
-    border-bottom: 1px solid var(--s-navy-deep) !important;
-    color: #c9d1e6;
-}
-
-html[data-irc-mode="dark"] #mdbook-menu-bar,
-html[data-irc-mode="dark"] #mdbook-menu-bar.bordered {
-    background: var(--s-navy-deep) !important;
-    border-bottom-color: var(--s-border) !important;
+    background: var(--s-chrome-bg) !important;
+    border-bottom: 1px solid var(--s-chrome-border) !important;
+    color: var(--s-chrome-text);
 }
 
 #mdbook-menu-bar .icon-button,
 #mdbook-menu-bar .right-buttons a {
-    color: #9aa5c4;
+    color: var(--s-chrome-icon);
     transition: color 0.12s ease;
 }
 
 #mdbook-menu-bar .icon-button:hover,
 #mdbook-menu-bar .right-buttons a:hover {
-    color: #ffffff;
+    color: var(--s-chrome-icon-hover);
 }
 
 #mdbook-menu-bar .fa-svg svg {
@@ -536,7 +627,7 @@ html[data-irc-mode="dark"] #mdbook-menu-bar.bordered {
     gap: 0.7em;
     font-size: 1.5rem;
     font-weight: 600;
-    color: #ffffff;
+    color: var(--s-chrome-ink);
     letter-spacing: 0.01em;
 }
 
@@ -545,10 +636,12 @@ html[data-irc-mode="dark"] #mdbook-menu-bar.bordered {
     display: inline-flex;
     align-items: center;
     gap: 0.55em;
-    color: #ffffff;
+    color: var(--s-chrome-ink);
     text-decoration: none;
 }
 
+/* the icon has a navy background baked in: rounded, it reads as an
+   app-icon tile on the light bar */
 .menu-title .siggy-brand img {
     width: 22px;
     height: 22px;
@@ -556,7 +649,7 @@ html[data-irc-mode="dark"] #mdbook-menu-bar.bordered {
 }
 
 .menu-title .siggy-crumb {
-    color: #8792b3;
+    color: var(--s-chrome-crumb);
     font-weight: 400;
     white-space: nowrap;
     overflow: hidden;
@@ -564,7 +657,7 @@ html[data-irc-mode="dark"] #mdbook-menu-bar.bordered {
 }
 
 .menu-title .siggy-crumb b {
-    color: #a9bff0;
+    color: var(--s-chrome-crumb-chan);
     font-weight: 500;
 }
 
@@ -1007,15 +1100,10 @@ html.siggy-js .nav-wrapper {
 .siggy-hero {
     margin: 2.4rem 0 2.4rem;
     padding: 3.2rem 3.2rem 3rem;
-    background: var(--s-navy);
-    color: #c9d1e6;
+    background: var(--s-hero-bg);
+    color: var(--s-hero-text);
+    border: 1px solid var(--s-hero-border);
     border-radius: 10px;
-}
-
-html[data-irc-mode="dark"] .siggy-hero {
-    /* same navy as the logo's own background, so the PNG doesn't show a box */
-    background: var(--s-navy);
-    border: 1px solid var(--s-border-strong);
 }
 
 .content .siggy-hero img.siggy-hero-logo {
@@ -1026,11 +1114,26 @@ html[data-irc-mode="dark"] .siggy-hero {
     border-radius: 0;
 }
 
+/* two logos, one shown per mode: siggy-logo.png has the navy
+   background baked in, siggy-logo-light.png is transparent. Light is
+   the default, so with JS off (no data-irc-mode) the light one shows. */
+.content .siggy-hero img.siggy-logo-dark {
+    display: none;
+}
+
+html[data-irc-mode="dark"] .content .siggy-hero img.siggy-logo-dark {
+    display: block;
+}
+
+html[data-irc-mode="dark"] .content .siggy-hero img.siggy-logo-light {
+    display: none;
+}
+
 .siggy-hero .tagline {
     font-family: var(--s-font-mono);
     font-size: 2.1rem;
     line-height: 1.4;
-    color: #ffffff;
+    color: var(--s-hero-title);
     margin: 0 0 0.6em;
     font-weight: 600;
     max-width: 34ch;
@@ -1038,15 +1141,20 @@ html[data-irc-mode="dark"] .siggy-hero {
 
 .siggy-hero .lede {
     font-size: 1.6rem;
-    color: #aeb8d4;
+    color: var(--s-hero-lede);
     margin: 0 0 1.8em;
     max-width: 58ch;
 }
 
 .content .siggy-hero .lede a,
 .content .siggy-hero .lede a:visited {
-    color: #c7d6f7;
-    text-decoration-color: #5c6a94;
+    color: var(--s-hero-link);
+    text-decoration-color: var(--s-hero-link-line);
+}
+
+.content .siggy-hero .lede a:hover {
+    color: var(--s-hero-link-hover);
+    text-decoration-color: var(--s-hero-link-hover-line);
 }
 
 .siggy-hero .install {
@@ -1055,18 +1163,18 @@ html[data-irc-mode="dark"] .siggy-hero {
     gap: 0.8em;
     font-family: var(--s-font-mono);
     font-size: 1.45rem;
-    background: #141829;
-    border: 1px solid #343c5c;
+    background: var(--s-hero-install-bg);
+    border: 1px solid var(--s-hero-install-border);
     border-radius: var(--s-radius);
     padding: 0.75em 1em;
-    color: #e1e6f2;
+    color: var(--s-hero-install-ink);
     margin-bottom: 1.8rem;
     overflow-x: auto;
     white-space: nowrap;
 }
 
 .siggy-hero .install .p {
-    color: #6f7a9c;
+    color: var(--s-hero-install-prompt);
     user-select: none;
 }
 
@@ -1101,13 +1209,13 @@ html[data-irc-mode="dark"] .siggy-hero {
 
 .content .siggy-hero .actions a.secondary,
 .content .siggy-hero .actions a.secondary:visited {
-    color: #dbe2f3;
-    border: 1px solid #3d4668;
+    color: var(--s-hero-btn-ink);
+    border: 1px solid var(--s-hero-btn-border);
 }
 
 .content .siggy-hero .actions a.secondary:hover {
-    background: #2b3352;
-    border-color: #4d5780;
+    background: var(--s-hero-btn-hover-bg);
+    border-color: var(--s-hero-btn-hover-border);
 }
 
 /* README translations row at the foot of the hero */
@@ -1118,9 +1226,9 @@ html[data-irc-mode="dark"] .siggy-hero {
     gap: 0.35em 1.1em;
     margin: 2.2rem 0 0;
     padding-top: 1.6rem;
-    border-top: 1px solid #343c5c;
+    border-top: 1px solid var(--s-hero-install-border);
     font-size: 1.35rem;
-    color: #8f9abb;
+    color: var(--s-hero-lede);
 }
 
 .siggy-hero .langs .langs-label,
@@ -1130,29 +1238,30 @@ html[data-irc-mode="dark"] .siggy-hero {
 }
 
 .siggy-hero .langs .langs-label {
-    color: #aeb8d4;
+    color: var(--s-hero-lede);
     margin-right: 0.2em;
 }
 
 .siggy-hero .langs .langs-note {
     flex-basis: 100%;
-    color: #6f7a9c;
+    color: var(--s-hero-install-prompt);
 }
 
 .content .siggy-hero .langs a,
 .content .siggy-hero .langs a:visited {
-    color: #c7d6f7;
+    color: var(--s-hero-link);
     text-decoration: none;
     border-bottom: 1px solid transparent;
 }
 
 .content .siggy-hero .langs a:hover,
 .content .siggy-hero .langs a:focus-visible {
-    color: #ffffff;
-    border-bottom-color: #5c6a94;
+    color: var(--s-hero-title);
+    border-bottom-color: var(--s-hero-link-line);
 }
 
-/* the screenshot, framed as a terminal window */
+/* the screenshot, framed as a terminal window: dark in both modes,
+   since it is the real TUI */
 .siggy-shot {
     margin: 0 0 2.4rem;
     border: 1px solid var(--s-term-border);
@@ -1217,7 +1326,7 @@ html {
 }
 
 .content pre {
-    scrollbar-color: var(--s-term-border) transparent;
+    scrollbar-color: var(--s-pane-scroll) transparent;
 }
 
 /* ═══════════════════════════════════════════════════════════
