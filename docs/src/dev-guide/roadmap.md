@@ -89,7 +89,7 @@
 - [x] Scheduled messages via the OS scheduler (documented pattern)
 - [x] Side-by-side accounts via `db_path` config override
 - [x] Supervised signal-cli reconnect with backoff
-- [x] README translations (18 languages, linked from the docsite landing page)
+- [x] README translations (23 languages, linked from the docsite landing page)
 - [x] Voice message playback (inline via a detected CLI player, `audio_player` override)
 - [x] Voice message duration + live playback progress (`o` toggles stop)
 - [x] Compose text formatting (`*bold*`, `_italic_`, `~strike~`, `` `mono` ``, `||spoiler||`)

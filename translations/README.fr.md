@@ -19,6 +19,10 @@
 <p align="center">
   <a href="../README.md">English</a>
   &nbsp;|&nbsp;
+  <a href="README.id.md">Bahasa Indonesia</a>
+  &nbsp;|&nbsp;
+  <a href="README.cs.md">Čeština</a>
+  &nbsp;|&nbsp;
   <a href="README.da.md">Dansk</a>
   &nbsp;|&nbsp;
   <a href="README.de.md">Deutsch</a>
@@ -39,6 +43,8 @@
   &nbsp;|&nbsp;
   <a href="README.sv.md">Svenska</a>
   &nbsp;|&nbsp;
+  <a href="README.vi.md">Tiếng Việt</a>
+  &nbsp;|&nbsp;
   <a href="README.tr.md">Türkçe</a>
   &nbsp;|&nbsp;
   <a href="README.ru.md">Русский</a>
@@ -49,11 +55,15 @@
   &nbsp;|&nbsp;
   <a href="README.fa.md">فارسی</a>
   &nbsp;|&nbsp;
+  <a href="README.hi.md">हिन्दी</a>
+  &nbsp;|&nbsp;
   <a href="README.ja.md">日本語</a>
   &nbsp;|&nbsp;
   <a href="README.ko.md">한국어</a>
   &nbsp;|&nbsp;
   <a href="README.zh-CN.md">简体中文</a>
+  &nbsp;|&nbsp;
+  <a href="README.zh-TW.md">繁體中文</a>
   &nbsp;|&nbsp;
   <a href="../TRANSLATING.md">Proposez une traduction</a>
 </p>
