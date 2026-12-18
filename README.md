@@ -15,6 +15,10 @@
 <p align="center">
   <b>English</b>
   &nbsp;|&nbsp;
+  <a href="translations/README.id.md">Bahasa Indonesia</a>
+  &nbsp;|&nbsp;
+  <a href="translations/README.cs.md">Čeština</a>
+  &nbsp;|&nbsp;
   <a href="translations/README.da.md">Dansk</a>
   &nbsp;|&nbsp;
   <a href="translations/README.de.md">Deutsch</a>
@@ -27,17 +31,35 @@
   &nbsp;|&nbsp;
   <a href="translations/README.nl.md">Nederlands</a>
   &nbsp;|&nbsp;
+  <a href="translations/README.pl.md">Polski</a>
+  &nbsp;|&nbsp;
   <a href="translations/README.pt-BR.md">Português</a>
   &nbsp;|&nbsp;
   <a href="translations/README.fi.md">Suomi</a>
   &nbsp;|&nbsp;
   <a href="translations/README.sv.md">Svenska</a>
   &nbsp;|&nbsp;
+  <a href="translations/README.vi.md">Tiếng Việt</a>
+  &nbsp;|&nbsp;
+  <a href="translations/README.tr.md">Türkçe</a>
+  &nbsp;|&nbsp;
   <a href="translations/README.ru.md">Русский</a>
   &nbsp;|&nbsp;
   <a href="translations/README.uk.md">Українська</a>
   &nbsp;|&nbsp;
+  <a href="translations/README.ar.md">العربية</a>
+  &nbsp;|&nbsp;
+  <a href="translations/README.fa.md">فارسی</a>
+  &nbsp;|&nbsp;
+  <a href="translations/README.hi.md">हिन्दी</a>
+  &nbsp;|&nbsp;
+  <a href="translations/README.ja.md">日本語</a>
+  &nbsp;|&nbsp;
+  <a href="translations/README.ko.md">한국어</a>
+  &nbsp;|&nbsp;
   <a href="translations/README.zh-CN.md">简体中文</a>
+  &nbsp;|&nbsp;
+  <a href="translations/README.zh-TW.md">繁體中文</a>
   &nbsp;|&nbsp;
   <a href="TRANSLATING.md">Contribute a translation</a>
 </p>

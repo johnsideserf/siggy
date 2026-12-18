@@ -1110,6 +1110,48 @@ html[data-irc-mode="dark"] .siggy-hero {
     border-color: #4d5780;
 }
 
+/* README translations row at the foot of the hero */
+.siggy-hero .langs {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.35em 1.1em;
+    margin: 2.2rem 0 0;
+    padding-top: 1.6rem;
+    border-top: 1px solid #343c5c;
+    font-size: 1.35rem;
+    color: #8f9abb;
+}
+
+.siggy-hero .langs .langs-label,
+.siggy-hero .langs .langs-note {
+    font-family: var(--s-font-mono);
+    font-size: 1.25rem;
+}
+
+.siggy-hero .langs .langs-label {
+    color: #aeb8d4;
+    margin-right: 0.2em;
+}
+
+.siggy-hero .langs .langs-note {
+    flex-basis: 100%;
+    color: #6f7a9c;
+}
+
+.content .siggy-hero .langs a,
+.content .siggy-hero .langs a:visited {
+    color: #c7d6f7;
+    text-decoration: none;
+    border-bottom: 1px solid transparent;
+}
+
+.content .siggy-hero .langs a:hover,
+.content .siggy-hero .langs a:focus-visible {
+    color: #ffffff;
+    border-bottom-color: #5c6a94;
+}
+
 /* the screenshot, framed as a terminal window */
 .siggy-shot {
     margin: 0 0 2.4rem;

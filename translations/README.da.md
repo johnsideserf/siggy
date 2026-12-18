@@ -10,7 +10,7 @@
 <p align="center">
   <a href="https://github.com/johnsideserf/siggy/actions/workflows/ci.yml"><img src="https://github.com/johnsideserf/siggy/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/johnsideserf/siggy/releases/latest"><img src="https://img.shields.io/github/v/release/johnsideserf/siggy" alt="Release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/johnsideserf/siggy" alt="License: AGPL-3.0"></a>
+  <a href="../LICENSE"><img src="https://img.shields.io/github/license/johnsideserf/siggy" alt="License: AGPL-3.0"></a>
   <a href="https://crates.io/crates/siggy"><img src="https://img.shields.io/crates/v/siggy" alt="crates.io"></a>
   <a href="https://johnsideserf.github.io/siggy/"><img src="https://img.shields.io/badge/docs-siggy-blue" alt="Docs"></a>
   <a href="https://ko-fi.com/johnsideserf"><img src="https://img.shields.io/badge/Ko--fi-Support%20siggy-ff5e5b?logo=ko-fi&logoColor=white" alt="Ko-fi"></a>
@@ -19,6 +19,10 @@
 
 <p align="center">
   <a href="../README.md">English</a>
+  &nbsp;|&nbsp;
+  <a href="README.id.md">Bahasa Indonesia</a>
+  &nbsp;|&nbsp;
+  <a href="README.cs.md">Čeština</a>
   &nbsp;|&nbsp;
   <b>Dansk</b>
   &nbsp;|&nbsp;
@@ -32,17 +36,35 @@
   &nbsp;|&nbsp;
   <a href="README.nl.md">Nederlands</a>
   &nbsp;|&nbsp;
+  <a href="README.pl.md">Polski</a>
+  &nbsp;|&nbsp;
   <a href="README.pt-BR.md">Português</a>
   &nbsp;|&nbsp;
   <a href="README.fi.md">Suomi</a>
   &nbsp;|&nbsp;
   <a href="README.sv.md">Svenska</a>
   &nbsp;|&nbsp;
+  <a href="README.vi.md">Tiếng Việt</a>
+  &nbsp;|&nbsp;
+  <a href="README.tr.md">Türkçe</a>
+  &nbsp;|&nbsp;
   <a href="README.ru.md">Русский</a>
   &nbsp;|&nbsp;
   <a href="README.uk.md">Українська</a>
   &nbsp;|&nbsp;
+  <a href="README.ar.md">العربية</a>
+  &nbsp;|&nbsp;
+  <a href="README.fa.md">فارسی</a>
+  &nbsp;|&nbsp;
+  <a href="README.hi.md">हिन्दी</a>
+  &nbsp;|&nbsp;
+  <a href="README.ja.md">日本語</a>
+  &nbsp;|&nbsp;
+  <a href="README.ko.md">한국어</a>
+  &nbsp;|&nbsp;
   <a href="README.zh-CN.md">简体中文</a>
+  &nbsp;|&nbsp;
+  <a href="README.zh-TW.md">繁體中文</a>
   &nbsp;|&nbsp;
   <a href="../TRANSLATING.md">Bidrag med en oversættelse</a>
 </p>
