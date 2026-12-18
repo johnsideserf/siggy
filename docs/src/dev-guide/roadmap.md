@@ -1,5 +1,9 @@
 # Roadmap
 
+<!-- Docsite only: siggy-docs.js folds each section below into a
+     collapsible one with its item count; "Future" starts open. -->
+<div class="siggy-accordion" data-open="future" data-count></div>
+
 ## Completed
 
 - [x] Send and receive plain text messages (1:1 and group)
