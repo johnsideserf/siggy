@@ -56,6 +56,76 @@
         };
     }
 
+    // ── accessible names (WCAG 1.1.1) ────────────────────────
+    // A diagram whose source sets accTitle / accDescr gets those from
+    // mermaid itself (a <title> / <desc> on the svg). Any other diagram
+    // container becomes role="img", named after the heading it sits
+    // under and the kind of diagram, e.g. "Startup sequence, sequence
+    // diagram"; the svg inside is aria-hidden so its labels aren't read
+    // a second time, one text node at a time.
+    var KINDS = {
+        graph: 'flowchart', flowchart: 'flowchart',
+        sequencediagram: 'sequence diagram', classdiagram: 'class diagram',
+        statediagram: 'state diagram', 'statediagram-v2': 'state diagram',
+        erdiagram: 'entity relationship diagram', gantt: 'Gantt chart',
+        pie: 'pie chart', mindmap: 'mind map', timeline: 'timeline',
+        gitgraph: 'git graph', journey: 'user journey'
+    };
+
+    function hasAccText(source) {
+        return /^\s*acc(Title|Descr)\b/m.test(source);
+    }
+
+    // The first line that isn't front matter, a directive or a comment.
+    function diagramKind(source) {
+        var lines = source.split('\n');
+        var inFront = false;
+        for (var i = 0; i < lines.length; i++) {
+            var l = lines[i].trim();
+            if (l === '---') { inFront = !inFront; continue; }
+            if (inFront || !l || /^%%/.test(l)) continue;
+            return KINDS[l.split(/\s+/)[0].toLowerCase()] || 'diagram';
+        }
+        return 'diagram';
+    }
+
+    function frontMatterTitle(source) {
+        var m = /^\s*---\s*\n([\s\S]*?)\n\s*---/.exec(source);
+        var t = m && /^\s*title:\s*(.+)$/m.exec(m[1]);
+        return t ? t[1].trim().replace(/^["']|["']$/g, '') : '';
+    }
+
+    // Text of the nearest heading above the diagram, else the page's h1.
+    function headingFor(node) {
+        var all = document.querySelectorAll('#mdbook-content main h1, #mdbook-content main h2, #mdbook-content main h3, #mdbook-content main h4');
+        var best = null;
+        for (var i = 0; i < all.length; i++) {
+            if (all[i].compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING) best = all[i];
+        }
+        return best ? best.textContent.trim() : (document.title || '').split(' - ')[0];
+    }
+
+    function labelContainer(container, source) {
+        if (hasAccText(source)) return;
+        var title = frontMatterTitle(source) || headingFor(container);
+        var kind = diagramKind(source);
+        container.setAttribute('role', 'img');
+        container.setAttribute('aria-label', title ? title + ', ' + kind : kind);
+    }
+
+    // After each (re-)render: hide the svg if its container is labelled.
+    function hideSvgs() {
+        document.querySelectorAll('.mermaid-diagram[role="img"] > svg').forEach(function (svg) {
+            svg.setAttribute('aria-hidden', 'true');
+        });
+    }
+
+    function run() {
+        var p = mermaid.run({ querySelector: '.mermaid-diagram' });
+        if (p && typeof p.then === 'function') p.then(hideSvgs, hideSvgs);
+        else hideSvgs();
+    }
+
     function renderDiagrams() {
         var blocks = document.querySelectorAll('pre > code.language-mermaid');
         if (!blocks.length) return;
@@ -75,9 +145,10 @@
                 // keep the source: once rendered, textContent is the SVG's text
                 container.setAttribute('data-mermaid-source', codeEl.textContent);
                 pre.parentElement.replaceChild(container, pre);
+                labelContainer(container, codeEl.textContent);
             });
 
-            mermaid.run({ querySelector: '.mermaid-diagram' });
+            run();
         };
         document.head.appendChild(script);
     }
@@ -95,7 +166,7 @@
                         el.removeAttribute('data-processed');
                         el.textContent = source;
                     });
-                    mermaid.run({ querySelector: '.mermaid-diagram' });
+                    run();
                 }
             }
         });

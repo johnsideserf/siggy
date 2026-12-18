@@ -101,6 +101,128 @@
         return e;
     }
 
+    // ── keyboard and screen-reader fixes ─────────────────────
+    // Skip link (WCAG 2.4.1): the first tab stop, ahead of the title bar
+    // and ~30 sidebar links. Visually hidden until focused (see the CSS).
+    // It moves focus into <main> without touching location.hash, so a
+    // deep link in the URL survives.
+    function skipLink() {
+        var main = document.querySelector('#mdbook-content main');
+        if (!main || !document.body) return;
+        if (!main.id) main.id = 'siggy-main';
+        main.setAttribute('tabindex', '-1');
+        var a = el('a', 'siggy-skip', 'Skip to content');
+        a.href = '#' + main.id;
+        a.addEventListener('click', function (e) {
+            e.preventDefault();
+            main.focus();
+        });
+        document.body.insertBefore(a, document.body.firstChild);
+    }
+
+    // mdBook's sidebar toggle is a <label> for a hidden checkbox, with
+    // aria-label and aria-expanded (not allowed on a label) and no tab
+    // stop or key handling. As role="button" both attributes are valid;
+    // Enter / Space click the label, which flips the checkbox, and
+    // book.js takes it from there.
+    function sidebarToggleButton() {
+        var t = document.getElementById('mdbook-sidebar-toggle');
+        if (!t || t.tagName !== 'LABEL') return;
+        t.setAttribute('role', 'button');
+        t.setAttribute('tabindex', '0');
+        t.addEventListener('keydown', function (e) {
+            if (e.altKey || e.ctrlKey || e.metaKey) return;
+            if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
+                e.preventDefault();
+                t.click();
+            }
+        });
+    }
+
+    // Scrollable regions (WCAG 2.1.1): a code block, table or install
+    // line that overflows sideways gets a tab stop, so it can be scrolled
+    // with the arrow keys, and a name for that stop. Re-checked whenever
+    // the layout may have changed; only attributes added here are removed.
+    var SCROLLERS = [
+        ['.content pre', function (pre) {
+            // code.hljs is the scroller when highlight.js styled it,
+            // else the <pre> itself
+            var code = pre.querySelector(':scope > code');
+            return code && overflows(code) ? code : pre;
+        }, function (pre) {
+            var lang = pre.getAttribute('data-lang');
+            return lang ? lang + ' code' : 'code';
+        }],
+        ['.content .table-wrapper', null, function () { return 'table'; }],
+        ['.content .siggy-hero .install', null, function () { return 'install command'; }]
+    ];
+
+    function overflows(node) {
+        return node.scrollWidth > node.clientWidth + 1;
+    }
+
+    function markScroller(node, label) {
+        if (node.hasAttribute('data-siggy-scroll')) {
+            node.setAttribute('aria-label', label);
+            return;
+        }
+        // leave alone anything that already has its own tab stop or role
+        if (node.hasAttribute('tabindex') || node.hasAttribute('role')) return;
+        node.setAttribute('data-siggy-scroll', '');
+        node.setAttribute('tabindex', '0');
+        node.setAttribute('role', 'region');
+        node.setAttribute('aria-label', label);
+    }
+
+    function unmarkScroller(node) {
+        if (!node.hasAttribute('data-siggy-scroll')) return;
+        if (document.activeElement === node) return;  // don't yank focus
+        node.removeAttribute('data-siggy-scroll');
+        node.removeAttribute('tabindex');
+        node.removeAttribute('role');
+        node.removeAttribute('aria-label');
+    }
+
+    function updateScrollRegions() {
+        SCROLLERS.forEach(function (s) {
+            each(document.querySelectorAll(s[0]), function (box) {
+                var target = s[1] ? s[1](box) : box;
+                // a stale mark can sit on the other candidate (pre vs code)
+                each(box.querySelectorAll('[data-siggy-scroll]'), function (n) {
+                    if (n !== target) unmarkScroller(n);
+                });
+                if (box !== target) unmarkScroller(box);
+                if (overflows(target)) markScroller(target, s[2](box));
+                else unmarkScroller(target);
+            });
+        });
+    }
+
+    var scrollTimer = null;
+    function scheduleScrollRegions() {
+        clearTimeout(scrollTimer);
+        scrollTimer = setTimeout(updateScrollRegions, 150);
+    }
+
+    function watchScrollRegions() {
+        updateScrollRegions();
+        window.addEventListener('resize', scheduleScrollRegions);
+        window.addEventListener('load', scheduleScrollRegions);
+        // a folded accordion section has no width until it opens
+        document.addEventListener('toggle', scheduleScrollRegions, true);
+        if (document.fonts && document.fonts.ready) document.fonts.ready.then(scheduleScrollRegions);
+        var main = document.querySelector('#mdbook-content main');
+        if (!main) return;
+        // the sidebar opening or closing can narrow <main> without a resize
+        if (window.ResizeObserver) new ResizeObserver(scheduleScrollRegions).observe(main);
+        // book.js turns ← / → on the document into previous / next page;
+        // inside a focused scroll region they must scroll it instead
+        main.addEventListener('keydown', function (e) {
+            if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+            if (e.target.hasAttribute && e.target.hasAttribute('data-siggy-scroll')) e.stopPropagation();
+        });
+    }
+
     // ── title bar ────────────────────────────────────────────
     function brandTitle() {
         var title = document.querySelector('.menu-bar h1.menu-title');
@@ -173,16 +295,22 @@
         main.appendChild(nav);
     }
 
+    // The "[DOCS] ● siggy.chat #channel" part is decoration and hidden
+    // from assistive tech; the edit link stays exposed and focusable (an
+    // aria-hidden subtree must not hold focusable content).
     function statusLine(main) {
         var bar = el('div', 'siggy-status');
-        bar.setAttribute('aria-hidden', 'true');
-        bar.appendChild(el('span', 'mode', '[DOCS]'));
+        function deco(node) {
+            node.setAttribute('aria-hidden', 'true');
+            bar.appendChild(node);
+        }
+        deco(el('span', 'mode', '[DOCS]'));
         var conn = el('span');
         conn.appendChild(el('span', 'dot', '\u25cf '));
         conn.appendChild(document.createTextNode('siggy.chat'));
-        bar.appendChild(conn);
+        deco(conn);
         var page = linkText(activeChapter());
-        if (page) bar.appendChild(el('span', 'chan', channelName(page)));
+        if (page) deco(el('span', 'chan', channelName(page)));
         var edit = document.querySelector('.right-buttons a[rel="edit"]');
         if (edit) {
             var a = el('a', null, 'edit this page \u2197');
@@ -259,6 +387,24 @@
             if (!a || a.tagName !== 'A' || !a.classList.contains('header')) return;
             while (a.firstChild) h.insertBefore(a.firstChild, a);
             h.removeChild(a);
+        });
+    }
+
+    // Each section's h2 sits inside its <summary>, so its a.header is a
+    // link inside a control (axe: nested-interactive; tabindex -1 doesn't
+    // hide it from assistive tech). toc.js only lists headings whose
+    // first child is a link, so the link has to stay until toc.js has
+    // built the sidebar; it is unwrapped on DOMContentLoaded, from a
+    // listener added after toc.js's. The h2 keeps its id, and toc.js
+    // tracks the h2 elements themselves, so deep links, the sidebar
+    // entries and the current-header highlight keep working.
+    function unlinkSummaryHeadings() {
+        sections.forEach(function (d) {
+            var h2 = d.firstElementChild && d.firstElementChild.querySelector(':scope > h2');
+            var a = h2 && h2.firstElementChild;
+            if (!a || a.tagName !== 'A' || !a.classList.contains('header')) return;
+            while (a.firstChild) h2.insertBefore(a.firstChild, a);
+            h2.removeChild(a);
         });
     }
 
@@ -473,9 +619,15 @@
         }
     });
 
+    // This file loads at the end of <body>, so the title bar and <main>
+    // already exist.
+    skipLink();
+    sidebarToggleButton();
+
     document.addEventListener('DOMContentLoaded', function () {
         foldLongToc();
         syncSidebar();
+        unlinkSummaryHeadings();
         tidySidebar();
         addToggle();
         brandTitle();
@@ -485,5 +637,6 @@
             pager(main);
             statusLine(main);
         }
+        watchScrollRegions();
     });
 })();
