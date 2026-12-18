@@ -3,6 +3,8 @@
 //  - title bar: logo, wordmark and the current page as a #channel
 //  - terminal title bars on code blocks, named after their language
 //  - prev/next links and a status line under each page
+//  - opt-in accordion sections for long pages (changelog, roadmap)
+//  - a tidier on-this-page list in the sidebar
 (function () {
     'use strict';
 
@@ -201,7 +203,279 @@
         });
     }
 
+    // ── accordions ───────────────────────────────────────────
+    // Opt-in per page: an empty <div class="siggy-accordion"> above the
+    // first "##" folds every h2 after it, plus everything up to the next
+    // h2, into a <details>; the h2 itself becomes the <summary>, keeping
+    // its id so deep links (changelog.html#v1160) still land.
+    //   data-open="N"        the first N sections start open
+    //   data-open="id id"    the sections with these h2 ids start open
+    //   data-count           show "(N)" list items next to each heading
+    // This runs as soon as the script loads, before DOMContentLoaded, so
+    // toc.js builds the sidebar from the folded page. Without JS (or on
+    // GitHub) the div renders as nothing and the page stays expanded.
+    var sections = [];
+    var TOOLBAR_MIN = 3;  // expand / collapse all only above this many sections
+
+    function each(list, fn) {
+        Array.prototype.forEach.call(list, fn);
+    }
+
+    function targetOf(hash) {
+        if (!hash || hash.length < 2) return null;
+        var id = hash.slice(1);
+        try { id = decodeURIComponent(id); } catch (e) { /* keep it raw */ }
+        return document.getElementById(id);
+    }
+
+    // Opens the section holding `node`; true if it was closed.
+    function reveal(node) {
+        var d = node && node.closest ? node.closest('details.siggy-section') : null;
+        if (!d || d.open) return false;
+        d.open = true;
+        return true;
+    }
+
+    function setAll(open) {
+        each(sections, function (d) { d.open = open; });
+    }
+
+    // Top-level list items only, so nested sub-lists don't inflate it.
+    function countItems(section) {
+        var n = 0;
+        each(section.querySelectorAll('li'), function (li) {
+            if (!li.parentElement.closest('li')) n++;
+        });
+        return n;
+    }
+
+    // h3..h6 inside a section lose their a.header (the heading keeps its
+    // id): toc.js only lists headings whose first child is a link, so the
+    // sidebar shows just the h2s, and a hidden heading (zero rect in a
+    // closed section) is never taken for the "current" one.
+    function unlinkSubheadings(section) {
+        each(section.querySelectorAll('h3, h4, h5, h6'), function (h) {
+            var a = h.firstElementChild;
+            if (!a || a.tagName !== 'A' || !a.classList.contains('header')) return;
+            while (a.firstChild) h.insertBefore(a.firstChild, a);
+            h.removeChild(a);
+        });
+    }
+
+    function accordionToolbar(marker) {
+        marker.setAttribute('role', 'group');
+        marker.setAttribute('aria-label', 'Sections on this page');
+        marker.appendChild(el('span', 'siggy-acc-info', sections.length + ' sections'));
+        // the two buttons stay on one line; the count wraps above them
+        var buttons = el('span', 'siggy-acc-buttons');
+        [['[+] expand all', true], ['[−] collapse all', false]].forEach(function (b) {
+            var btn = el('button', 'siggy-acc-btn', b[0]);
+            btn.type = 'button';
+            btn.addEventListener('click', function () { setAll(b[1]); });
+            buttons.appendChild(btn);
+        });
+        marker.appendChild(buttons);
+    }
+
+    function buildAccordion(marker) {
+        var spec = (marker.getAttribute('data-open') || '').trim();
+        var openFirst = /^\d+$/.test(spec) ? parseInt(spec, 10) : -1;
+        var openIds = openFirst < 0 && spec ? spec.split(/\s+/) : [];
+        var withCount = marker.hasAttribute('data-count');
+
+        var nodes = [];
+        for (var n = marker.nextSibling; n; n = n.nextSibling) nodes.push(n);
+
+        var current = null;
+        nodes.forEach(function (node) {
+            if (node.nodeType === 1 && node.tagName === 'H2') {
+                current = el('details', 'siggy-section');
+                current.open = openFirst >= 0 ? sections.length < openFirst
+                    : openIds.indexOf(node.id) !== -1;
+                node.parentNode.insertBefore(current, node);
+                var summary = document.createElement('summary');
+                summary.appendChild(node);
+                current.appendChild(summary);
+                // the summary is the one tab stop; the link inside it is
+                // inert (pointer-events: none in the CSS) so a click toggles
+                var link = node.querySelector('a.header');
+                if (link) link.tabIndex = -1;
+                sections.push(current);
+            } else if (current) {
+                current.appendChild(node);
+            }
+        });
+
+        sections.forEach(function (d) {
+            unlinkSubheadings(d);
+            if (!withCount) return;
+            var count = countItems(d);
+            if (count) d.firstElementChild.appendChild(el('span', 'siggy-section-count', '(' + count + ')'));
+        });
+
+        // a toolbar for two or three sections is just noise
+        if (sections.length > TOOLBAR_MIN) accordionToolbar(marker);
+    }
+
+    // Search results link to page.html?highlight=words#anchor; searcher.js
+    // wraps the hits in <mark>. Open every section that holds one, now and
+    // for marks added a little later (until shortly after load).
+    function openMarkedSections(main) {
+        function openMarked() {
+            each(main.querySelectorAll('mark'), reveal);
+        }
+        openMarked();
+        if (!window.MutationObserver) return;
+        var mo = new MutationObserver(openMarked);
+        mo.observe(main, { childList: true, subtree: true });
+        window.addEventListener('load', function () {
+            setTimeout(function () { mo.disconnect(); }, 2000);
+        });
+    }
+
+    function initAccordion() {
+        if (/(^|\/)print\.html$/.test(location.pathname)) return;
+        var marker = document.querySelector('#mdbook-content main > .siggy-accordion');
+        if (!marker) return;
+        buildAccordion(marker);
+        if (!sections.length) return;
+
+        // Deep link on load: the browser may already have scrolled to the
+        // fully expanded page, so open the target and scroll again.
+        var target = targetOf(location.hash);
+        if (target && marker.parentNode.contains(target)) {
+            reveal(target);
+            requestAnimationFrame(function () { target.scrollIntoView(); });
+        }
+
+        window.addEventListener('hashchange', function () {
+            var t = targetOf(location.hash);
+            if (reveal(t)) t.scrollIntoView();
+        });
+
+        // Same-page links (sidebar entries, #anchors in the text): open the
+        // target before the browser scrolls to it. Clicking the entry whose
+        // hash is already current fires no hashchange, hence this.
+        document.addEventListener('click', function (e) {
+            var a = e.target.closest ? e.target.closest('a[href^="#"]') : null;
+            if (a) reveal(targetOf(a.getAttribute('href')));
+        }, true);
+
+        if (/[?&]highlight=/.test(location.search)) openMarkedSections(marker.parentNode);
+
+        // Print everything, then put the page back as it was.
+        var printState = null;
+        window.addEventListener('beforeprint', function () {
+            printState = sections.map(function (d) { return d.open; });
+            setAll(true);
+        });
+        window.addEventListener('afterprint', function () {
+            if (!printState) return;
+            sections.forEach(function (d, i) { d.open = printState[i]; });
+            printState = null;
+        });
+    }
+
+    initAccordion();
+
+    // ── sidebar: on-this-page ────────────────────────────────
+    // toc.js builds .on-this-page on DOMContentLoaded and keeps
+    // a.current-header up to date on scroll. Its listeners were added in
+    // <head>, so ours (added here) always run after it.
+    //  - every page: sub-headings show only under the h2 holding the
+    //    current header (li.siggy-open)
+    //  - accordion pages with more than FOLD_MIN sections: entries past
+    //    the first FOLD_KEEP fold under one "N more" toggle, which opens
+    //    by itself when the current header or the URL's #target is in it
+    var FOLD_MIN = 8;
+    var FOLD_KEEP = 6;
+    var lastAutoOpen = null;
+
+    function onThisPageList() {
+        var otp = document.querySelector('#mdbook-sidebar .on-this-page');
+        var ol = otp && otp.firstElementChild;
+        return ol && ol.tagName === 'OL' ? ol : null;
+    }
+
+    // The top-level <li> (an h2 entry) that holds `node`.
+    function topItem(node, ol) {
+        var li = node.closest('li');
+        while (li && li.parentElement !== ol) li = li.parentElement.closest('li');
+        return li;
+    }
+
+    function setMore(ol, open) {
+        ol.classList.toggle('siggy-more-open', open);
+        var btn = ol.querySelector(':scope > li.siggy-more button');
+        if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    }
+
+    function foldLongToc() {
+        var ol = onThisPageList();
+        if (!ol || sections.length <= FOLD_MIN) return;
+        var items = Array.prototype.filter.call(ol.children, function (li) { return li.tagName === 'LI'; });
+        if (items.length <= FOLD_MIN) return;
+        var folded = items.slice(FOLD_KEEP);
+        folded.forEach(function (li) { li.classList.add('siggy-folded'); });
+
+        var more = el('li', 'header-item siggy-more');
+        var wrap = el('span', 'chapter-link-wrapper');
+        var btn = el('button', 'siggy-more-toggle');
+        btn.type = 'button';
+        btn.setAttribute('aria-expanded', 'false');
+        var chev = el('span', 'siggy-more-chev', '❱');
+        chev.setAttribute('aria-hidden', 'true');
+        btn.appendChild(chev);
+        btn.appendChild(document.createTextNode(folded.length + ' more'));
+        btn.addEventListener('click', function () {
+            setMore(ol, !ol.classList.contains('siggy-more-open'));
+        });
+        wrap.appendChild(btn);
+        more.appendChild(wrap);
+        ol.insertBefore(more, folded[0]);
+        ol.classList.add('siggy-foldable');
+    }
+
+    function syncSidebar() {
+        var ol = onThisPageList();
+        if (!ol) return;
+        var cur = ol.querySelector('a.current-header');
+        var open = cur ? topItem(cur, ol) : null;
+        each(ol.children, function (li) {
+            li.classList.toggle('siggy-open', li === open);
+        });
+
+        if (!ol.classList.contains('siggy-foldable')) return;
+        var hashLink = null;
+        if (location.hash) {
+            each(ol.querySelectorAll('a.header-in-summary'), function (a) {
+                if (a.getAttribute('href') === location.hash) hashLink = a;
+            });
+        }
+        // Auto-open once per new link, so a reader who folds it back
+        // isn't overruled on the next scroll event.
+        [cur, hashLink].forEach(function (a) {
+            if (!a || a === lastAutoOpen) return;
+            var li = topItem(a, ol);
+            if (li && li.classList.contains('siggy-folded')) {
+                lastAutoOpen = a;
+                setMore(ol, true);
+            }
+        });
+    }
+
+    document.addEventListener('scroll', syncSidebar, { passive: true });
+    window.addEventListener('hashchange', syncSidebar);
+    // toc.js marks a clicked entry current a couple of frames later
+    document.addEventListener('click', function (e) {
+        if (e.target.closest && e.target.closest('#mdbook-sidebar .on-this-page a')) {
+            setTimeout(syncSidebar, 150);
+        }
+    });
+
     document.addEventListener('DOMContentLoaded', function () {
+        foldLongToc();
+        syncSidebar();
         tidySidebar();
         addToggle();
         brandTitle();

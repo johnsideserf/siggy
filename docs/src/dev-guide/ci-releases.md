@@ -150,3 +150,9 @@ Documentation is built with mdBook and deployed to GitHub Pages by
 `.github/workflows/docs.yml` on every push to `master` that touches `docs/`.
 Merging a release PR (which always changes `docs/src/changelog.md`) therefore
 redeploys the site with the new changelog.
+
+To fold a long page into collapsible sections, put
+`<div class="siggy-accordion" data-open="1"></div>` above its first `##`.
+`data-open` takes a number (the first N sections start open) or h2 ids
+(`data-open="future"`); add `data-count` to show each section's list item
+count. Without JavaScript, and on GitHub, the page stays fully expanded.

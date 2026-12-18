@@ -690,6 +690,194 @@ html[data-irc-mode="dark"] #mdbook-menu-bar.bordered {
     font-weight: 500;
 }
 
+/* every page: sub-headings show only under the h2 being read
+   (li.siggy-open, set by siggy-docs.js from toc.js's current header) */
+.sidebar .on-this-page > ol.section > li.header-item:not(.siggy-open) > ol.section {
+    display: none;
+}
+
+/* long accordion pages: entries past the first few fold under "N more" */
+.sidebar .on-this-page > ol.siggy-foldable:not(.siggy-more-open) > li.siggy-folded {
+    display: none;
+}
+
+.sidebar .on-this-page .siggy-more-toggle {
+    display: flex;
+    align-items: center;
+    gap: 0.55em;
+    width: 100%;
+    margin: 0;
+    padding: 0.22rem 0.6rem;
+    font: inherit;
+    font-size: 0.93em;
+    text-align: left;
+    color: var(--s-faint);
+    background: none;
+    border: none;
+    border-radius: 5px;
+    cursor: pointer;
+    transition: background-color 0.1s ease, color 0.1s ease;
+}
+
+.sidebar .on-this-page .siggy-more-toggle:hover {
+    color: var(--s-ink);
+    background: var(--s-bg-hover);
+}
+
+.sidebar .on-this-page .siggy-more-toggle:focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--s-accent) 55%, transparent);
+    outline-offset: 1px;
+}
+
+.siggy-more-chev {
+    display: inline-block;
+    font-size: 0.85em;
+    opacity: 0.8;
+    transition: transform 0.2s ease;
+}
+
+.on-this-page > ol.siggy-more-open .siggy-more-chev {
+    transform: rotate(90deg);
+}
+
+/* ═══════════════════════════════════════════════════════════
+ *  ACCORDION SECTIONS (opt-in: <div class="siggy-accordion">)
+ * ═══════════════════════════════════════════════════════════ */
+/* the expand / collapse all bar, built into the marker div */
+.siggy-accordion:empty {
+    display: none;
+}
+
+.siggy-accordion {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5em 0.8em;
+    margin: 1.6em 0 1em;
+    font-family: var(--s-font-mono);
+    font-size: 1.25rem;
+    color: var(--s-muted);
+}
+
+.siggy-acc-info {
+    margin-right: auto;
+}
+
+/* the two buttons never split across lines; the count wraps above them */
+.siggy-acc-buttons {
+    display: flex;
+    flex-wrap: nowrap;
+    gap: 0.8em;
+    white-space: nowrap;
+}
+
+.siggy-acc-btn {
+    font: inherit;
+    color: var(--s-ink-soft);
+    background: var(--s-bg);
+    border: 1px solid var(--s-border-strong);
+    border-radius: 4px;
+    padding: 0.25em 0.75em;
+    cursor: pointer;
+    transition: border-color 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+}
+
+.siggy-acc-btn:hover {
+    color: var(--s-accent-ink);
+    border-color: var(--s-accent);
+    background: var(--s-bg-subtle);
+}
+
+.siggy-acc-btn:focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--s-accent) 55%, transparent);
+    outline-offset: 1px;
+}
+
+/* sections: a compact list of rows while folded */
+.content details.siggy-section {
+    border-bottom: 1px solid var(--s-border);
+}
+
+.content details.siggy-section:first-of-type {
+    border-top: 1px solid var(--s-border);
+}
+
+.content details.siggy-section[open] {
+    padding-bottom: 1.4em;
+}
+
+.content details.siggy-section > summary {
+    display: flex;
+    align-items: baseline;
+    gap: 0.6em;
+    list-style: none;
+    cursor: pointer;
+    padding: 0.55em 0.5em;
+    border-radius: 5px;
+    transition: background-color 0.1s ease;
+}
+
+.content details.siggy-section > summary::-webkit-details-marker {
+    display: none;
+}
+
+.content details.siggy-section > summary > h2 {
+    flex: 0 1 auto;
+    min-width: 0;
+    margin: 0;
+    overflow-wrap: anywhere;
+}
+
+/* the heading link would swallow the click; the summary toggles instead */
+.content details.siggy-section > summary > h2 > a.header {
+    pointer-events: none;
+}
+
+.siggy-section-count {
+    font-family: var(--s-font-mono);
+    font-size: 1.4rem;
+    color: var(--s-muted);
+    white-space: nowrap;
+}
+
+/* disclosure chevron, right-aligned so the "#" channel sign stays put */
+.content details.siggy-section > summary::after {
+    content: '\2771';
+    flex: none;
+    align-self: center;
+    margin-left: auto;
+    font-size: 1.2rem;
+    color: var(--s-faint);
+    transition: transform 0.2s ease, color 0.1s ease;
+}
+
+.content details.siggy-section[open] > summary::after {
+    transform: rotate(90deg);
+}
+
+.content details.siggy-section > summary:hover {
+    background: var(--s-bg-subtle);
+}
+
+.content details.siggy-section > summary:hover > h2,
+.content details.siggy-section > summary:hover::after {
+    color: var(--s-accent-ink);
+}
+
+.content details.siggy-section > summary:focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--s-accent) 55%, transparent);
+    outline-offset: -2px;
+}
+
+.content details.siggy-section[open] > summary {
+    margin-bottom: 0.4em;
+}
+
+/* the first heading inside an open section needs no extra lead-in */
+.content details.siggy-section > summary + * {
+    margin-top: 0.4em;
+}
+
 /* ═══════════════════════════════════════════════════════════
  *  SEARCH
  * ═══════════════════════════════════════════════════════════ */
@@ -1028,7 +1216,9 @@ html {
 @media print {
     .irc-dark-toggle,
     .siggy-pager,
-    .siggy-status {
+    .siggy-status,
+    .siggy-accordion,
+    .content details.siggy-section > summary::after {
         display: none !important;
     }
 

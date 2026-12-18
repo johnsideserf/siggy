@@ -1,5 +1,9 @@
 # Changelog
 
+<!-- Docsite only: siggy-docs.js folds each release below into a
+     collapsible section, newest open. Keep this above the first entry. -->
+<div class="siggy-accordion" data-open="1"></div>
+
 ## v1.17.0
 
 Minor release: a display privacy mode, an on-disk thumbnail cache, attachments
