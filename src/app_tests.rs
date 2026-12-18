@@ -9682,3 +9682,46 @@ mod help_scroll_798 {
         assert_eq!(row_of(&rows, "Commands"), Some(commands));
     }
 }
+
+// Demo message styles are byte ranges. Off-by-N ranges render as styling that
+// starts or ends mid-word ("it'*s so much clean*er"), which shows up in every
+// screenshot taken from `--demo`.
+#[rstest]
+fn demo_style_and_mention_ranges_cover_whole_words(mut app: App) {
+    app.is_demo = true;
+    app.populate_demo_data(chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
+
+    let mut checked = 0;
+    for conv in app.store.conversations.values() {
+        for msg in &conv.messages {
+            let body = &msg.body;
+            let ranges = msg
+                .style_ranges
+                .iter()
+                .map(|&(s, e, _)| (s, e))
+                .chain(msg.mention_ranges.iter().copied());
+            for (start, end) in ranges {
+                checked += 1;
+                let ctx = format!("{:?} range {start}..{end} in {body:?}", conv.name);
+                assert!(start < end && end <= body.len(), "out of bounds: {ctx}");
+                assert!(
+                    body.is_char_boundary(start) && body.is_char_boundary(end),
+                    "not on a char boundary: {ctx}"
+                );
+                let inner = &body[start..end];
+                assert_eq!(inner.trim(), inner, "range has edge whitespace: {ctx}");
+                let before = body[..start].chars().next_back();
+                let after = body[end..].chars().next();
+                assert!(
+                    !before.is_some_and(char::is_alphanumeric)
+                        && !after.is_some_and(char::is_alphanumeric),
+                    "range splits a word: {ctx}"
+                );
+            }
+        }
+    }
+    assert!(
+        checked >= 5,
+        "expected demo ranges to check, found {checked}"
+    );
+}
