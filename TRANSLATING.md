@@ -74,6 +74,8 @@ Use the endonym (the language's own name for itself) - `Deutsch`, `Français`, `
 
 Mirror the same switcher in each translated README, with the current language in bold (no link). Inside `translations/`, sibling languages are linked by bare filename (`README.de.md`) while English and this guide need a parent path (`../README.md`, `../TRANSLATING.md`) - same for the banner and screenshot images (`../siggy-banner.png`, `../screenshot.png`).
 
+Also add the language to the "README in your language" row on the docsite landing page (`docs/src/introduction.md`), in the same order as the switcher.
+
 ## Translation quality
 
 - **Native speakers only.** Please do not submit machine-translated READMEs unless you are a native speaker who has reviewed and corrected the output end-to-end. A rough machine translation is worse than none at all - it gives readers false confidence and makes the project look careless.
