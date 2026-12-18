@@ -4,9 +4,9 @@ expression: output
 ---
  Chats               │╭ Alice ─────────────────────────────────────────────────────────────────────╮
   ? +15550007777 (1) ││[08:00] <Alice> Good morning! How's your day going?                         │
-  • ##Family (2)     ││    👍  1                                                                    │
+  • #Family (2)      ││    👍  1                                                                    │
   • Carol (1)        ││● [08:05] <you> Just getting started, coffee in hand                        │
-    ##Rust Devs      ││    ❤️  1                                                                    │
+    #Rust Devs       ││    ❤️  1                                                                    │
   ╭ About ───────────────────────────────────────────────────────────────────────────────────────╮ │
 ▸ │                                                                                              │ │
   │  siggy v1.17.0                                                                               │ │

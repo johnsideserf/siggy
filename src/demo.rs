@@ -286,7 +286,7 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
         archived: false,
     };
 
-    // --- #Rust Devs: group discussion with @mentions, poll, pinned msg ---
+    // --- Rust Devs: group discussion with @mentions, poll, pinned msg ---
     let rust_id = "group_rustdevs".to_string();
 
     let mut pinned_msg = dm(
@@ -379,7 +379,7 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
     ];
 
     let rust_group = Conversation {
-        name: "#Rust Devs".to_string(),
+        name: "Rust Devs".to_string(),
         id: rust_id.clone(),
         messages: vec![
             pinned_msg,
@@ -397,7 +397,7 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
         archived: false,
     };
 
-    // --- #Family: group with unread and quote reply ---
+    // --- Family: group with unread and quote reply ---
     let family_id = "group_family".to_string();
     let mom_id = "+15550005555".to_string();
     let dad_id = "+15550006666".to_string();
@@ -419,7 +419,7 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
     });
 
     let family_group = Conversation {
-        name: "#Family".to_string(),
+        name: "Family".to_string(),
         id: family_id.clone(),
         messages: vec![mom_dinner, dad_grill, you_family, mom_dessert, dad_reply],
         unread: 2,
@@ -511,7 +511,7 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
         rust_id.clone(),
         Group {
             id: rust_id,
-            name: "#Rust Devs".to_string(),
+            name: "Rust Devs".to_string(),
             members: vec![alice_id.clone(), bob_id.clone(), dave_id.clone()],
             member_uuids: vec![],
         },
@@ -520,7 +520,7 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
         family_id.clone(),
         Group {
             id: family_id,
-            name: "#Family".to_string(),
+            name: "Family".to_string(),
             members: vec![mom_id, dad_id],
             member_uuids: vec![],
         },

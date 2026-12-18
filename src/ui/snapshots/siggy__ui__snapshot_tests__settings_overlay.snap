@@ -4,9 +4,9 @@ expression: output
 ---
  Chats               │╭ Alice ─────────────────────────────────────────────────────────────────────╮
   ? +15550007777 (1) ││[0╭ Settings ──────────────────────────────────────╮                        │
-  • ##Family (2)     ││  │  Notifications                                 │                        │
+  • #Family (2)      ││  │  Notifications                                 │                        │
   • Carol (1)        ││● │    [x] Direct message notifications            │                        │
-    ##Rust Devs      ││  │    [x] Group message notifications             │                        │
+    #Rust Devs       ││  │    [x] Group message notifications             │                        │
     Bob              ││[0│    [ ] Desktop notifications                   │ a run                  │
 ▸   Alice            ││● │    Notification preview: full                  │bed before 7            │
     Dave             ││[0│  Display                                       │e habit                 │
