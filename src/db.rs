@@ -325,6 +325,24 @@ const MIGRATIONS: &[Migration] = &[
             COMMIT;
         ",
     },
+    // Path of a file the user attached to an outgoing message (#812). Resend
+    // reads this row. It is not the message body: a pasted `file://` URI must
+    // not become an attachment. Distinct from `attachment_files`, which lists
+    // copies siggy made and may delete.
+    Migration {
+        version: 20,
+        sql: "
+            BEGIN;
+            CREATE TABLE outgoing_attachments (
+                conversation_id TEXT NOT NULL,
+                timestamp_ms    INTEGER NOT NULL,
+                path            TEXT NOT NULL,
+                PRIMARY KEY (conversation_id, timestamp_ms)
+            );
+            UPDATE schema_version SET version = 20;
+            COMMIT;
+        ",
+    },
 ];
 
 /// One row of the `image_thumbs` index (#788).
@@ -964,6 +982,20 @@ impl Database {
     /// sits below Sending (2), so a failure write through it was silently
     /// dropped (#486). A failure is only valid from the Sending state, so
     /// that is the guard here.
+    pub fn mark_message_failed(&self, conv_id: &str, timestamp_ms: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET status = ?3
+             WHERE conversation_id = ?1 AND timestamp_ms = ?2 AND sender = 'you' AND status = ?4",
+            params![
+                conv_id,
+                timestamp_ms,
+                MessageStatus::Failed.to_i32(),
+                MessageStatus::Sending.to_i32()
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Flip a failed outgoing message back to Sending for a resend (#812).
     /// Only the Failed state may move, so a late failure cannot clobber a
     /// message that already went out.
@@ -981,18 +1013,38 @@ impl Database {
         Ok(())
     }
 
-    pub fn mark_message_failed(&self, conv_id: &str, timestamp_ms: i64) -> Result<()> {
+    /// Remember the file the user attached to an outgoing message (#812).
+    pub fn record_outgoing_attachment(
+        &self,
+        conv_id: &str,
+        timestamp_ms: i64,
+        path: &str,
+    ) -> Result<()> {
         self.conn.execute(
-            "UPDATE messages SET status = ?3
-             WHERE conversation_id = ?1 AND timestamp_ms = ?2 AND sender = 'you' AND status = ?4",
-            params![
-                conv_id,
-                timestamp_ms,
-                MessageStatus::Failed.to_i32(),
-                MessageStatus::Sending.to_i32()
-            ],
+            "INSERT OR REPLACE INTO outgoing_attachments (conversation_id, timestamp_ms, path)
+             VALUES (?1, ?2, ?3)",
+            params![conv_id, timestamp_ms, path],
         )?;
         Ok(())
+    }
+
+    /// Path recorded at send time for an outgoing attachment, if any.
+    pub fn outgoing_attachment_path(
+        &self,
+        conv_id: &str,
+        timestamp_ms: i64,
+    ) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        let path = self
+            .conn
+            .query_row(
+                "SELECT path FROM outgoing_attachments
+                 WHERE conversation_id = ?1 AND timestamp_ms = ?2",
+                params![conv_id, timestamp_ms],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(path)
     }
 
     /// Update timestamp_ms and status for an outgoing message when the server assigns

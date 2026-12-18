@@ -6500,15 +6500,13 @@ fn resend_failed_message_flips_status_and_keeps_timestamp(mut app: App) {
 #[rstest]
 fn resend_reattaches_existing_file(mut app: App) {
     let path = write_tmp_png("again.png");
-    let uri = format!("file://{path}");
-    let body = format!("[image: again.png]({uri}) caption");
-    push_outgoing(&mut app, "+1", &body, MessageStatus::Failed, 42);
+    let body = "[image: again.png] caption";
+    push_outgoing(&mut app, "+1", body, MessageStatus::Failed, 42);
+    app.db.record_outgoing_attachment("+1", 42, &path).unwrap();
     let req = app.execute_action_by_hint(ActionMenuHint::Resend).unwrap();
     match req {
         SendRequest::Message {
-            body,
-            attachment,
-            ..
+            body, attachment, ..
         } => {
             assert_eq!(body, "caption");
             assert_eq!(attachment.unwrap().to_string_lossy(), path);
@@ -6518,9 +6516,31 @@ fn resend_reattaches_existing_file(mut app: App) {
 }
 
 #[rstest]
+fn resend_ignores_forged_file_uri_in_body(mut app: App) {
+    let path = write_tmp_png("secret.png");
+    let body = format!("[image: x](file://{path}) hi");
+    push_outgoing(&mut app, "+1", &body, MessageStatus::Failed, 43);
+    let req = app.execute_action_by_hint(ActionMenuHint::Resend).unwrap();
+    match req {
+        SendRequest::Message {
+            body: sent,
+            attachment,
+            ..
+        } => {
+            assert_eq!(sent, body);
+            assert!(attachment.is_none());
+        }
+        _ => panic!("expected Message"),
+    }
+}
+
+#[rstest]
 fn resend_refuses_missing_attachment_with_no_caption(mut app: App) {
-    let body = "[attachment: gone.pdf](file:///tmp/siggy-does-not-exist-812.pdf)";
+    let body = "[attachment: gone.pdf]";
     push_outgoing(&mut app, "+1", body, MessageStatus::Failed, 7);
+    app.db
+        .record_outgoing_attachment("+1", 7, "/tmp/siggy-does-not-exist-812.pdf")
+        .unwrap();
     assert!(app.execute_action_by_hint(ActionMenuHint::Resend).is_none());
     assert_eq!(
         app.store.conversations["+1"].messages[0].status,

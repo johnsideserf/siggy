@@ -340,6 +340,13 @@ fn send_text(app: &mut App, raw_text: String) -> Option<SendRequest> {
     app.scroll.offset = 0;
     app.scroll.focused_index = None;
     app.reply_target = None;
+    if let Some(path) = attachment.as_ref() {
+        app.db_warn_visible(
+            app.db
+                .record_outgoing_attachment(&conv_id, local_ts_ms, &path.to_string_lossy()),
+            "record_outgoing_attachment",
+        );
+    }
     Some(SendRequest::Message {
         recipient: conv_id,
         body: wire.body,
@@ -436,15 +443,6 @@ fn try_send_edit(
     })
 }
 
-fn path_to_file_uri(path: &str) -> String {
-    let normalized = path.replace('\\', "/");
-    if normalized.starts_with('/') {
-        format!("file://{normalized}")
-    } else {
-        format!("file:///{normalized}")
-    }
-}
-
 fn build_outgoing_attachment_body(
     app: &App,
     text: &str,
@@ -464,11 +462,10 @@ fn build_outgoing_attachment_body(
         .to_lowercase();
     let is_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp");
     let prefix = if is_image { "image" } else { "attachment" };
-    let uri = path_to_file_uri(&path.to_string_lossy());
     let body = if text.is_empty() {
-        format!("[{prefix}: {fname}]({uri})")
+        format!("[{prefix}: {fname}]")
     } else {
-        format!("[{prefix}: {fname}]({uri}) {text}")
+        format!("[{prefix}: {fname}] {text}")
     };
     let img_path = if is_image && app.image.image_mode != crate::domain::ImageMode::None {
         Some(path.to_string_lossy().into_owned())

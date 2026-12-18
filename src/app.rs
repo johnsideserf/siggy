@@ -2212,13 +2212,40 @@ impl App {
             .get(&conv_id)
             .map(|c| c.is_group)
             .unwrap_or(false);
-        let msg = self.selected_message()?;
-        if !msg.is_outgoing() || msg.status != Some(MessageStatus::Failed) || msg.is_deleted {
-            return None;
-        }
-        let local_ts_ms = msg.timestamp_ms;
+        let (
+            local_ts_ms,
+            poll,
+            body,
+            body_raw,
+            style_ranges,
+            mentions,
+            quote_timestamp,
+            quote_author,
+            quote_body,
+            preview,
+        ) = {
+            let msg = self.selected_message()?;
+            if !msg.is_outgoing() || msg.status != Some(MessageStatus::Failed) || msg.is_deleted {
+                return None;
+            }
+            (
+                msg.timestamp_ms,
+                msg.poll_data.clone(),
+                msg.body.clone(),
+                msg.body_raw.clone(),
+                msg.style_ranges.clone(),
+                msg.mentions
+                    .iter()
+                    .map(|m| (m.start, m.uuid.clone()))
+                    .collect(),
+                msg.quote.as_ref().map(|q| q.timestamp_ms),
+                msg.quote.as_ref().map(|q| q.author_id.clone()),
+                msg.quote.as_ref().map(|q| q.body.clone()),
+                msg.preview.clone(),
+            )
+        };
 
-        if let Some(poll) = msg.poll_data.clone() {
+        if let Some(poll) = poll {
             self.mark_selected_sending(&conv_id, local_ts_ms);
             let options = poll.options.into_iter().map(|o| o.text).collect();
             return Some(SendRequest::PollCreate {
@@ -2231,25 +2258,35 @@ impl App {
             });
         }
 
-        let caption = attachment_caption(&msg.body);
-        let wire_body = msg.body_raw.clone().unwrap_or_else(|| caption.to_string());
-        let mentions = msg
-            .mentions
-            .iter()
-            .map(|m| (m.start, m.uuid.clone()))
-            .collect();
-        let text_styles = if msg.body_raw.is_none() {
-            byte_style_ranges_to_utf16(caption, &msg.style_ranges, caption_byte_offset(&msg.body))
+        // Only a path recorded at send time may be attached again. The body
+        // is typed text and can contain a forged `file://` URI (#812).
+        let recorded = self
+            .db
+            .outgoing_attachment_path(&conv_id, local_ts_ms)
+            .ok()
+            .flatten();
+        let attachment = recorded.as_ref().and_then(|path| {
+            std::path::Path::new(path)
+                .is_file()
+                .then(|| std::path::PathBuf::from(path))
+        });
+        let caption = if recorded.is_some() {
+            attachment_caption(&body).to_string()
+        } else {
+            body.clone()
+        };
+        let wire_body = body_raw.clone().unwrap_or_else(|| caption.clone());
+        let text_styles = if body_raw.is_none() {
+            let prefix = if recorded.is_some() {
+                caption_byte_offset(&body)
+            } else {
+                0
+            };
+            byte_style_ranges_to_utf16(&caption, &style_ranges, prefix)
         } else {
             Vec::new()
         };
-        let quote_timestamp = msg.quote.as_ref().map(|q| q.timestamp_ms);
-        let quote_author = msg.quote.as_ref().map(|q| q.author_id.clone());
-        let quote_body = msg.quote.as_ref().map(|q| q.body.clone());
-        let preview = msg.preview.clone();
-        let attachment = resend_attachment(msg);
-        let had_attachment_marker = attachment_caption_split(&msg.body).is_some();
-        if had_attachment_marker && attachment.is_none() {
+        if recorded.is_some() && attachment.is_none() {
             if wire_body.is_empty() {
                 self.status_message = "can't resend: attachment file is missing".to_string();
                 return None;
@@ -4807,6 +4844,15 @@ fn classify_file_open(path: &str, download_dir: &Path) -> OpenFileDecision {
 /// Stops at whitespace or `)` to handle `[image: name](file:///path)` format.
 /// Anything extracted here is untrusted; `open_file` vets it via
 /// `classify_file_open` before handing it to the OS.
+fn extract_file_uri(body: &str) -> Option<String> {
+    let pos = body.find("file:///")?;
+    let rest = &body[pos..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || c == ')')
+        .unwrap_or(rest.len());
+    Some(rest[..end].to_string())
+}
+
 /// Caption after an attachment label, or the whole body when it is plain text.
 fn attachment_caption(body: &str) -> &str {
     attachment_caption_split(body).unwrap_or(body)
@@ -4861,30 +4907,6 @@ fn byte_style_ranges_to_utf16(
             (len_u > 0).then_some((start_u, len_u, style))
         })
         .collect()
-}
-
-/// Local file to attach again. Prefers the `file://` URI written into the
-/// body; falls back to the render path kept for images.
-fn resend_attachment(
-    msg: &crate::conversation_store::DisplayMessage,
-) -> Option<std::path::PathBuf> {
-    let from_uri = extract_file_uri(&msg.body).and_then(|uri| {
-        let path = file_uri_to_path(&uri);
-        (!path.is_empty() && std::path::Path::new(&path).is_file()).then_some(path)
-    });
-    let path = from_uri.or_else(|| {
-        msg.image_path.clone().filter(|p| std::path::Path::new(p).is_file())
-    })?;
-    Some(std::path::PathBuf::from(path))
-}
-
-fn extract_file_uri(body: &str) -> Option<String> {
-    let pos = body.find("file:///")?;
-    let rest = &body[pos..];
-    let end = rest
-        .find(|c: char| c.is_whitespace() || c == ')')
-        .unwrap_or(rest.len());
-    Some(rest[..end].to_string())
 }
 
 /// Extract the first `https://` or `http://` URL from a message body.
