@@ -842,11 +842,15 @@ fn handle_stdout_line(
 /// Send a JSON-RPC envelope to signal-cli's stdin and register the rpc id
 /// with `method` for response correlation. Returns the rpc id.
 ///
-/// Ordering matters: the entry only lands in `pending_requests` after the
-/// stdin write succeeds. If we registered before the write, a serialize or
-/// channel failure would leak an orphaned entry that sat in the map until the
-/// 60s TTL sweep, and callers waiting on the correlated event (SendTimestamp
-/// / SendFailed) would silently never hear back. See issue #434.
+/// Ordering matters both ways:
+/// - The id is registered *before* the line goes to the stdin channel. Once
+///   the line is in the channel, signal-cli can answer and the stdout reader
+///   correlate the reply before this task resumes; registering afterwards
+///   dropped those replies, so a fast send error left the message in Sending
+///   forever (#844).
+/// - If the channel send fails, the entry is removed again, so it can't sit
+///   orphaned until the 60s TTL sweep (#434). Serialization happens before
+///   registering, so a serialize error never touches the map.
 ///
 /// Extracted from `SignalClient::send_rpc` so it can be unit-tested without
 /// spawning a real signal-cli process.
@@ -864,26 +868,23 @@ async fn send_rpc_impl(
         params: Some(params),
     };
     let json = serde_json::to_string(&request)?;
-    stdin_tx
-        .send(json)
-        .await
-        .with_context(|| format!("Failed to send {method} to signal-cli stdin"))?;
-    match pending_requests.lock() {
-        Ok(mut map) => {
-            map.insert(id.clone(), (method.to_string(), Instant::now()));
-        }
-        Err(poisoned) => {
-            // The mutex is poisoned (another task panicked while holding it).
-            // We've already written the request to stdin, so signal-cli will
-            // respond -- recover the inner data and insert anyway so the
-            // response is still correlatable. Log loudly so the next debug
-            // capture surfaces it.
+    // A poisoned mutex (another task panicked while holding it) must not drop
+    // the registration: signal-cli will still answer, so recover the inner
+    // data and register anyway. Log loudly so the next debug capture shows it.
+    let lock_map = || {
+        pending_requests.lock().unwrap_or_else(|poisoned| {
             crate::debug_log::logf(format_args!(
-                "send_rpc: pending_requests mutex poisoned, recovering and registering {method} (id={id})"
+                "send_rpc: pending_requests mutex poisoned, recovering ({method}, id={id})"
             ));
-            let mut map = poisoned.into_inner();
-            map.insert(id.clone(), (method.to_string(), Instant::now()));
-        }
+            poisoned.into_inner()
+        })
+    };
+    lock_map().insert(id.clone(), (method.to_string(), Instant::now()));
+    if let Err(e) = stdin_tx.send(json).await {
+        lock_map().remove(&id);
+        return Err(
+            anyhow::Error::new(e).context(format!("Failed to send {method} to signal-cli stdin"))
+        );
     }
     Ok(id)
 }
@@ -895,7 +896,7 @@ mod tests {
     /// Happy path: stdin write succeeds, pending_requests gains one entry
     /// whose method matches the call.
     #[tokio::test]
-    async fn send_rpc_impl_registers_after_successful_send() {
+    async fn send_rpc_impl_registers_on_successful_send() {
         let (tx, mut rx) = mpsc::channel::<String>(8);
         let pending = Arc::new(Mutex::new(HashMap::new()));
 
@@ -911,6 +912,59 @@ mod tests {
         let (method, _) = map.get(&id).expect("pending entry");
         assert_eq!(method, "listContacts");
         assert_eq!(map.len(), 1);
+    }
+
+    /// #844 regression: the id must already be in `pending_requests` when the
+    /// line becomes visible to the stdin writer. signal-cli can answer (and the
+    /// stdout reader correlate) before `send_rpc_impl` gets past its
+    /// `send().await`; registering after the send dropped those replies, and a
+    /// fast send error left the message in Sending forever.
+    ///
+    /// Deterministic: the "writer" thread holds the map lock while it waits
+    /// for the line. If the id were registered after the send, the line would
+    /// arrive while the insert is still blocked on that lock, and the id would
+    /// be missing.
+    #[tokio::test]
+    async fn send_rpc_impl_registers_before_the_line_is_visible() {
+        let (tx, mut rx) = mpsc::channel::<String>(8);
+        let pending: Arc<Mutex<HashMap<String, (String, Instant)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+
+        let pending_w = Arc::clone(&pending);
+        let writer = std::thread::spawn(move || {
+            let check = |line: &str, map: &HashMap<String, (String, Instant)>| {
+                let v: serde_json::Value = serde_json::from_str(line).expect("json line");
+                let id = v["id"].as_str().expect("id").to_string();
+                map.contains_key(&id)
+            };
+            let deadline = Instant::now() + std::time::Duration::from_millis(300);
+            {
+                let map = pending_w.lock().unwrap();
+                locked_tx.send(()).unwrap();
+                while Instant::now() < deadline {
+                    if let Ok(line) = rx.try_recv() {
+                        return check(&line, &map);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            // Nothing arrived while we held the lock: the sender is waiting
+            // to register first. Release it and take the line.
+            let line = rx.blocking_recv().expect("stdin payload");
+            let map = pending_w.lock().unwrap();
+            check(&line, &map)
+        });
+        locked_rx.recv().unwrap();
+
+        send_rpc_impl(&tx, &pending, "send", serde_json::json!({}))
+            .await
+            .expect("send_rpc_impl");
+
+        assert!(
+            writer.join().unwrap(),
+            "the rpc id must be registered before the line reaches the writer"
+        );
     }
 
     /// REL-001 regression: when the channel receiver is dropped, send() fails
