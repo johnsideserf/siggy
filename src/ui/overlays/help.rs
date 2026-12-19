@@ -40,6 +40,7 @@ pub(in crate::ui) fn draw_help(frame: &mut Frame, app: &mut App, area: Rect) {
         ("/lock", "Lock the session"),
         ("/lock-reset", "Change the lock passphrase"),
         ("/quit", "Exit siggy"),
+        ("/exit", "Exit siggy"),
     ];
 
     // Dynamic shortcuts from active keybindings
