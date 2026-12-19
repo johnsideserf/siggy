@@ -35,6 +35,13 @@ Unicode, truecolor support).
 Yes. siggy is a terminal application and works perfectly over SSH sessions.
 Make sure signal-cli and Java are available on the remote machine.
 
+## I can't select text with the mouse
+
+siggy's mouse support captures mouse events, so a plain drag doesn't select.
+Hold `Shift` while dragging (`Option` in iTerm2, `Fn` in macOS Terminal), or
+copy a message with `y` in Normal mode. See
+[Mouse support](features.md#mouse-support) for all the options.
+
 ## Can I use multiple Signal accounts?
 
 Yes. Use the `-a` flag or config file to specify which account to use:

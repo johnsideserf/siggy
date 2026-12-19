@@ -493,6 +493,21 @@ Mouse support is enabled by default. Toggle via `/settings` > "Mouse support".
 - **Click input bar** -- position the cursor by clicking
 - **Overlay scroll** -- scroll wheel navigates lists in overlays
 
+**Selecting and copying text.** While mouse support is on, siggy receives
+mouse events, so a plain click-and-drag doesn't select text in your terminal.
+Ways to copy:
+
+- **Copy a message** -- in Normal mode, move to a message (`J`/`K`) and press
+  `y` to copy its text, or `Y` for the full line with time and sender. Insert
+  mode uses `Alt+y`. The action menu (`Enter`) has Copy too. This copies just
+  the message, without the sidebar or borders.
+- **Terminal selection** -- hold a modifier while you drag and the terminal
+  selects as usual: `Shift` in most terminals (kitty, Alacritty, foot,
+  WezTerm, Ghostty, GNOME Terminal, Windows Terminal), `Option` in iTerm2,
+  `Fn` in macOS Terminal. The selection is plain screen text, so it can include
+  the sidebar (`/sidebar` hides it) and box borders.
+- **Turn mouse support off** in `/settings` and plain drag selects again.
+
 ## Customization
 
 Making siggy look and behave your way.
