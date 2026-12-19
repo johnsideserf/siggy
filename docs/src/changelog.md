@@ -4,6 +4,71 @@
      collapsible section, newest open. Keep this above the first entry. -->
 <div class="siggy-accordion" data-open="1"></div>
 
+## v1.17.1
+
+Patch release: jumping to a quoted message works for older messages, a send
+that fails very quickly no longer gets stuck as "sending", the help and
+keybindings screens show every key correctly, and the docsite gets a new look.
+
+### Fixed
+
+- **Jumping to a quote reaches older messages.** Pressing `Q` on a reply
+  whose quoted message is older than the loaded history now loads older
+  messages until it finds it, instead of saying "Quoted message not in loaded
+  history". `Ctrl+O` jumps back to the right place afterwards. If the quoted
+  message isn't stored at all, the status bar says so and nothing moves
+  ([#829](https://github.com/johnsideserf/siggy/pull/829)).
+- **A send that fails right away is marked as failed.** If signal-cli
+  rejected a message within moments, siggy could miss the error and show the
+  message as sending (◌) forever. It now always turns into a failed send (✗)
+  ([#844](https://github.com/johnsideserf/siggy/issues/844)).
+- **The help and keybindings screens show every key.** Help showed `?` for
+  the default `gg` (top of messages) and `dd` (delete message) keys, and the
+  keybindings screen showed `?` for actions with no key bound. They now show
+  `gg` / `dd`, and a dimmed `unbound`. The help screen also no longer cuts off
+  long descriptions. With the Emacs profile, the keybindings screen showed
+  `dd` instead of the real `Alt+d` for deleting a message
+  ([#848](https://github.com/johnsideserf/siggy/issues/848)).
+- **Demo mode shows group names with a single `#`.** `siggy --demo` showed
+  `##Rust Devs`, and some of its sample formatting started or stopped
+  mid-word ([#838](https://github.com/johnsideserf/siggy/pull/838)).
+
+### Changed
+
+- **New docsite theme.** [siggy.chat](https://siggy.chat) has a redesigned
+  look with self-hosted fonts (no Google Fonts requests), a softer light
+  mode, collapsible feature, changelog and roadmap sections, and WCAG 2.2 AA
+  accessibility fixes
+  ([#826](https://github.com/johnsideserf/siggy/pull/826),
+  [#833](https://github.com/johnsideserf/siggy/pull/833),
+  [#835](https://github.com/johnsideserf/siggy/pull/835),
+  [#836](https://github.com/johnsideserf/siggy/pull/836),
+  [#837](https://github.com/johnsideserf/siggy/pull/837)).
+- **Docs: copying text with mouse support on.** The user guide and FAQ now
+  explain how to copy text while siggy captures the mouse: `y` / `Y` on a
+  message, or holding `Shift` (`Option` in iTerm2) while dragging. See
+  [Mouse support](https://siggy.chat/user-guide/features.html#mouse-support).
+  Reported by [@diegoQuinas](https://github.com/diegoQuinas)
+  ([#839](https://github.com/johnsideserf/siggy/issues/839)).
+- **More docs fixes.** The real minimum Rust version (1.90) is stated
+  everywhere ([#827](https://github.com/johnsideserf/siggy/pull/827)), the
+  `--receive` scripting example works for direct messages
+  ([#828](https://github.com/johnsideserf/siggy/pull/828)), 11 more README
+  translations ([#834](https://github.com/johnsideserf/siggy/pull/834)), and
+  refreshed screenshots
+  ([#847](https://github.com/johnsideserf/siggy/pull/847)).
+- **Dependency updates:** ureq 3.6, tokio, chrono, serde and notify-rust.
+  ureq is only used for the update check and link previews (never for Signal
+  traffic); its TLS now uses aws-lc-rs with post-quantum hybrid key exchange.
+  The x86_64 Linux binary still runs on older CPUs such as Ivy Bridge.
+
+### Native backend (preview, not in release builds yet)
+
+- **Attachments send and receive natively,** saved to `download_dir` the
+  same way as with signal-cli
+  ([#690](https://github.com/johnsideserf/siggy/pull/690), part of
+  [#643](https://github.com/johnsideserf/siggy/issues/643)).
+
 ## v1.17.0
 
 Minor release: a display privacy mode, an on-disk thumbnail cache, attachments
