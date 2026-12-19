@@ -735,6 +735,51 @@ mod snapshot_tests {
         insta::assert_snapshot!(output);
     }
 
+    /// #848: on a terminal tall enough for the whole help, the gg / dd
+    /// sequences show by name, no key column reads "?", and the longest
+    /// description isn't cut off.
+    #[test]
+    fn help_overlay_shows_sequences_and_never_question_marks() {
+        let mut app = demo_app();
+        app.open_overlay(OverlayKind::Help);
+        let output = render_to_string(&mut app, 120, 70);
+        assert!(output.contains("gg / G"), "gg missing:\n{output}");
+        assert!(output.contains("dd "), "dd missing:\n{output}");
+        assert!(
+            output.contains("Switch to a conversation (@handle works)"),
+            "long description cut off:\n{output}"
+        );
+        assert!(
+            output.contains("Ctrl+Left / Ctrl+Right  Resize sidebar"),
+            "no gap after the longest key:\n{output}"
+        );
+        for line in output.lines().filter(|l| l.contains("│  ")) {
+            assert!(!line.contains("  ? "), "help row shows '?': {line}");
+        }
+    }
+
+    /// #848: the keybindings overlay names the sequences and marks unbound
+    /// actions as unbound instead of "?".
+    #[test]
+    fn keybindings_overlay_marks_unbound_actions() {
+        let mut app = demo_app();
+        app.open_overlay(OverlayKind::Keybindings);
+        let output = render_to_string(&mut app, 120, 80);
+        assert!(output.contains("unbound"), "no unbound marker:\n{output}");
+        let mut seen_gg = false;
+        for _ in 0..app.keybindings_overlay_total() {
+            let out = render_to_string(&mut app, 120, 80);
+            seen_gg |= out.contains("gg");
+            assert!(
+                !out.lines()
+                    .any(|l| l.trim_end_matches(['│', ' ']).ends_with(" ?")),
+                "a binding reads '?':\n{out}"
+            );
+            app.keybindings_overlay.index += 1;
+        }
+        assert!(seen_gg, "gg never shown");
+    }
+
     #[test]
     fn test_narrow_terminal() {
         let mut app = demo_app();
