@@ -1,6 +1,5 @@
 ---
 source: src/ui/mod.rs
-assertion_line: 780
 expression: output
 ---
 
