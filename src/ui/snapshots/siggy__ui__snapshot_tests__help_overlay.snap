@@ -3,32 +3,32 @@ source: src/ui/mod.rs
 expression: output
 ---
  Chats               │╭ Alice ─────────────────────────────────────────────────────────────────────╮
-  ? +15550007777 (1) ││╭ Help ──────────────────────────────────────────────╮                      │
-  • #Family (2)      │││  Commands                                          │                      │
-  • Carol (1)        │││  /join <name>        Switch to a conversation (@han│                      │
-    #Rust Devs       │││  /part               Leave current conversation    │                      │
-    Bob              │││  /delete             Delete current conversation   │ run                  │
-▸   Alice            │││  /attach             Attach a file                 │d before 7            │
-    Dave             │││  /search <query>     Search messages               │habit                 │
-                     │││  /sidebar            Toggle sidebar visibility     │                      │
-                     │││  /bell [type]        Toggle notifications          │matic                 │
-                     │││  /mute               Mute/unmute conversation      │                      │
-                     │││  /contacts           Browse contacts               │too                   │
-                     │││  /settings           Open settings                 │                      │
-                     │││  /keybindings        Configure keybindings         │                      │
-                     │││  /clearcache         Delete cached image thumbnails│ocalmarket.example.com│
-                     │││  /lock               Lock the session              │                      │
-                     │││  /lock-reset         Change the lock passphrase    │ Saturday…            │
-                     │││  /quit               Exit siggy                    │                      │
-                     │││                                                    │                      │
-                     │││  Shortcuts                                         │ded.                  │
-                     │││  Ctrl+p              Command palette               │                      │
-                     │││  Tab / Shift+Tab     Next / prev conversation      │                      │
-                     │││  Up / Down           Recall input history          │ to browse early      │
-                     │││  @                   Mention autocomplete          │                      │
-                     │││  PgUp / PgDn         Scroll messages               │                      │
-                     │╰│  Ctrl+Left / Ctrl+RightResize sidebar              │──────────────────────╯
-                     │╭│  Ctrl+l              Lock the session              │──────────────────────╮
-                     │││  j/k ↑/↓ PgUp/PgDn scroll · any other key closes   │                      │
-                     │╰╰─────────────────────────────────────────── 1–25/56 ╯──────────────────────╯
+  ? +1555000777╭ Help ──────────────────────────────────────────────────────────────╮              │
+  • #Family (2)│  Commands                                                          │              │
+  • Carol (1)  │  /join <name>            Switch to a conversation (@handle works)  │              │
+    #Rust Devs │  /part                   Leave current conversation                │              │
+    Bob        │  /delete                 Delete current conversation               │              │
+▸   Alice      │  /attach                 Attach a file                             │ 7            │
+    Dave       │  /search <query>         Search messages                           │              │
+               │  /sidebar                Toggle sidebar visibility                 │              │
+               │  /bell [type]            Toggle notifications                      │              │
+               │  /mute                   Mute/unmute conversation                  │              │
+               │  /contacts               Browse contacts                           │              │
+               │  /settings               Open settings                             │              │
+               │  /keybindings            Configure keybindings                     │              │
+               │  /clearcache             Delete cached image thumbnails            │et.example.com│
+               │  /lock                   Lock the session                          │              │
+               │  /lock-reset             Change the lock passphrase                │y…            │
+               │  /quit                   Exit siggy                                │              │
+               │                                                                    │              │
+               │  Shortcuts                                                         │              │
+               │  Ctrl+p                  Command palette                           │              │
+               │  Tab / Shift+Tab         Next / prev conversation                  │              │
+               │  Up / Down               Recall input history                      │se early      │
+               │  @                       Mention autocomplete                      │              │
+               │  PgUp / PgDn             Scroll messages                           │              │
+               │  Ctrl+Left / Ctrl+Right  Resize sidebar                            │──────────────╯
+               │  Ctrl+l                  Lock the session                          │──────────────╮
+               │  j/k ↑/↓ PgUp/PgDn scroll · any other key closes                   │              │
+               ╰─────────────────────────────────────────────────────────── 1–25/56 ╯──────────────╯
  [INSERT] │  ● connected │ Alice │ 7 chats

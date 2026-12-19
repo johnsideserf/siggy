@@ -836,8 +836,11 @@ pub fn handle_normal_key(
         }
         _ => {
             // Handle prefix keys that aren't in the binding map
-            if let KeyCode::Char(c @ ('g' | 'd')) = code
+            if let KeyCode::Char(c) = code
                 && modifiers.is_empty()
+                && crate::keybindings::NORMAL_SEQUENCES
+                    .iter()
+                    .any(|&(prefix, _)| prefix == c)
             {
                 app.pending_normal_key = Some(c);
             }
