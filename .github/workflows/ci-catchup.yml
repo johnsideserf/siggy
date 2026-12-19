@@ -1,0 +1,50 @@
+name: CI catch-up
+
+# Dependabot patch/minor bumps are merged by GitHub auto-merge, which was
+# enabled with GITHUB_TOKEN (dependabot-auto-merge.yml). GitHub never starts
+# workflows for events caused by GITHUB_TOKEN, so those merges leave master
+# with no `push` CI run: each PR passed on its own, but the combined master
+# was never tested. The one exception is workflow_dispatch, which this job
+# uses to start CI on master whenever the current head has no CI run at all.
+#
+# Human merges and pushes already get a `push` run, so for them this finds a
+# run and does nothing.
+on:
+  schedule:
+    # Hourly, at an odd minute. Dependabot opens its PRs once a day and the
+    # auto-merges land when their checks pass, so a merge waits at most an hour.
+    - cron: "41 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  catch-up:
+    name: Start CI on an untested master head
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch ci.yml if master's head has no CI run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          sha=$(gh api "repos/$REPO/commits/master" -q .sha)
+          # Any CI run for this commit counts (push, dispatch, queued or
+          # finished), except cancelled ones. A failed run is a real result:
+          # rerun it by hand instead of starting another one here.
+          runs=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$sha&per_page=100" \
+            -q '[.workflow_runs[] | select(.conclusion != "cancelled")] | length')
+          if [ "$runs" -gt 0 ]; then
+            echo "master $sha already has $runs CI run(s); nothing to do."
+            exit 0
+          fi
+          echo "master $sha has no CI run (bot merge?); dispatching ci.yml."
+          gh workflow run ci.yml --repo "$REPO" --ref master
+          echo "::notice::Started CI for untested master head $sha"

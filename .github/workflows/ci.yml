@@ -8,6 +8,9 @@ on:
     branches: [master, "release/**"]
   pull_request:
     branches: [master, "release/**"]
+  # Manual runs, and ci-catchup.yml for master heads merged by GitHub
+  # auto-merge (those merges start no push run).
+  workflow_dispatch:
 
 # A new push to a PR cancels the PR's run in progress. Runs on master and
 # release branches are never cancelled, so every merge commit gets a result.
