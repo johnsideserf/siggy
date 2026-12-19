@@ -456,6 +456,7 @@ pub enum ActionMenuHint {
     EndPoll,
     OpenAttachment,
     OpenLink,
+    Resend,
 }
 
 impl ActionMenuHint {
@@ -474,6 +475,7 @@ impl ActionMenuHint {
             Self::EndPoll => 'x',
             Self::OpenAttachment => 'o',
             Self::OpenLink => 'l',
+            Self::Resend => 's',
         }
     }
 
@@ -492,6 +494,7 @@ impl ActionMenuHint {
             'x' => Self::EndPoll,
             'o' => Self::OpenAttachment,
             'l' => Self::OpenLink,
+            's' => Self::Resend,
             _ => return None,
         })
     }
@@ -2011,6 +2014,17 @@ impl App {
                 nerd_icon: "\u{f03eb}",
             });
         }
+        if msg.is_outgoing()
+            && !msg.is_system
+            && !msg.is_deleted
+            && msg.status == Some(MessageStatus::Failed)
+        {
+            items.push(ActionMenuItem {
+                label: "Resend",
+                key_hint: ActionMenuHint::Resend,
+                nerd_icon: "\u{f0450}",
+            });
+        }
         if !msg.is_system {
             items.push(ActionMenuItem {
                 label: "React",
@@ -2183,7 +2197,130 @@ impl App {
                 }
                 None
             }
+            ActionMenuHint::Resend => self.resend_selected(),
         }
+    }
+
+    /// Re-dispatch the focused outgoing message after a failed send (#812).
+    /// Keeps the same local timestamp so the existing bubble flips back to
+    /// Sending instead of appearing twice.
+    fn resend_selected(&mut self) -> Option<SendRequest> {
+        let conv_id = self.active_conversation.clone()?;
+        let is_group = self
+            .store
+            .conversations
+            .get(&conv_id)
+            .map(|c| c.is_group)
+            .unwrap_or(false);
+        let (
+            local_ts_ms,
+            poll,
+            body,
+            body_raw,
+            style_ranges,
+            mentions,
+            quote_timestamp,
+            quote_author,
+            quote_body,
+            preview,
+        ) = {
+            let msg = self.selected_message()?;
+            if !msg.is_outgoing() || msg.status != Some(MessageStatus::Failed) || msg.is_deleted {
+                return None;
+            }
+            (
+                msg.timestamp_ms,
+                msg.poll_data.clone(),
+                msg.body.clone(),
+                msg.body_raw.clone(),
+                msg.style_ranges.clone(),
+                msg.mentions
+                    .iter()
+                    .map(|m| (m.start, m.uuid.clone()))
+                    .collect(),
+                msg.quote.as_ref().map(|q| q.timestamp_ms),
+                msg.quote.as_ref().map(|q| q.author_id.clone()),
+                msg.quote.as_ref().map(|q| q.body.clone()),
+                msg.preview.clone(),
+            )
+        };
+
+        if let Some(poll) = poll {
+            self.mark_selected_sending(&conv_id, local_ts_ms);
+            let options = poll.options.into_iter().map(|o| o.text).collect();
+            return Some(SendRequest::PollCreate {
+                recipient: conv_id,
+                is_group,
+                question: poll.question,
+                options,
+                allow_multiple: poll.allow_multiple,
+                local_ts_ms,
+            });
+        }
+
+        // Only a path recorded at send time may be attached again. The body
+        // is typed text and can contain a forged `file://` URI (#812).
+        let recorded = self
+            .db
+            .outgoing_attachment_path(&conv_id, local_ts_ms)
+            .ok()
+            .flatten();
+        let attachment = recorded.as_ref().and_then(|path| {
+            std::path::Path::new(path)
+                .is_file()
+                .then(|| std::path::PathBuf::from(path))
+        });
+        let caption = if recorded.is_some() {
+            attachment_caption(&body).to_string()
+        } else {
+            body.clone()
+        };
+        let wire_body = body_raw.clone().unwrap_or_else(|| caption.clone());
+        let text_styles = if body_raw.is_none() {
+            let prefix = if recorded.is_some() {
+                caption_byte_offset(&body)
+            } else {
+                0
+            };
+            byte_style_ranges_to_utf16(&caption, &style_ranges, prefix)
+        } else {
+            Vec::new()
+        };
+        if recorded.is_some() && attachment.is_none() {
+            if wire_body.is_empty() {
+                self.status_message = "can't resend: attachment file is missing".to_string();
+                return None;
+            }
+            self.status_message = "resent without the attachment (file missing)".to_string();
+        }
+        self.mark_selected_sending(&conv_id, local_ts_ms);
+        Some(SendRequest::Message {
+            recipient: conv_id,
+            body: wire_body,
+            is_group,
+            local_ts_ms,
+            mentions,
+            text_styles,
+            attachment,
+            preview,
+            quote_timestamp,
+            quote_author,
+            quote_body,
+        })
+    }
+
+    fn mark_selected_sending(&mut self, conv_id: &str, local_ts_ms: i64) {
+        if let Some(conv) = self.store.conversations.get_mut(conv_id)
+            && let Some(idx) = conv
+                .find_msg_idx(local_ts_ms)
+                .filter(|&idx| conv.messages[idx].is_outgoing())
+        {
+            conv.messages[idx].status = Some(MessageStatus::Sending);
+        }
+        self.db_warn_visible(
+            self.db.mark_message_sending(conv_id, local_ts_ms),
+            "mark_message_sending",
+        );
     }
 
     /// Handle a key press while the safety-number verify overlay is open.
@@ -4714,6 +4851,62 @@ fn extract_file_uri(body: &str) -> Option<String> {
         .find(|c: char| c.is_whitespace() || c == ')')
         .unwrap_or(rest.len());
     Some(rest[..end].to_string())
+}
+
+/// Caption after an attachment label, or the whole body when it is plain text.
+fn attachment_caption(body: &str) -> &str {
+    attachment_caption_split(body).unwrap_or(body)
+}
+
+/// `Some(caption)` when `body` is a generated attachment row. The caption may
+/// be empty. `None` for ordinary text.
+fn attachment_caption_split(body: &str) -> Option<&str> {
+    let generated = body.starts_with("[image: ")
+        || body.starts_with("[attachment: ")
+        || body.starts_with("[voice \u{25b6} ");
+    if !generated {
+        return None;
+    }
+    if let Some(pos) = body.find("](file://") {
+        let after = &body[pos + 2..];
+        let end = after.find(')')?;
+        return Some(body_after_prefix(after, end + 1));
+    }
+    let end = body.find(']')?;
+    Some(body_after_prefix(body, end + 1))
+}
+
+fn body_after_prefix(body: &str, end: usize) -> &str {
+    body[end..].strip_prefix(' ').unwrap_or(&body[end..])
+}
+
+fn caption_byte_offset(body: &str) -> usize {
+    match attachment_caption_split(body) {
+        Some(caption) => body.len() - caption.len(),
+        None => 0,
+    }
+}
+
+/// Style ranges are stored as byte offsets on the display body. The wire
+/// `textStyle` param wants UTF-16 offsets on the caption (no attachment prefix).
+fn byte_style_ranges_to_utf16(
+    caption: &str,
+    ranges: &[(usize, usize, crate::signal::types::StyleType)],
+    prefix_len: usize,
+) -> Vec<(usize, usize, crate::signal::types::StyleType)> {
+    ranges
+        .iter()
+        .filter_map(|&(start, end, style)| {
+            let start = start.checked_sub(prefix_len)?;
+            let end = end.checked_sub(prefix_len)?;
+            if end > caption.len() || start > end {
+                return None;
+            }
+            let start_u: usize = caption[..start].chars().map(|c| c.len_utf16()).sum();
+            let len_u: usize = caption[start..end].chars().map(|c| c.len_utf16()).sum();
+            (len_u > 0).then_some((start_u, len_u, style))
+        })
+        .collect()
 }
 
 /// Extract the first `https://` or `http://` URL from a message body.

@@ -340,6 +340,13 @@ fn send_text(app: &mut App, raw_text: String) -> Option<SendRequest> {
     app.scroll.offset = 0;
     app.scroll.focused_index = None;
     app.reply_target = None;
+    if let Some(path) = attachment.as_ref() {
+        app.db_warn_visible(
+            app.db
+                .record_outgoing_attachment(&conv_id, local_ts_ms, &path.to_string_lossy()),
+            "record_outgoing_attachment",
+        );
+    }
     Some(SendRequest::Message {
         recipient: conv_id,
         body: wire.body,
