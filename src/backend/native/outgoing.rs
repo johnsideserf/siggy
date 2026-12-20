@@ -5,7 +5,9 @@
 //! offsets); the engine resolves the keys to ACIs against the store and
 //! uploads any preview image, then [`resolve_rich`] and [`data_message`]
 //! assemble the wire message. Edits (U15 PR 3) reuse the same builder for
-//! `EditMessage.data_message`.
+//! `EditMessage.data_message`. Reactions build their own bodiless
+//! DataMessage ([`reaction_message`]); group sends of either kind add the
+//! group context with [`with_group_context`].
 //!
 //! Offset semantics match the signal-cli adapter exactly: the composer
 //! already substitutes U+FFFC for each mention and measures every range in
@@ -18,6 +20,7 @@ use presage::libsignal_service::content::DataMessage;
 use presage::libsignal_service::prelude::Uuid;
 use presage::libsignal_service::proto;
 use presage::libsignal_service::protocol::Aci;
+use presage::libsignal_service::zkgroup::GroupMasterKeyBytes;
 
 use crate::debug_log;
 use crate::signal::types::{LinkPreview, StyleType};
@@ -212,6 +215,48 @@ pub fn data_message(
     }
 }
 
+/// An outgoing reaction (U15 PR 2): `emoji` on (or, with `remove`, off)
+/// the message `target_author_aci` sent at `target_sent_timestamp`. The
+/// reaction rides its own DataMessage stamped with the send's wire
+/// timestamp; it has no body.
+pub fn reaction_message(
+    emoji: &str,
+    remove: bool,
+    target_author_aci: Uuid,
+    target_sent_timestamp: u64,
+    timestamp_ms: u64,
+) -> DataMessage {
+    DataMessage {
+        timestamp: Some(timestamp_ms),
+        reaction: Some(proto::data_message::Reaction {
+            emoji: Some(emoji.to_string()),
+            remove: Some(remove),
+            target_author_aci: Some(aci_string(target_author_aci)),
+            target_sent_timestamp: Some(target_sent_timestamp),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// Layer a group's `group_v2` context over any outgoing DataMessage.
+/// presage fans group sends out to members as-is, so without this the
+/// members' clients file the message (or reaction) under a 1:1 thread.
+pub fn with_group_context(
+    message: DataMessage,
+    master_key: &GroupMasterKeyBytes,
+    revision: u32,
+) -> DataMessage {
+    DataMessage {
+        group_v2: Some(proto::GroupContextV2 {
+            master_key: Some(master_key.to_vec()),
+            revision: Some(revision),
+            ..Default::default()
+        }),
+        ..message
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,7 +273,9 @@ mod tests {
     const ALICE_ACI: &str = "abcdef12-3456-7890-abcd-ef1234567890";
     const BOB_NUMBER: &str = "+15559876543";
     const BOB_ACI: &str = "0f0f0f0f-1111-2222-3333-444444444444";
-    const OWN_ACI: &str = "8eb3dbda-7a9d-4344-8167-d037a7e2bbbd";
+    /// The account's own identity, as the U2 fixtures spell it.
+    const OWN_ACI: &str = "99999999-8888-7777-6666-555555555555";
+    const ACCOUNT: &str = "+15550000000";
     const TS: u64 = 1_700_000_000_000;
 
     /// The store as the engine would see it: Bob's number is known, nobody
@@ -541,6 +588,9 @@ mod tests {
 
     // --- round trip: send builder -> native receive == signal-cli parse ---
 
+    /// The receive-side resolver as production seeds it: synced contacts
+    /// plus the account's own ACI → own number (supervisor's
+    /// `seed_own_identity`).
     struct Contacts;
 
     impl IdentityResolver for Contacts {
@@ -548,6 +598,7 @@ mod tests {
             match aci {
                 ALICE_ACI => Some(ALICE_NUMBER.into()),
                 BOB_ACI => Some(BOB_NUMBER.into()),
+                OWN_ACI => Some(ACCOUNT.into()),
                 _ => None,
             }
         }
@@ -556,22 +607,32 @@ mod tests {
         }
     }
 
-    /// What Alice's device sends us, built by the native send builder.
-    fn native_message(body: &str, rich: &RichBody) -> SignalMessage {
-        let dm = data_message(body.into(), TS, vec![], resolve_rich(rich, aci_for, None));
+    fn uuid(s: &str) -> Uuid {
+        s.parse().unwrap()
+    }
+
+    /// Wrap a content body as if `sender_aci`'s device sent it to us, and
+    /// run it through the native receive mapping.
+    fn receive_from(sender_aci: &str, body: ContentBody, ts: u64) -> Vec<SignalEvent> {
         let metadata = Metadata {
-            sender: ServiceId::from(Aci::from(ALICE_ACI.parse::<Uuid>().unwrap())),
-            destination: Aci::from(OWN_ACI.parse::<Uuid>().unwrap()).into(),
+            sender: ServiceId::from(Aci::from(uuid(sender_aci))),
+            destination: Aci::from(uuid(OWN_ACI)).into(),
             sender_device: 1u32.try_into().unwrap(),
-            timestamp: DateTime::from_timestamp_millis(TS as i64).unwrap(),
-            server_timestamp: DateTime::from_timestamp_millis(TS as i64).unwrap(),
+            timestamp: DateTime::from_timestamp_millis(ts as i64).unwrap(),
+            server_timestamp: DateTime::from_timestamp_millis(ts as i64).unwrap(),
             needs_receipt: false,
             unidentified_sender: false,
             was_plaintext: false,
             server_guid: None,
         };
-        let content = Content::from_body(ContentBody::DataMessage(dm), metadata);
-        let events = map_received(&Received::Content(Box::new(content)), OWN_ACI, &Contacts);
+        let content = Content::from_body(body, metadata);
+        map_received(&Received::Content(Box::new(content)), OWN_ACI, &Contacts)
+    }
+
+    /// What Alice's device sends us, built by the native send builder.
+    fn native_message(body: &str, rich: &RichBody) -> SignalMessage {
+        let dm = data_message(body.into(), TS, vec![], resolve_rich(rich, aci_for, None));
+        let events = receive_from(ALICE_ACI, ContentBody::DataMessage(dm), TS);
         match events.into_iter().next() {
             Some(SignalEvent::MessageReceived(m)) => m,
             other => panic!("expected MessageReceived, got {other:?}"),
@@ -665,7 +726,7 @@ mod tests {
         let db_path = dir.join("siggy.db");
         let config_path = dir.join("config.toml");
         let mut app = crate::app::App::new(
-            "+15550000000".into(),
+            ACCOUNT.into(),
             Database::open(&db_path).unwrap(),
             &config_path,
         );
@@ -677,7 +738,7 @@ mod tests {
             .clone();
         drop(app);
         let mut fresh = crate::app::App::new(
-            "+15550000000".into(),
+            ACCOUNT.into(),
             Database::open(&db_path).unwrap(),
             &config_path,
         );
@@ -726,5 +787,298 @@ mod tests {
         assert!(native.quote.is_some(), "quote persisted");
         assert_eq!(native.mentions.len(), 1, "mention persisted");
         assert!(native.preview.is_some(), "preview persisted");
+    }
+
+    // --- reactions (U15 PR 2): builder ---
+
+    const MY_MSG_TS: u64 = 1_700_000_020_000;
+    const BOB_MSG_TS: u64 = 1_700_000_010_000;
+
+    #[test]
+    fn reaction_message_carries_emoji_target_and_wire_timestamp() {
+        let dm = reaction_message("👍", false, uuid(BOB_ACI), BOB_MSG_TS, TS);
+        let reaction = dm.reaction.as_ref().expect("reaction set");
+        assert_eq!(reaction.emoji.as_deref(), Some("👍"));
+        assert_eq!(reaction.remove, Some(false));
+        assert_eq!(reaction.target_author_aci.as_deref(), Some(BOB_ACI));
+        assert_eq!(reaction.target_sent_timestamp, Some(BOB_MSG_TS));
+        assert_eq!(dm.timestamp, Some(TS), "stamped with the send's wire ts");
+        assert!(dm.body.is_none(), "a reaction carries no body");
+        assert!(dm.group_v2.is_none());
+    }
+
+    #[test]
+    fn unreact_sets_the_remove_flag_and_keeps_the_emoji() {
+        // Signal clients name the emoji being removed; receivers match on
+        // (sender, target), so the emoji must still be present.
+        let dm = reaction_message("❤️", true, uuid(BOB_ACI), BOB_MSG_TS, TS);
+        let reaction = dm.reaction.expect("reaction set");
+        assert_eq!(reaction.remove, Some(true));
+        assert_eq!(reaction.emoji.as_deref(), Some("❤️"));
+    }
+
+    #[test]
+    fn reaction_to_own_message_targets_own_aci() {
+        let dm = reaction_message("👍", false, uuid(OWN_ACI), MY_MSG_TS, TS);
+        assert_eq!(
+            dm.reaction.and_then(|r| r.target_author_aci).as_deref(),
+            Some(OWN_ACI)
+        );
+    }
+
+    #[test]
+    fn group_reaction_carries_group_context() {
+        let mk: GroupMasterKeyBytes = [3u8; 32];
+        let dm = with_group_context(
+            reaction_message("👍", false, uuid(BOB_ACI), BOB_MSG_TS, TS),
+            &mk,
+            9,
+        );
+        let ctx = dm.group_v2.as_ref().expect("group_v2 set");
+        assert_eq!(ctx.master_key.as_deref(), Some(&mk[..]));
+        assert_eq!(ctx.revision, Some(9));
+        let reaction = dm.reaction.expect("reaction survives the group layer");
+        assert_eq!(reaction.target_author_aci.as_deref(), Some(BOB_ACI));
+        assert_eq!(dm.timestamp, Some(TS));
+    }
+
+    // --- reactions: round trip vs the U2 signal-cli fixtures ---
+
+    /// U2 `golden_reaction_incoming`: Alice reacts 👍 to the account's own
+    /// message.
+    const CLI_ALICE_REACTS: &str = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15551234567","sourceNumber":"+15551234567","sourceUuid":"abcdef12-3456-7890-abcd-ef1234567890","sourceName":"Alice","sourceDevice":2,"timestamp":1700000050000,"dataMessage":{"timestamp":1700000050000,"expiresInSeconds":0,"viewOnce":false,"reaction":{"emoji":"👍","targetAuthor":"+15550000000","targetAuthorNumber":"+15550000000","targetAuthorUuid":"99999999-8888-7777-6666-555555555555","targetSentTimestamp":1700000020000,"isRemove":false}}},"account":"+15550000000","subscription":0}}"#;
+    /// The same frame with `isRemove: true` (Alice takes it back).
+    const CLI_ALICE_UNREACTS: &str = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15551234567","sourceNumber":"+15551234567","sourceUuid":"abcdef12-3456-7890-abcd-ef1234567890","sourceName":"Alice","sourceDevice":2,"timestamp":1700000052000,"dataMessage":{"timestamp":1700000052000,"expiresInSeconds":0,"viewOnce":false,"reaction":{"emoji":"👍","targetAuthor":"+15550000000","targetAuthorNumber":"+15550000000","targetAuthorUuid":"99999999-8888-7777-6666-555555555555","targetSentTimestamp":1700000020000,"isRemove":true}}},"account":"+15550000000","subscription":0}}"#;
+    /// U2 `golden_reaction_sent_sync`: the account reacts ❤️ to Bob's
+    /// message from another of its devices - exactly the transcript a
+    /// native reaction send produces on the account's other devices.
+    const CLI_OWN_REACTS: &str = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15550000000","sourceNumber":"+15550000000","sourceUuid":"99999999-8888-7777-6666-555555555555","sourceDevice":1,"timestamp":1700000051000,"syncMessage":{"sentMessage":{"destination":"+15559876543","destinationNumber":"+15559876543","destinationUuid":"0f0f0f0f-1111-2222-3333-444444444444","timestamp":1700000051000,"expiresInSeconds":0,"viewOnce":false,"reaction":{"emoji":"❤️","targetAuthor":"+15559876543","targetSentTimestamp":1700000010000,"isRemove":false}}}},"account":"+15550000000","subscription":0}}"#;
+    const CLI_OWN_UNREACTS: &str = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15550000000","sourceNumber":"+15550000000","sourceUuid":"99999999-8888-7777-6666-555555555555","sourceDevice":1,"timestamp":1700000053000,"syncMessage":{"sentMessage":{"destination":"+15559876543","destinationNumber":"+15559876543","destinationUuid":"0f0f0f0f-1111-2222-3333-444444444444","timestamp":1700000053000,"expiresInSeconds":0,"viewOnce":false,"reaction":{"emoji":"❤️","targetAuthor":"+15559876543","targetSentTimestamp":1700000010000,"isRemove":true}}}},"account":"+15550000000","subscription":0}}"#;
+
+    fn parse_cli(frame: &str) -> SignalEvent {
+        let resp: crate::signal::types::JsonRpcResponse = serde_json::from_str(frame).unwrap();
+        crate::signal::parse::parse_signal_event(&resp, Path::new("/nonexistent"))
+            .expect("frame produces an event")
+    }
+
+    fn only(events: Vec<SignalEvent>) -> SignalEvent {
+        let mut events = events.into_iter();
+        let event = events.next().expect("one event");
+        assert!(events.next().is_none(), "exactly one event");
+        event
+    }
+
+    /// Alice's device sending a reaction the native builder made.
+    fn native_alice_reaction(remove: bool, ts: u64) -> SignalEvent {
+        let dm = reaction_message("👍", remove, uuid(OWN_ACI), MY_MSG_TS, ts);
+        only(receive_from(ALICE_ACI, ContentBody::DataMessage(dm), ts))
+    }
+
+    /// The sync transcript of the account's own native reaction send.
+    fn native_own_reaction(remove: bool, ts: u64) -> SignalEvent {
+        let sync = proto::SyncMessage {
+            sent: Some(proto::sync_message::Sent {
+                destination_service_id: Some(BOB_ACI.to_string()),
+                timestamp: Some(ts),
+                message: Some(reaction_message(
+                    "❤️",
+                    remove,
+                    uuid(BOB_ACI),
+                    BOB_MSG_TS,
+                    ts,
+                )),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        only(receive_from(
+            OWN_ACI,
+            ContentBody::SynchronizeMessage(sync),
+            ts,
+        ))
+    }
+
+    /// One engine's view: an app on a file DB, seeded with the target
+    /// message, fed reaction events through the production event path.
+    struct ReactionWorld {
+        app: crate::app::App,
+        db_path: std::path::PathBuf,
+        config_path: std::path::PathBuf,
+    }
+
+    type ReactionRows = Vec<(i64, String, String, String)>;
+
+    impl ReactionWorld {
+        fn new(seed: SignalMessage) -> Self {
+            let dir = crate::test_support::test_tempdir();
+            let db_path = dir.join("siggy.db");
+            let config_path = dir.join("config.toml");
+            let mut app = crate::app::App::new(
+                ACCOUNT.into(),
+                Database::open(&db_path).unwrap(),
+                &config_path,
+            );
+            app.handle_signal_event(SignalEvent::MessageReceived(seed));
+            Self {
+                app,
+                db_path,
+                config_path,
+            }
+        }
+
+        fn apply(&mut self, event: SignalEvent) {
+            self.app.handle_signal_event(event);
+        }
+
+        fn db_rows(&self, conv: &str) -> ReactionRows {
+            let mut rows = self.app.db.load_reactions(conv).unwrap();
+            rows.sort();
+            rows
+        }
+
+        fn reactions_on(app: &crate::app::App, conv: &str, ts: u64) -> Vec<(String, String)> {
+            app.store.conversations[conv]
+                .messages
+                .iter()
+                .find(|m| m.timestamp_ms == ts as i64)
+                .expect("target message present")
+                .reactions
+                .iter()
+                .map(|r| (r.emoji.clone(), r.sender.clone()))
+                .collect()
+        }
+
+        fn live(&self, conv: &str, ts: u64) -> Vec<(String, String)> {
+            Self::reactions_on(&self.app, conv, ts)
+        }
+
+        /// What a restart shows: a fresh App's `load_from_db` on the same
+        /// file.
+        fn reloaded(&self, conv: &str, ts: u64) -> Vec<(String, String)> {
+            let mut fresh = crate::app::App::new(
+                ACCOUNT.into(),
+                Database::open(&self.db_path).unwrap(),
+                &self.config_path,
+            );
+            fresh.load_from_db().unwrap();
+            Self::reactions_on(&fresh, conv, ts)
+        }
+
+        fn snapshot(&self, conv: &str, ts: u64) -> String {
+            format!(
+                "{:?}",
+                (
+                    self.db_rows(conv),
+                    self.live(conv, ts),
+                    self.reloaded(conv, ts)
+                )
+            )
+        }
+    }
+
+    fn my_message_to_alice() -> SignalMessage {
+        SignalMessage {
+            source: ACCOUNT.into(),
+            source_uuid: Some(OWN_ACI.into()),
+            timestamp: DateTime::from_timestamp_millis(MY_MSG_TS as i64).unwrap(),
+            body: Some("my message".into()),
+            is_outgoing: true,
+            destination: Some(ALICE_NUMBER.into()),
+            ..Default::default()
+        }
+    }
+
+    fn bobs_message() -> SignalMessage {
+        SignalMessage {
+            source: BOB_NUMBER.into(),
+            source_uuid: Some(BOB_ACI.into()),
+            timestamp: DateTime::from_timestamp_millis(BOB_MSG_TS as i64).unwrap(),
+            body: Some("bob's message".into()),
+            ..Default::default()
+        }
+    }
+
+    /// Reacting to the account's OWN message (the common case): the target
+    /// author must come back as the account number, the U2 expectation,
+    /// or the reaction never attaches to the outgoing message.
+    #[test]
+    fn reaction_to_own_message_round_trips_like_signal_cli() {
+        let mut native = ReactionWorld::new(my_message_to_alice());
+        let mut cli = ReactionWorld::new(my_message_to_alice());
+
+        let native_event = native_alice_reaction(false, 1_700_000_050_000);
+        let cli_event = parse_cli(CLI_ALICE_REACTS);
+        assert_eq!(format!("{native_event:?}"), format!("{cli_event:?}"));
+        native.apply(native_event);
+        cli.apply(cli_event);
+        assert_eq!(
+            native.snapshot(ALICE_NUMBER, MY_MSG_TS),
+            cli.snapshot(ALICE_NUMBER, MY_MSG_TS)
+        );
+        assert_eq!(
+            native.db_rows(ALICE_NUMBER),
+            vec![(
+                MY_MSG_TS as i64,
+                ACCOUNT.to_string(),
+                "👍".to_string(),
+                ALICE_NUMBER.to_string()
+            )],
+            "U2: target author is the account number"
+        );
+        assert_eq!(native.live(ALICE_NUMBER, MY_MSG_TS).len(), 1);
+        assert_eq!(native.reloaded(ALICE_NUMBER, MY_MSG_TS).len(), 1);
+
+        let native_event = native_alice_reaction(true, 1_700_000_052_000);
+        let cli_event = parse_cli(CLI_ALICE_UNREACTS);
+        assert_eq!(format!("{native_event:?}"), format!("{cli_event:?}"));
+        native.apply(native_event);
+        cli.apply(cli_event);
+        assert_eq!(
+            native.snapshot(ALICE_NUMBER, MY_MSG_TS),
+            cli.snapshot(ALICE_NUMBER, MY_MSG_TS)
+        );
+        assert!(native.db_rows(ALICE_NUMBER).is_empty());
+        assert!(native.live(ALICE_NUMBER, MY_MSG_TS).is_empty());
+        assert!(native.reloaded(ALICE_NUMBER, MY_MSG_TS).is_empty());
+    }
+
+    /// The account's own reaction as its other devices see the native
+    /// send's sync transcript, against U2 `golden_reaction_sent_sync`.
+    #[test]
+    fn own_reaction_sync_round_trips_like_signal_cli() {
+        let mut native = ReactionWorld::new(bobs_message());
+        let mut cli = ReactionWorld::new(bobs_message());
+
+        let native_event = native_own_reaction(false, 1_700_000_051_000);
+        let cli_event = parse_cli(CLI_OWN_REACTS);
+        assert_eq!(format!("{native_event:?}"), format!("{cli_event:?}"));
+        native.apply(native_event);
+        cli.apply(cli_event);
+        assert_eq!(
+            native.snapshot(BOB_NUMBER, BOB_MSG_TS),
+            cli.snapshot(BOB_NUMBER, BOB_MSG_TS)
+        );
+        assert_eq!(
+            native.db_rows(BOB_NUMBER),
+            vec![(
+                BOB_MSG_TS as i64,
+                BOB_NUMBER.to_string(),
+                "❤️".to_string(),
+                ACCOUNT.to_string()
+            )]
+        );
+        assert_eq!(native.reloaded(BOB_NUMBER, BOB_MSG_TS).len(), 1);
+
+        let native_event = native_own_reaction(true, 1_700_000_053_000);
+        let cli_event = parse_cli(CLI_OWN_UNREACTS);
+        assert_eq!(format!("{native_event:?}"), format!("{cli_event:?}"));
+        native.apply(native_event);
+        cli.apply(cli_event);
+        assert_eq!(
+            native.snapshot(BOB_NUMBER, BOB_MSG_TS),
+            cli.snapshot(BOB_NUMBER, BOB_MSG_TS)
+        );
+        assert!(native.db_rows(BOB_NUMBER).is_empty());
+        assert!(native.reloaded(BOB_NUMBER, BOB_MSG_TS).is_empty());
     }
 }
