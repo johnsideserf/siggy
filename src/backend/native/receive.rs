@@ -8,6 +8,9 @@
 //! from the engine thread's stream and owns persistence ordering; nothing
 //! here touches the DB.
 //!
+//! Every proto service-id read goes through [`service_id_from`], which
+//! prefers the `*_binary` field current clients send (#858).
+//!
 //! Deliberately unmapped for now (follow-up units): attachment downloads
 //! (pointers map to [`Attachment`] rows with no `local_path`; fetch is
 //! Phase 3 breadth), polls/pins (siggy extensions arriving as opaque
@@ -19,6 +22,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::DateTime;
 use presage::libsignal_service::content::{Content, ContentBody};
 use presage::libsignal_service::proto;
+use presage::libsignal_service::protocol::ServiceId;
 use presage::libsignal_service::zkgroup::groups::{GroupMasterKey, GroupSecretParams};
 use presage::model::messages::Received;
 
@@ -45,6 +49,21 @@ fn peer_id(aci: &str, resolver: &impl IdentityResolver) -> String {
     resolver
         .number_for_aci(aci)
         .unwrap_or_else(|| aci.to_string())
+}
+
+/// A service id from a proto's `*_binary` / legacy string field pair
+/// (#858). Current Signal clients fill only the binary form (16-byte uuid
+/// for an ACI, 0x01 + uuid for a PNI); older clients only the string. The
+/// binary form wins and renders as libsignal's standard string (bare
+/// lowercase uuid for an ACI, `PNI:<uuid>` for a PNI), the same text the
+/// string field carries, so identity resolution downstream is unchanged.
+/// Unparseable bytes fall back to the string, which passes through as-is
+/// (as before #858); an empty string counts as unset.
+fn service_id_from(binary: Option<&[u8]>, string: Option<&str>) -> Option<String> {
+    binary
+        .and_then(ServiceId::parse_from_service_id_binary)
+        .map(|id| id.service_id_string())
+        .or_else(|| string.filter(|s| !s.is_empty()).map(str::to_string))
 }
 
 /// Group conversation id in signal-cli's rendering (KTD-6 format lock):
@@ -141,11 +160,12 @@ fn map_data_message(
         .and_then(derive_group_id);
 
     if let Some(reaction) = &dm.reaction {
-        let target_author = reaction
-            .target_author_aci
-            .as_deref()
-            .map(|a| peer_id(a, resolver))
-            .unwrap_or_default();
+        let target_author = service_id_from(
+            reaction.target_author_aci_binary.as_deref(),
+            reaction.target_author_aci.as_deref(),
+        )
+        .map(|a| peer_id(&a, resolver))
+        .unwrap_or_default();
         return vec![SignalEvent::ReactionReceived {
             conv_id,
             emoji: reaction.emoji.clone().unwrap_or_default(),
@@ -202,9 +222,8 @@ fn map_data_message(
         quote: dm.quote.as_ref().map(|q| {
             (
                 q.id.unwrap_or(0) as i64,
-                q.author_aci
-                    .as_deref()
-                    .map(|a| peer_id(a, resolver))
+                service_id_from(q.author_aci_binary.as_deref(), q.author_aci.as_deref())
+                    .map(|a| peer_id(&a, resolver))
                     .unwrap_or_default(),
                 q.text.clone().unwrap_or_default(),
             )
@@ -233,11 +252,13 @@ fn map_sync_message(
     // to Self - the same envelope shape signal-cli exposes as
     // syncMessage.sentMessage (#639 spike finding).
     if let Some(sent) = &sm.sent {
-        let destination = sent
-            .destination_service_id
-            .as_deref()
-            .map(|a| peer_id(a, resolver))
-            .or_else(|| sent.destination_e164.clone());
+        // Current phones fill only destination_service_id_binary (#858).
+        let destination = service_id_from(
+            sent.destination_service_id_binary.as_deref(),
+            sent.destination_service_id.as_deref(),
+        )
+        .map(|a| peer_id(&a, resolver))
+        .or_else(|| sent.destination_e164.clone().filter(|e| !e.is_empty()));
         let fallback_ts = sent.timestamp.unwrap_or(0) as i64;
         if let Some(dm) = &sent.message {
             return map_data_message(
@@ -268,8 +289,8 @@ fn map_sync_message(
         .read
         .iter()
         .filter_map(|r| {
-            let sender = r.sender_aci.as_deref()?;
-            Some((peer_id(sender, resolver), r.timestamp.unwrap_or(0) as i64))
+            let sender = service_id_from(r.sender_aci_binary.as_deref(), r.sender_aci.as_deref())?;
+            Some((peer_id(&sender, resolver), r.timestamp.unwrap_or(0) as i64))
         })
         .collect();
     if !read_pairs.is_empty() {
@@ -351,12 +372,23 @@ fn map_body_ranges(ranges: &[proto::BodyRange]) -> (Vec<Mention>, Vec<TextStyle>
     for r in ranges {
         let start = r.start.unwrap_or(0) as usize;
         let length = r.length.unwrap_or(0) as usize;
-        match &r.associated_value {
-            Some(AssociatedValue::MentionAci(aci)) => mentions.push(Mention {
+        // The two mention forms are a oneof, so each arm has only its own
+        // field to read (#858). An unparseable binary ACI drops the mention
+        // and keeps the text.
+        let mention = |uuid: Option<String>| {
+            uuid.map(|uuid| Mention {
                 start,
                 length,
-                uuid: aci.clone(),
-            }),
+                uuid,
+            })
+        };
+        match &r.associated_value {
+            Some(AssociatedValue::MentionAci(aci)) => {
+                mentions.extend(mention(service_id_from(None, Some(aci))));
+            }
+            Some(AssociatedValue::MentionAciBinary(bytes)) => {
+                mentions.extend(mention(service_id_from(Some(bytes), None)));
+            }
             Some(AssociatedValue::Style(s)) => {
                 let style = match Style::try_from(*s).ok() {
                     Some(Style::Bold) => StyleType::Bold,
@@ -372,8 +404,7 @@ fn map_body_ranges(ranges: &[proto::BodyRange]) -> (Vec<Mention>, Vec<TextStyle>
                     style,
                 });
             }
-            // Binary ACI variants and future range kinds: skip rather than
-            // guess. (Current mobile clients send the string form.)
+            // Future range kinds: skip rather than guess.
             _ => {}
         }
     }
@@ -411,7 +442,7 @@ fn map_attachment(ap: &proto::AttachmentPointer) -> Attachment {
 mod tests {
     use super::*;
     use presage::libsignal_service::content::Metadata;
-    use presage::libsignal_service::protocol::{Aci, ServiceId};
+    use presage::libsignal_service::protocol::Aci;
     use std::collections::HashMap;
 
     const ALICE_ACI: &str = "9d0652a3-dcc3-4d11-975f-74d61598733f";
@@ -977,5 +1008,331 @@ mod tests {
                 (ALICE_E164.to_string(), 1_700_000_001_000)
             ]
         );
+    }
+
+    // --- binary service-id fields (#858) ---
+    //
+    // Current Signal clients fill only the `*_binary` forms and leave the
+    // legacy strings unset. These payloads mirror that shape.
+
+    const PNI_UUID: &str = "11112222-3333-4444-5555-666677778888";
+
+    /// The 16-byte binary form of an ACI.
+    fn aci_bytes(aci: &str) -> Vec<u8> {
+        aci.parse::<uuid::Uuid>().unwrap().as_bytes().to_vec()
+    }
+
+    /// The binary form of a PNI: kind prefix 0x01, then the 16-byte uuid.
+    fn pni_bytes(uuid: &str) -> Vec<u8> {
+        let mut bytes = vec![0x01];
+        bytes.extend_from_slice(uuid.parse::<uuid::Uuid>().unwrap().as_bytes());
+        bytes
+    }
+
+    fn only_message(events: &[SignalEvent]) -> &SignalMessage {
+        let [SignalEvent::MessageReceived(m)] = events else {
+            panic!("expected one MessageReceived, got {events:?}");
+        };
+        m
+    }
+
+    fn binary_sync_sent(destination: Vec<u8>, dm: proto::DataMessage) -> proto::SyncMessage {
+        proto::SyncMessage {
+            sent: Some(proto::sync_message::Sent {
+                destination_service_id_binary: Some(destination),
+                timestamp: dm.timestamp,
+                message: Some(dm),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn service_id_from_aci_binary_gives_the_string_form() {
+        assert_eq!(
+            service_id_from(Some(&aci_bytes(ALICE_ACI)), None).as_deref(),
+            Some(ALICE_ACI)
+        );
+    }
+
+    #[test]
+    fn service_id_from_pni_binary_matches_the_string_path() {
+        let string_form = format!("PNI:{PNI_UUID}");
+        let from_string = service_id_from(None, Some(&string_form));
+        let from_binary = service_id_from(Some(&pni_bytes(PNI_UUID)), None);
+        assert_eq!(from_binary, from_string);
+        assert_eq!(from_binary.as_deref(), Some(string_form.as_str()));
+    }
+
+    #[test]
+    fn service_id_from_prefers_binary_over_string() {
+        assert_eq!(
+            service_id_from(Some(&aci_bytes(ALICE_ACI)), Some(OWN_ACI)).as_deref(),
+            Some(ALICE_ACI)
+        );
+    }
+
+    #[test]
+    fn service_id_from_malformed_binary_falls_back_to_string() {
+        for bad in [&[][..], &[1, 2, 3][..], &[0xffu8; 17][..], &[0u8; 18][..]] {
+            assert_eq!(
+                service_id_from(Some(bad), Some(ALICE_ACI)).as_deref(),
+                Some(ALICE_ACI),
+                "bytes {bad:?}"
+            );
+            assert_eq!(service_id_from(Some(bad), None), None, "bytes {bad:?}");
+        }
+    }
+
+    #[test]
+    fn service_id_from_neither_form_is_none() {
+        assert_eq!(service_id_from(None, None), None);
+        assert_eq!(
+            service_id_from(None, Some("")),
+            None,
+            "empty string is unset"
+        );
+    }
+
+    #[test]
+    fn binary_only_note_to_self_sync_keys_by_own_identity() {
+        let sm = binary_sync_sent(
+            aci_bytes(OWN_ACI),
+            text_data_message("note to self", 1_700_000_006_000),
+        );
+        let c = content(OWN_ACI, sm);
+        let events = map_received(
+            &Received::Content(Box::new(c)),
+            OWN_ACI,
+            &FakeResolver::default(),
+        );
+        let m = only_message(&events);
+        assert!(m.is_outgoing);
+        assert_eq!(m.destination.as_deref(), Some(OWN_ACI));
+    }
+
+    #[test]
+    fn binary_only_sync_sent_to_peer_resolves_destination() {
+        let sm = binary_sync_sent(
+            aci_bytes(ALICE_ACI),
+            text_data_message("from my phone", 1_700_000_005_000),
+        );
+        let c = content(OWN_ACI, sm);
+        let events = map_received(
+            &Received::Content(Box::new(c)),
+            OWN_ACI,
+            &FakeResolver::with_alice(),
+        );
+        let m = only_message(&events);
+        assert!(m.is_outgoing);
+        assert_eq!(m.destination.as_deref(), Some(ALICE_E164));
+    }
+
+    #[test]
+    fn binary_only_edit_sync_keys_by_destination() {
+        let sm = proto::SyncMessage {
+            sent: Some(proto::sync_message::Sent {
+                destination_service_id_binary: Some(aci_bytes(ALICE_ACI)),
+                timestamp: Some(1_700_000_007_000),
+                edit_message: Some(proto::EditMessage {
+                    target_sent_timestamp: Some(1_700_000_005_000),
+                    data_message: Some(text_data_message("edited", 1_700_000_007_000)),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let c = content(OWN_ACI, sm);
+        let events = map_received(
+            &Received::Content(Box::new(c)),
+            OWN_ACI,
+            &FakeResolver::with_alice(),
+        );
+        let [
+            SignalEvent::EditReceived {
+                conv_id,
+                is_outgoing,
+                ..
+            },
+        ] = &events[..]
+        else {
+            panic!("expected EditReceived, got {events:?}");
+        };
+        assert_eq!(conv_id, ALICE_E164);
+        assert!(is_outgoing);
+    }
+
+    #[test]
+    fn binary_only_quote_author_resolves_to_peer_key() {
+        let mut dm = text_data_message("replying", 1_700_000_000_000);
+        dm.quote = Some(proto::data_message::Quote {
+            id: Some(1_699_999_999_000),
+            author_aci_binary: Some(aci_bytes(ALICE_ACI)),
+            text: Some("original".to_string()),
+            ..Default::default()
+        });
+        let c = content(ALICE_ACI, dm);
+        let events = map_received(
+            &Received::Content(Box::new(c)),
+            OWN_ACI,
+            &FakeResolver::with_alice(),
+        );
+        assert_eq!(
+            only_message(&events).quote,
+            Some((
+                1_699_999_999_000,
+                ALICE_E164.to_string(),
+                "original".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn binary_only_reaction_target_author_resolves() {
+        let dm = proto::DataMessage {
+            timestamp: Some(1_700_000_001_000),
+            reaction: Some(proto::data_message::Reaction {
+                emoji: Some("👍".to_string()),
+                remove: Some(false),
+                target_author_aci_binary: Some(aci_bytes(ALICE_ACI)),
+                target_sent_timestamp: Some(1_700_000_000_000),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let c = content(ALICE_ACI, dm);
+        let events = map_received(
+            &Received::Content(Box::new(c)),
+            OWN_ACI,
+            &FakeResolver::with_alice(),
+        );
+        let [SignalEvent::ReactionReceived { target_author, .. }] = &events[..] else {
+            panic!("expected ReactionReceived, got {events:?}");
+        };
+        assert_eq!(target_author, ALICE_E164);
+    }
+
+    #[test]
+    fn binary_only_mention_maps_to_aci_string() {
+        let mut dm = text_data_message("hey \u{fffc}", 1_700_000_000_000);
+        dm.body_ranges = vec![proto::BodyRange {
+            start: Some(4),
+            length: Some(1),
+            associated_value: Some(proto::body_range::AssociatedValue::MentionAciBinary(
+                aci_bytes(OWN_ACI),
+            )),
+        }];
+        let c = content(ALICE_ACI, dm);
+        let events = map_received(
+            &Received::Content(Box::new(c)),
+            OWN_ACI,
+            &FakeResolver::with_alice(),
+        );
+        let m = only_message(&events);
+        assert_eq!(m.mentions.len(), 1);
+        assert_eq!(m.mentions[0].uuid, OWN_ACI);
+        assert_eq!(m.mentions[0].start, 4);
+        assert_eq!(m.mentions[0].length, 1);
+    }
+
+    #[test]
+    fn malformed_binary_mention_is_dropped_but_text_kept() {
+        let mut dm = text_data_message("hey \u{fffc}", 1_700_000_000_000);
+        dm.body_ranges = vec![proto::BodyRange {
+            start: Some(4),
+            length: Some(1),
+            associated_value: Some(proto::body_range::AssociatedValue::MentionAciBinary(vec![
+                1, 2, 3,
+            ])),
+        }];
+        let c = content(ALICE_ACI, dm);
+        let events = map_received(
+            &Received::Content(Box::new(c)),
+            OWN_ACI,
+            &FakeResolver::with_alice(),
+        );
+        let m = only_message(&events);
+        assert!(m.mentions.is_empty());
+        assert_eq!(m.body.as_deref(), Some("hey \u{fffc}"));
+    }
+
+    #[test]
+    fn binary_only_read_sync_resolves_sender() {
+        let sm = proto::SyncMessage {
+            read: vec![proto::sync_message::Read {
+                sender_aci_binary: Some(aci_bytes(ALICE_ACI)),
+                timestamp: Some(1_700_000_000_000),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let c = content(OWN_ACI, sm);
+        let events = map_received(
+            &Received::Content(Box::new(c)),
+            OWN_ACI,
+            &FakeResolver::with_alice(),
+        );
+        let [SignalEvent::ReadSyncReceived { read_messages }] = &events[..] else {
+            panic!("expected ReadSyncReceived, got {events:?}");
+        };
+        assert_eq!(
+            read_messages,
+            &[(ALICE_E164.to_string(), 1_700_000_000_000)]
+        );
+    }
+
+    /// End to end, the live #858 failure: a phone's binary-only Note to
+    /// Self sync through the mapping and the production event path must
+    /// be in the own-number conversation after a restart. The resolver is
+    /// seeded the way the supervisor's `seed_own_identity` does it (own
+    /// ACI → own number).
+    #[test]
+    fn binary_only_note_to_self_sync_persists_to_own_conversation() {
+        const OWN_E164: &str = "+15550009999";
+        const BODY: &str = "note to self from my phone";
+        let mut resolver = FakeResolver::default();
+        resolver
+            .numbers
+            .insert(OWN_ACI.to_string(), OWN_E164.to_string());
+
+        let sm = binary_sync_sent(
+            aci_bytes(OWN_ACI),
+            text_data_message(BODY, 1_700_000_008_000),
+        );
+        let c = content(OWN_ACI, sm);
+        let events = map_received(&Received::Content(Box::new(c)), OWN_ACI, &resolver);
+        assert!(!events.is_empty(), "the sync echo must map to an event");
+
+        let dir = crate::test_support::test_tempdir();
+        let db_path = dir.join("siggy.db");
+        let config_path = dir.join("config.toml");
+        let mut app = crate::app::App::new(
+            OWN_E164.into(),
+            crate::db::Database::open(&db_path).unwrap(),
+            &config_path,
+        );
+        for event in events {
+            app.handle_signal_event(event);
+        }
+
+        let mut fresh = crate::app::App::new(
+            OWN_E164.into(),
+            crate::db::Database::open(&db_path).unwrap(),
+            &config_path,
+        );
+        fresh.load_from_db().unwrap();
+        let conv = fresh
+            .store
+            .conversations
+            .get(OWN_E164)
+            .expect("own-number conversation exists after reload");
+        let msg = conv
+            .messages
+            .iter()
+            .find(|m| m.body == BODY)
+            .expect("the Note to Self message survives a reload");
+        assert_eq!(msg.timestamp_ms, 1_700_000_008_000);
+        assert_eq!(msg.sender, "you");
     }
 }
