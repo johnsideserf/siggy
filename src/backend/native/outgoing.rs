@@ -5,9 +5,10 @@
 //! offsets); the engine resolves the keys to ACIs against the store and
 //! uploads any preview image, then [`resolve_rich`] and [`data_message`]
 //! assemble the wire message. Edits (U15 PR 3) reuse the same builder for
-//! `EditMessage.data_message`. Reactions build their own bodiless
-//! DataMessage ([`reaction_message`]); group sends of either kind add the
-//! group context with [`with_group_context`].
+//! `EditMessage.data_message` ([`edit_message`]). Reactions and remote
+//! deletes build their own bodiless DataMessages ([`reaction_message`],
+//! [`delete_message`]); group sends of any kind add the group context with
+//! [`with_group_context`].
 //!
 //! Offset semantics match the signal-cli adapter exactly: the composer
 //! already substitutes U+FFFC for each mention and measures every range in
@@ -239,9 +240,35 @@ pub fn reaction_message(
     }
 }
 
+/// An edit of the message sent at `target_sent_timestamp` (U15 PR 3).
+/// Edits always name the ORIGINAL message's timestamp, however many times
+/// it was edited before. `data_message` is the replacement body from
+/// [`data_message`] (wire-stamped, rich fields resolved); for groups the
+/// caller applies [`with_group_context`] to it first, because Signal
+/// clients read `group_v2` from inside the edit's data message.
+pub fn edit_message(target_sent_timestamp: u64, data_message: DataMessage) -> proto::EditMessage {
+    proto::EditMessage {
+        target_sent_timestamp: Some(target_sent_timestamp),
+        data_message: Some(data_message),
+    }
+}
+
+/// A remote delete ("delete for everyone") of the message sent at
+/// `target_sent_timestamp`, stamped with the send's wire timestamp.
+pub fn delete_message(target_sent_timestamp: u64, timestamp_ms: u64) -> DataMessage {
+    DataMessage {
+        timestamp: Some(timestamp_ms),
+        delete: Some(proto::data_message::Delete {
+            target_sent_timestamp: Some(target_sent_timestamp),
+        }),
+        ..Default::default()
+    }
+}
+
 /// Layer a group's `group_v2` context over any outgoing DataMessage.
 /// presage fans group sends out to members as-is, so without this the
-/// members' clients file the message (or reaction) under a 1:1 thread.
+/// members' clients file the message (reaction, delete, or an edit's inner
+/// data message) under a 1:1 thread.
 pub fn with_group_context(
     message: DataMessage,
     master_key: &GroupMasterKeyBytes,
@@ -899,8 +926,9 @@ mod tests {
     }
 
     /// One engine's view: an app on a file DB, seeded with the target
-    /// message, fed reaction events through the production event path.
-    struct ReactionWorld {
+    /// message, fed reaction/edit/delete events through the production
+    /// event path.
+    struct World {
         app: crate::app::App,
         db_path: std::path::PathBuf,
         config_path: std::path::PathBuf,
@@ -908,7 +936,7 @@ mod tests {
 
     type ReactionRows = Vec<(i64, String, String, String)>;
 
-    impl ReactionWorld {
+    impl World {
         fn new(seed: SignalMessage) -> Self {
             let dir = crate::test_support::test_tempdir();
             let db_path = dir.join("siggy.db");
@@ -1003,8 +1031,8 @@ mod tests {
     /// or the reaction never attaches to the outgoing message.
     #[test]
     fn reaction_to_own_message_round_trips_like_signal_cli() {
-        let mut native = ReactionWorld::new(my_message_to_alice());
-        let mut cli = ReactionWorld::new(my_message_to_alice());
+        let mut native = World::new(my_message_to_alice());
+        let mut cli = World::new(my_message_to_alice());
 
         let native_event = native_alice_reaction(false, 1_700_000_050_000);
         let cli_event = parse_cli(CLI_ALICE_REACTS);
@@ -1046,8 +1074,8 @@ mod tests {
     /// send's sync transcript, against U2 `golden_reaction_sent_sync`.
     #[test]
     fn own_reaction_sync_round_trips_like_signal_cli() {
-        let mut native = ReactionWorld::new(bobs_message());
-        let mut cli = ReactionWorld::new(bobs_message());
+        let mut native = World::new(bobs_message());
+        let mut cli = World::new(bobs_message());
 
         let native_event = native_own_reaction(false, 1_700_000_051_000);
         let cli_event = parse_cli(CLI_OWN_REACTS);
@@ -1080,5 +1108,278 @@ mod tests {
         );
         assert!(native.db_rows(BOB_NUMBER).is_empty());
         assert!(native.reloaded(BOB_NUMBER, BOB_MSG_TS).is_empty());
+    }
+
+    // --- edits and remote deletes (U15 PR 3): builders ---
+
+    const ALICE_MSG_TS: u64 = 1_700_000_010_000;
+
+    #[test]
+    fn edit_message_wraps_target_and_the_rich_replacement_body() {
+        let rich = RichBody {
+            mentions: vec![(4, BOB_ACI.into())],
+            text_styles: vec![(0, 3, StyleType::Bold)],
+            quote: Some(QuoteRef {
+                timestamp_ms: 1_699_999_990_000,
+                author: BOB_NUMBER.into(),
+                body: "original text".into(),
+            }),
+            ..Default::default()
+        };
+        let inner = data_message(
+            "new \u{FFFC}".into(),
+            TS,
+            vec![],
+            resolve_rich(&rich, aci_for, None),
+        );
+        let edit = edit_message(MY_MSG_TS, inner.clone());
+        assert_eq!(
+            edit.target_sent_timestamp,
+            Some(MY_MSG_TS),
+            "targets the ORIGINAL message"
+        );
+        let dm = edit.data_message.expect("replacement body set");
+        assert_eq!(dm, inner);
+        assert_eq!(dm.body.as_deref(), Some("new \u{FFFC}"));
+        assert_eq!(dm.timestamp, Some(TS), "stamped with the edit's wire ts");
+        assert_eq!(
+            dm.body_ranges,
+            vec![mention(4, BOB_ACI), style(0, 3, Style::Bold)]
+        );
+        assert_eq!(
+            dm.quote.and_then(|q| q.author_aci).as_deref(),
+            Some(BOB_ACI)
+        );
+    }
+
+    /// Signal clients read the group of an edit from the edit's inner data
+    /// message (and so does the native receive mapping).
+    #[test]
+    fn group_edit_carries_group_context_inside_its_data_message() {
+        let mk: GroupMasterKeyBytes = [5u8; 32];
+        let inner = with_group_context(
+            data_message("fixed".into(), TS, vec![], WireRich::default()),
+            &mk,
+            11,
+        );
+        let edit = edit_message(MY_MSG_TS, inner);
+        let ctx = edit
+            .data_message
+            .as_ref()
+            .and_then(|dm| dm.group_v2.as_ref())
+            .expect("group_v2 inside the edit's data message");
+        assert_eq!(ctx.master_key.as_deref(), Some(&mk[..]));
+        assert_eq!(ctx.revision, Some(11));
+    }
+
+    #[test]
+    fn delete_message_carries_target_and_wire_timestamp() {
+        let dm = delete_message(MY_MSG_TS, TS);
+        assert_eq!(
+            dm.delete,
+            Some(proto::data_message::Delete {
+                target_sent_timestamp: Some(MY_MSG_TS),
+            })
+        );
+        assert_eq!(dm.timestamp, Some(TS));
+        assert!(dm.body.is_none(), "a delete carries no body");
+        assert!(dm.group_v2.is_none());
+    }
+
+    #[test]
+    fn group_delete_carries_group_context() {
+        let mk: GroupMasterKeyBytes = [6u8; 32];
+        let dm = with_group_context(delete_message(MY_MSG_TS, TS), &mk, 2);
+        assert!(dm.delete.is_some());
+        assert_eq!(
+            dm.group_v2.and_then(|g| g.master_key).as_deref(),
+            Some(&mk[..])
+        );
+    }
+
+    /// Group edits and deletes land in the group conversation on the
+    /// receiving side, not in a 1:1 keyed by the sender.
+    #[test]
+    fn group_edit_and_delete_map_to_the_group_conversation() {
+        let mk: GroupMasterKeyBytes = [5u8; 32];
+        let group_id = crate::backend::native::receive::derive_group_id(&mk).unwrap();
+
+        let inner = with_group_context(
+            data_message("fixed".into(), TS, vec![], WireRich::default()),
+            &mk,
+            11,
+        );
+        let edit = edit_message(ALICE_MSG_TS, inner);
+        let event = only(receive_from(ALICE_ACI, ContentBody::EditMessage(edit), TS));
+        assert!(
+            matches!(&event, SignalEvent::EditReceived { conv_id, .. } if *conv_id == group_id),
+            "got {event:?}"
+        );
+
+        let delete = with_group_context(delete_message(ALICE_MSG_TS, TS), &mk, 11);
+        let event = only(receive_from(
+            ALICE_ACI,
+            ContentBody::DataMessage(delete),
+            TS,
+        ));
+        assert!(
+            matches!(&event, SignalEvent::RemoteDeleteReceived { conv_id, .. } if *conv_id == group_id),
+            "got {event:?}"
+        );
+    }
+
+    // --- edits and remote deletes: round trip vs the U2 fixtures ---
+
+    /// U2 `golden_edit_incoming`: Alice edits her message.
+    const CLI_ALICE_EDITS: &str = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15551234567","sourceNumber":"+15551234567","sourceUuid":"abcdef12-3456-7890-abcd-ef1234567890","sourceName":"Alice","sourceDevice":2,"timestamp":1700000060000,"editMessage":{"targetSentTimestamp":1700000010000,"dataMessage":{"timestamp":1700000060000,"message":"fixed typo","expiresInSeconds":0,"viewOnce":false}}},"account":"+15550000000","subscription":0}}"#;
+    /// U2 `golden_edit_sent_sync`: the account edits its own message to Bob
+    /// from another device - the transcript a native edit send produces on
+    /// the account's other devices.
+    const CLI_OWN_EDIT_SYNC: &str = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15550000000","sourceNumber":"+15550000000","sourceUuid":"99999999-8888-7777-6666-555555555555","sourceDevice":1,"timestamp":1700000061000,"syncMessage":{"sentMessage":{"destination":"+15559876543","destinationNumber":"+15559876543","destinationUuid":"0f0f0f0f-1111-2222-3333-444444444444","timestamp":1700000061000,"expiresInSeconds":0,"viewOnce":false,"editMessage":{"targetSentTimestamp":1700000020000,"dataMessage":{"timestamp":1700000061000,"message":"edited from phone","expiresInSeconds":0,"viewOnce":false}}}}},"account":"+15550000000","subscription":0}}"#;
+    /// U2 `golden_remote_delete_incoming`: Alice deletes her message.
+    const CLI_ALICE_DELETES: &str = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15551234567","sourceNumber":"+15551234567","sourceUuid":"abcdef12-3456-7890-abcd-ef1234567890","sourceName":"Alice","sourceDevice":2,"timestamp":1700000070000,"dataMessage":{"timestamp":1700000070000,"expiresInSeconds":0,"viewOnce":false,"remoteDelete":{"timestamp":1700000010000}}},"account":"+15550000000","subscription":0}}"#;
+
+    fn alices_message() -> SignalMessage {
+        SignalMessage {
+            source: ALICE_NUMBER.into(),
+            source_name: Some("Alice".into()),
+            source_uuid: Some(ALICE_ACI.into()),
+            timestamp: DateTime::from_timestamp_millis(ALICE_MSG_TS as i64).unwrap(),
+            body: Some("fixd typo".into()),
+            ..Default::default()
+        }
+    }
+
+    fn my_message_to_bob() -> SignalMessage {
+        SignalMessage {
+            source: ACCOUNT.into(),
+            source_uuid: Some(OWN_ACI.into()),
+            timestamp: DateTime::from_timestamp_millis(MY_MSG_TS as i64).unwrap(),
+            body: Some("before the edit".into()),
+            is_outgoing: true,
+            destination: Some(BOB_NUMBER.into()),
+            ..Default::default()
+        }
+    }
+
+    impl World {
+        fn message_state(app: &crate::app::App, conv: &str, ts: u64) -> (String, bool, bool) {
+            let m = app.store.conversations[conv]
+                .messages
+                .iter()
+                .find(|m| m.timestamp_ms == ts as i64)
+                .expect("target message present");
+            (m.body.clone(), m.is_edited, m.is_deleted)
+        }
+
+        /// (live, reloaded) body / edited / deleted of the target message.
+        fn message_snapshot(
+            &self,
+            conv: &str,
+            ts: u64,
+        ) -> ((String, bool, bool), (String, bool, bool)) {
+            let mut fresh = crate::app::App::new(
+                ACCOUNT.into(),
+                Database::open(&self.db_path).unwrap(),
+                &self.config_path,
+            );
+            fresh.load_from_db().unwrap();
+            (
+                Self::message_state(&self.app, conv, ts),
+                Self::message_state(&fresh, conv, ts),
+            )
+        }
+    }
+
+    /// A peer's view of our native edit: the U2 incoming-edit expectations.
+    #[test]
+    fn edit_round_trips_like_signal_cli() {
+        let mut native = World::new(alices_message());
+        let mut cli = World::new(alices_message());
+
+        let inner = data_message(
+            "fixed typo".into(),
+            1_700_000_060_000,
+            vec![],
+            WireRich::default(),
+        );
+        let native_event = only(receive_from(
+            ALICE_ACI,
+            ContentBody::EditMessage(edit_message(ALICE_MSG_TS, inner)),
+            1_700_000_060_000,
+        ));
+        let cli_event = parse_cli(CLI_ALICE_EDITS);
+        assert_eq!(format!("{native_event:?}"), format!("{cli_event:?}"));
+        native.apply(native_event);
+        cli.apply(cli_event);
+
+        let snapshot = native.message_snapshot(ALICE_NUMBER, ALICE_MSG_TS);
+        assert_eq!(snapshot, cli.message_snapshot(ALICE_NUMBER, ALICE_MSG_TS));
+        let expected = ("fixed typo".to_string(), true, false);
+        assert_eq!(snapshot.0, expected, "live: body rewritten, marked edited");
+        assert_eq!(
+            snapshot.1, expected,
+            "reload: body rewritten, marked edited"
+        );
+    }
+
+    /// Our own device's view of a native edit (sync transcript) against U2
+    /// `golden_edit_sent_sync`.
+    #[test]
+    fn own_edit_sync_round_trips_like_signal_cli() {
+        let mut native = World::new(my_message_to_bob());
+        let mut cli = World::new(my_message_to_bob());
+
+        let ts = 1_700_000_061_000;
+        let inner = data_message("edited from phone".into(), ts, vec![], WireRich::default());
+        let sync = proto::SyncMessage {
+            sent: Some(proto::sync_message::Sent {
+                destination_service_id: Some(BOB_ACI.to_string()),
+                timestamp: Some(ts),
+                edit_message: Some(edit_message(MY_MSG_TS, inner)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let native_event = only(receive_from(
+            OWN_ACI,
+            ContentBody::SynchronizeMessage(sync),
+            ts,
+        ));
+        let cli_event = parse_cli(CLI_OWN_EDIT_SYNC);
+        assert_eq!(format!("{native_event:?}"), format!("{cli_event:?}"));
+        native.apply(native_event);
+        cli.apply(cli_event);
+
+        let snapshot = native.message_snapshot(BOB_NUMBER, MY_MSG_TS);
+        assert_eq!(snapshot, cli.message_snapshot(BOB_NUMBER, MY_MSG_TS));
+        let expected = ("edited from phone".to_string(), true, false);
+        assert_eq!(snapshot.0, expected);
+        assert_eq!(snapshot.1, expected);
+    }
+
+    /// A peer's view of our native remote delete: the U2 incoming-delete
+    /// expectations, tombstoned live and after reload.
+    #[test]
+    fn remote_delete_round_trips_like_signal_cli() {
+        let mut native = World::new(alices_message());
+        let mut cli = World::new(alices_message());
+
+        let ts = 1_700_000_070_000;
+        let native_event = only(receive_from(
+            ALICE_ACI,
+            ContentBody::DataMessage(delete_message(ALICE_MSG_TS, ts)),
+            ts,
+        ));
+        let cli_event = parse_cli(CLI_ALICE_DELETES);
+        assert_eq!(format!("{native_event:?}"), format!("{cli_event:?}"));
+        native.apply(native_event);
+        cli.apply(cli_event);
+
+        let snapshot = native.message_snapshot(ALICE_NUMBER, ALICE_MSG_TS);
+        assert_eq!(snapshot, cli.message_snapshot(ALICE_NUMBER, ALICE_MSG_TS));
+        assert!(snapshot.0.2, "live: tombstoned");
+        assert!(snapshot.1.2, "reload: tombstoned");
+        assert_ne!(snapshot.1.0, "fixd typo", "original body gone");
     }
 }

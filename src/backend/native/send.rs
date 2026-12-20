@@ -75,6 +75,46 @@ pub enum SendCommand {
     },
     /// Emoji reaction or its removal, 1:1 or group (U15).
     Reaction(OutgoingReaction),
+    /// Edit of an own message, 1:1 or group (U15).
+    Edit(OutgoingEdit),
+    /// Remote delete ("delete for everyone") of an own message (U15).
+    RemoteDelete(OutgoingDelete),
+}
+
+/// One outgoing edit as the adapter hands it to the engine (U15). Tracked
+/// by its wire-timestamp token exactly like signal-cli tracks the edit's
+/// `send` RPC id (same `pending.sends` entry, same KTD-4 SendTimestamp /
+/// SendFailed / late-Ok contract as messages).
+#[derive(Debug, Clone)]
+pub struct OutgoingEdit {
+    pub token: SendToken,
+    /// Conversation key (E.164 or ACI uuid), or with `is_group` the base64
+    /// group id.
+    pub recipient: String,
+    pub is_group: bool,
+    /// Wire timestamp of the ORIGINAL message being edited.
+    pub target_timestamp: u64,
+    /// Replacement body (composer wire form: mention placeholders, markup
+    /// stripped).
+    pub body: String,
+    /// Mentions, styles and the original quote; edits carry no preview.
+    pub rich: RichBody,
+    /// Wire timestamp of the edit itself, already uniqueness-adjusted.
+    pub timestamp_ms: u64,
+}
+
+/// One outgoing remote delete (U15). Fire-and-forget like signal-cli's
+/// `remoteDelete`: no send token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingDelete {
+    /// Conversation key (E.164 or ACI uuid), or with `is_group` the base64
+    /// group id.
+    pub recipient: String,
+    pub is_group: bool,
+    /// Wire timestamp of the message to delete.
+    pub target_timestamp: u64,
+    /// Wire timestamp of the delete itself, already uniqueness-adjusted.
+    pub timestamp_ms: u64,
 }
 
 /// One outgoing reaction as the adapter hands it to the engine (U15).
@@ -177,6 +217,16 @@ pub(super) async fn run_send_loop(
                 let event_tx = event_tx.clone();
                 tokio::task::spawn_local(send_reaction(manager, reaction, event_tx));
             }
+            SendCommand::Edit(edit) => {
+                let manager = manager.clone();
+                let event_tx = event_tx.clone();
+                tokio::task::spawn_local(send_edit(manager, edit, event_tx));
+            }
+            SendCommand::RemoteDelete(delete) => {
+                let manager = manager.clone();
+                let event_tx = event_tx.clone();
+                tokio::task::spawn_local(send_delete(manager, delete, event_tx));
+            }
         }
     }
 }
@@ -197,12 +247,19 @@ async fn ensure_manager<'a>(
                 debug_log::logf(format_args!("native send: manager load failed: {e}"));
                 match command {
                     SendCommand::Message { token, .. }
-                    | SendCommand::GroupMessage { token, .. } => {
+                    | SendCommand::GroupMessage { token, .. }
+                    | SendCommand::Edit(OutgoingEdit { token, .. }) => {
                         emit(
                             event_tx,
                             SignalEvent::SendFailed {
                                 token: token.clone(),
                             },
+                        );
+                    }
+                    SendCommand::RemoteDelete(_) => {
+                        emit(
+                            event_tx,
+                            SignalEvent::Error(format!("Delete not sent: {e}")),
                         );
                     }
                     SendCommand::ResolveUsername { .. } => {
@@ -523,7 +580,11 @@ async fn send_reaction(
             "native reaction: no ACI for target author {}",
             debug_log::mask_phone(&reaction.target_author)
         ));
-        reaction_failed(&event_tx, "no Signal identity for the message's author");
+        not_sent(
+            &event_tx,
+            REACTION,
+            "no Signal identity for the message's author",
+        );
         return;
     };
     let message = outgoing::reaction_message(
@@ -540,12 +601,13 @@ async fn send_reaction(
                 "native reaction: no master key for group {}",
                 debug_log::mask_phone(&reaction.conv_id)
             ));
-            reaction_failed(&event_tx, "group not found");
+            not_sent(&event_tx, REACTION, "group not found");
             return;
         };
         let message = outgoing::with_group_context(message, &master_key, revision);
-        drive_reaction(
+        drive_fire_and_forget(
             manager.send_message_to_group(&master_key, message, ts),
+            REACTION,
             &event_tx,
         )
         .await;
@@ -555,51 +617,171 @@ async fn send_reaction(
                 "native reaction: no wire identity for {}",
                 debug_log::mask_phone(&reaction.conv_id)
             ));
-            reaction_failed(&event_tx, "no Signal identity for this conversation");
+            not_sent(
+                &event_tx,
+                REACTION,
+                "no Signal identity for this conversation",
+            );
             return;
         };
-        drive_reaction(manager.send_message(recipient, message, ts), &event_tx).await;
+        drive_fire_and_forget(
+            manager.send_message(recipient, message, ts),
+            REACTION,
+            &event_tx,
+        )
+        .await;
     }
 }
 
-fn reaction_failed(event_tx: &mpsc::UnboundedSender<EngineEvent>, why: &str) {
+/// Status-bar names of the fire-and-forget operations.
+const REACTION: &str = "Reaction";
+const DELETE: &str = "Delete";
+
+/// Report a fire-and-forget operation that did not go out.
+fn not_sent(event_tx: &mpsc::UnboundedSender<EngineEvent>, what: &str, why: &str) {
     emit(
         event_tx,
-        SignalEvent::Error(format!("Reaction not sent: {why}")),
+        SignalEvent::Error(format!("{what} not sent: {why}")),
     );
 }
 
-/// Drive a reaction send with the KTD-4 timeout. Success is silent (no
-/// token to confirm); `Err` reports in the status bar; a timeout reports
-/// that delivery is unconfirmed and keeps driving, logging the late result.
-async fn drive_reaction<F, E>(send: F, event_tx: &mpsc::UnboundedSender<EngineEvent>)
-where
+/// Drive a fire-and-forget send (reactions, remote deletes) with the KTD-4
+/// timeout. Success is silent (no token to confirm); `Err` reports in the
+/// status bar; a timeout reports that delivery is unconfirmed and keeps
+/// driving, logging the late result.
+async fn drive_fire_and_forget<F, E>(
+    send: F,
+    what: &str,
+    event_tx: &mpsc::UnboundedSender<EngineEvent>,
+) where
     F: std::future::Future<Output = Result<(), E>>,
     E: std::fmt::Display,
 {
     tokio::pin!(send);
     tokio::select! {
         result = &mut send => match result {
-            Ok(()) => debug_log::logf(format_args!("native reaction sent")),
+            Ok(()) => debug_log::logf(format_args!("native {what} sent")),
             Err(e) => {
-                debug_log::logf(format_args!("native reaction failed: {e}"));
-                reaction_failed(event_tx, &e.to_string());
+                debug_log::logf(format_args!("native {what} failed: {e}"));
+                not_sent(event_tx, what, &e.to_string());
             }
         },
         _ = tokio::time::sleep(SEND_TIMEOUT) => {
             emit(
                 event_tx,
-                SignalEvent::Error(
-                    "Reaction not confirmed after 30s; it may still be delivered".to_string(),
-                ),
+                SignalEvent::Error(format!(
+                    "{what} not confirmed after 30s; it may still be delivered"
+                )),
             );
             match send.await {
-                Ok(()) => debug_log::logf(format_args!("native reaction sent after timeout")),
+                Ok(()) => debug_log::logf(format_args!("native {what} sent after timeout")),
                 Err(e) => debug_log::logf(format_args!(
-                    "native reaction failed after timeout: {e}"
+                    "native {what} failed after timeout: {e}"
                 )),
             }
         }
+    }
+}
+
+/// One edit, one task (U15). Mirrors signal-cli, which sends an edit as a
+/// tracked `send` RPC: the app already rewrote the body locally and in the
+/// DB, the edit's token is in `pending.sends`, and the outcome arrives as
+/// SendTimestamp / SendFailed under the KTD-4 contract (`drive_send`).
+async fn send_edit(
+    mut manager: Manager<SqliteStore, Registered>,
+    edit: OutgoingEdit,
+    event_tx: mpsc::UnboundedSender<EngineEvent>,
+) {
+    let token = edit.token.clone();
+    let ts = edit.timestamp_ms;
+    let rich = wire_rich(&manager, &edit.rich).await;
+    let inner = outgoing::data_message(edit.body, ts, Vec::new(), rich);
+    if edit.is_group {
+        let Some((master_key, revision)) = resolve_group(&manager, &edit.recipient).await else {
+            debug_log::logf(format_args!(
+                "native edit: no master key for group {}",
+                debug_log::mask_phone(&edit.recipient)
+            ));
+            emit(&event_tx, SignalEvent::SendFailed { token });
+            return;
+        };
+        // group_v2 goes INSIDE the edit's data message (Signal clients and
+        // the native receive mapping read it there).
+        let inner = outgoing::with_group_context(inner, &master_key, revision);
+        let message = outgoing::edit_message(edit.target_timestamp, inner);
+        drive_send(
+            manager.send_message_to_group(&master_key, message, ts),
+            token,
+            ts,
+            event_tx,
+        )
+        .await;
+    } else {
+        let Some(recipient) = resolve_recipient(&manager, &edit.recipient).await else {
+            debug_log::logf(format_args!(
+                "native edit: no wire identity for {}",
+                debug_log::mask_phone(&edit.recipient)
+            ));
+            emit(&event_tx, SignalEvent::SendFailed { token });
+            return;
+        };
+        let message = outgoing::edit_message(edit.target_timestamp, inner);
+        drive_send(
+            manager.send_message(recipient, message, ts),
+            token,
+            ts,
+            event_tx,
+        )
+        .await;
+    }
+}
+
+/// One remote delete, one task (U15). Mirrors signal-cli's fire-and-forget
+/// `remoteDelete`: the app already tombstoned the message locally and in
+/// the DB, nothing is rolled back, and a failure surfaces only as an
+/// `Error` event (status bar).
+async fn send_delete(
+    mut manager: Manager<SqliteStore, Registered>,
+    delete: OutgoingDelete,
+    event_tx: mpsc::UnboundedSender<EngineEvent>,
+) {
+    let ts = delete.timestamp_ms;
+    let message = outgoing::delete_message(delete.target_timestamp, ts);
+    if delete.is_group {
+        let Some((master_key, revision)) = resolve_group(&manager, &delete.recipient).await else {
+            debug_log::logf(format_args!(
+                "native delete: no master key for group {}",
+                debug_log::mask_phone(&delete.recipient)
+            ));
+            not_sent(&event_tx, DELETE, "group not found");
+            return;
+        };
+        let message = outgoing::with_group_context(message, &master_key, revision);
+        drive_fire_and_forget(
+            manager.send_message_to_group(&master_key, message, ts),
+            DELETE,
+            &event_tx,
+        )
+        .await;
+    } else {
+        let Some(recipient) = resolve_recipient(&manager, &delete.recipient).await else {
+            debug_log::logf(format_args!(
+                "native delete: no wire identity for {}",
+                debug_log::mask_phone(&delete.recipient)
+            ));
+            not_sent(
+                &event_tx,
+                DELETE,
+                "no Signal identity for this conversation",
+            );
+            return;
+        };
+        drive_fire_and_forget(
+            manager.send_message(recipient, message, ts),
+            DELETE,
+            &event_tx,
+        )
+        .await;
     }
 }
 
@@ -823,8 +1005,53 @@ mod tests {
     #[tokio::test]
     async fn reaction_success_is_silent() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        drive_reaction(async { Ok::<(), String>(()) }, &tx).await;
+        drive_fire_and_forget(async { Ok::<(), String>(()) }, REACTION, &tx).await;
         assert!(rx.try_recv().is_err(), "no event for a delivered reaction");
+    }
+
+    /// U15 remote deletes share the fire-and-forget contract, named in the
+    /// status copy.
+    #[tokio::test]
+    async fn delete_failure_reports_an_error_not_a_send_failure() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        drive_fire_and_forget(async { Err::<(), String>("offline".into()) }, DELETE, &tx).await;
+        let event = rx.try_recv().expect("failure reported").event;
+        assert!(
+            matches!(&event, SignalEvent::Error(msg) if msg == "Delete not sent: offline"),
+            "got {event:?}"
+        );
+        assert!(rx.try_recv().is_err(), "exactly one event");
+    }
+
+    /// U15 edits ride the message token path (signal-cli tracks the edit's
+    /// `send` RPC id): Ok confirms the token with the wire timestamp, Err
+    /// fails it - never a status-bar Error.
+    #[tokio::test]
+    async fn edit_outcomes_use_the_send_token_contract() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let token = SendToken::new("1700000060000".to_string());
+        drive_send(
+            async { Ok::<(), String>(()) },
+            token.clone(),
+            1_700_000_060_000,
+            tx.clone(),
+        )
+        .await;
+        assert!(matches!(
+            rx.try_recv().unwrap().event,
+            SignalEvent::SendTimestamp { token: t, server_ts: 1_700_000_060_000 } if t == token
+        ));
+        drive_send(
+            async { Err::<(), String>("rejected".into()) },
+            token.clone(),
+            1_700_000_060_000,
+            tx,
+        )
+        .await;
+        assert!(matches!(
+            rx.try_recv().unwrap().event,
+            SignalEvent::SendFailed { token: t } if t == token
+        ));
     }
 
     /// A failed reaction reports in the status bar (signal-cli's RPC-error
@@ -832,7 +1059,12 @@ mod tests {
     #[tokio::test]
     async fn reaction_failure_reports_an_error_not_a_send_failure() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        drive_reaction(async { Err::<(), String>("rate limited".into()) }, &tx).await;
+        drive_fire_and_forget(
+            async { Err::<(), String>("rate limited".into()) },
+            REACTION,
+            &tx,
+        )
+        .await;
         let event = rx.try_recv().expect("failure reported").event;
         assert!(
             matches!(&event, SignalEvent::Error(msg) if msg == "Reaction not sent: rate limited"),
