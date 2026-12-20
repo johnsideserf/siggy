@@ -14,6 +14,7 @@
 //! late `Ok` still emits `SendTimestamp`, which upgrades the message
 //! Failed → Sent through the dedicated status route (the #486 lesson).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -32,6 +33,7 @@ use tokio::sync::mpsc;
 use crate::debug_log;
 use crate::signal::types::{SendToken, SignalEvent, UserStatus};
 
+use super::outgoing::{self, RichBody, WireRich};
 use super::supervisor::EngineEvent;
 
 /// KTD-4: native has no eventually-answering RPC peer; a hung websocket
@@ -39,7 +41,7 @@ use super::supervisor::EngineEvent;
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The adapter → engine send vocabulary (U12: 1:1 messages and username
-/// resolution; U13 adds group sends; U14 attachments; rich bodies U15).
+/// resolution; U13 adds group sends; U14 attachments; U15 rich bodies).
 pub enum SendCommand {
     Message {
         token: SendToken,
@@ -51,6 +53,8 @@ pub enum SendCommand {
         /// File to upload and link into the DataMessage; the body doubles
         /// as its caption (U14).
         attachment: Option<PathBuf>,
+        /// Mentions, styles, quote and link preview (U15).
+        rich: RichBody,
     },
     GroupMessage {
         token: SendToken,
@@ -63,6 +67,8 @@ pub enum SendCommand {
         /// File to upload and link into the DataMessage; the body doubles
         /// as its caption (U14).
         attachment: Option<PathBuf>,
+        /// Mentions, styles, quote and link preview (U15).
+        rich: RichBody,
     },
     ResolveUsername {
         username: String,
@@ -105,20 +111,19 @@ pub(super) async fn run_send_loop(
                 body,
                 timestamp_ms,
                 attachment,
+                rich,
             } => {
                 // Per-send Manager clone: sends are independent tasks, and
                 // one stuck 30s timeout must not serialize the rest.
                 let manager = manager.clone();
                 let event_tx = event_tx.clone();
-                tokio::task::spawn_local(send_one(
-                    manager,
-                    token,
-                    recipient,
+                let message = Outgoing {
                     body,
                     timestamp_ms,
                     attachment,
-                    event_tx,
-                ));
+                    rich,
+                };
+                tokio::task::spawn_local(send_one(manager, token, recipient, message, event_tx));
             }
             SendCommand::GroupMessage {
                 token,
@@ -126,19 +131,20 @@ pub(super) async fn run_send_loop(
                 body,
                 timestamp_ms,
                 attachment,
+                rich,
             } => {
                 // Per-send Manager clone: same isolation as 1:1 - one
                 // stuck 30s timeout must not serialize the rest.
                 let manager = manager.clone();
                 let event_tx = event_tx.clone();
-                tokio::task::spawn_local(send_group_one(
-                    manager,
-                    token,
-                    group_id,
+                let message = Outgoing {
                     body,
                     timestamp_ms,
                     attachment,
-                    event_tx,
+                    rich,
+                };
+                tokio::task::spawn_local(send_group_one(
+                    manager, token, group_id, message, event_tx,
                 ));
             }
             SendCommand::ResolveUsername { username } => {
@@ -248,14 +254,58 @@ async fn prepare_attachment(
         .map_err(|e| e.to_string())
 }
 
+/// The message half of a send command, carried into its task.
+struct Outgoing {
+    body: String,
+    timestamp_ms: u64,
+    attachment: Option<PathBuf>,
+    rich: RichBody,
+}
+
+/// Resolve a [`RichBody`]'s conversation keys to ACIs (the same lookup the
+/// recipient goes through) and upload its preview thumbnail, then build
+/// the wire fields. Never fails the send: an unresolvable key drops only
+/// its own range or the quote, and a failed thumbnail upload drops only the
+/// image (the preview keeps its text).
+async fn wire_rich(manager: &Manager<SqliteStore, Registered>, rich: &RichBody) -> WireRich {
+    let mut acis = HashMap::new();
+    for key in rich.identity_keys() {
+        if let Some(aci) = resolve_aci(manager, key).await {
+            acis.insert(key.to_string(), aci);
+        }
+    }
+    let preview_image = match rich.preview_image() {
+        Some(path) => match prepare_attachment(manager, path).await {
+            Ok(pointer) => Some(pointer),
+            Err(e) => {
+                debug_log::logf(format_args!(
+                    "native send: preview image dropped, upload failed: {e}"
+                ));
+                None
+            }
+        },
+        None => None,
+    };
+    outgoing::resolve_rich(rich, |key| acis.get(key).copied(), preview_image)
+}
+
+/// Upload the optional attachment; `Err` fails the send honestly.
+async fn attachment_pointers(
+    manager: &Manager<SqliteStore, Registered>,
+    attachment: Option<&Path>,
+) -> Result<Vec<proto::AttachmentPointer>, String> {
+    match attachment {
+        Some(path) => Ok(vec![prepare_attachment(manager, path).await?]),
+        None => Ok(Vec::new()),
+    }
+}
+
 /// One send, one task: resolve → send with the KTD-4 timeout contract.
 async fn send_one(
     mut manager: Manager<SqliteStore, Registered>,
     token: SendToken,
     recipient_key: String,
-    body: String,
-    timestamp_ms: u64,
-    attachment: Option<PathBuf>,
+    outgoing: Outgoing,
     event_tx: mpsc::UnboundedSender<EngineEvent>,
 ) {
     let Some(recipient) = resolve_recipient(&manager, &recipient_key).await else {
@@ -266,23 +316,17 @@ async fn send_one(
         emit(&event_tx, SignalEvent::SendFailed { token });
         return;
     };
-    let mut attachments = Vec::new();
-    if let Some(path) = attachment {
-        match prepare_attachment(&manager, &path).await {
-            Ok(pointer) => attachments.push(pointer),
-            Err(e) => {
-                debug_log::logf(format_args!("native send: attachment failed: {e}"));
-                emit(&event_tx, SignalEvent::SendFailed { token });
-                return;
-            }
+    let attachments = match attachment_pointers(&manager, outgoing.attachment.as_deref()).await {
+        Ok(pointers) => pointers,
+        Err(e) => {
+            debug_log::logf(format_args!("native send: attachment failed: {e}"));
+            emit(&event_tx, SignalEvent::SendFailed { token });
+            return;
         }
-    }
-    let message = DataMessage {
-        body: Some(body),
-        timestamp: Some(timestamp_ms),
-        attachments,
-        ..Default::default()
     };
+    let rich = wire_rich(&manager, &outgoing.rich).await;
+    let timestamp_ms = outgoing.timestamp_ms;
+    let message = outgoing::data_message(outgoing.body, timestamp_ms, attachments, rich);
 
     drive_send(
         manager.send_message(recipient, message, timestamp_ms),
@@ -370,27 +414,25 @@ async fn resolve_group(
     )
 }
 
-/// Outgoing group DataMessage. presage's send_message_to_group fans the
-/// content body out to members as-is, so the group_v2 context must be set
-/// here or recipients render the message as a 1:1 (final-review finding,
-/// #643).
+/// Outgoing group DataMessage: the shared builder plus the group context.
+/// presage's send_message_to_group fans the content body out to members
+/// as-is, so the group_v2 context must be set here or recipients render
+/// the message as a 1:1 (final-review finding, #643).
 fn group_data_message(
     body: String,
     timestamp_ms: u64,
     master_key: &GroupMasterKeyBytes,
     revision: u32,
     attachments: Vec<proto::AttachmentPointer>,
+    rich: WireRich,
 ) -> DataMessage {
     DataMessage {
-        body: Some(body),
-        timestamp: Some(timestamp_ms),
-        attachments,
         group_v2: Some(proto::GroupContextV2 {
             master_key: Some(master_key.to_vec()),
             revision: Some(revision),
             ..Default::default()
         }),
-        ..Default::default()
+        ..outgoing::data_message(body, timestamp_ms, attachments, rich)
     }
 }
 
@@ -400,9 +442,7 @@ async fn send_group_one(
     mut manager: Manager<SqliteStore, Registered>,
     token: SendToken,
     group_id: String,
-    body: String,
-    timestamp_ms: u64,
-    attachment: Option<PathBuf>,
+    outgoing: Outgoing,
     event_tx: mpsc::UnboundedSender<EngineEvent>,
 ) {
     let Some((master_key, revision)) = resolve_group(&manager, &group_id).await else {
@@ -412,18 +452,24 @@ async fn send_group_one(
         emit(&event_tx, SignalEvent::SendFailed { token });
         return;
     };
-    let mut attachments = Vec::new();
-    if let Some(path) = attachment {
-        match prepare_attachment(&manager, &path).await {
-            Ok(pointer) => attachments.push(pointer),
-            Err(e) => {
-                debug_log::logf(format_args!("native group send: attachment failed: {e}"));
-                emit(&event_tx, SignalEvent::SendFailed { token });
-                return;
-            }
+    let attachments = match attachment_pointers(&manager, outgoing.attachment.as_deref()).await {
+        Ok(pointers) => pointers,
+        Err(e) => {
+            debug_log::logf(format_args!("native group send: attachment failed: {e}"));
+            emit(&event_tx, SignalEvent::SendFailed { token });
+            return;
         }
-    }
-    let message = group_data_message(body, timestamp_ms, &master_key, revision, attachments);
+    };
+    let rich = wire_rich(&manager, &outgoing.rich).await;
+    let timestamp_ms = outgoing.timestamp_ms;
+    let message = group_data_message(
+        outgoing.body,
+        timestamp_ms,
+        &master_key,
+        revision,
+        attachments,
+        rich,
+    );
     drive_send(
         manager.send_message_to_group(&master_key, message, timestamp_ms),
         token,
@@ -440,16 +486,24 @@ async fn send_group_one(
 /// Note to Self (Tier-3 finding, #642): the account's own number never
 /// appears in the synced contact list, so it must resolve from the
 /// registration data before the contacts walk gets a chance to fail it.
-fn own_aci_for_number(number: &str, own_e164: &str, own_aci: Uuid) -> Option<ServiceId> {
-    (number == own_e164).then(|| Aci::from(own_aci).into())
+fn own_aci_for_number(number: &str, own_e164: &str, own_aci: Uuid) -> Option<Uuid> {
+    (number == own_e164).then_some(own_aci)
 }
 
 async fn resolve_recipient(
     manager: &Manager<SqliteStore, Registered>,
     key: &str,
 ) -> Option<ServiceId> {
+    resolve_aci(manager, key)
+        .await
+        .map(|uuid| Aci::from(uuid).into())
+}
+
+/// Conversation key → ACI: the lookup behind both recipients and the
+/// identities inside a rich body (mention targets, quote authors, U15).
+async fn resolve_aci(manager: &Manager<SqliteStore, Registered>, key: &str) -> Option<Uuid> {
     match classify_recipient(key) {
-        RecipientKind::Aci(uuid) => Some(Aci::from(uuid).into()),
+        RecipientKind::Aci(uuid) => Some(uuid),
         RecipientKind::Number(number) => {
             let data = manager.registration_data();
             let own_e164 = data
@@ -469,7 +523,7 @@ async fn resolve_recipient(
             };
             for contact in contacts.flatten() {
                 if super::supervisor::contact_e164(&contact).as_deref() == Some(number.as_str()) {
-                    return Some(Aci::from(contact.uuid).into());
+                    return Some(contact.uuid);
                 }
             }
             None
@@ -523,7 +577,7 @@ mod tests {
         let own_aci: Uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".parse().unwrap();
         assert_eq!(
             own_aci_for_number("+15551234567", "+15551234567", own_aci),
-            Some(Aci::from(own_aci).into())
+            Some(own_aci)
         );
     }
 
@@ -603,7 +657,14 @@ mod tests {
     #[test]
     fn group_data_message_carries_group_context() {
         let mk: GroupMasterKeyBytes = [7u8; 32];
-        let dm = group_data_message("hi".to_string(), 1_700_000_000_000, &mk, 42, Vec::new());
+        let dm = group_data_message(
+            "hi".to_string(),
+            1_700_000_000_000,
+            &mk,
+            42,
+            Vec::new(),
+            WireRich::default(),
+        );
         let ctx = dm.group_v2.expect("group_v2 must be set");
         assert_eq!(ctx.master_key.as_deref(), Some(&mk[..]));
         assert_eq!(ctx.revision, Some(42));
@@ -628,7 +689,45 @@ mod tests {
             &mk,
             42,
             vec![pointer.clone()],
+            WireRich::default(),
         );
         assert_eq!(dm.attachments, vec![pointer]);
+    }
+
+    /// U15: mentions, styles, quote and preview ride group sends too - the
+    /// group builder layers group_v2 over the shared one, it does not
+    /// replace it.
+    #[test]
+    fn group_data_message_carries_rich_fields() {
+        let mk: GroupMasterKeyBytes = [7u8; 32];
+        let rich = WireRich {
+            body_ranges: vec![proto::BodyRange {
+                start: Some(0),
+                length: Some(1),
+                associated_value: Some(proto::body_range::AssociatedValue::MentionAci(
+                    "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_string(),
+                )),
+            }],
+            quote: Some(proto::data_message::Quote {
+                id: Some(5),
+                ..Default::default()
+            }),
+            preview: vec![proto::Preview {
+                url: Some("https://example.com".to_string()),
+                ..Default::default()
+            }],
+        };
+        let dm = group_data_message(
+            "\u{FFFC} hi".to_string(),
+            1_700_000_000_000,
+            &mk,
+            42,
+            Vec::new(),
+            rich.clone(),
+        );
+        assert_eq!(dm.body_ranges, rich.body_ranges);
+        assert_eq!(dm.quote, rich.quote);
+        assert_eq!(dm.preview, rich.preview);
+        assert!(dm.group_v2.is_some());
     }
 }

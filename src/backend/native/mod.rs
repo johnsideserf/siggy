@@ -5,11 +5,14 @@
 //! linking and the store-backed link-state probe ([`linking`]); U11 adds
 //! the receive path: the pure mapping layer ([`receive`]), the durable
 //! journal ([`journal`], KTD-2), and the stream supervisor
-//! ([`supervisor`]). Sending remains an honest stub until U12.
+//! ([`supervisor`]). U12 adds the send path ([`send`]), U13/U14 extend it
+//! to groups and attachments, and U15 builds rich outgoing bodies in the
+//! pure [`outgoing`] layer.
 
 pub mod attachments;
 pub mod journal;
 pub mod linking;
+pub mod outgoing;
 pub mod receive;
 pub mod runtime;
 pub mod send;
@@ -144,10 +147,10 @@ impl Backend for NativeBackend {
 
     /// U12: 1:1 messages and username resolution route over the engine
     /// thread's command channel; U13: groups now route as well; U14:
-    /// attachments ride the same commands. Everything else states its unit
+    /// attachments ride the same commands; U15: rich bodies (mentions,
+    /// styles, quotes, link previews) too. Everything else states its unit
     /// honestly instead of silently dropping the request (KTD-10 spirit):
-    /// rich bodies U15, reactions/edits/deletes U15, receipt/typing/profile
-    /// tail U16+.
+    /// reactions/edits/deletes U15, receipt/typing/profile tail U16+.
     async fn dispatch(&mut self, app: &mut App, req: SendRequest) {
         match req {
             SendRequest::Message {
@@ -155,11 +158,13 @@ impl Backend for NativeBackend {
                 body,
                 is_group,
                 local_ts_ms,
+                mentions,
+                text_styles,
                 attachment,
-                ..
-                // mentions/text_styles/quote/preview deferred to U15: the
-                // body still carries the display text, so the message
-                // sends as plain text until rich bodies land.
+                preview,
+                quote_timestamp,
+                quote_author,
+                quote_body,
             } => {
                 if self.engine.is_none() {
                     app.status_message = "native engine: not connected".to_string();
@@ -177,6 +182,12 @@ impl Backend for NativeBackend {
                     .sends
                     .insert(token.clone(), (recipient.clone(), local_ts_ms));
                 let attachment_path = attachment.clone();
+                let rich = outgoing::RichBody::from_request(
+                    mentions,
+                    text_styles,
+                    preview,
+                    (quote_timestamp, quote_author, quote_body),
+                );
                 let command = if is_group {
                     send::SendCommand::GroupMessage {
                         token: token.clone(),
@@ -184,6 +195,7 @@ impl Backend for NativeBackend {
                         body,
                         timestamp_ms: wire_ts as u64,
                         attachment,
+                        rich,
                     }
                 } else {
                     send::SendCommand::Message {
@@ -192,6 +204,7 @@ impl Backend for NativeBackend {
                         body,
                         timestamp_ms: wire_ts as u64,
                         attachment,
+                        rich,
                     }
                 };
                 if engine.commands.send(command).is_err() {
@@ -703,6 +716,134 @@ mod tests {
             Some(std::path::Path::new("/tmp/y.jpg"))
         );
         assert_eq!(app.pending.sends.len(), 2);
+    }
+
+    const BOB_ACI: &str = "0f0f0f0f-1111-2222-3333-444444444444";
+
+    fn rich_req(recipient: &str, is_group_flag: bool) -> SendRequest {
+        let mut req = message_req(recipient, "hey \u{FFFC} look", 1);
+        if let SendRequest::Message {
+            is_group,
+            mentions,
+            text_styles,
+            preview,
+            quote_timestamp,
+            quote_author,
+            quote_body,
+            ..
+        } = &mut req
+        {
+            *is_group = is_group_flag;
+            *mentions = vec![(4, BOB_ACI.into())];
+            *text_styles = vec![(6, 4, crate::signal::types::StyleType::Italic)];
+            *preview = Some(crate::signal::types::LinkPreview {
+                url: "https://example.com".into(),
+                title: Some("Example".into()),
+                description: Some("desc".into()),
+                image_path: None,
+                image_created_by_siggy: false,
+            });
+            *quote_timestamp = Some(1_699_999_990_000);
+            *quote_author = Some("+15559876543".into());
+            *quote_body = Some("original".into());
+        }
+        req
+    }
+
+    fn assert_rich_carried(rich: &outgoing::RichBody) {
+        assert_eq!(rich.mentions, vec![(4, BOB_ACI.to_string())]);
+        assert_eq!(
+            rich.text_styles,
+            vec![(6, 4, crate::signal::types::StyleType::Italic)]
+        );
+        assert_eq!(
+            rich.quote,
+            Some(outgoing::QuoteRef {
+                timestamp_ms: 1_699_999_990_000,
+                author: "+15559876543".into(),
+                body: "original".into(),
+            })
+        );
+        let preview = rich.preview.as_ref().expect("preview carried");
+        assert_eq!(preview.url, "https://example.com");
+        assert_eq!(preview.title.as_deref(), Some("Example"));
+        assert_eq!(preview.description.as_deref(), Some("desc"));
+    }
+
+    /// U15: mentions, styles, quote and preview are no longer dropped at
+    /// the adapter boundary - they reach the engine command channel.
+    #[tokio::test]
+    async fn dispatch_carries_rich_fields_to_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+
+        backend
+            .dispatch(&mut app, rich_req("+15550001111", false))
+            .await;
+        let send::SendCommand::Message { rich, body, .. } = command_rx.try_recv().unwrap() else {
+            panic!("expected Message command");
+        };
+        assert_eq!(body, "hey \u{FFFC} look");
+        assert_rich_carried(&rich);
+
+        backend
+            .dispatch(&mut app, rich_req("Z3JvdXBpZA==", true))
+            .await;
+        let send::SendCommand::GroupMessage { rich, .. } = command_rx.try_recv().unwrap() else {
+            panic!("expected GroupMessage command");
+        };
+        assert_rich_carried(&rich);
+    }
+
+    /// Composer → engine, end to end: the mention offset and style range
+    /// the composer computes (UTF-16, emoji before them) land on the
+    /// placeholder and the styled word in the DataMessage the builder
+    /// makes from the command.
+    #[tokio::test]
+    async fn composer_rich_text_reaches_the_wire_at_utf16_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        app.store
+            .get_or_create_conversation("+15550001111", "Bob", false, &app.db);
+        app.active_conversation = Some("+15550001111".to_string());
+        app.autocomplete.pending_mentions = vec![("Bob".to_string(), Some(BOB_ACI.to_string()))];
+        app.input.buffer = "👋🏽 hi @Bob *look*".to_string();
+        app.input.cursor = app.input.buffer.len();
+
+        let req = app.handle_input().expect("composer produced a send");
+        backend.dispatch(&mut app, req).await;
+        let send::SendCommand::Message {
+            body,
+            rich,
+            timestamp_ms,
+            ..
+        } = command_rx.try_recv().unwrap()
+        else {
+            panic!("expected Message command");
+        };
+
+        let wire = outgoing::resolve_rich(&rich, |key| key.parse().ok(), None);
+        let dm = outgoing::data_message(body, timestamp_ms, vec![], wire);
+        let units: Vec<u16> = dm.body.as_deref().unwrap().encode_utf16().collect();
+        let [mention, style] = &dm.body_ranges[..] else {
+            panic!("expected one mention and one style: {:?}", dm.body_ranges);
+        };
+        let at = |r: &presage::libsignal_service::proto::BodyRange| {
+            let start = r.start.unwrap() as usize;
+            String::from_utf16(&units[start..start + r.length.unwrap() as usize]).unwrap()
+        };
+        assert_eq!(at(mention), "\u{FFFC}");
+        assert_eq!(
+            mention.associated_value,
+            Some(
+                presage::libsignal_service::proto::body_range::AssociatedValue::MentionAci(
+                    BOB_ACI.to_string()
+                )
+            )
+        );
+        assert_eq!(at(style), "look");
     }
 
     #[tokio::test]
