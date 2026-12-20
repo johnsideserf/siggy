@@ -148,10 +148,12 @@ impl Backend for NativeBackend {
     /// U12: 1:1 messages and username resolution route over the engine
     /// thread's command channel; U13: groups now route as well; U14:
     /// attachments ride the same commands; U15: rich bodies (mentions,
-    /// styles, quotes, link previews) too, and reactions route as their
-    /// own fire-and-forget command. Everything else states its unit
-    /// honestly instead of silently dropping the request (KTD-10 spirit):
-    /// edits/deletes U15, receipt/typing/profile tail U16+.
+    /// styles, quotes, link previews) too; reactions and remote deletes
+    /// route as fire-and-forget commands and edits as token-tracked ones,
+    /// matching what the signal-cli adapter does for each. Everything else
+    /// (the U16+ tail: typing, receipts, timers, message requests, blocking,
+    /// pins, polls, identities, profile, group admin) states its unit
+    /// honestly instead of silently dropping the request (KTD-10 spirit).
     async fn dispatch(&mut self, app: &mut App, req: SendRequest) {
         match req {
             SendRequest::Message {
@@ -265,6 +267,93 @@ impl Backend for NativeBackend {
                 });
                 if engine.commands.send(command).is_err() {
                     app.status_message = "Reaction not sent: native engine stopped".to_string();
+                }
+            }
+            SendRequest::Edit {
+                recipient,
+                body,
+                is_group,
+                edit_timestamp,
+                local_ts_ms,
+                mentions,
+                text_styles,
+                quote_timestamp,
+                quote_author,
+                quote_body,
+            } => {
+                // The app already rewrote the body locally and in the DB
+                // (try_send_edit). Tracking mirrors signal-cli, which sends
+                // an edit as a `send` RPC and registers its id with
+                // (recipient, local_ts_ms); here the wire timestamp is the
+                // token (KTD-4).
+                let Ok(target_timestamp) = u64::try_from(edit_timestamp) else {
+                    app.status_message = "Edit not sent: invalid target message".to_string();
+                    return;
+                };
+                if self.engine.is_none() {
+                    app.status_message = "Edit not sent: not connected".to_string();
+                    return;
+                }
+                let wire_ts = self.next_wire_ts();
+                let engine = self.engine.as_ref().expect("checked above");
+                let token = crate::signal::types::SendToken::new(wire_ts.to_string());
+                debug_log::logf(format_args!(
+                    "native edit: to={} group={is_group} target={edit_timestamp} wire_ts={wire_ts}",
+                    debug_log::mask_phone(&recipient)
+                ));
+                app.pending
+                    .sends
+                    .insert(token.clone(), (recipient.clone(), local_ts_ms));
+                let rich = outgoing::RichBody::from_request(
+                    mentions,
+                    text_styles,
+                    None,
+                    (quote_timestamp, quote_author, quote_body),
+                );
+                let command = send::SendCommand::Edit(send::OutgoingEdit {
+                    token: token.clone(),
+                    recipient,
+                    is_group,
+                    target_timestamp,
+                    body,
+                    rich,
+                    timestamp_ms: wire_ts as u64,
+                });
+                if engine.commands.send(command).is_err() {
+                    app.pending.sends.remove(&token);
+                    app.status_message = "Edit not sent: native engine stopped".to_string();
+                }
+            }
+            SendRequest::RemoteDelete {
+                recipient,
+                is_group,
+                target_timestamp,
+            } => {
+                // The app already tombstoned the message locally and in the
+                // DB; like signal-cli's remoteDelete this is fire-and-forget:
+                // no pending send token, failures reach the status bar.
+                let Ok(target_timestamp) = u64::try_from(target_timestamp) else {
+                    app.status_message = "Delete not sent: invalid target message".to_string();
+                    return;
+                };
+                if self.engine.is_none() {
+                    app.status_message = "Delete not sent: not connected".to_string();
+                    return;
+                }
+                let wire_ts = self.next_wire_ts();
+                let engine = self.engine.as_ref().expect("checked above");
+                debug_log::logf(format_args!(
+                    "native delete: to={} group={is_group} target={target_timestamp} wire_ts={wire_ts}",
+                    debug_log::mask_phone(&recipient)
+                ));
+                let command = send::SendCommand::RemoteDelete(send::OutgoingDelete {
+                    recipient,
+                    is_group,
+                    target_timestamp,
+                    timestamp_ms: wire_ts as u64,
+                });
+                if engine.commands.send(command).is_err() {
+                    app.status_message = "Delete not sent: native engine stopped".to_string();
                 }
             }
             SendRequest::ResolveUsername { username } => match &self.engine {
@@ -1066,6 +1155,238 @@ mod tests {
             .dispatch(&mut app, reaction_req("+15550001111", false, false))
             .await;
         assert_eq!(app.status_message, "Reaction not sent: not connected");
+    }
+
+    // --- U15 PR 3: edits and remote deletes ---
+
+    fn edit_req(recipient: &str, is_group: bool) -> SendRequest {
+        SendRequest::Edit {
+            recipient: recipient.into(),
+            body: "fixed \u{FFFC}".into(),
+            is_group,
+            edit_timestamp: 1_700_000_010_000,
+            local_ts_ms: 1_700_000_060_000,
+            mentions: vec![(6, BOB_ACI.into())],
+            text_styles: vec![(0, 5, crate::signal::types::StyleType::Bold)],
+            quote_timestamp: Some(1_699_999_990_000),
+            quote_author: Some("+15559876543".into()),
+            quote_body: Some("original".into()),
+        }
+    }
+
+    fn delete_req(recipient: &str, is_group: bool) -> SendRequest {
+        SendRequest::RemoteDelete {
+            recipient: recipient.into(),
+            is_group,
+            target_timestamp: 1_700_000_010_000,
+        }
+    }
+
+    /// Edits are tracked exactly like signal-cli tracks the edit's `send`
+    /// RPC: a pending entry (recipient, local_ts_ms) under the send token,
+    /// here the wire timestamp (KTD-4).
+    #[tokio::test]
+    async fn dispatch_routes_edits_to_the_engine_with_a_send_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        let status_before = app.status_message.clone();
+
+        backend
+            .dispatch(&mut app, edit_req("+15550001111", false))
+            .await;
+        let send::SendCommand::Edit(edit) = command_rx.try_recv().unwrap() else {
+            panic!("expected Edit command");
+        };
+        assert_eq!(edit.recipient, "+15550001111");
+        assert!(!edit.is_group);
+        assert_eq!(edit.target_timestamp, 1_700_000_010_000);
+        assert_eq!(edit.body, "fixed \u{FFFC}");
+        assert_eq!(edit.token.to_string(), edit.timestamp_ms.to_string());
+        assert_eq!(edit.rich.mentions, vec![(6, BOB_ACI.to_string())]);
+        assert_eq!(
+            edit.rich.text_styles,
+            vec![(0, 5, crate::signal::types::StyleType::Bold)]
+        );
+        assert_eq!(
+            edit.rich.quote.as_ref().map(|q| q.timestamp_ms),
+            Some(1_699_999_990_000)
+        );
+        assert!(edit.rich.preview.is_none(), "edits carry no preview");
+        assert_eq!(
+            app.pending.sends.get(&edit.token),
+            Some(&("+15550001111".to_string(), 1_700_000_060_000)),
+            "same pending entry signal-cli registers for an edit"
+        );
+        assert_eq!(app.status_message, status_before, "no capability copy");
+
+        backend
+            .dispatch(&mut app, edit_req("Z3JvdXBpZA==", true))
+            .await;
+        let send::SendCommand::Edit(group_edit) = command_rx.try_recv().unwrap() else {
+            panic!("expected Edit command");
+        };
+        assert!(group_edit.is_group);
+        assert_eq!(group_edit.recipient, "Z3JvdXBpZA==");
+        assert!(group_edit.timestamp_ms > edit.timestamp_ms, "KTD-4 clock");
+        assert_eq!(app.pending.sends.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn edit_with_dead_engine_thread_reports_and_drops_its_pending_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, command_rx, mut backend) = engine_backend();
+        drop(command_rx);
+
+        backend
+            .dispatch(&mut app, edit_req("+15550001111", false))
+            .await;
+        assert_eq!(app.status_message, "Edit not sent: native engine stopped");
+        assert!(
+            app.pending.sends.is_empty(),
+            "no confirmation will ever arrive; the entry must not leak"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_without_engine_reports_not_connected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let mut backend = NativeBackend::new();
+        backend
+            .dispatch(&mut app, edit_req("+15550001111", false))
+            .await;
+        assert_eq!(app.status_message, "Edit not sent: not connected");
+        assert!(app.pending.sends.is_empty());
+    }
+
+    /// Composer → engine for an edit of an own, already-confirmed message,
+    /// then both engine outcomes: as on signal-cli, the edit's token only
+    /// clears its pending entry - the edited row keeps its timestamp, body
+    /// and Sent status whether the edit is confirmed or fails.
+    #[tokio::test]
+    async fn edit_outcomes_leave_the_edited_row_alone_like_signal_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        let conv = "+15550001111";
+        app.store
+            .get_or_create_conversation(conv, "Bob", false, &app.db);
+        app.active_conversation = Some(conv.to_string());
+        app.input.buffer = "helo".to_string();
+        app.input.cursor = app.input.buffer.len();
+        let req = app.handle_input().expect("message send");
+        backend.dispatch(&mut app, req).await;
+        let send::SendCommand::Message { token, .. } = command_rx.try_recv().unwrap() else {
+            panic!("expected Message command");
+        };
+        let original_ts: i64 = token.to_string().parse().unwrap();
+        app.handle_signal_event(SignalEvent::SendTimestamp {
+            token,
+            server_ts: original_ts,
+        });
+
+        for outcome in ["confirmed", "failed"] {
+            // An edit's local_ts_ms is "now"; landing in the very
+            // millisecond of the original's wire ts would let the edit's
+            // confirmation match the row (impossible at human speed, and
+            // the same on signal-cli).
+            tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+            app.editing_message = Some((original_ts, conv.to_string()));
+            app.input.buffer = format!("hello ({outcome})");
+            app.input.cursor = app.input.buffer.len();
+            let req = app.handle_input().expect("edit send");
+            backend.dispatch(&mut app, req).await;
+            let send::SendCommand::Edit(edit) = command_rx.try_recv().unwrap() else {
+                panic!("expected Edit command");
+            };
+            assert_eq!(
+                edit.target_timestamp as i64, original_ts,
+                "targets the original"
+            );
+            let event = if outcome == "confirmed" {
+                SignalEvent::SendTimestamp {
+                    token: edit.token.clone(),
+                    server_ts: edit.timestamp_ms as i64,
+                }
+            } else {
+                SignalEvent::SendFailed {
+                    token: edit.token.clone(),
+                }
+            };
+            app.handle_signal_event(event);
+
+            assert!(app.pending.sends.is_empty(), "{outcome}: entry cleared");
+            let msg = app.store.conversations[conv].messages.last().unwrap();
+            assert_eq!(msg.timestamp_ms, original_ts, "{outcome}: id unchanged");
+            assert_eq!(msg.body, format!("hello ({outcome})"));
+            assert!(msg.is_edited);
+            assert_eq!(
+                msg.status,
+                Some(crate::signal::types::MessageStatus::Sent),
+                "{outcome}: status untouched"
+            );
+        }
+    }
+
+    /// Remote deletes are fire-and-forget like signal-cli's remoteDelete.
+    #[tokio::test]
+    async fn dispatch_routes_remote_deletes_without_a_send_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        let status_before = app.status_message.clone();
+
+        backend
+            .dispatch(&mut app, delete_req("+15550001111", false))
+            .await;
+        let send::SendCommand::RemoteDelete(first) = command_rx.try_recv().unwrap() else {
+            panic!("expected RemoteDelete command");
+        };
+        assert_eq!(
+            first,
+            send::OutgoingDelete {
+                recipient: "+15550001111".into(),
+                is_group: false,
+                target_timestamp: 1_700_000_010_000,
+                timestamp_ms: first.timestamp_ms,
+            }
+        );
+
+        backend
+            .dispatch(&mut app, delete_req("Z3JvdXBpZA==", true))
+            .await;
+        let send::SendCommand::RemoteDelete(second) = command_rx.try_recv().unwrap() else {
+            panic!("expected RemoteDelete command");
+        };
+        assert!(second.is_group);
+        assert!(second.timestamp_ms > first.timestamp_ms, "KTD-4 clock");
+        assert!(app.pending.sends.is_empty(), "no send token");
+        assert_eq!(app.status_message, status_before, "no capability copy");
+    }
+
+    #[tokio::test]
+    async fn remote_delete_with_dead_engine_thread_reports_honestly() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, command_rx, mut backend) = engine_backend();
+        drop(command_rx);
+        backend
+            .dispatch(&mut app, delete_req("+15550001111", false))
+            .await;
+        assert_eq!(app.status_message, "Delete not sent: native engine stopped");
+    }
+
+    #[tokio::test]
+    async fn remote_delete_without_engine_reports_not_connected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let mut backend = NativeBackend::new();
+        backend
+            .dispatch(&mut app, delete_req("+15550001111", false))
+            .await;
+        assert_eq!(app.status_message, "Delete not sent: not connected");
     }
 
     /// Reacting to MY OWN message: the app names the target author by the

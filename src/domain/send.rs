@@ -11,11 +11,10 @@ use std::path::PathBuf;
 use crate::signal::types::{LinkPreview, StyleType};
 
 /// A request from the UI to the main loop to send something.
-// Under the native feature the U12 adapter routes Message/ResolveUsername
-// but the rest of the vocabulary is still capability-gated, so field-read
-// analysis flags those variants' payloads. Fields become read again as
-// U13-U15 land each family; drop the allow when the vocabulary is fully
-// routed.
+// Under the native feature the adapter routes messages, username lookup,
+// reactions, edits and remote deletes (U12-U15), but the U16+ tail is still
+// capability-gated, so field-read analysis flags those variants' payloads.
+// Drop the allow when the vocabulary is fully routed.
 #[cfg_attr(feature = "native-backend", allow(dead_code))]
 pub enum SendRequest {
     Message {
