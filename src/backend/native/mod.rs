@@ -148,9 +148,10 @@ impl Backend for NativeBackend {
     /// U12: 1:1 messages and username resolution route over the engine
     /// thread's command channel; U13: groups now route as well; U14:
     /// attachments ride the same commands; U15: rich bodies (mentions,
-    /// styles, quotes, link previews) too. Everything else states its unit
+    /// styles, quotes, link previews) too, and reactions route as their
+    /// own fire-and-forget command. Everything else states its unit
     /// honestly instead of silently dropping the request (KTD-10 spirit):
-    /// reactions/edits/deletes U15, receipt/typing/profile tail U16+.
+    /// edits/deletes U15, receipt/typing/profile tail U16+.
     async fn dispatch(&mut self, app: &mut App, req: SendRequest) {
         match req {
             SendRequest::Message {
@@ -225,6 +226,45 @@ impl Backend for NativeBackend {
                         app.pending_paste_cleanups
                             .insert(token.clone(), (path, sentinel));
                     }
+                }
+            }
+            SendRequest::Reaction {
+                conv_id,
+                emoji,
+                is_group,
+                target_author,
+                target_timestamp,
+                remove,
+            } => {
+                // The app already applied the reaction locally and in the
+                // DB (prepare_reaction_send_emoji); like signal-cli's
+                // sendReaction this is fire-and-forget: no pending send
+                // token, and a failure only reaches the status bar.
+                let Ok(target_timestamp) = u64::try_from(target_timestamp) else {
+                    app.status_message = "Reaction not sent: invalid target message".to_string();
+                    return;
+                };
+                if self.engine.is_none() {
+                    app.status_message = "Reaction not sent: not connected".to_string();
+                    return;
+                }
+                let wire_ts = self.next_wire_ts();
+                let engine = self.engine.as_ref().expect("checked above");
+                debug_log::logf(format_args!(
+                    "native reaction: conv={} group={is_group} remove={remove} wire_ts={wire_ts}",
+                    debug_log::mask_phone(&conv_id)
+                ));
+                let command = send::SendCommand::Reaction(send::OutgoingReaction {
+                    conv_id,
+                    is_group,
+                    emoji,
+                    target_author,
+                    target_timestamp,
+                    remove,
+                    timestamp_ms: wire_ts as u64,
+                });
+                if engine.commands.send(command).is_err() {
+                    app.status_message = "Reaction not sent: native engine stopped".to_string();
                 }
             }
             SendRequest::ResolveUsername { username } => match &self.engine {
@@ -901,20 +941,164 @@ mod tests {
         backend
             .dispatch(
                 &mut app,
-                SendRequest::Reaction {
-                    conv_id: "+15550001111".into(),
-                    emoji: "x".into(),
+                SendRequest::Typing {
+                    recipient: "+15550001111".into(),
                     is_group: false,
-                    target_author: "+15550001111".into(),
-                    target_timestamp: 1,
-                    remove: false,
+                    stop: false,
                 },
             )
             .await;
         assert!(
-            app.status_message.contains("reactions"),
+            app.status_message.contains("typing indicators"),
             "capability copy names the operation: {}",
             app.status_message
+        );
+    }
+
+    // --- U15 PR 2: reactions ---
+
+    fn reaction_req(conv_id: &str, is_group: bool, remove: bool) -> SendRequest {
+        SendRequest::Reaction {
+            conv_id: conv_id.into(),
+            emoji: "👍".into(),
+            is_group,
+            target_author: "+15559876543".into(),
+            target_timestamp: 1_700_000_010_000,
+            remove,
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_routes_reactions_to_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        let status_before = app.status_message.clone();
+
+        backend
+            .dispatch(&mut app, reaction_req("+15550001111", false, false))
+            .await;
+        let send::SendCommand::Reaction(first) = command_rx.try_recv().unwrap() else {
+            panic!("expected Reaction command");
+        };
+        assert_eq!(
+            first,
+            send::OutgoingReaction {
+                conv_id: "+15550001111".into(),
+                is_group: false,
+                emoji: "👍".into(),
+                target_author: "+15559876543".into(),
+                target_timestamp: 1_700_000_010_000,
+                remove: false,
+                timestamp_ms: first.timestamp_ms,
+            }
+        );
+
+        backend
+            .dispatch(&mut app, reaction_req("Z3JvdXBpZA==", true, true))
+            .await;
+        let send::SendCommand::Reaction(second) = command_rx.try_recv().unwrap() else {
+            panic!("expected Reaction command");
+        };
+        assert_eq!(second.conv_id, "Z3JvdXBpZA==");
+        assert!(second.is_group);
+        assert!(second.remove);
+        assert!(
+            second.timestamp_ms > first.timestamp_ms,
+            "reactions take wire timestamps from the same KTD-4 clock"
+        );
+
+        assert!(
+            app.pending.sends.is_empty(),
+            "a reaction registers no send token (no Sent/Failed flips)"
+        );
+        assert_eq!(
+            app.status_message, status_before,
+            "no capability copy: reactions are routed now"
+        );
+    }
+
+    /// The reaction timestamps share the message clock: a reaction and a
+    /// message sent in the same millisecond still get distinct wire ids.
+    #[tokio::test]
+    async fn reactions_and_messages_share_the_wire_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        backend
+            .dispatch(&mut app, message_req("+15550001111", "hi", 1))
+            .await;
+        backend
+            .dispatch(&mut app, reaction_req("+15550001111", false, false))
+            .await;
+        let send::SendCommand::Message { timestamp_ms, .. } = command_rx.try_recv().unwrap() else {
+            panic!("expected Message command");
+        };
+        let send::SendCommand::Reaction(reaction) = command_rx.try_recv().unwrap() else {
+            panic!("expected Reaction command");
+        };
+        assert!(reaction.timestamp_ms > timestamp_ms);
+    }
+
+    #[tokio::test]
+    async fn reaction_with_dead_engine_thread_reports_honestly() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, command_rx, mut backend) = engine_backend();
+        drop(command_rx); // engine thread died
+
+        backend
+            .dispatch(&mut app, reaction_req("+15550001111", false, false))
+            .await;
+        assert_eq!(
+            app.status_message,
+            "Reaction not sent: native engine stopped"
+        );
+        assert!(app.pending.sends.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reaction_without_engine_reports_not_connected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let mut backend = NativeBackend::new();
+        backend
+            .dispatch(&mut app, reaction_req("+15550001111", false, false))
+            .await;
+        assert_eq!(app.status_message, "Reaction not sent: not connected");
+    }
+
+    /// Reacting to MY OWN message: the app names the target author by the
+    /// account number, and that key takes the engine's own-number branch
+    /// (own contacts never list the account itself, Tier-3 #642).
+    #[tokio::test]
+    async fn reaction_to_own_message_targets_the_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        app.store
+            .get_or_create_conversation("+15550001111", "Bob", false, &app.db);
+        app.active_conversation = Some("+15550001111".to_string());
+        app.input.buffer = "my own message".to_string();
+        app.input.cursor = app.input.buffer.len();
+        let message = app.handle_input().expect("composer produced a send");
+        backend.dispatch(&mut app, message).await;
+        let _ = command_rx.try_recv().unwrap(); // the message itself
+
+        let req = app
+            .prepare_reaction_send_emoji("👍")
+            .expect("reaction request for the focused (own) message");
+        backend.dispatch(&mut app, req).await;
+        let send::SendCommand::Reaction(reaction) = command_rx.try_recv().unwrap() else {
+            panic!("expected Reaction command");
+        };
+        assert_eq!(reaction.target_author, app.account);
+        let own_aci: presage::libsignal_service::prelude::Uuid =
+            "99999999-8888-7777-6666-555555555555".parse().unwrap();
+        assert_eq!(
+            send::own_aci_for_number(&reaction.target_author, &app.account, own_aci),
+            Some(own_aci),
+            "own-message reactions resolve through the own-number branch"
         );
     }
 }

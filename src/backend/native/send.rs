@@ -73,6 +73,27 @@ pub enum SendCommand {
     ResolveUsername {
         username: String,
     },
+    /// Emoji reaction or its removal, 1:1 or group (U15).
+    Reaction(OutgoingReaction),
+}
+
+/// One outgoing reaction as the adapter hands it to the engine (U15).
+/// Fire-and-forget like signal-cli's `sendReaction`: no send token, so it
+/// never marks any message Sent or Failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingReaction {
+    /// Conversation key (E.164 or ACI uuid), or with `is_group` the base64
+    /// group id.
+    pub conv_id: String,
+    pub is_group: bool,
+    pub emoji: String,
+    /// Conversation key of the reacted-to message's author; the account's
+    /// own number for the user's own messages.
+    pub target_author: String,
+    pub target_timestamp: u64,
+    pub remove: bool,
+    /// Wire timestamp, already uniqueness-adjusted by the adapter (KTD-4).
+    pub timestamp_ms: u64,
 }
 
 /// How a conversation key converts back to a wire identity (the reverse of
@@ -150,6 +171,12 @@ pub(super) async fn run_send_loop(
             SendCommand::ResolveUsername { username } => {
                 resolve_username(manager, &username, &event_tx).await;
             }
+            SendCommand::Reaction(reaction) => {
+                // Same per-send isolation as messages.
+                let manager = manager.clone();
+                let event_tx = event_tx.clone();
+                tokio::task::spawn_local(send_reaction(manager, reaction, event_tx));
+            }
         }
     }
 }
@@ -182,6 +209,12 @@ async fn ensure_manager<'a>(
                         emit(
                             event_tx,
                             SignalEvent::Error(format!("Username lookup failed: {e}")),
+                        );
+                    }
+                    SendCommand::Reaction(_) => {
+                        emit(
+                            event_tx,
+                            SignalEvent::Error(format!("Reaction not sent: {e}")),
                         );
                     }
                 }
@@ -426,14 +459,11 @@ fn group_data_message(
     attachments: Vec<proto::AttachmentPointer>,
     rich: WireRich,
 ) -> DataMessage {
-    DataMessage {
-        group_v2: Some(proto::GroupContextV2 {
-            master_key: Some(master_key.to_vec()),
-            revision: Some(revision),
-            ..Default::default()
-        }),
-        ..outgoing::data_message(body, timestamp_ms, attachments, rich)
-    }
+    outgoing::with_group_context(
+        outgoing::data_message(body, timestamp_ms, attachments, rich),
+        master_key,
+        revision,
+    )
 }
 
 /// One group send, one task: resolve the master key and revision, then
@@ -479,6 +509,100 @@ async fn send_group_one(
     .await;
 }
 
+/// One reaction, one task (U15). Mirrors signal-cli's fire-and-forget
+/// `sendReaction`: the app already applied the reaction locally and in the
+/// DB before dispatch, nothing is rolled back, and a failure surfaces only
+/// as an `Error` event (status bar), like signal-cli's RPC error path.
+async fn send_reaction(
+    mut manager: Manager<SqliteStore, Registered>,
+    reaction: OutgoingReaction,
+    event_tx: mpsc::UnboundedSender<EngineEvent>,
+) {
+    let Some(target_aci) = resolve_aci(&manager, &reaction.target_author).await else {
+        debug_log::logf(format_args!(
+            "native reaction: no ACI for target author {}",
+            debug_log::mask_phone(&reaction.target_author)
+        ));
+        reaction_failed(&event_tx, "no Signal identity for the message's author");
+        return;
+    };
+    let message = outgoing::reaction_message(
+        &reaction.emoji,
+        reaction.remove,
+        target_aci,
+        reaction.target_timestamp,
+        reaction.timestamp_ms,
+    );
+    let ts = reaction.timestamp_ms;
+    if reaction.is_group {
+        let Some((master_key, revision)) = resolve_group(&manager, &reaction.conv_id).await else {
+            debug_log::logf(format_args!(
+                "native reaction: no master key for group {}",
+                debug_log::mask_phone(&reaction.conv_id)
+            ));
+            reaction_failed(&event_tx, "group not found");
+            return;
+        };
+        let message = outgoing::with_group_context(message, &master_key, revision);
+        drive_reaction(
+            manager.send_message_to_group(&master_key, message, ts),
+            &event_tx,
+        )
+        .await;
+    } else {
+        let Some(recipient) = resolve_recipient(&manager, &reaction.conv_id).await else {
+            debug_log::logf(format_args!(
+                "native reaction: no wire identity for {}",
+                debug_log::mask_phone(&reaction.conv_id)
+            ));
+            reaction_failed(&event_tx, "no Signal identity for this conversation");
+            return;
+        };
+        drive_reaction(manager.send_message(recipient, message, ts), &event_tx).await;
+    }
+}
+
+fn reaction_failed(event_tx: &mpsc::UnboundedSender<EngineEvent>, why: &str) {
+    emit(
+        event_tx,
+        SignalEvent::Error(format!("Reaction not sent: {why}")),
+    );
+}
+
+/// Drive a reaction send with the KTD-4 timeout. Success is silent (no
+/// token to confirm); `Err` reports in the status bar; a timeout reports
+/// that delivery is unconfirmed and keeps driving, logging the late result.
+async fn drive_reaction<F, E>(send: F, event_tx: &mpsc::UnboundedSender<EngineEvent>)
+where
+    F: std::future::Future<Output = Result<(), E>>,
+    E: std::fmt::Display,
+{
+    tokio::pin!(send);
+    tokio::select! {
+        result = &mut send => match result {
+            Ok(()) => debug_log::logf(format_args!("native reaction sent")),
+            Err(e) => {
+                debug_log::logf(format_args!("native reaction failed: {e}"));
+                reaction_failed(event_tx, &e.to_string());
+            }
+        },
+        _ = tokio::time::sleep(SEND_TIMEOUT) => {
+            emit(
+                event_tx,
+                SignalEvent::Error(
+                    "Reaction not confirmed after 30s; it may still be delivered".to_string(),
+                ),
+            );
+            match send.await {
+                Ok(()) => debug_log::logf(format_args!("native reaction sent after timeout")),
+                Err(e) => debug_log::logf(format_args!(
+                    "native reaction failed after timeout: {e}"
+                )),
+            }
+        }
+    }
+}
+
 /// Conversation key → wire ServiceId (reverse KTD-6): uuid keys convert
 /// directly; E.164 keys resolve through the store's contact sync. An
 /// unresolvable number means contact sync has not supplied it yet - the
@@ -486,7 +610,7 @@ async fn send_group_one(
 /// Note to Self (Tier-3 finding, #642): the account's own number never
 /// appears in the synced contact list, so it must resolve from the
 /// registration data before the contacts walk gets a chance to fail it.
-fn own_aci_for_number(number: &str, own_e164: &str, own_aci: Uuid) -> Option<Uuid> {
+pub(super) fn own_aci_for_number(number: &str, own_e164: &str, own_aci: Uuid) -> Option<Uuid> {
     (number == own_e164).then_some(own_aci)
 }
 
@@ -692,6 +816,29 @@ mod tests {
             WireRich::default(),
         );
         assert_eq!(dm.attachments, vec![pointer]);
+    }
+
+    /// U15 reactions are fire-and-forget like signal-cli's sendReaction:
+    /// success emits nothing (no token, so no Sent/Failed status flips).
+    #[tokio::test]
+    async fn reaction_success_is_silent() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        drive_reaction(async { Ok::<(), String>(()) }, &tx).await;
+        assert!(rx.try_recv().is_err(), "no event for a delivered reaction");
+    }
+
+    /// A failed reaction reports in the status bar (signal-cli's RPC-error
+    /// path also lands as an Error event) and never as SendFailed.
+    #[tokio::test]
+    async fn reaction_failure_reports_an_error_not_a_send_failure() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        drive_reaction(async { Err::<(), String>("rate limited".into()) }, &tx).await;
+        let event = rx.try_recv().expect("failure reported").event;
+        assert!(
+            matches!(&event, SignalEvent::Error(msg) if msg == "Reaction not sent: rate limited"),
+            "got {event:?}"
+        );
+        assert!(rx.try_recv().is_err(), "exactly one event");
     }
 
     /// U15: mentions, styles, quote and preview ride group sends too - the
