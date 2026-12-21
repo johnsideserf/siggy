@@ -63,10 +63,11 @@ dirs = "7"
 uuid = { version = "1", features = ["v4"] }
 anyhow = "1"
 toml = "1.1"
-# 0.38, not latest: presage-store-sqlite pins libsqlite3-sys 0.36, and the
-# `links = "sqlite3"` constraint allows only one libsqlite3-sys in the graph
-# (spike finding, #639). Applies to both backends; revisit when presage bumps.
-rusqlite = { version = "0.38", features = ["bundled"] }
+# `links = "sqlite3"` allows only one libsqlite3-sys in the graph (#639), so
+# this must stay inside presage-store-sqlite's libsqlite3-sys range (widened
+# to ">=0.36, <0.41" on the fork, #776). 0.41 bundles SQLite >= 3.54: fixes
+# RUSTSEC-2026-0459 (#776) and the 3.51.1 unix-VFS close deadlock (#791).
+rusqlite = { version = "0.41", features = ["bundled"] }
 qrcode = "0.15"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 base64 = "0.23"

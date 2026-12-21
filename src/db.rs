@@ -3937,4 +3937,62 @@ mod tests {
             .unwrap();
         assert_eq!(count, 2);
     }
+
+    /// #791: SQLite 3.51.1 (bundled by libsqlite3-sys 0.36) has an ABBA
+    /// lock-order inversion in its unix VFS: closing the last connection of
+    /// a WAL database takes the inode lock and then the global VFS mutex
+    /// (`unixIsSharingShmNode`), while `unixClose` takes them the other way
+    /// round. Two connections to the same file closing at the same time can
+    /// deadlock the whole process (every later open queues on the global
+    /// mutex). Fixed upstream in SQLite 3.51.2. This stresses exactly that
+    /// path and fails, instead of hanging, if the deadlock happens.
+    #[test]
+    fn concurrent_wal_closes_do_not_deadlock() {
+        const THREADS: usize = 4;
+        const ROUNDS: usize = 500;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("close-race.db");
+        drop(Database::open(&path).unwrap()); // create + migrate once, WAL on
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..THREADS {
+            let path = path.clone();
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                for _ in 0..ROUNDS {
+                    let conn = Connection::open(&path).unwrap();
+                    conn.busy_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                    conn.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+                    let _: i64 = conn
+                        .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+                        .unwrap();
+                    drop(conn);
+                }
+                let _ = tx.send(());
+            });
+        }
+        drop(tx);
+        for done in 0..THREADS {
+            // Deadlocked threads never report; they're leaked, the test fails.
+            if rx.recv_timeout(std::time::Duration::from_secs(20)).is_err() {
+                panic!(
+                    "{} of {THREADS} threads stuck closing WAL connections: \
+                     SQLite unix-VFS close deadlock (#791), SQLite {}",
+                    THREADS - done,
+                    rusqlite::version()
+                );
+            }
+        }
+    }
+
+    /// #776: the bundled SQLite must carry the fixes for RUSTSEC-2026-0459
+    /// (< 3.54) and the #791 VFS deadlock (< 3.51.2).
+    #[test]
+    fn bundled_sqlite_is_at_least_3_54() {
+        assert!(
+            rusqlite::version_number() >= 3_054_000,
+            "bundled SQLite {} is older than 3.54.0",
+            rusqlite::version()
+        );
+    }
 }
