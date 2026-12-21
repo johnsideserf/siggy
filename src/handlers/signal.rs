@@ -403,11 +403,20 @@ fn resolve_incoming(app: &App, msg: &SignalMessage) -> Option<ResolvedMessage> {
     } else if msg.is_outgoing {
         // Outgoing 1:1 — conversation is keyed by recipient
         msg.destination.as_ref()?.clone()
+    } else if msg.source.is_empty() {
+        // An incoming 1:1 from nobody has no conversation (#896): the
+        // parser drops these, and an empty id must never become one.
+        crate::debug_log::log("1:1 message with no sender: dropped");
+        return None;
     } else {
         msg.source.clone()
     };
 
     let is_group = msg.group_id.is_some();
+    // A group message whose envelope named nobody (#896 follow-up): kept,
+    // from an unknown sender, with the empty id that already marks an
+    // author siggy cannot name. Never a contact or a cached name.
+    let unknown_sender = !msg.is_outgoing && msg.source.is_empty();
 
     // Conversation name: prefer message metadata, then the contact (else
     // profile, U16 PR D) name, then raw ID. For groups, source_name is the
@@ -426,6 +435,8 @@ fn resolve_incoming(app: &App, msg: &SignalMessage) -> Option<ResolvedMessage> {
 
     let sender_display = if msg.is_outgoing {
         "you".to_string()
+    } else if unknown_sender {
+        crate::conversation_store::UNKNOWN_SENDER.to_string()
     } else {
         msg.source_name
             .as_deref()
@@ -596,7 +607,7 @@ fn resolve_incoming(app: &App, msg: &SignalMessage) -> Option<ResolvedMessage> {
         None
     };
 
-    let source_to_remember = if !msg.is_outgoing {
+    let source_to_remember = if !msg.is_outgoing && !unknown_sender {
         Some(ContactIdentity {
             source: msg.source.clone(),
             source_uuid: msg.source_uuid.clone(),
@@ -1317,6 +1328,11 @@ fn sender_may_mutate(app: &App, conv_id: &str, target_timestamp: i64, sender: &s
         // a same-name group member must not pass (#862).
         if !msg_sender_id.is_empty() {
             return app.store.same_account(msg_sender_id, sender);
+        }
+        // A message whose envelope named nobody (#896 follow-up): no one
+        // can prove authorship, and the placeholder is not anyone's name.
+        if msg_sender == crate::conversation_store::UNKNOWN_SENDER {
+            return false;
         }
         // Rows from before the sender_id column (schema v6), and demo data,
         // carry only the display name: keep the old name match for those,

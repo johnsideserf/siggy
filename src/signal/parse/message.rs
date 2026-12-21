@@ -7,7 +7,7 @@ use chrono::DateTime;
 
 use crate::signal::types::*;
 
-use super::envelope::{envelope_source, sent_destination};
+use super::envelope::{dropped_no_sender, envelope_source, sent_destination};
 use super::helpers::{
     format_expiration, parse_attachment, parse_link_previews, parse_mentions, parse_text_styles,
 };
@@ -76,19 +76,30 @@ pub(super) fn parse_data_message(
     }
 
     // Shared early-return events (pin, unpin, remoteDelete, expirationUpdate, group UPDATE).
-    if let Some(event) = parse_data_payload_event(envelope, data, None, false) {
-        return Some(event);
+    if let Some(handled) = parse_data_payload_event(envelope, data, None, false) {
+        return handled;
     }
 
-    let source = envelope_source(envelope);
-    let source_name = envelope
-        .get("sourceName")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    let source_uuid = envelope
-        .get("sourceUuid")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+    // Decided before the body is parsed: that copies attachments to disk.
+    let (source, source_name, source_uuid) = match envelope_source(envelope) {
+        Some(source) => (
+            source,
+            envelope
+                .get("sourceName")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            envelope
+                .get("sourceUuid")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+        ),
+        // A group message from nobody is still a real message in a known
+        // group (KTD-2): kept, with an empty sender, which the handler
+        // shows as an unknown sender and never turns into a person.
+        None if has_group_id(data) => (String::new(), None, None),
+        // A 1:1 message from nobody has no conversation and nobody to reply to.
+        None => return dropped_no_sender("1:1 message"),
+    };
     let common = parse_common_message_fields(data, download_dir);
 
     Some(SignalEvent::MessageReceived(SignalMessage {
@@ -137,11 +148,14 @@ pub(super) fn parse_sent_sync(
 
     // Shared early-return events. Pass destination so conv_id falls back through
     // group_id -> destination -> sender (vs. group_id -> sender for receive).
-    if let Some(event) = parse_data_payload_event(envelope, sent, destination.clone(), true) {
-        return Some(event);
+    if let Some(handled) = parse_data_payload_event(envelope, sent, destination.clone(), true) {
+        return handled;
     }
 
-    let source = envelope_source(envelope);
+    // Our own transcript: it routes by group or destination, and the
+    // handler records our account as its author, so it needs no source
+    // (KTD-2: a source-less one is still our real message).
+    let source = envelope_source(envelope).unwrap_or_default();
     let common = parse_common_message_fields(sent, download_dir);
 
     Some(SignalEvent::MessageReceived(SignalMessage {
@@ -161,6 +175,15 @@ pub(super) fn parse_sent_sync(
         expires_in_seconds: common.expires_in_seconds,
         previews: common.previews,
     }))
+}
+
+/// Whether a `dataMessage` / `sentMessage` payload names its group. The
+/// same test [`parse_common_message_fields`] uses for `group_id`.
+fn has_group_id(data: &serde_json::Value) -> bool {
+    data.get("groupInfo")
+        .and_then(|g| g.get("groupId"))
+        .and_then(|v| v.as_str())
+        .is_some()
 }
 
 /// Fields extracted from the body of a `dataMessage` / `sentMessage` payload.
@@ -308,12 +331,17 @@ fn parse_common_message_fields(
 ///
 /// `is_outgoing` is true on the sync path (our own sent transcript). It
 /// cannot be read off `destination`: a group transcript has none (#892).
+///
+/// `None`: the payload is none of these kinds, so the caller parses it as
+/// a message. `Some(None)`: it is one of them and was dropped (no sender
+/// to attribute it to, or no group to update), so the caller must stop
+/// too rather than turn it into an empty message.
 fn parse_data_payload_event(
     envelope: &serde_json::Value,
     data: &serde_json::Value,
     destination: Option<String>,
     is_outgoing: bool,
-) -> Option<SignalEvent> {
+) -> Option<Option<SignalEvent>> {
     let group_id = data
         .get("groupInfo")
         .and_then(|g| g.get("groupId"))
@@ -325,6 +353,9 @@ fn parse_data_payload_event(
             .or_else(|| destination.clone())
             .unwrap_or_else(|| sender.to_string())
     };
+    // Pin, unpin and delete record who did them, so none survives an
+    // envelope that names nobody, group or not.
+    let sender = envelope_source(envelope);
 
     if let Some(pin) = data.get("pinMessage") {
         let target_author = pin
@@ -336,19 +367,21 @@ fn parse_data_payload_event(
             .get("targetSentTimestamp")
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
-        let sender = envelope_source(envelope);
+        let Some(sender) = sender else {
+            return Some(dropped_no_sender("pin"));
+        };
         let sender_name = envelope
             .get("sourceName")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
-        return Some(SignalEvent::PinReceived {
+        return Some(Some(SignalEvent::PinReceived {
             conv_id: resolve_conv_id(&sender),
             sender,
             sender_name,
             target_author,
             target_timestamp,
-        });
+        }));
     }
 
     if let Some(unpin) = data.get("unpinMessage") {
@@ -361,29 +394,33 @@ fn parse_data_payload_event(
             .get("targetSentTimestamp")
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
-        let sender = envelope_source(envelope);
+        let Some(sender) = sender else {
+            return Some(dropped_no_sender("unpin"));
+        };
         let sender_name = envelope
             .get("sourceName")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
-        return Some(SignalEvent::UnpinReceived {
+        return Some(Some(SignalEvent::UnpinReceived {
             conv_id: resolve_conv_id(&sender),
             sender,
             sender_name,
             target_author,
             target_timestamp,
-        });
+        }));
     }
 
     if let Some(remote_delete) = data.get("remoteDelete") {
         let target_timestamp = remote_delete.get("timestamp").and_then(|v| v.as_i64())?;
-        let sender = envelope_source(envelope);
-        return Some(SignalEvent::RemoteDeleteReceived {
+        let Some(sender) = sender else {
+            return Some(dropped_no_sender("remote delete"));
+        };
+        return Some(Some(SignalEvent::RemoteDeleteReceived {
             conv_id: resolve_conv_id(&sender),
             sender,
             target_timestamp,
-        });
+        }));
     }
 
     if data
@@ -391,15 +428,22 @@ fn parse_data_payload_event(
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
-        let sender = envelope_source(envelope);
-        let conv_id = resolve_conv_id(&sender);
+        // A timer change names no author: a group or our own transcript's
+        // destination is enough, and only a 1:1 one needs the sender.
+        let Some(conv_id) = group_id
+            .map(str::to_string)
+            .or_else(|| destination.clone())
+            .or(sender)
+        else {
+            return Some(dropped_no_sender("1:1 timer change"));
+        };
         let seconds = data
             .get("expiresInSeconds")
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
         let timestamp_ms = data.get("timestamp").and_then(|v| v.as_i64()).unwrap_or(0);
         let timestamp = DateTime::from_timestamp_millis(timestamp_ms).unwrap_or_default();
-        return Some(SignalEvent::ExpirationTimerChanged {
+        return Some(Some(SignalEvent::ExpirationTimerChanged {
             conv_id,
             is_group: group_id.is_some(),
             is_outgoing,
@@ -407,7 +451,7 @@ fn parse_data_payload_event(
             body: format_expiration(seconds),
             timestamp,
             timestamp_ms,
-        });
+        }));
     }
 
     // Group update with no body/reaction/remoteDelete -> system message.
@@ -423,20 +467,25 @@ fn parse_data_payload_event(
             && data.get("reaction").is_none()
             && data.get("remoteDelete").is_none()
         {
-            let conv_id = group_info
+            // No group named, no group to update: never one called "unknown".
+            let Some(conv_id) = group_info
                 .get("groupId")
                 .and_then(|v| v.as_str())
-                .unwrap_or("unknown")
-                .to_string();
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            else {
+                crate::debug_log::log("group update with no group id: dropped");
+                return Some(None);
+            };
             let timestamp_ms = data.get("timestamp").and_then(|v| v.as_i64()).unwrap_or(0);
             let timestamp = DateTime::from_timestamp_millis(timestamp_ms).unwrap_or_default();
-            return Some(SignalEvent::SystemMessage {
+            return Some(Some(SignalEvent::SystemMessage {
                 conv_id,
                 is_group: true,
                 body: "Group updated".to_string(),
                 timestamp,
                 timestamp_ms,
-            });
+            }));
         }
     }
 
@@ -461,7 +510,10 @@ fn parse_reaction(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let sender = envelope_source(envelope);
+    // A reaction is its author's, in a group as much as 1:1.
+    let Some(sender) = envelope_source(envelope) else {
+        return dropped_no_sender("reaction");
+    };
     let sender_name = envelope
         .get("sourceName")
         .and_then(|v| v.as_str())
@@ -501,7 +553,10 @@ pub(super) fn parse_reaction_sync(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let sender = envelope_source(envelope);
+    // The reaction is recorded as its author's (ours, on this path).
+    let Some(sender) = envelope_source(envelope) else {
+        return dropped_no_sender("sent reaction");
+    };
 
     let group_id = sent
         .get("groupInfo")
@@ -542,7 +597,11 @@ pub(super) fn parse_edit_message(
     let new_body = data.get("message").and_then(|v| v.as_str())?.to_string();
     let new_timestamp = data.get("timestamp").and_then(|v| v.as_i64()).unwrap_or(0);
 
-    let sender = envelope_source(envelope);
+    // The handler lets an edit touch only its sender's own rows (#866),
+    // so an edit from nobody has nothing it may change.
+    let Some(sender) = envelope_source(envelope) else {
+        return dropped_no_sender("edit");
+    };
     let sender_name = envelope
         .get("sourceName")
         .and_then(|v| v.as_str())

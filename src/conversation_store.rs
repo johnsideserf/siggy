@@ -492,6 +492,12 @@ pub(crate) fn short_name(number: &str) -> String {
 /// the string directly. See issue #453 for the history.
 pub const OUTGOING_SENDER: &str = "you";
 
+/// Display name for a group message whose envelope named no sender
+/// (#896 follow-up). Its `sender_id` stays empty, the marker siggy already
+/// uses for an author it cannot name (legacy rows, #866): never a
+/// conversation, a contact or a cached name.
+pub const UNKNOWN_SENDER: &str = "Unknown sender";
+
 /// Quoted reply context attached to a message.
 #[derive(Debug, Clone)]
 pub struct Quote {
@@ -581,6 +587,20 @@ impl DisplayMessage {
     /// `sender_id == "you"` cover demo data and legacy DB rows respectively.
     pub fn is_outgoing(&self) -> bool {
         self.status.is_some() || self.sender == OUTGOING_SENDER || self.sender_id == OUTGOING_SENDER
+    }
+
+    /// A group message whose envelope named no sender (#896 follow-up): an
+    /// empty `sender_id` under the [`UNKNOWN_SENDER`] placeholder. Nothing
+    /// can be addressed to its author, so reply, react, pin and vote refuse
+    /// it ([`Self::route_author`] would name our own account instead).
+    pub fn has_unknown_sender(&self) -> bool {
+        !self.is_outgoing() && self.sender_id.is_empty() && self.sender == UNKNOWN_SENDER
+    }
+
+    /// Status line for refusing `action` on a message whose sender is
+    /// unknown ([`Self::has_unknown_sender`]).
+    pub fn unknown_sender_refusal(action: &str) -> String {
+        format!("can't {action}: this message's sender is unknown")
     }
 
     /// Wire identifier suitable for routing replies / reactions / pin queries

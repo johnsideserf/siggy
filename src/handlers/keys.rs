@@ -41,8 +41,25 @@ use crate::list_overlay::{ListKeyAction, classify_list_key};
 // idempotent no-op, which is why one implementation serves all three sites.
 // ---------------------------------------------------------------------------
 
+/// Refuse `action` on the focused message when its sender is unknown
+/// (#896 follow-up), saying so on the status line. True when refused.
+pub(crate) fn refuse_unknown_sender(app: &mut App, action: &str) -> bool {
+    use crate::conversation_store::DisplayMessage;
+    if app
+        .selected_message()
+        .is_some_and(DisplayMessage::has_unknown_sender)
+    {
+        app.status_message = DisplayMessage::unknown_sender_refusal(action);
+        return true;
+    }
+    false
+}
+
 /// Start a quoted reply to the focused message and enter the composer.
 pub(crate) fn execute_reply(app: &mut App) -> Option<SendRequest> {
+    if refuse_unknown_sender(app, "reply") {
+        return None;
+    }
     if let Some(msg) = app.selected_message()
         && !msg.is_system
         && !msg.is_deleted
@@ -67,6 +84,10 @@ pub(crate) fn execute_reply(app: &mut App) -> Option<SendRequest> {
 /// edit keeps them. When markup can't write them losslessly the text loads
 /// plain and the status line says so.
 pub(crate) fn execute_edit(app: &mut App) -> Option<SendRequest> {
+    // Already impossible (only our own messages are editable), but said.
+    if refuse_unknown_sender(app, "edit") {
+        return None;
+    }
     if let Some(msg) = app.selected_message()
         && msg.is_outgoing()
         && !msg.is_deleted
@@ -143,6 +164,9 @@ pub(crate) fn execute_edit(app: &mut App) -> Option<SendRequest> {
 
 /// Open the reaction picker for the focused message.
 pub(crate) fn execute_react(app: &mut App) -> Option<SendRequest> {
+    if refuse_unknown_sender(app, "react") {
+        return None;
+    }
     if app.selected_message().is_some_and(|m| !m.is_system) {
         app.open_overlay(OverlayKind::ReactionPicker);
         app.reactions.picker_index = 0;
@@ -194,6 +218,9 @@ pub(crate) fn execute_open_action_menu(app: &mut App) -> Option<SendRequest> {
 /// this runs the local update immediately. For pinning, it opens the duration
 /// picker overlay and defers the actual pin until the user selects a duration.
 pub(crate) fn execute_pin_toggle(app: &mut App) -> Option<SendRequest> {
+    if refuse_unknown_sender(app, "pin") {
+        return None;
+    }
     let msg = app.selected_message()?;
     if msg.is_system || msg.is_deleted {
         return None;
