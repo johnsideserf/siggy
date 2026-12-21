@@ -163,10 +163,95 @@ pub fn parse_markup(text: &str) -> Markup {
     }
 }
 
+/// The composer marker for `style`.
+fn marker(style: StyleType) -> &'static str {
+    match style {
+        StyleType::Bold => "*",
+        StyleType::Italic => "_",
+        StyleType::Strikethrough => "~",
+        StyleType::Monospace => "`",
+        StyleType::Spoiler => "||",
+    }
+}
+
+/// The inverse of [`parse_markup`] (#880): composer text that parses back
+/// to exactly `body` styled by `ranges` (byte (start, end) offsets into
+/// `body`, in any order). `None` when markup can't write them losslessly:
+/// overlapping or nested ranges, an empty range, a marker the parse rules
+/// would not accept (next to a letter or digit, against whitespace, across
+/// a newline, inside a URL), or `body` holding literal markers that would
+/// parse as styles.
+pub fn to_markup(body: &str, ranges: &[(usize, usize, StyleType)]) -> Option<String> {
+    let mut sorted = ranges.to_vec();
+    sorted.sort_by_key(|&(s, e, _)| (s, e));
+    let mut out = String::with_capacity(body.len() + 4 * sorted.len());
+    let mut copied = 0;
+    for &(start, end, style) in &sorted {
+        if start < copied
+            || start >= end
+            || !body.is_char_boundary(start)
+            || !body.is_char_boundary(end)
+        {
+            return None;
+        }
+        out.push_str(&body[copied..start]);
+        out.push_str(marker(style));
+        out.push_str(&body[start..end]);
+        out.push_str(marker(style));
+        copied = end;
+    }
+    out.push_str(body.get(copied..)?);
+    let back = parse_markup(&out);
+    (back.body == body && back.byte_ranges == sorted).then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rstest::rstest;
+
+    #[rstest]
+    #[case("*bold* _it_ ~s~ `m` ||sp|| plain")]
+    #[case("(*a*), _b_.")]
+    #[case("\u{1F600} *\u{e9}t\u{e9}* x")]
+    #[case("*\u{FFFC} rocks*")]
+    #[case("snake_case and 2 * 3")]
+    fn to_markup_inverts_parse_markup(#[case] text: &str) {
+        let m = parse_markup(text);
+        assert_eq!(to_markup(&m.body, &m.byte_ranges).as_deref(), Some(text));
+    }
+
+    #[test]
+    fn to_markup_accepts_ranges_in_any_order() {
+        let ranges = [(6, 7, StyleType::Italic), (0, 1, StyleType::Bold)];
+        assert_eq!(
+            to_markup("a and b", &ranges).as_deref(),
+            Some("*a* and _b_")
+        );
+    }
+
+    #[rstest]
+    #[case::overlap("abcdefgh", vec![(0, 4, StyleType::Bold), (2, 6, StyleType::Italic)])]
+    #[case::same_span("ab", vec![(0, 2, StyleType::Bold), (0, 2, StyleType::Italic)])]
+    #[case::nested("ab cd", vec![(0, 5, StyleType::Bold), (3, 5, StyleType::Italic)])]
+    #[case::after_letter("foobar", vec![(3, 6, StyleType::Bold)])]
+    #[case::before_letter("foobar", vec![(0, 3, StyleType::Bold)])]
+    #[case::leading_space(" a", vec![(0, 2, StyleType::Bold)])]
+    #[case::trailing_space("a ", vec![(0, 2, StyleType::Bold)])]
+    #[case::newline("a\nb", vec![(0, 3, StyleType::Bold)])]
+    #[case::url_interior("https://ex.com/a", vec![(8, 14, StyleType::Italic)])]
+    #[case::url_end("x https://ex.com", vec![(2, 16, StyleType::Bold)])]
+    #[case::empty("ab", vec![(1, 1, StyleType::Bold)])]
+    #[case::out_of_bounds("ab", vec![(1, 5, StyleType::Bold)])]
+    #[case::mid_char("\u{e9}", vec![(0, 1, StyleType::Bold)])]
+    #[case::literal_markers("a *b* c", vec![])]
+    #[case::literal_beside_range("*x* y", vec![(4, 5, StyleType::Bold)])]
+    fn to_markup_refuses_what_it_cannot_write(
+        #[case] body: &str,
+        #[case] ranges: Vec<(usize, usize, StyleType)>,
+    ) {
+        assert_eq!(to_markup(body, &ranges), None);
+    }
 
     fn parse(text: &str) -> (String, Vec<(usize, usize, StyleType)>) {
         let m = parse_markup(text);

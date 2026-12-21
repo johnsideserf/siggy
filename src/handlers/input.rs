@@ -392,6 +392,52 @@ fn prepare_wire_text(app: &App, text: &str) -> WireText {
     }
 }
 
+/// The composer text that edits a message whose caption is `caption`,
+/// styled by `ranges` (byte offsets into `caption`), with the caption's
+/// mentions already in the composer's picks (#880). Sent unchanged, it
+/// reproduces the caption, its styles and its mentions on both the display
+/// and the wire side. `None` when markup can't write the styles
+/// losslessly (see [`crate::compose::to_markup`]) or a marker would split
+/// a mention's `@Name`.
+pub(crate) fn edit_markup(
+    app: &App,
+    caption: &str,
+    ranges: &[(usize, usize, StyleType)],
+) -> Option<String> {
+    let text = crate::compose::to_markup(caption, ranges)?;
+    // The wire side: each mention collapses to one placeholder, so a style
+    // offset moves left by what the mentions before it lose.
+    let (plain_wire, plain_mentions) = app.prepare_outgoing_mentions(caption);
+    let spans: Vec<(usize, usize)> = app
+        .autocomplete
+        .picked_mention_spans(caption, 0)
+        .into_iter()
+        .filter(|&(_, _, pick)| app.autocomplete.pending_mentions[pick].1.is_some())
+        .map(|(start, end, _)| (start, end))
+        .collect();
+    let to_wire = |b: usize| -> Option<usize> {
+        if spans.iter().any(|&(s, e)| s < b && b < e) {
+            return None;
+        }
+        let lost: usize = spans
+            .iter()
+            .filter(|&&(_, e)| e <= b)
+            .map(|&(s, e)| caption[s..e].encode_utf16().count() - 1)
+            .sum();
+        Some(caption[..b].encode_utf16().count() - lost)
+    };
+    let mut sorted = ranges.to_vec();
+    sorted.sort_by_key(|&(s, e, _)| (s, e));
+    let mut expected = Vec::with_capacity(sorted.len());
+    for (start, end, style) in sorted {
+        let (ws, we) = (to_wire(start)?, to_wire(end)?);
+        expected.push((ws, we - ws, style));
+    }
+    let wire = prepare_wire_text(app, &text);
+    (wire.body == plain_wire && wire.mentions == plain_mentions && wire.styles == expected)
+        .then_some(text)
+}
+
 /// Byte ranges of the picked mentions' `@Name` in `display_body`, found at
 /// or after byte `from` (past an attachment prefix, whose file name could
 /// contain one), in body order. Matched as the wire body's are (#876).
@@ -426,7 +472,11 @@ fn try_send_edit(
     edit_conv_id: String,
     text: &str,
 ) -> Option<SendRequest> {
+    // No edit empties a message. Removing an attachment's caption (an
+    // empty-body edit) waits until other clients are checked to keep the
+    // attachment, which the edit does not re-send (#880).
     if text.is_empty() {
+        app.status_message = "edit cancelled: an edit can't be empty".to_string();
         return None;
     }
     // Our own message's text row (#866): a message sent from another device
@@ -445,7 +495,6 @@ fn try_send_edit(
     let attachment_prefix = text_row.and_then(|msg| {
         outgoing_attachment_prefix(&msg.body, msg.image_path.as_deref()).map(str::to_string)
     });
-
     let display_markup = crate::compose::parse_markup(text);
     let display_body = match &attachment_prefix {
         Some(prefix) if display_markup.body.is_empty() => prefix.clone(),

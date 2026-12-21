@@ -12163,3 +12163,324 @@ fn edit_by_key_drops_stale_picks_from_the_composer() {
     assert_eq!(wire, "hi @Al");
     assert!(mentions.is_empty());
 }
+
+// --- #880: an edit started by key keeps styles; an edit can drop a caption ---
+
+/// Press Enter on an edit; returns the wire edit request.
+fn send_edit_req_880(app: &mut App) -> SendRequest {
+    match route_key_edit(app, KeyCode::Enter) {
+        Some(req @ SendRequest::Edit { .. }) => req,
+        _ => panic!("expected SendRequest::Edit"),
+    }
+}
+
+/// An edit request's wire (body, mentions, styles).
+type EditWire880<'a> = (
+    &'a str,
+    &'a Vec<(usize, String)>,
+    &'a Vec<(usize, usize, StyleType)>,
+);
+
+/// The wire (body, mentions, styles) of an edit request.
+fn edit_wire_880(req: &SendRequest) -> EditWire880<'_> {
+    let SendRequest::Edit {
+        body,
+        mentions,
+        text_styles,
+        ..
+    } = req
+    else {
+        panic!("expected SendRequest::Edit");
+    };
+    (body, mentions, text_styles)
+}
+
+const ALL_STYLES_880: &str = "*bold* _it_ ~gone~ `code` ||spoil|| plain";
+
+#[test]
+fn edit_by_key_without_changes_round_trips_every_style() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = compose_852(&mut app, ALL_STYLES_880);
+    let sent = msg_852(&app, "+1", ts).clone();
+    let expected_styles = vec![
+        (0, 4, StyleType::Bold),
+        (5, 2, StyleType::Italic),
+        (8, 4, StyleType::Strikethrough),
+        (13, 4, StyleType::Monospace),
+        (18, 5, StyleType::Spoiler),
+    ];
+
+    start_edit_by_key(&mut app, ts);
+    assert_eq!(app.input.buffer, ALL_STYLES_880);
+    let req = send_edit_req_880(&mut app);
+    let (body, mentions, styles) = edit_wire_880(&req);
+    assert_eq!(body, "bold it gone code spoil plain");
+    assert!(mentions.is_empty());
+    assert_eq!(styles, &expected_styles);
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, sent.body);
+    assert_eq!(live.style_ranges, sent.style_ranges);
+    assert!(live.is_edited);
+    drop(app);
+
+    // After a restart the row's persisted styles rebuild the same markup.
+    let mut fresh = restart_852(&db_path);
+    assert_eq!(msg_852(&fresh, "+1", ts).style_ranges, sent.style_ranges);
+    start_edit_by_key(&mut fresh, ts);
+    assert_eq!(fresh.input.buffer, ALL_STYLES_880);
+    let req = send_edit_req_880(&mut fresh);
+    assert_eq!(edit_wire_880(&req).2, &expected_styles);
+    assert_eq!(msg_852(&fresh, "+1", ts).style_ranges, sent.style_ranges);
+}
+
+#[test]
+fn edit_by_key_with_changes_keeps_the_untouched_styles() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = compose_852(&mut app, "*bold* and _it_");
+
+    start_edit_by_key(&mut app, ts);
+    assert_eq!(app.input.buffer, "*bold* and _it_");
+    type_keys(&mut app, " now");
+    let req = send_edit_req_880(&mut app);
+    let (body, _, styles) = edit_wire_880(&req);
+    assert_eq!(body, "bold and it now");
+    assert_eq!(
+        styles,
+        &vec![(0, 4, StyleType::Bold), (9, 2, StyleType::Italic)]
+    );
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, "bold and it now");
+    assert_eq!(
+        styled_texts_867(live),
+        vec![("bold", StyleType::Bold), ("it", StyleType::Italic)]
+    );
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    start_edit_by_key(&mut fresh, ts);
+    assert_eq!(fresh.input.buffer, "*bold* and _it_ now");
+    // Deleting the italic span's closer leaves only bold styled.
+    backspace_keys(&mut fresh, " now".len() + 1);
+    let req = send_edit_req_880(&mut fresh);
+    let (body, _, styles) = edit_wire_880(&req);
+    assert_eq!(body, "bold and _it");
+    assert_eq!(styles, &vec![(0, 4, StyleType::Bold)]);
+    let live = msg_852(&fresh, "+1", ts);
+    assert_eq!(styled_texts_867(live), vec![("bold", StyleType::Bold)]);
+}
+
+#[test]
+fn edit_by_key_round_trips_styles_and_mentions_together() {
+    let (mut app, db_path) = app_with_file_db();
+    app.store
+        .uuid_to_name
+        .insert(ALICE_UUID_867.to_string(), "Alice".to_string());
+    app.store
+        .uuid_to_name
+        .insert(BOB_UUID_852.to_string(), "Bob".to_string());
+    app.autocomplete.pending_mentions = vec![
+        ("Alice".to_string(), Some(ALICE_UUID_867.to_string())),
+        ("Bob".to_string(), Some(BOB_UUID_852.to_string())),
+    ];
+    // Not `_@Bob_`: a `_` right after a name never binds the mention, on
+    // the first send either (see the boundary test below).
+    let text = "*hi @Alice* and ~@Bob~ ok";
+    let ts = compose_852(&mut app, text);
+    let expect = |req: &SendRequest| {
+        let (body, mentions, styles) = edit_wire_880(req);
+        assert_eq!(body, "hi \u{FFFC} and \u{FFFC} ok");
+        assert_eq!(
+            mentions,
+            &vec![
+                (3, ALICE_UUID_867.to_string()),
+                (9, BOB_UUID_852.to_string())
+            ]
+        );
+        assert_eq!(
+            styles,
+            &vec![(0, 4, StyleType::Bold), (9, 1, StyleType::Strikethrough)]
+        );
+    };
+
+    start_edit_by_key(&mut app, ts);
+    assert_eq!(app.input.buffer, text);
+    expect(&send_edit_req_880(&mut app));
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, "hi @Alice and @Bob ok");
+    assert_eq!(mention_texts_867(live), vec!["@Alice", "@Bob"]);
+    assert_eq!(
+        styled_texts_867(live),
+        vec![
+            ("hi @Alice", StyleType::Bold),
+            ("@Bob", StyleType::Strikethrough)
+        ]
+    );
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    fresh
+        .store
+        .uuid_to_name
+        .insert(ALICE_UUID_867.to_string(), "Alice".to_string());
+    fresh
+        .store
+        .uuid_to_name
+        .insert(BOB_UUID_852.to_string(), "Bob".to_string());
+    start_edit_by_key(&mut fresh, ts);
+    assert_eq!(fresh.input.buffer, text);
+    expect(&send_edit_req_880(&mut fresh));
+}
+
+#[test]
+fn edit_by_key_of_styled_attachment_caption_keeps_prefix_and_styles() {
+    let (mut app, db_path) = app_with_file_db();
+    app.pending_attachment = Some(std::path::PathBuf::from("/tmp/photo.jpg"));
+    let ts = compose_852(&mut app, "look *here*");
+    assert_eq!(msg_852(&app, "+1", ts).body, "[image: photo.jpg] look here");
+
+    start_edit_by_key(&mut app, ts);
+    assert_eq!(app.input.buffer, "look *here*");
+    let req = send_edit_req_880(&mut app);
+    assert_eq!(edit_wire_880(&req).2, &vec![(5, 4, StyleType::Bold)]);
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    start_edit_by_key(&mut fresh, ts);
+    assert_eq!(fresh.input.buffer, "look *here*");
+    let req = send_edit_req_880(&mut fresh);
+    assert_eq!(edit_wire_880(&req).2, &vec![(5, 4, StyleType::Bold)]);
+    let live = msg_852(&fresh, "+1", ts);
+    assert_eq!(live.body, "[image: photo.jpg] look here");
+    assert_eq!(styled_texts_867(live), vec![("here", StyleType::Bold)]);
+}
+
+/// Styles markup can't write back losslessly: the edit loads the text
+/// plain, says so, and an unchanged send carries no styles.
+#[rstest]
+#[case::overlapping("abcdefgh", vec![(0, 4, StyleType::Bold), (2, 6, StyleType::Italic)])]
+#[case::nested_same_span("both", vec![(0, 4, StyleType::Bold), (0, 4, StyleType::Italic)])]
+#[case::nested_inner("outer inner", vec![(0, 11, StyleType::Bold), (6, 11, StyleType::Italic)])]
+#[case::marker_after_letter("foobar", vec![(3, 6, StyleType::Bold)])]
+#[case::marker_before_letter("foobar", vec![(0, 3, StyleType::Bold)])]
+#[case::inside_url("see https://ex.com/a ok", vec![(12, 18, StyleType::Italic)])]
+#[case::ends_on_url("see https://ex.com/a", vec![(4, 20, StyleType::Bold)])]
+#[case::across_newline("a\nb", vec![(0, 3, StyleType::Bold)])]
+#[case::edge_whitespace("a b ", vec![(1, 4, StyleType::Bold)])]
+#[case::empty_range("ab", vec![(1, 1, StyleType::Bold)])]
+fn edit_by_key_of_unwritable_styles_loads_plain_text(
+    #[case] body: &str,
+    #[case] ranges: Vec<(usize, usize, StyleType)>,
+) {
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = compose_852(&mut app, "x");
+    // As a message synced from another of our devices may arrive.
+    let conv = app.store.conversations.get_mut("+1").unwrap();
+    let idx = conv.find_msg_idx(ts).unwrap();
+    conv.messages[idx].body = body.to_string();
+    conv.messages[idx].style_ranges = ranges;
+
+    start_edit_by_key(&mut app, ts);
+    assert_eq!(app.input.buffer, body);
+    assert!(
+        app.status_message.contains("styles"),
+        "status explains the dropped styles: {:?}",
+        app.status_message
+    );
+    let req = send_edit_req_880(&mut app);
+    assert!(edit_wire_880(&req).2.is_empty());
+    assert!(msg_852(&app, "+1", ts).style_ranges.is_empty());
+}
+
+/// A marker that would break a mention's binding: inside its `@Name`
+/// (bold on "Alice" but not its "@"), or a `_` right after the name,
+/// which the mention rule reads as part of a longer word.
+#[rstest]
+#[case::inside_the_name((4, 9, StyleType::Bold))]
+#[case::italic_closer_after_the_name((3, 9, StyleType::Italic))]
+fn edit_by_key_with_a_marker_that_breaks_a_mention_loads_plain_text(
+    #[case] range: (usize, usize, StyleType),
+) {
+    let (mut app, _db_path) = app_with_file_db();
+    app.store
+        .uuid_to_name
+        .insert(ALICE_UUID_867.to_string(), "Alice".to_string());
+    let ts = compose_mention_867(&mut app, "hi @Alice", "Alice", ALICE_UUID_867);
+    let conv = app.store.conversations.get_mut("+1").unwrap();
+    let idx = conv.find_msg_idx(ts).unwrap();
+    conv.messages[idx].style_ranges = vec![range];
+
+    start_edit_by_key(&mut app, ts);
+    assert_eq!(app.input.buffer, "hi @Alice");
+    assert!(app.status_message.contains("styles"));
+    let req = send_edit_req_880(&mut app);
+    let (body, mentions, styles) = edit_wire_880(&req);
+    assert_eq!(body, "hi \u{FFFC}");
+    assert_eq!(mentions, &vec![(3, ALICE_UUID_867.to_string())]);
+    assert!(styles.is_empty());
+}
+
+#[test]
+fn edit_by_key_of_unstyled_text_with_literal_markers_warns() {
+    // No styles, but the text reads as markup: sending it back would
+    // style it, so the edit says so.
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = compose_852(&mut app, "x");
+    let conv = app.store.conversations.get_mut("+1").unwrap();
+    let idx = conv.find_msg_idx(ts).unwrap();
+    conv.messages[idx].body = "a *b* c".to_string();
+    conv.messages[idx].style_ranges.clear();
+
+    start_edit_by_key(&mut app, ts);
+    assert_eq!(app.input.buffer, "a *b* c");
+    assert!(app.status_message.contains("styles"));
+}
+
+#[test]
+fn edit_by_key_of_plain_message_sets_no_status() {
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = compose_852(&mut app, "snake_case and 2 * 3");
+    app.status_message.clear();
+    start_edit_by_key(&mut app, ts);
+    assert_eq!(app.input.buffer, "snake_case and 2 * 3");
+    assert!(app.status_message.is_empty(), "{:?}", app.status_message);
+}
+
+/// An empty edit sends nothing, for a text message and for an attachment's
+/// caption alike (removing a caption waits on a live check that other
+/// clients keep the attachment), and says why on the status line.
+#[rstest]
+#[case::text(None, "hi")]
+#[case::image_caption(Some("/tmp/photo.jpg"), "[image: photo.jpg] hi")]
+#[case::file_caption(Some("/tmp/notes.pdf"), "[attachment: notes.pdf] hi")]
+fn edit_by_key_to_empty_sends_nothing(#[case] attachment: Option<&str>, #[case] body: &str) {
+    let (mut app, db_path) = app_with_file_db();
+    app.pending_attachment = attachment.map(std::path::PathBuf::from);
+    let ts = compose_852(&mut app, "*hi*");
+    assert_eq!(msg_852(&app, "+1", ts).body, body);
+
+    start_edit_by_key(&mut app, ts);
+    assert_eq!(app.input.buffer, "*hi*");
+    backspace_keys(&mut app, "*hi*".len());
+    let req = route_key_edit(&mut app, KeyCode::Enter);
+    assert!(
+        !matches!(req, Some(SendRequest::Edit { .. })),
+        "an empty edit is not sent"
+    );
+    assert!(
+        app.status_message.contains("empty"),
+        "{:?}",
+        app.status_message
+    );
+    assert_eq!(app.editing_message, None);
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, body);
+    assert!(!live.is_edited);
+    assert_eq!(styled_texts_867(live), vec![("hi", StyleType::Bold)]);
+    drop(app);
+
+    let fresh = restart_852(&db_path);
+    let reloaded = msg_852(&fresh, "+1", ts);
+    assert_eq!(reloaded.body, body);
+    assert!(!reloaded.is_edited);
+    assert_eq!(styled_texts_867(reloaded), vec![("hi", StyleType::Bold)]);
+}

@@ -63,7 +63,9 @@ pub(crate) fn execute_reply(app: &mut App) -> Option<SendRequest> {
 /// Start editing the focused message (own, non-deleted messages only) with
 /// its body pre-loaded into the composer and its mentions restored as
 /// picked mentions, so the edit keeps every mention whose `@Name` it still
-/// contains.
+/// contains, and its styles written back as markup (#880), so an unchanged
+/// edit keeps them. When markup can't write them losslessly the text loads
+/// plain and the status line says so.
 pub(crate) fn execute_edit(app: &mut App) -> Option<SendRequest> {
     if let Some(msg) = app.selected_message()
         && msg.is_outgoing()
@@ -90,11 +92,33 @@ pub(crate) fn execute_edit(app: &mut App) -> Option<SendRequest> {
         .filter(|&(start, end, _)| start >= caption_start && end > start + 1)
         .map(|(start, end, uuid)| (msg.body[start + 1..end].to_string(), Some(uuid.to_string())))
         .collect();
-        let body = caption.to_string();
+        // The caption's styles, written back as markup (#880). A range
+        // reaching into the attachment prefix (or a malformed one) can't be.
+        let ranges: Option<Vec<_>> = msg
+            .style_ranges
+            .iter()
+            .map(|&(s, e, st)| {
+                (s >= caption_start && e >= s).then(|| (s - caption_start, e - caption_start, st))
+            })
+            .collect();
+        let caption = caption.to_string();
         if let Some(ref conv_id) = app.active_conversation {
             let conv_id = conv_id.clone();
             app.editing_message = Some((ts, conv_id));
             app.autocomplete.pending_mentions = picks;
+            let body = match ranges
+                .and_then(|r| crate::handlers::input::edit_markup(app, &caption, &r))
+            {
+                Some(marked) => marked,
+                None => {
+                    // Plain text: what sending it does to the styles is
+                    // what the status line warns of.
+                    app.status_message =
+                        "editing: this message's styles can't be written as markup, so sending may change them"
+                            .to_string();
+                    caption
+                }
+            };
             app.input.buffer = body;
             app.input.cursor = app.input.buffer.len();
             app.mode = InputMode::Insert;
