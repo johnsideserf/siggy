@@ -286,6 +286,8 @@ fn golden_edit_incoming() {
             sender_name,
             target_timestamp,
             new_body,
+            mentions,
+            text_styles,
             new_timestamp,
             is_outgoing,
         } => {
@@ -294,8 +296,77 @@ fn golden_edit_incoming() {
             assert_eq!(sender_name.as_deref(), Some("Alice"));
             assert_eq!(target_timestamp, 1700000010000);
             assert_eq!(new_body, "fixed typo");
+            assert!(mentions.is_empty());
+            assert!(text_styles.is_empty());
             assert_eq!(new_timestamp, 1700000060000);
             assert!(!is_outgoing);
+        }
+        other => panic!("Expected EditReceived, got {other:?}"),
+    }
+}
+
+// Pins (#868): an edit's dataMessage carries the new body's mentions and
+// text styles in the same shape as a plain message's.
+#[test]
+fn golden_edit_incoming_with_mention_and_style() {
+    let frame = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15551234567","sourceNumber":"+15551234567","sourceUuid":"abcdef12-3456-7890-abcd-ef1234567890","sourceName":"Alice","sourceDevice":2,"timestamp":1700000060000,"editMessage":{"targetSentTimestamp":1700000010000,"dataMessage":{"timestamp":1700000060000,"message":"bold \uFFFC","mentions":[{"name":"+15559876543","number":"+15559876543","uuid":"0f0f0f0f-1111-2222-3333-444444444444","start":5,"length":1}],"textStyles":[{"style":"BOLD","start":0,"length":4}],"expiresInSeconds":0,"viewOnce":false}}},"account":"+15550000000","subscription":0}}"#;
+    match parse_notification(frame) {
+        SignalEvent::EditReceived {
+            new_body,
+            mentions,
+            text_styles,
+            ..
+        } => {
+            assert_eq!(new_body, "bold \u{FFFC}");
+            assert_eq!(
+                mentions,
+                vec![Mention {
+                    start: 5,
+                    length: 1,
+                    uuid: BOB_UUID.to_string(),
+                }]
+            );
+            assert_eq!(
+                text_styles,
+                vec![TextStyle {
+                    start: 0,
+                    length: 4,
+                    style: StyleType::Bold,
+                }]
+            );
+        }
+        other => panic!("Expected EditReceived, got {other:?}"),
+    }
+}
+
+// Pins (#868): a synced edit of our own message carries its ranges too.
+#[test]
+fn golden_edit_sent_sync_with_mention_and_style() {
+    let frame = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15550000000","sourceNumber":"+15550000000","sourceUuid":"99999999-8888-7777-6666-555555555555","sourceDevice":1,"timestamp":1700000061000,"syncMessage":{"sentMessage":{"destination":"+15559876543","destinationNumber":"+15559876543","destinationUuid":"0f0f0f0f-1111-2222-3333-444444444444","timestamp":1700000061000,"expiresInSeconds":0,"viewOnce":false,"editMessage":{"targetSentTimestamp":1700000020000,"dataMessage":{"timestamp":1700000061000,"message":"hi \uFFFC now","mentions":[{"uuid":"abcdef12-3456-7890-abcd-ef1234567890","start":3,"length":1}],"textStyles":[{"style":"ITALIC","start":5,"length":3}],"expiresInSeconds":0,"viewOnce":false}}}}},"account":"+15550000000","subscription":0}}"#;
+    match parse_notification(frame) {
+        SignalEvent::EditReceived {
+            mentions,
+            text_styles,
+            is_outgoing,
+            ..
+        } => {
+            assert!(is_outgoing);
+            assert_eq!(
+                mentions,
+                vec![Mention {
+                    start: 3,
+                    length: 1,
+                    uuid: ALICE_UUID.to_string(),
+                }]
+            );
+            assert_eq!(
+                text_styles,
+                vec![TextStyle {
+                    start: 5,
+                    length: 3,
+                    style: StyleType::Italic,
+                }]
+            );
         }
         other => panic!("Expected EditReceived, got {other:?}"),
     }

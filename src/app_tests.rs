@@ -7027,6 +7027,8 @@ fn edit_received_updates_body_and_marks_edited(mut app: App) {
         sender_name: Some("Alice".to_string()),
         target_timestamp: ts,
         new_body: "edited body".to_string(),
+        mentions: vec![],
+        text_styles: vec![],
         new_timestamp: ts + 1,
         is_outgoing: false,
     });
@@ -7084,6 +7086,8 @@ fn edit_from_non_author_is_rejected(mut app: App) {
         sender_name: Some("Mallory".to_string()),
         target_timestamp: ts,
         new_body: "forged".to_string(),
+        mentions: vec![],
+        text_styles: vec![],
         new_timestamp: ts + 1,
         is_outgoing: false,
     });
@@ -7133,6 +7137,8 @@ fn edit_targeting_outgoing_message_from_contact_is_rejected(mut app: App) {
         sender_name: Some("Alice".to_string()),
         target_timestamp: ts,
         new_body: "you said this, honest".to_string(),
+        mentions: vec![],
+        text_styles: vec![],
         new_timestamp: ts + 1,
         is_outgoing: false,
     });
@@ -7165,6 +7171,8 @@ fn own_sync_edit_of_outgoing_message_applies(mut app: App) {
         sender_name: None,
         target_timestamp: ts,
         new_body: "my message, fixed".to_string(),
+        mentions: vec![],
+        text_styles: vec![],
         new_timestamp: ts + 1,
         is_outgoing: true,
     });
@@ -7214,6 +7222,8 @@ fn edit_862(app: &mut App, conv_id: &str, sender: &str, ts: i64, body: &str) {
         sender_name: Some("Alice".to_string()),
         target_timestamp: ts,
         new_body: body.to_string(),
+        mentions: vec![],
+        text_styles: vec![],
         new_timestamp: ts + 1,
         is_outgoing: false,
     });
@@ -8522,8 +8532,8 @@ fn composer_edit_replaces_styles_and_unstyled_edit_clears_them() {
 
 #[test]
 fn incoming_edit_clears_styles() {
-    // EditReceived carries no styles (either engine), so the new body is
-    // unstyled: the old ranges must not be applied to it.
+    // An edit without styles leaves the new body unstyled: the old ranges
+    // must not be applied to it.
     let (mut app, db_path) = app_with_file_db();
     let ts = 1_700_000_000_000;
     receive_styled_852(
@@ -8539,6 +8549,8 @@ fn incoming_edit_clears_styles() {
         sender_name: Some("Alice".to_string()),
         target_timestamp: ts,
         new_body: "日本語".to_string(),
+        mentions: vec![],
+        text_styles: vec![],
         new_timestamp: ts + 1,
         is_outgoing: false,
     });
@@ -11266,4 +11278,381 @@ fn demo_style_and_mention_ranges_cover_whole_words(mut app: App) {
         checked >= 5,
         "expected demo ranges to check, found {checked}"
     );
+}
+
+// --- #867 / #868: edits carry mentions + styles; the mention rebuild only
+// re-resolves what it can reproduce, and highlights survive a restart ---
+
+const ALICE_UUID_867: &str = "aaaaaaaa-1111-4222-8333-444444444444";
+const DAVE_UUID_867: &str = "dddddddd-1111-4222-8333-444444444444";
+
+/// A contact list naming `uuid` `name` (number `number`).
+fn contact_list_867(app: &mut App, number: &str, uuid: &str, name: &str) {
+    app.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some(number.to_string()),
+        name: Some(name.to_string()),
+        uuid: Some(uuid.to_string()),
+        username: None,
+    }]));
+}
+
+/// An incoming edit from +1 of the message at `ts`.
+fn incoming_edit_867(
+    app: &mut App,
+    ts: i64,
+    body: &str,
+    mentions: Vec<Mention>,
+    styles: Vec<TextStyle>,
+) {
+    app.handle_signal_event(SignalEvent::EditReceived {
+        conv_id: "+1".to_string(),
+        sender: "+1".to_string(),
+        sender_name: Some("Alice".to_string()),
+        target_timestamp: ts,
+        new_body: body.to_string(),
+        mentions,
+        text_styles: styles,
+        new_timestamp: ts + 1,
+        is_outgoing: false,
+    });
+}
+
+fn mention_867(start: usize, uuid: &str) -> Mention {
+    Mention {
+        start,
+        length: 1,
+        uuid: uuid.to_string(),
+    }
+}
+
+/// The text each of `msg`'s mention ranges covers.
+fn mention_texts_867(msg: &DisplayMessage) -> Vec<&str> {
+    msg.mention_ranges
+        .iter()
+        .map(|&(s, e)| &msg.body[s..e])
+        .collect()
+}
+
+/// The text each of `msg`'s style ranges covers, with its style.
+fn styled_texts_867(msg: &DisplayMessage) -> Vec<(&str, StyleType)> {
+    msg.style_ranges
+        .iter()
+        .map(|&(s, e, st)| (&msg.body[s..e], st))
+        .collect()
+}
+
+#[test]
+fn incoming_edit_with_style_and_mention_is_resolved_and_styled() {
+    let (mut app, db_path) = app_with_file_db();
+    app.store
+        .uuid_to_name
+        .insert(BOB_UUID_852.to_string(), "Bob".to_string());
+    let ts = 1_700_000_000_000;
+    receive_styled_852(&mut app, ts, "plain", vec![], vec![]);
+
+    // "bold \u{FFFC}" with "bold" bold and the placeholder mentioning Bob.
+    incoming_edit_867(
+        &mut app,
+        ts,
+        "bold \u{FFFC}",
+        vec![mention_867(5, BOB_UUID_852)],
+        vec![style(0, 4, StyleType::Bold)],
+    );
+    let live = msg_852(&app, "+1", ts).clone();
+    assert_eq!(live.body, "bold @Bob");
+    assert!(live.is_edited);
+    assert_eq!(styled_texts_867(&live), vec![("bold", StyleType::Bold)]);
+    assert_eq!(mention_texts_867(&live), vec!["@Bob"]);
+    drop(app);
+
+    // Reload: same body, styles and mention highlight.
+    let mut fresh = restart_852(&db_path);
+    let reloaded = msg_852(&fresh, "+1", ts).clone();
+    assert_eq!(reloaded.body, "bold @Bob");
+    assert!(reloaded.is_edited);
+    assert_eq!(reloaded.style_ranges, live.style_ranges);
+    assert_eq!(reloaded.mention_ranges, live.mention_ranges);
+
+    // The edited raw body was stored, so a rename re-resolves the edit.
+    contact_list_867(&mut fresh, "+2", BOB_UUID_852, "Robert");
+    let renamed = msg_852(&fresh, "+1", ts);
+    assert_eq!(renamed.body, "bold @Robert");
+    assert_eq!(styled_texts_867(renamed), vec![("bold", StyleType::Bold)]);
+    assert_eq!(mention_texts_867(renamed), vec!["@Robert"]);
+}
+
+#[test]
+fn incoming_edit_then_rename_keeps_the_edited_text() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    receive_styled_852(
+        &mut app,
+        ts,
+        "\u{FFFC} hi",
+        vec![mention_867(0, CAROL_UUID_866)],
+        vec![],
+    );
+    assert_eq!(msg_852(&app, "+1", ts).body, "@cccccccc hi");
+
+    // The edit keeps the mention but changes the text around it.
+    incoming_edit_867(
+        &mut app,
+        ts,
+        "\u{FFFC} edited *now*",
+        vec![mention_867(0, CAROL_UUID_866)],
+        vec![style(9, 5, StyleType::Italic)],
+    );
+    assert_eq!(msg_852(&app, "+1", ts).body, "@cccccccc edited *now*");
+
+    contact_list_867(&mut app, "+3", CAROL_UUID_866, "Carol");
+    let after = msg_852(&app, "+1", ts);
+    assert_eq!(after.body, "@Carol edited *now*");
+    assert!(after.is_edited);
+    assert_eq!(styled_texts_867(after), vec![("*now*", StyleType::Italic)]);
+    drop(app);
+
+    let fresh = restart_852(&db_path);
+    let reloaded = msg_852(&fresh, "+1", ts);
+    assert_eq!(reloaded.body, "@Carol edited *now*");
+    assert_eq!(
+        styled_texts_867(reloaded),
+        vec![("*now*", StyleType::Italic)]
+    );
+    assert_eq!(mention_texts_867(reloaded), vec!["@Carol"]);
+}
+
+#[test]
+fn incoming_edit_without_mentions_clears_them() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    receive_styled_852(
+        &mut app,
+        ts,
+        "\u{FFFC} hi",
+        vec![mention_867(0, CAROL_UUID_866)],
+        vec![],
+    );
+    incoming_edit_867(&mut app, ts, "no mention now", vec![], vec![]);
+    let live = msg_852(&app, "+1", ts);
+    assert!(live.body_raw.is_none());
+    assert!(live.mentions.is_empty());
+    assert!(live.mention_ranges.is_empty());
+
+    contact_list_867(&mut app, "+3", CAROL_UUID_866, "Carol");
+    assert_eq!(msg_852(&app, "+1", ts).body, "no mention now");
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    contact_list_867(&mut fresh, "+3", CAROL_UUID_866, "Carol");
+    let reloaded = msg_852(&fresh, "+1", ts);
+    assert_eq!(reloaded.body, "no mention now");
+    assert!(reloaded.body_raw.is_none());
+    assert!(reloaded.mentions.is_empty());
+}
+
+/// Compose `text` in the 1:1 with "+1", with `@{name}` a picked mention of
+/// `uuid`.
+fn compose_mention_867(app: &mut App, text: &str, name: &str, uuid: &str) -> i64 {
+    app.autocomplete.pending_mentions = vec![(name.to_string(), Some(uuid.to_string()))];
+    compose_852(app, text)
+}
+
+#[test]
+fn composer_edit_then_rename_keeps_the_edited_text() {
+    let (mut app, db_path) = app_with_file_db();
+    app.store
+        .uuid_to_name
+        .insert(ALICE_UUID_867.to_string(), "Alice".to_string());
+    let ts = compose_mention_867(&mut app, "hey @Alice", "Alice", ALICE_UUID_867);
+
+    app.editing_message = Some((ts, "+1".to_string()));
+    compose_mention_867(&mut app, "*bye* @Alice", "Alice", ALICE_UUID_867);
+    assert_eq!(msg_852(&app, "+1", ts).body, "bye @Alice");
+
+    contact_list_867(&mut app, "+1", ALICE_UUID_867, "Alicia");
+    let after = msg_852(&app, "+1", ts);
+    assert_eq!(after.body, "bye @Alicia");
+    assert!(after.is_edited);
+    assert_eq!(styled_texts_867(after), vec![("bye", StyleType::Bold)]);
+    assert_eq!(mention_texts_867(after), vec!["@Alicia"]);
+    drop(app);
+
+    let fresh = restart_852(&db_path);
+    let reloaded = msg_852(&fresh, "+1", ts);
+    assert_eq!(reloaded.body, "bye @Alicia");
+    assert_eq!(styled_texts_867(reloaded), vec![("bye", StyleType::Bold)]);
+    assert_eq!(mention_texts_867(reloaded), vec!["@Alicia"]);
+}
+
+#[test]
+fn composer_edit_without_mentions_clears_them() {
+    let (mut app, db_path) = app_with_file_db();
+    app.store
+        .uuid_to_name
+        .insert(ALICE_UUID_867.to_string(), "Alice".to_string());
+    let ts = compose_mention_867(&mut app, "hey @Alice", "Alice", ALICE_UUID_867);
+
+    app.editing_message = Some((ts, "+1".to_string()));
+    compose_852(&mut app, "just text");
+    let live = msg_852(&app, "+1", ts);
+    assert!(live.body_raw.is_none());
+    assert!(live.mentions.is_empty());
+    assert!(live.mention_ranges.is_empty());
+
+    contact_list_867(&mut app, "+1", ALICE_UUID_867, "Alicia");
+    assert_eq!(msg_852(&app, "+1", ts).body, "just text");
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    contact_list_867(&mut fresh, "+1", ALICE_UUID_867, "Alicia");
+    assert_eq!(msg_852(&fresh, "+1", ts).body, "just text");
+}
+
+#[test]
+fn outgoing_mention_with_attachment_keeps_its_prefix_through_a_contact_list() {
+    let (mut app, db_path) = app_with_file_db();
+    app.store
+        .uuid_to_name
+        .insert(ALICE_UUID_867.to_string(), "Alice".to_string());
+    app.pending_attachment = Some(std::path::PathBuf::from("/tmp/photo.jpg"));
+    let ts = compose_mention_867(&mut app, "*hey* @Alice", "Alice", ALICE_UUID_867);
+    let live = msg_852(&app, "+1", ts).clone();
+    assert_eq!(live.body, "[image: photo.jpg] hey @Alice");
+    assert_eq!(styled_texts_867(&live), vec![("hey", StyleType::Bold)]);
+
+    // Same name: nothing changes.
+    contact_list_867(&mut app, "+1", ALICE_UUID_867, "Alice");
+    let same = msg_852(&app, "+1", ts);
+    assert_eq!(same.body, "[image: photo.jpg] hey @Alice");
+    assert_eq!(styled_texts_867(same), vec![("hey", StyleType::Bold)]);
+    assert_eq!(mention_texts_867(same), vec!["@Alice"]);
+
+    // A rename re-resolves the mention and keeps the prefix.
+    contact_list_867(&mut app, "+1", ALICE_UUID_867, "Alicia");
+    let renamed = msg_852(&app, "+1", ts);
+    assert_eq!(renamed.body, "[image: photo.jpg] hey @Alicia");
+    assert!(!renamed.is_edited);
+    assert_eq!(styled_texts_867(renamed), vec![("hey", StyleType::Bold)]);
+    assert_eq!(mention_texts_867(renamed), vec!["@Alicia"]);
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    let reloaded = msg_852(&fresh, "+1", ts).clone();
+    assert_eq!(reloaded.body, "[image: photo.jpg] hey @Alicia");
+    assert_eq!(mention_texts_867(&reloaded), vec!["@Alicia"]);
+    contact_list_867(&mut fresh, "+1", ALICE_UUID_867, "Alicia");
+    let again = msg_852(&fresh, "+1", ts);
+    assert_eq!(again.body, "[image: photo.jpg] hey @Alicia");
+    assert_eq!(styled_texts_867(again), vec![("hey", StyleType::Bold)]);
+}
+
+#[test]
+fn outgoing_mention_of_an_unknown_uuid_is_not_rewritten() {
+    // Dave was picked from a member list, but no contact list names his
+    // uuid: the rebuild has nothing better than the name already shown.
+    let (mut app, db_path) = app_with_file_db();
+    let ts = compose_mention_867(&mut app, "hi @Dave _now_", "Dave", DAVE_UUID_867);
+    let live = msg_852(&app, "+1", ts).clone();
+    assert_eq!(live.body, "hi @Dave now");
+
+    contact_list_867(&mut app, "+1", ALICE_UUID_867, "Alice");
+    let after = msg_852(&app, "+1", ts);
+    assert_eq!(after.body, "hi @Dave now");
+    assert_eq!(styled_texts_867(after), vec![("now", StyleType::Italic)]);
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    contact_list_867(&mut fresh, "+1", ALICE_UUID_867, "Alice");
+    let reloaded = msg_852(&fresh, "+1", ts);
+    assert_eq!(reloaded.body, "hi @Dave now");
+    assert_eq!(styled_texts_867(reloaded), vec![("now", StyleType::Italic)]);
+    assert_eq!(mention_texts_867(reloaded), vec!["@Dave"]);
+
+    // Once a contact list does name him, the mention follows.
+    contact_list_867(&mut fresh, "+4", DAVE_UUID_867, "David");
+    let named = msg_852(&fresh, "+1", ts);
+    assert_eq!(named.body, "hi @David now");
+    assert_eq!(styled_texts_867(named), vec![("now", StyleType::Italic)]);
+}
+
+#[test]
+fn mention_highlights_survive_a_restart() {
+    let (mut app, db_path) = app_with_file_db();
+    app.store
+        .uuid_to_name
+        .insert(BOB_UUID_852.to_string(), "Bob".to_string());
+    app.store
+        .uuid_to_name
+        .insert(ALICE_UUID_867.to_string(), "Alice".to_string());
+    let ts_in = 1_700_000_000_000;
+    receive_styled_852(
+        &mut app,
+        ts_in,
+        "\u{FFFC} is *bold*",
+        vec![mention_867(0, BOB_UUID_852)],
+        vec![style(5, 6, StyleType::Bold)],
+    );
+    let ts_out = compose_mention_867(&mut app, "hey @Alice", "Alice", ALICE_UUID_867);
+    drop(app);
+
+    // No contact list yet: the highlights come from the stored rows alone.
+    let fresh = restart_852(&db_path);
+    let incoming = msg_852(&fresh, "+1", ts_in);
+    assert_eq!(incoming.body, "@Bob is *bold*");
+    assert_eq!(mention_texts_867(incoming), vec!["@Bob"]);
+    assert_eq!(
+        styled_texts_867(incoming),
+        vec![("*bold*", StyleType::Bold)]
+    );
+    let outgoing = msg_852(&fresh, "+1", ts_out);
+    assert_eq!(outgoing.body, "hey @Alice");
+    assert_eq!(mention_texts_867(outgoing), vec!["@Alice"]);
+}
+
+#[test]
+fn mention_highlights_set_by_a_contact_list_that_changes_nothing() {
+    // A body whose mention spans can't be recovered from the stored rows
+    // alone ("@A x @B x @C" is "<m1> x <m2>" with m1 "@A" or "@A x @B")
+    // gets them once the names are known and reproduce the stored body.
+    let (mut app, db_path) = app_with_file_db();
+    let uuid_x = "eeeeeeee-1111-4222-8333-444444444444";
+    app.store
+        .uuid_to_name
+        .insert(uuid_x.to_string(), "A x @B".to_string());
+    app.store
+        .uuid_to_name
+        .insert(BOB_UUID_852.to_string(), "C".to_string());
+    let ts = 1_700_000_000_000;
+    receive_styled_852(
+        &mut app,
+        ts,
+        "\u{FFFC} x \u{FFFC}",
+        vec![mention_867(0, uuid_x), mention_867(4, BOB_UUID_852)],
+        vec![],
+    );
+    assert_eq!(msg_852(&app, "+1", ts).body, "@A x @B x @C");
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    assert!(
+        msg_852(&fresh, "+1", ts).mention_ranges.is_empty(),
+        "ambiguous: not guessed at load"
+    );
+    fresh.handle_signal_event(SignalEvent::ContactList(vec![
+        Contact {
+            number: Some("+5".to_string()),
+            name: Some("A x @B".to_string()),
+            uuid: Some(uuid_x.to_string()),
+            username: None,
+        },
+        Contact {
+            number: Some("+2".to_string()),
+            name: Some("C".to_string()),
+            uuid: Some(BOB_UUID_852.to_string()),
+            username: None,
+        },
+    ]));
+    let after = msg_852(&fresh, "+1", ts);
+    assert_eq!(after.body, "@A x @B x @C");
+    assert_eq!(mention_texts_867(after), vec!["@A x @B", "@C"]);
 }

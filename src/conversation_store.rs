@@ -128,8 +128,7 @@ fn raw_segments<'a>(body_raw: &'a str, mentions: &[Mention]) -> Option<Vec<&'a s
     byte_at.push(Some(body_raw.len()));
     let at = |u16_off: usize| byte_at.get(u16_off).copied().flatten();
 
-    let mut sorted: Vec<&Mention> = mentions.iter().collect();
-    sorted.sort_by_key(|m| m.start);
+    let sorted = sorted_mentions(mentions);
     let mut segments = Vec::with_capacity(sorted.len() + 1);
     let mut prev = 0;
     for m in sorted {
@@ -163,15 +162,30 @@ fn spans_fit(body: &str, segments: &[&str], spans: &[(usize, usize)]) -> bool {
     body.get(pos..) == segments.last().copied()
 }
 
+/// How a shown body relates to the raw body it should be a resolution of.
+#[derive(Debug, PartialEq)]
+enum SpanMatch {
+    /// It is one, and these are its mention spans.
+    Unique(Vec<(usize, usize)>),
+    /// It fits more than one way (a name can contain the text between two
+    /// mentions), or the search gave up: the spans are unknown.
+    Ambiguous,
+    /// It is no resolution of the raw body: the text around the mentions
+    /// differs (#867).
+    NoMatch,
+}
+
 /// Recover the mention spans of `body`, a resolution of a raw body cut into
 /// `segments`, when the names it was resolved with are no longer known (a
 /// message loaded from the DB carries no mention ranges). Only a unique
 /// answer counts: a name can contain the text between two mentions ("@Al Bo
 /// @Cy"), and a guess would move styles onto the wrong words.
-fn find_mention_spans(body: &str, segments: &[&str]) -> Option<Vec<(usize, usize)>> {
-    let (first, rest) = segments.split_first()?;
+fn match_mention_spans(body: &str, segments: &[&str]) -> SpanMatch {
+    let Some((first, rest)) = segments.split_first() else {
+        return SpanMatch::NoMatch;
+    };
     if !body.starts_with(first) {
-        return None;
+        return SpanMatch::NoMatch;
     }
     let mut search = SpanSearch {
         body,
@@ -180,10 +194,131 @@ fn find_mention_spans(body: &str, segments: &[&str]) -> Option<Vec<(usize, usize
         budget: 1_000,
     };
     search.from(first.len(), rest);
-    (search.budget > 0 && search.found.len() == 1).then(|| search.found.remove(0))
+    match search.found.len() {
+        _ if search.budget == 0 => SpanMatch::Ambiguous,
+        0 => SpanMatch::NoMatch,
+        1 => SpanMatch::Unique(search.found.remove(0)),
+        _ => SpanMatch::Ambiguous,
+    }
 }
 
-/// Depth-first search state for [`find_mention_spans`]. Stops at a second
+/// The mention spans of `body` as a resolution of a raw body cut into
+/// `segments`: `known` (the live `mention_ranges`) when they fit, else
+/// recovered from the text.
+fn stored_mention_spans(body: &str, segments: &[&str], known: &[(usize, usize)]) -> SpanMatch {
+    if spans_fit(body, segments, known) {
+        return SpanMatch::Unique(known.to_vec());
+    }
+    match_mention_spans(body, segments)
+}
+
+/// `mentions` in body order, the order [`raw_segments`] cuts at.
+fn sorted_mentions(mentions: &[Mention]) -> Vec<&Mention> {
+    let mut sorted: Vec<&Mention> = mentions.iter().collect();
+    sorted.sort_by_key(|m| m.start);
+    sorted
+}
+
+/// Join `segments` with `@name` for each mention between them: the body a
+/// resolution with `names` produces, and the byte span of each `@name`.
+/// For a raw body that [`raw_segments`] cuts cleanly this is exactly what
+/// [`resolve_mentions_with`] returns.
+fn assemble_mentions(segments: &[&str], names: &[&str]) -> (String, Vec<(usize, usize)>) {
+    let mut body = String::new();
+    let mut spans = Vec::with_capacity(names.len());
+    for (seg, name) in segments.iter().zip(names) {
+        body.push_str(seg);
+        let start = body.len();
+        body.push('@');
+        body.push_str(name);
+        spans.push((start, body.len()));
+    }
+    if let Some(last) = segments.get(names.len()) {
+        body.push_str(last);
+    }
+    (body, spans)
+}
+
+/// Mention ranges for a row loaded from the DB, which stores none: the
+/// spans of `body` when its raw body + mentions determine them uniquely,
+/// else empty until a mention rebuild sets them (#867).
+pub(crate) fn loaded_mention_ranges(
+    body: &str,
+    body_raw: Option<&str>,
+    mentions: &[Mention],
+) -> Vec<(usize, usize)> {
+    let Some(segments) = body_raw.and_then(|raw| raw_segments(raw, mentions)) else {
+        return Vec::new();
+    };
+    if mentions.is_empty() {
+        return Vec::new();
+    }
+    match match_mention_spans(body, &segments) {
+        SpanMatch::Unique(spans) => spans,
+        SpanMatch::Ambiguous | SpanMatch::NoMatch => Vec::new(),
+    }
+}
+
+/// What a mention rebuild would show for one row: see [`re_resolve`].
+#[derive(Debug, PartialEq)]
+struct Reresolved {
+    body: String,
+    /// Byte spans of the mentions in `body`.
+    spans: Vec<(usize, usize)>,
+    /// Byte spans of the mentions in the body shown before; empty when
+    /// unknown.
+    old_spans: Vec<(usize, usize)>,
+}
+
+/// A mention rebuild's view of one row (#283, #867): the body `body_raw` +
+/// `mentions` resolve to under `uuid_to_name`, its mention spans, and the
+/// shown body's spans (empty when unknown). `None` leaves the row as it is:
+/// - the shown body is no resolution of the raw body (an attachment prefix
+///   it lacks, or text from elsewhere): re-resolving would lose that text;
+/// - a mention's uuid has no known name and the shown body's spans are
+///   unknown. A known span with an unknown uuid keeps the name it shows: the
+///   name a message was sent or received with beats a truncated uuid.
+fn re_resolve(
+    body: &str,
+    body_raw: &str,
+    mentions: &[Mention],
+    mention_ranges: &[(usize, usize)],
+    uuid_to_name: &HashMap<String, String>,
+) -> Option<Reresolved> {
+    let segments = raw_segments(body_raw, mentions)?;
+    let sorted = sorted_mentions(mentions);
+    let (names, old_spans): (Vec<&str>, _) =
+        match stored_mention_spans(body, &segments, mention_ranges) {
+            SpanMatch::NoMatch => return None,
+            SpanMatch::Unique(old) => {
+                let names = sorted
+                    .iter()
+                    .zip(&old)
+                    .map(|(m, &(s, e))| match uuid_to_name.get(&m.uuid) {
+                        Some(name) => name.as_str(),
+                        // The span starts at its '@' (spans_fit checks).
+                        None => &body[s + 1..e],
+                    })
+                    .collect();
+                (names, old)
+            }
+            SpanMatch::Ambiguous => {
+                let names: Option<Vec<&str>> = sorted
+                    .iter()
+                    .map(|m| uuid_to_name.get(&m.uuid).map(String::as_str))
+                    .collect();
+                (names?, Vec::new())
+            }
+        };
+    let (body, spans) = assemble_mentions(&segments, &names);
+    Some(Reresolved {
+        body,
+        spans,
+        old_spans,
+    })
+}
+
+/// Depth-first search state for [`match_mention_spans`]. Stops at a second
 /// solution (ambiguous) or when the step budget runs out.
 struct SpanSearch<'a> {
     body: &'a str,
@@ -257,13 +392,10 @@ pub(crate) fn remap_styles_across_mentions(
     let Some(segments) = raw_segments(body_raw, mentions) else {
         return Vec::new();
     };
-    let old_spans = if spans_fit(old_body, &segments, old_mention_ranges) {
-        old_mention_ranges.to_vec()
-    } else {
-        match find_mention_spans(old_body, &segments) {
-            Some(spans) => spans,
-            None => return Vec::new(),
-        }
+    let SpanMatch::Unique(old_spans) =
+        stored_mention_spans(old_body, &segments, old_mention_ranges)
+    else {
+        return Vec::new();
     };
     let new_spans = new_mention_ranges;
     if !spans_fit(new_body, &segments, new_spans) {
@@ -774,8 +906,14 @@ impl ConversationStore {
     /// Style ranges are byte offsets into the body, so a rewrite moves them
     /// with it (live and after a reload alike) and stores the moved ranges
     /// beside the new body (#852).
+    ///
+    /// Only what the raw body reproduces is rewritten (#867): a shown body
+    /// that isn't a resolution of it is left alone, and a mention whose uuid
+    /// has no known name keeps the name it shows (see [`re_resolve`]). A
+    /// row whose body stays the same still gets its mention ranges, which a
+    /// row loaded from the DB may lack.
     pub fn rebuild_mention_display(&mut self, db: &Database) {
-        let uuid_to_name = self.uuid_to_name.clone();
+        let uuid_to_name = &self.uuid_to_name;
         for (conv_id, conv) in self.conversations.iter_mut() {
             for msg in conv.messages.iter_mut() {
                 // Mentions live on the text row; a tombstone has no text to
@@ -783,37 +921,50 @@ impl ConversationStore {
                 if msg.mentions.is_empty() || msg.is_attachment || msg.is_deleted {
                     continue;
                 }
-                let body_raw = match &msg.body_raw {
-                    Some(b) => b.clone(),
-                    None => continue,
+                let Some(body_raw) = msg.body_raw.as_deref() else {
+                    continue;
                 };
-                let (resolved, ranges) =
-                    resolve_mentions_with(&body_raw, &msg.mentions, &uuid_to_name);
-                if resolved != msg.body {
-                    let styles = remap_styles_across_mentions(
-                        &msg.style_ranges,
-                        &body_raw,
-                        &msg.mentions,
-                        &msg.body,
-                        &msg.mention_ranges,
-                        &resolved,
-                        &ranges,
-                    );
-                    msg.body = resolved.clone();
+                let Some(Reresolved {
+                    body: resolved,
+                    spans: ranges,
+                    old_spans,
+                }) = re_resolve(
+                    &msg.body,
+                    body_raw,
+                    &msg.mentions,
+                    &msg.mention_ranges,
+                    uuid_to_name,
+                )
+                else {
+                    continue;
+                };
+                if resolved == msg.body {
                     msg.mention_ranges = ranges;
-                    msg.style_ranges = styles;
-                    // This row's own text row only (#866), and not an edit.
-                    db_warn(
-                        db.update_mention_body(
-                            conv_id,
-                            msg.timestamp_ms,
-                            &RowAuthor::of_row(msg),
-                            &resolved,
-                            &msg.style_ranges,
-                        ),
-                        "update_mention_body (rebuild_mentions)",
-                    );
+                    continue;
                 }
+                let styles = remap_styles_across_mentions(
+                    &msg.style_ranges,
+                    body_raw,
+                    &msg.mentions,
+                    &msg.body,
+                    &old_spans,
+                    &resolved,
+                    &ranges,
+                );
+                msg.body = resolved;
+                msg.mention_ranges = ranges;
+                msg.style_ranges = styles;
+                // This row's own text row only (#866), and not an edit.
+                db_warn(
+                    db.update_mention_body(
+                        conv_id,
+                        msg.timestamp_ms,
+                        &RowAuthor::of_row(msg),
+                        &msg.body,
+                        &msg.style_ranges,
+                    ),
+                    "update_mention_body (rebuild_mentions)",
+                );
             }
         }
     }
@@ -1067,7 +1218,8 @@ mod tests {
         let (new, new_ranges) = resolve(raw, &mentions, &[("u1", "A"), ("u2", "B")]);
         let styles = [(11, 14, StyleType::Bold)];
         assert!(
-            find_mention_spans(&alt, &raw_segments(raw, &mentions).unwrap()).is_none(),
+            match_mention_spans(&alt, &raw_segments(raw, &mentions).unwrap())
+                == SpanMatch::Ambiguous,
             "two splits fit"
         );
         assert!(
@@ -1104,5 +1256,179 @@ mod tests {
         assert!(!style_range_fits("hello", 2, 2), "empty");
         assert!(!style_range_fits("hello", 3, 2), "reversed");
         assert!(!style_range_fits("hello", 0, 6), "past the end");
+    }
+
+    fn names_map(names: &[(&str, &str)]) -> HashMap<String, String> {
+        names
+            .iter()
+            .map(|(u, n)| (u.to_string(), n.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn assemble_matches_resolve_mentions_with() {
+        // re_resolve builds bodies by assembly; it must agree with the
+        // receive path's resolution byte for byte.
+        let cases: &[(&str, Vec<Mention>)] = &[
+            ("\u{FFFC} hi", vec![mention(0, "u1")]),
+            (
+                "a \u{FFFC}\u{FFFC} b",
+                vec![mention(2, "u1"), mention(3, "u2")],
+            ),
+            (
+                "caf\u{e9} \u{1F600} \u{FFFC} end \u{FFFC}",
+                vec![mention(9, "u2"), mention(7, "u1")],
+            ),
+            ("\u{FFFC}", vec![mention(0, "unknown-uuid-1234")]),
+        ];
+        let map = names_map(&[("u1", "Ann Lee"), ("u2", "B\u{f6}b")]);
+        for (raw, mentions) in cases {
+            let segments = raw_segments(raw, mentions).unwrap();
+            let names: Vec<&str> = sorted_mentions(mentions)
+                .iter()
+                .map(|m| {
+                    map.get(&m.uuid)
+                        .map(String::as_str)
+                        .unwrap_or_else(|| &m.uuid[..8])
+                })
+                .collect();
+            assert_eq!(
+                assemble_mentions(&segments, &names),
+                resolve_mentions_with(raw, mentions, &map),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn re_resolve_leaves_a_body_that_is_no_resolution_alone() {
+        // The body shows text the raw body lacks (an attachment prefix):
+        // re-resolving would drop it (#867).
+        let raw = "hey \u{FFFC} now";
+        let mentions = [mention(4, "u1")];
+        let map = names_map(&[("u1", "Alicia")]);
+        assert_eq!(
+            re_resolve("[image: a.png] hey @Alice now", raw, &mentions, &[], &map),
+            None
+        );
+        assert_eq!(
+            re_resolve("hey @Alice later", raw, &mentions, &[], &map),
+            None,
+            "trailing text differs"
+        );
+        assert_eq!(
+            re_resolve("hey @Alice now", raw, &mentions, &[], &map),
+            Some(reresolved("hey @Alicia now", &[(4, 11)], &[(4, 10)]))
+        );
+    }
+
+    fn reresolved(body: &str, spans: &[(usize, usize)], old: &[(usize, usize)]) -> Reresolved {
+        Reresolved {
+            body: body.to_string(),
+            spans: spans.to_vec(),
+            old_spans: old.to_vec(),
+        }
+    }
+
+    #[test]
+    fn re_resolve_keeps_the_shown_name_of_an_unknown_uuid() {
+        let raw = "\u{FFFC} and \u{FFFC}";
+        let mentions = [mention(0, "u1"), mention(6, "u2")];
+        // u2 is known, u1 isn't: u1 keeps "Dave", u2 gets its name.
+        let map = names_map(&[("u2", "Bob")]);
+        assert_eq!(
+            re_resolve("@Dave and @bbbbbbbb", raw, &mentions, &[], &map),
+            Some(reresolved(
+                "@Dave and @Bob",
+                &[(0, 5), (10, 14)],
+                &[(0, 5), (10, 19)]
+            ))
+        );
+    }
+
+    #[test]
+    fn re_resolve_with_ambiguous_spans_needs_every_name() {
+        // "@Al @Bo @Cy end" splits as "Al @Bo"+"Cy" or "Al"+"Bo @Cy".
+        let raw = "\u{FFFC} \u{FFFC} end";
+        let mentions = [mention(0, "u1"), mention(2, "u2")];
+        let body = "@Al @Bo @Cy end";
+        assert_eq!(
+            re_resolve(body, raw, &mentions, &[], &names_map(&[("u1", "Al @Bo")])),
+            None,
+            "u2 unknown: its shown name can't be told apart"
+        );
+        let map = names_map(&[("u1", "Al @Bo"), ("u2", "Cy")]);
+        assert_eq!(
+            re_resolve(body, raw, &mentions, &[], &map),
+            Some(reresolved(body, &[(0, 7), (8, 11)], &[]))
+        );
+        // The live ranges settle the split without names.
+        assert_eq!(
+            re_resolve(body, raw, &mentions, &[(0, 7), (8, 11)], &HashMap::new()),
+            Some(reresolved(body, &[(0, 7), (8, 11)], &[(0, 7), (8, 11)]))
+        );
+    }
+
+    #[test]
+    fn loaded_mention_ranges_only_when_unique() {
+        let mentions = [mention(0, "u1")];
+        assert_eq!(
+            loaded_mention_ranges("@Bob hi", Some("\u{FFFC} hi"), &mentions),
+            vec![(0, 4)]
+        );
+        assert!(loaded_mention_ranges("@Bob hi", None, &mentions).is_empty());
+        assert!(loaded_mention_ranges("other", Some("\u{FFFC} hi"), &mentions).is_empty());
+        let two = [mention(0, "u1"), mention(2, "u2")];
+        assert!(
+            loaded_mention_ranges("@Al @Bo @Cy end", Some("\u{FFFC} \u{FFFC} end"), &two)
+                .is_empty(),
+            "ambiguous"
+        );
+    }
+
+    #[test]
+    fn rebuild_skips_a_body_its_raw_body_cannot_reproduce() {
+        // An in-memory row whose raw body lacks the attachment prefix its
+        // body shows (as composer sends stored before #867).
+        let db = Database::open_in_memory().unwrap();
+        let mut s = ConversationStore::new();
+        s.get_or_create_conversation("+1", "Alice", false, &db);
+        let conv = s.conversations.get_mut("+1").unwrap();
+        conv.messages.push(DisplayMessage {
+            sender: OUTGOING_SENDER.to_string(),
+            timestamp: Utc::now(),
+            body: "[image: a.png] hey @Alice".to_string(),
+            is_system: false,
+            image_lines: None,
+            image_path: None,
+            status: Some(MessageStatus::Sent),
+            timestamp_ms: 1000,
+            reactions: Vec::new(),
+            mention_ranges: vec![(19, 25)],
+            body_raw: Some("hey \u{FFFC}".to_string()),
+            mentions: vec![mention(4, "u1")],
+            style_ranges: vec![(15, 18, StyleType::Bold)],
+            quote: None,
+            is_edited: false,
+            is_deleted: false,
+            is_pinned: false,
+            sender_id: OUTGOING_SENDER.to_string(),
+            is_attachment: false,
+            expires_in_seconds: 0,
+            expiration_start_ms: 0,
+            poll_data: None,
+            poll_votes: Vec::new(),
+            preview: None,
+            preview_image_lines: None,
+            preview_image_path: None,
+            image_dims: None,
+            preview_image_dims: None,
+        });
+        s.uuid_to_name
+            .insert("u1".to_string(), "Alicia".to_string());
+        s.rebuild_mention_display(&db);
+        let msg = &s.conversations["+1"].messages[0];
+        assert_eq!(msg.body, "[image: a.png] hey @Alice");
+        assert_eq!(msg.style_ranges, vec![(15, 18, StyleType::Bold)]);
     }
 }

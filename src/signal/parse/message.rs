@@ -562,6 +562,9 @@ pub(super) fn parse_edit_message(
         sender_name,
         target_timestamp,
         new_body,
+        // The edit's dataMessage has a plain message's shape (#868).
+        mentions: parse_mentions(data),
+        text_styles: parse_text_styles(data),
         new_timestamp,
         is_outgoing,
     })

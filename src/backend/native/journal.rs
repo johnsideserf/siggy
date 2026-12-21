@@ -29,7 +29,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
-use crate::signal::types::{ReceiptKind, SignalEvent, SignalMessage};
+use crate::signal::types::{Mention, ReceiptKind, SignalEvent, SignalMessage, TextStyle};
 
 /// The journaled subset of [`SignalEvent`]: exactly the variants whose loss
 /// at a crash would be user-visible data loss. Transient events (typing,
@@ -61,6 +61,12 @@ pub enum JournalEvent {
         sender_name: Option<String>,
         target_timestamp: i64,
         new_body: String,
+        // Absent from entries journaled before #868: an edit replays
+        // without them, as it was handled then.
+        #[serde(default)]
+        mentions: Vec<Mention>,
+        #[serde(default)]
+        text_styles: Vec<TextStyle>,
         new_timestamp: i64,
         is_outgoing: bool,
     },
@@ -130,6 +136,8 @@ impl JournalEvent {
                 sender_name,
                 target_timestamp,
                 new_body,
+                mentions,
+                text_styles,
                 new_timestamp,
                 is_outgoing,
             } => Some(Self::Edit {
@@ -138,6 +146,8 @@ impl JournalEvent {
                 sender_name: sender_name.clone(),
                 target_timestamp: *target_timestamp,
                 new_body: new_body.clone(),
+                mentions: mentions.clone(),
+                text_styles: text_styles.clone(),
                 new_timestamp: *new_timestamp,
                 is_outgoing: *is_outgoing,
             }),
@@ -216,6 +226,8 @@ impl JournalEvent {
                 sender_name,
                 target_timestamp,
                 new_body,
+                mentions,
+                text_styles,
                 new_timestamp,
                 is_outgoing,
             } => SignalEvent::EditReceived {
@@ -224,6 +236,8 @@ impl JournalEvent {
                 sender_name,
                 target_timestamp,
                 new_body,
+                mentions,
+                text_styles,
                 new_timestamp,
                 is_outgoing,
             },
@@ -397,6 +411,8 @@ mod tests {
                 sender_name: None,
                 target_timestamp: 42,
                 new_body: "edited".into(),
+                mentions: vec![],
+                text_styles: vec![],
                 new_timestamp: 43,
                 is_outgoing: false,
             },
@@ -430,6 +446,72 @@ mod tests {
                 std::mem::discriminant(&back),
                 "variant changed across journal roundtrip: {event:?} -> {back:?}"
             );
+        }
+    }
+
+    #[test]
+    fn edit_roundtrips_its_mentions_and_styles() {
+        // #868: an edit's body ranges survive a crash replay like a
+        // message's do.
+        let mention = Mention {
+            start: 0,
+            length: 1,
+            uuid: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(),
+        };
+        let event = SignalEvent::EditReceived {
+            conv_id: "+15550001111".into(),
+            sender: "+15550001111".into(),
+            sender_name: None,
+            target_timestamp: 42,
+            new_body: "\u{FFFC} bold".into(),
+            mentions: vec![mention.clone()],
+            text_styles: vec![TextStyle {
+                start: 2,
+                length: 4,
+                style: StyleType::Bold,
+            }],
+            new_timestamp: 43,
+            is_outgoing: false,
+        };
+        match roundtrip(&event) {
+            SignalEvent::EditReceived {
+                mentions,
+                text_styles,
+                ..
+            } => {
+                assert_eq!(mentions, vec![mention]);
+                assert_eq!(
+                    text_styles,
+                    vec![TextStyle {
+                        start: 2,
+                        length: 4,
+                        style: StyleType::Bold,
+                    }]
+                );
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn edit_journaled_before_body_ranges_still_replays() {
+        // An entry written before #868 has no mentions / text_styles keys.
+        let json = r#"{"Edit":{"conv_id":"+15550001111","sender":"+15550001111",
+            "sender_name":null,"target_timestamp":42,"new_body":"edited",
+            "new_timestamp":43,"is_outgoing":false}}"#;
+        let parsed: JournalEvent = serde_json::from_str(json).expect("old entry parses");
+        match parsed.into_signal() {
+            SignalEvent::EditReceived {
+                new_body,
+                mentions,
+                text_styles,
+                ..
+            } => {
+                assert_eq!(new_body, "edited");
+                assert!(mentions.is_empty());
+                assert!(text_styles.is_empty());
+            }
+            other => panic!("wrong variant: {other:?}"),
         }
     }
 

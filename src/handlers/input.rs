@@ -262,16 +262,17 @@ fn send_text(app: &mut App, raw_text: String) -> Option<SendRequest> {
         .map(|&(s, e, st)| (s + prefix_len, e + prefix_len, st))
         .collect();
 
-    let mut mention_ranges = Vec::new();
-    for (name, _uuid) in &app.autocomplete.pending_mentions {
-        let needle = format!("@{name}");
-        if let Some(pos) = display_body.find(&needle) {
-            mention_ranges.push((pos, pos + needle.len()));
-        }
-    }
+    let mention_ranges = picked_mention_ranges(app, &display_body, prefix_len);
 
     let wire = prepare_wire_text(app, &text);
     app.autocomplete.pending_mentions.clear();
+    // The raw body behind display_body: the wire body behind the same
+    // attachment prefix, so re-resolving its mentions reproduces the body
+    // shown, prefix and all (#867).
+    let raw = (!wire.mentions.is_empty()).then(|| {
+        let prefix = &display_body[..prefix_len];
+        raw_with_prefix(prefix, &wire)
+    });
 
     let now = Utc::now();
     let local_ts_ms = now.timestamp_millis();
@@ -298,20 +299,8 @@ fn send_text(app: &mut App, raw_text: String) -> Option<SendRequest> {
         reactions: Vec::new(),
         mention_ranges,
         style_ranges,
-        body_raw: if wire.mentions.is_empty() {
-            None
-        } else {
-            Some(wire.body.clone())
-        },
-        mentions: wire
-            .mentions
-            .iter()
-            .map(|(start, uuid)| Mention {
-                start: *start,
-                length: 1,
-                uuid: uuid.clone(),
-            })
-            .collect(),
+        body_raw: raw.as_ref().map(|(b, _)| b.clone()),
+        mentions: raw.as_ref().map(|(_, m)| m.clone()).unwrap_or_default(),
         quote,
         is_edited: false,
         is_deleted: false,
@@ -341,6 +330,20 @@ fn send_text(app: &mut App, raw_text: String) -> Option<SendRequest> {
         false,
         0,
     );
+    // Stored like a received message's, so a mention rebuild and mention
+    // highlights work after a restart too (#867).
+    if let Some((body_raw, mentions)) = &raw {
+        app.db_warn_visible(
+            app.db.upsert_message_mentions(
+                &conv_id,
+                local_ts_ms,
+                &RowAuthor::Me,
+                body_raw,
+                mentions,
+            ),
+            "upsert_message_mentions",
+        );
+    }
     app.scroll.offset = 0;
     app.scroll.focused_index = None;
     app.reply_target = None;
@@ -389,6 +392,41 @@ fn prepare_wire_text(app: &App, text: &str) -> WireText {
     }
 }
 
+/// Byte ranges of the picked mentions' `@Name` in `display_body`, found at
+/// or after byte `from` (past an attachment prefix, whose file name could
+/// contain one), in body order.
+fn picked_mention_ranges(app: &App, display_body: &str, from: usize) -> Vec<(usize, usize)> {
+    let mut ranges: Vec<(usize, usize)> = app
+        .autocomplete
+        .pending_mentions
+        .iter()
+        .filter_map(|(name, _uuid)| {
+            let needle = format!("@{name}");
+            let pos = from + display_body.get(from..)?.find(&needle)?;
+            Some((pos, pos + needle.len()))
+        })
+        .collect();
+    ranges.sort_unstable();
+    ranges
+}
+
+/// The stored raw body and mentions of a composed message: `wire`'s body
+/// behind `prefix` (text the display body shows before it), mention
+/// offsets shifted to match (#867).
+fn raw_with_prefix(prefix: &str, wire: &WireText) -> (String, Vec<Mention>) {
+    let shift = prefix.encode_utf16().count();
+    let mentions = wire
+        .mentions
+        .iter()
+        .map(|(start, uuid)| Mention {
+            start: start + shift,
+            length: 1,
+            uuid: uuid.clone(),
+        })
+        .collect();
+    (format!("{prefix}{}", wire.body), mentions)
+}
+
 fn try_send_edit(
     app: &mut App,
     edit_ts: i64,
@@ -414,15 +452,23 @@ fn try_send_edit(
         .map(|q| (q.timestamp_ms, q.author_id.clone(), q.body.clone()));
 
     let display_markup = crate::compose::parse_markup(text);
+    let mention_ranges = picked_mention_ranges(app, &display_markup.body, 0);
+    let wire = prepare_wire_text(app, text);
+    app.autocomplete.pending_mentions.clear();
+    // The edit's raw body + mentions replace the old ones (none clears
+    // them), so a mention rebuild re-resolves the edit, not the text it
+    // replaced (#867).
+    let raw = (!wire.mentions.is_empty()).then(|| raw_with_prefix("", &wire));
     let conv = app.store.conversations.get_mut(&edit_conv_id)?;
     for m in conv.message_rows_mut(edit_ts, &RowAuthor::Me, true) {
         m.body = display_markup.body.clone();
         m.style_ranges = display_markup.byte_ranges.clone();
+        m.mention_ranges = mention_ranges.clone();
+        m.body_raw = raw.as_ref().map(|(b, _)| b.clone());
+        m.mentions = raw.as_ref().map(|(_, ms)| ms.clone()).unwrap_or_default();
         m.is_edited = true;
     }
     let is_group = conv.is_group;
-    let wire = prepare_wire_text(app, text);
-    app.autocomplete.pending_mentions.clear();
     app.db_warn_visible(
         app.db.update_message_body(
             &edit_conv_id,
@@ -430,6 +476,7 @@ fn try_send_edit(
             &RowAuthor::Me,
             &display_markup.body,
             &display_markup.byte_ranges,
+            raw.as_ref().map(|(b, ms)| (b.as_str(), ms.as_slice())),
         ),
         "update_message_body",
     );
