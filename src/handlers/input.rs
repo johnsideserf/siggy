@@ -779,6 +779,11 @@ fn verify(app: &mut App) -> Option<SendRequest> {
     Some(SendRequest::ListIdentities)
 }
 
+/// Capability copy for a group disappearing timer on a backend without
+/// group admin (#643 U16).
+pub(crate) const GROUP_TIMER_GATED: &str =
+    "group disappearing timer: not supported by the native engine yet (#643)";
+
 fn set_disappearing(app: &mut App, duration_str: String) -> Option<SendRequest> {
     let seconds = match input::parse_duration_to_seconds(&duration_str) {
         Ok(s) => s,
@@ -797,6 +802,13 @@ fn set_disappearing(app: &mut App, duration_str: String) -> Option<SendRequest> 
         .get(&conv_id)
         .map(|c| c.is_group)
         .unwrap_or(false);
+    // KTD-10 (#643 U16): a group's timer changes only through a GroupChange,
+    // which is group admin. Gate BEFORE the local write so the timer never
+    // shows something that did not happen on the wire.
+    if is_group && app.group_menu.admin_gated {
+        app.status_message = GROUP_TIMER_GATED.to_string();
+        return None;
+    }
     if let Some(conv) = app.store.conversations.get_mut(&conv_id) {
         conv.expiration_timer = seconds;
     }

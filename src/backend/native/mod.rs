@@ -152,8 +152,10 @@ impl Backend for NativeBackend {
     /// route as fire-and-forget commands and edits as token-tracked ones,
     /// matching what the signal-cli adapter does for each. U16: typing and
     /// read receipts route as silent fire-and-forget commands (debug log
-    /// only). Everything else (the rest of the U16+ tail: timers, message
-    /// requests, blocking, pins, polls, identities, profile, group admin)
+    /// only), 1:1 disappearing timers as a reported fire-and-forget one
+    /// (group timers are gated app-side). Everything else (the rest of the
+    /// U16+ tail: message requests, blocking, pins, polls, identities,
+    /// profile, group admin)
     /// states its unit honestly instead of silently dropping the request
     /// (KTD-10 spirit).
     async fn dispatch(&mut self, app: &mut App, req: SendRequest) {
@@ -409,6 +411,47 @@ impl Backend for NativeBackend {
                 if engine.commands.send(command).is_err() {
                     debug_log::logf(format_args!("native read receipt: engine stopped"));
                 }
+            }
+            SendRequest::UpdateExpiration {
+                conv_id,
+                is_group,
+                seconds,
+            } => {
+                // Mirrors signal-cli's updateContact: the app already set
+                // the local timer and the DB (set_disappearing); this is
+                // fire-and-forget with the optimistic status once queued,
+                // and a failure only reaches the status bar. No rollback.
+                if is_group {
+                    // Gated app-side before any local write; defensive: a
+                    // DataMessage cannot change a v2 group's timer.
+                    app.status_message = handlers::input::GROUP_TIMER_GATED.to_string();
+                    return;
+                }
+                let Ok(wire_seconds) = u32::try_from(seconds) else {
+                    app.status_message =
+                        "Disappearing timer not sent: invalid duration".to_string();
+                    return;
+                };
+                if self.engine.is_none() {
+                    app.status_message = "Disappearing timer not sent: not connected".to_string();
+                    return;
+                }
+                let wire_ts = self.next_wire_ts();
+                let engine = self.engine.as_ref().expect("checked above");
+                debug_log::logf(format_args!(
+                    "native timer: to={} seconds={wire_seconds} wire_ts={wire_ts}",
+                    debug_log::mask_phone(&conv_id)
+                ));
+                let command = send::SendCommand::ExpirationTimer(send::OutgoingTimer {
+                    recipient: conv_id,
+                    seconds: wire_seconds,
+                    timestamp_ms: wire_ts as u64,
+                });
+                app.status_message = if engine.commands.send(command).is_err() {
+                    "Disappearing timer not sent: native engine stopped".to_string()
+                } else {
+                    crate::input::disappearing_status(seconds)
+                };
             }
             SendRequest::ResolveUsername { username } => match &self.engine {
                 Some(engine) => {
@@ -1328,6 +1371,144 @@ mod tests {
             Some(crate::signal::types::MessageStatus::Delivered),
             "Delivered survives a reload"
         );
+    }
+
+    // --- U16 PR B: disappearing-message timers ---
+
+    fn timer_req(conv_id: &str, is_group: bool, seconds: i64) -> SendRequest {
+        SendRequest::UpdateExpiration {
+            conv_id: conv_id.into(),
+            is_group,
+            seconds,
+        }
+    }
+
+    /// 1:1 timer changes route to the engine on the shared KTD-4 clock,
+    /// untracked (fire-and-forget), with signal-cli's optimistic copy.
+    #[tokio::test]
+    async fn dispatch_routes_1to1_timer_to_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+
+        backend
+            .dispatch(&mut app, timer_req("+15550001111", false, 3600))
+            .await;
+        let send::SendCommand::ExpirationTimer(set) = command_rx.try_recv().unwrap() else {
+            panic!("expected ExpirationTimer command");
+        };
+        assert_eq!(
+            set,
+            send::OutgoingTimer {
+                recipient: "+15550001111".into(),
+                seconds: 3600,
+                timestamp_ms: set.timestamp_ms,
+            }
+        );
+        assert_eq!(app.status_message, "Disappearing messages set to 1h");
+
+        backend
+            .dispatch(&mut app, timer_req(BOB_ACI, false, 0))
+            .await;
+        let send::SendCommand::ExpirationTimer(off) = command_rx.try_recv().unwrap() else {
+            panic!("expected ExpirationTimer command");
+        };
+        assert_eq!(off.recipient, BOB_ACI);
+        assert_eq!(off.seconds, 0, "off goes out as an explicit zero");
+        assert!(off.timestamp_ms > set.timestamp_ms, "KTD-4 clock");
+        assert_eq!(app.status_message, "Disappearing messages disabled");
+        assert!(app.pending.sends.is_empty(), "no send token");
+    }
+
+    #[tokio::test]
+    async fn timer_without_engine_reports_not_connected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let mut backend = NativeBackend::new();
+        backend
+            .dispatch(&mut app, timer_req("+15550001111", false, 3600))
+            .await;
+        assert_eq!(
+            app.status_message,
+            "Disappearing timer not sent: not connected"
+        );
+    }
+
+    #[tokio::test]
+    async fn timer_with_dead_engine_thread_reports_honestly() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, command_rx, mut backend) = engine_backend();
+        drop(command_rx);
+        backend
+            .dispatch(&mut app, timer_req("+15550001111", false, 3600))
+            .await;
+        assert_eq!(
+            app.status_message,
+            "Disappearing timer not sent: native engine stopped"
+        );
+    }
+
+    /// A timer the wire field cannot hold is refused, not truncated.
+    #[tokio::test]
+    async fn out_of_range_timer_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        backend
+            .dispatch(
+                &mut app,
+                timer_req("+15550001111", false, i64::from(u32::MAX) + 1),
+            )
+            .await;
+        assert!(command_rx.try_recv().is_err(), "nothing reaches the engine");
+        assert_eq!(
+            app.status_message,
+            "Disappearing timer not sent: invalid duration"
+        );
+    }
+
+    /// Group timers are gated app-side before any local write; a group
+    /// request that reaches the adapter anyway still never hits the wire
+    /// (a DataMessage cannot change a v2 group's timer).
+    #[tokio::test]
+    async fn group_timer_never_reaches_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        backend
+            .dispatch(&mut app, timer_req("Z3JvdXBpZA==", true, 3600))
+            .await;
+        assert!(command_rx.try_recv().is_err());
+        assert_eq!(
+            app.status_message,
+            "group disappearing timer: not supported by the native engine yet (#643)"
+        );
+    }
+
+    /// Composer → engine: `/disappearing 1h` on a 1:1 sets the local timer
+    /// first (as on signal-cli), then reaches the engine.
+    #[tokio::test]
+    async fn composer_timer_command_reaches_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        app.group_menu.admin_gated = !backend.supports_group_admin();
+        let conv = "+15550001111";
+        app.store
+            .get_or_create_conversation(conv, "Ada", false, &app.db);
+        app.active_conversation = Some(conv.to_string());
+        app.input.buffer = "/disappearing 1h".to_string();
+        app.input.cursor = app.input.buffer.len();
+
+        let req = app.handle_input().expect("timer request");
+        assert_eq!(app.store.conversations[conv].expiration_timer, 3600);
+        backend.dispatch(&mut app, req).await;
+        let send::SendCommand::ExpirationTimer(timer) = command_rx.try_recv().unwrap() else {
+            panic!("expected ExpirationTimer command");
+        };
+        assert_eq!((timer.recipient.as_str(), timer.seconds), (conv, 3600));
+        assert_eq!(app.status_message, "Disappearing messages set to 1h");
     }
 
     // --- U15 PR 2: reactions ---

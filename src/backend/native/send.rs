@@ -17,7 +17,10 @@
 //! U16 adds the silent sends: typing indicators (serialized through one
 //! queue so a STOP never overtakes its START), read receipts and the
 //! receive supervisor's automatic delivery receipts. None is tracked; the
-//! outcome only reaches the debug log (`drive_silent`).
+//! outcome only reaches the debug log (`drive_silent`). U16 PR B adds the
+//! 1:1 disappearing-timer change (fire-and-forget like reactions, failures
+//! reported) and stamps edits with the thread's stored timer, which
+//! presage leaves off EditMessages.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -31,7 +34,7 @@ use presage::libsignal_service::sender::AttachmentSpec;
 use presage::libsignal_service::zkgroup::GroupMasterKeyBytes;
 use presage::manager::{Manager, Registered};
 use presage::model::identity::OnNewIdentity;
-use presage::store::ContentsStore;
+use presage::store::{ContentsStore, Thread};
 use presage_store_sqlite::SqliteStore;
 use tokio::sync::mpsc;
 
@@ -104,6 +107,23 @@ pub enum SendCommand {
         sender: Uuid,
         timestamps: Vec<u64>,
     },
+    /// 1:1 disappearing-message timer change (U16). Group timers need a
+    /// GroupChange (group admin) and are gated app-side before this.
+    ExpirationTimer(OutgoingTimer),
+}
+
+/// One outgoing 1:1 timer change (U16). Fire-and-forget like signal-cli's
+/// `updateContact --expiration`: the app already set the local timer and
+/// the DB, nothing is rolled back, and a failure only reaches the status
+/// bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingTimer {
+    /// Conversation key (E.164 or ACI uuid).
+    pub recipient: String,
+    /// New timer in seconds; 0 turns disappearing messages off.
+    pub seconds: u32,
+    /// Wire timestamp, already uniqueness-adjusted by the adapter.
+    pub timestamp_ms: u64,
 }
 
 /// One outgoing typing indicator (U16). Fire-and-forget and silent:
@@ -298,6 +318,11 @@ pub(super) async fn run_send_loop(
                 let manager = manager.clone();
                 tokio::task::spawn_local(send_delivery_receipt(manager, sender, timestamps));
             }
+            SendCommand::ExpirationTimer(timer) => {
+                let manager = manager.clone();
+                let event_tx = event_tx.clone();
+                tokio::task::spawn_local(send_expiration_timer(manager, timer, event_tx));
+            }
         }
     }
 }
@@ -471,6 +496,12 @@ async fn ensure_manager<'a>(
                         emit(
                             event_tx,
                             SignalEvent::Error(format!("Reaction not sent: {e}")),
+                        );
+                    }
+                    SendCommand::ExpirationTimer(_) => {
+                        emit(
+                            event_tx,
+                            SignalEvent::Error(format!("{EXPIRATION_TIMER} not sent: {e}")),
                         );
                     }
                     // Silent sends stay silent: the debug line above is
@@ -840,6 +871,7 @@ async fn send_reaction(
 /// Status-bar names of the fire-and-forget operations.
 const REACTION: &str = "Reaction";
 const DELETE: &str = "Delete";
+const EXPIRATION_TIMER: &str = "Disappearing timer";
 
 /// Report a fire-and-forget operation that did not go out.
 fn not_sent(event_tx: &mpsc::UnboundedSender<EngineEvent>, what: &str, why: &str) {
@@ -910,8 +942,14 @@ async fn send_edit(
             return;
         };
         // group_v2 goes INSIDE the edit's data message (Signal clients and
-        // the native receive mapping read it there).
-        let inner = outgoing::with_group_context(inner, &master_key, revision);
+        // the native receive mapping read it there), and so does the
+        // thread timer, which presage does not stamp on edits.
+        let stored = thread_timer(&manager, &Thread::Group(master_key)).await;
+        let inner = outgoing::with_group_context(
+            outgoing::with_thread_timer(inner, stored),
+            &master_key,
+            revision,
+        );
         let message = outgoing::edit_message(edit.target_timestamp, inner);
         drive_send(
             manager.send_message_to_group(&master_key, message, ts),
@@ -929,6 +967,8 @@ async fn send_edit(
             emit(&event_tx, SignalEvent::SendFailed { token });
             return;
         };
+        let stored = thread_timer(&manager, &Thread::Contact(recipient)).await;
+        let inner = outgoing::with_thread_timer(inner, stored);
         let message = outgoing::edit_message(edit.target_timestamp, inner);
         drive_send(
             manager.send_message(recipient, message, ts),
@@ -987,6 +1027,61 @@ async fn send_delete(
         )
         .await;
     }
+}
+
+/// The thread's stored disappearing timer as presage keeps it:
+/// `(seconds, version)`. presage stamps it on every outgoing bare
+/// DataMessage itself (`restore_thread_timer`) but not inside an
+/// EditMessage, so edits read it here. A failed read stamps nothing, the
+/// same as presage's own `unwrap_or_default`.
+async fn thread_timer(
+    manager: &Manager<SqliteStore, Registered>,
+    thread: &Thread,
+) -> Option<(u32, u32)> {
+    match manager.store().expire_timer(thread).await {
+        Ok(stored) => stored,
+        Err(e) => {
+            debug_log::logf(format_args!("native send: thread timer read failed: {e}"));
+            None
+        }
+    }
+}
+
+/// One 1:1 disappearing-timer change, one task (U16). Mirrors signal-cli's
+/// `updateContact --expiration`: the app already set the local timer and
+/// the DB and showed the optimistic status, nothing is rolled back, and a
+/// failure surfaces only as an `Error` event (status bar).
+///
+/// presage does the version bookkeeping: an explicit `expire_timer` makes
+/// it send stored version + 1 and write the new (timer, version) back to
+/// the thread's `Contact` row after the send. Known edge (Phase A, not
+/// fixed): with no presage `Contact` row for the peer that write-back is a
+/// no-op, so later messages go out without the new timer.
+async fn send_expiration_timer(
+    mut manager: Manager<SqliteStore, Registered>,
+    timer: OutgoingTimer,
+    event_tx: mpsc::UnboundedSender<EngineEvent>,
+) {
+    let Some(recipient) = resolve_recipient(&manager, &timer.recipient).await else {
+        debug_log::logf(format_args!(
+            "native timer: no wire identity for {}",
+            debug_log::mask_phone(&timer.recipient)
+        ));
+        not_sent(
+            &event_tx,
+            EXPIRATION_TIMER,
+            "no Signal identity for this conversation",
+        );
+        return;
+    };
+    let ts = timer.timestamp_ms;
+    let message = outgoing::expiration_timer_update(timer.seconds, ts);
+    drive_fire_and_forget(
+        manager.send_message(recipient, message, ts),
+        EXPIRATION_TIMER,
+        &event_tx,
+    )
+    .await;
 }
 
 /// Conversation key → wire ServiceId (reverse KTD-6): uuid keys convert

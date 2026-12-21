@@ -11,7 +11,9 @@
 //! [`with_group_context`]. U16 adds the non-DataMessage bodies: typing
 //! indicators ([`typing_message`]) and delivery/read receipts
 //! ([`receipt_message`]). presage persists outgoing receipts in its own
-//! thread store (siggy never reads it); typing it skips.
+//! thread store (siggy never reads it); typing it skips. U16 PR B adds the
+//! 1:1 timer change ([`expiration_timer_update`]) and the thread-timer
+//! stamp edits need ([`with_thread_timer`]).
 //!
 //! Offset semantics match the signal-cli adapter exactly: the composer
 //! already substitutes U+FFFC for each mention and measures every range in
@@ -315,6 +317,39 @@ pub fn receipt_message(
     proto::ReceiptMessage {
         r#type: Some(kind as i32),
         timestamp: timestamps,
+    }
+}
+
+/// A 1:1 disappearing-timer change (U16): the EXPIRATION_TIMER_UPDATE flag
+/// plus the new timer, stamped with the send's wire timestamp. Off is an
+/// explicit `Some(0)`: presage reads `None` as "fill in the thread's stored
+/// timer". The version is left to presage, which sends stored + 1 for any
+/// explicit timer (`restore_thread_timer`) and writes the new pair back to
+/// the peer's `Contact` row. Groups cannot use this: a v2 group's timer
+/// changes only through a GroupChange (group admin).
+pub fn expiration_timer_update(seconds: u32, timestamp_ms: u64) -> DataMessage {
+    DataMessage {
+        flags: Some(proto::data_message::Flags::ExpirationTimerUpdate as u32),
+        expire_timer: Some(seconds),
+        timestamp: Some(timestamp_ms),
+        ..Default::default()
+    }
+}
+
+/// Stamp an edit's replacement body with the thread's stored timer
+/// `(seconds, version)` (U16). presage stamps bare DataMessages itself but
+/// not the one inside an EditMessage, so without this an edit in a
+/// disappearing chat would not disappear. The version is the STORED one,
+/// not + 1, so receivers do not read the edit as a timer change. No
+/// running timer (0, or no stored row) leaves both fields unset.
+pub fn with_thread_timer(message: DataMessage, stored: Option<(u32, u32)>) -> DataMessage {
+    match stored {
+        Some((seconds, version)) if seconds > 0 => DataMessage {
+            expire_timer: Some(seconds),
+            expire_timer_version: Some(version),
+            ..message
+        },
+        _ => message,
     }
 }
 
@@ -1545,5 +1580,242 @@ mod tests {
         };
         assert_eq!(receipt_type, crate::signal::types::ReceiptKind::Read);
         assert_eq!(timestamps, vec![TS as i64, TS as i64 + 5]);
+    }
+
+    // --- U16 PR B: disappearing-message timers ---
+
+    #[test]
+    fn expiration_timer_update_sets_flag_timer_and_wire_timestamp() {
+        let dm = expiration_timer_update(3600, TS);
+        assert_eq!(
+            dm.flags,
+            Some(proto::data_message::Flags::ExpirationTimerUpdate as u32)
+        );
+        assert_eq!(dm.expire_timer, Some(3600));
+        assert_eq!(dm.timestamp, Some(TS), "stamped with the send's wire ts");
+        assert!(dm.body.is_none(), "a timer change carries no body");
+        assert!(dm.group_v2.is_none(), "1:1 only: groups need a GroupChange");
+        // presage owns the version: an explicit timer makes it bump the
+        // stored version by one (restore_thread_timer), marking a change.
+        assert_eq!(dm.expire_timer_version, None);
+    }
+
+    /// Off is an explicit `Some(0)`, never `None`: presage reads `None` as
+    /// "fill in the thread's stored timer", which would resend the old one.
+    #[test]
+    fn expiration_timer_off_is_an_explicit_zero() {
+        let dm = expiration_timer_update(0, TS);
+        assert_eq!(dm.expire_timer, Some(0));
+        assert_eq!(
+            dm.flags,
+            Some(proto::data_message::Flags::ExpirationTimerUpdate as u32)
+        );
+    }
+
+    /// Edits carry the thread timer at the STORED version (not +1, which
+    /// would read as a timer change) - presage only stamps a bare
+    /// DataMessage, never the one inside an EditMessage.
+    #[test]
+    fn edit_body_is_stamped_with_the_stored_thread_timer() {
+        let inner = data_message("fixed".into(), TS, vec![], WireRich::default());
+        let stamped = with_thread_timer(inner.clone(), Some((3600, 4)));
+        assert_eq!(stamped.expire_timer, Some(3600));
+        assert_eq!(stamped.expire_timer_version, Some(4), "stored, not +1");
+        assert_eq!(stamped.flags, None, "not a timer-change message");
+        assert_eq!(
+            DataMessage {
+                expire_timer: None,
+                expire_timer_version: None,
+                ..stamped
+            },
+            inner,
+            "nothing else changes"
+        );
+    }
+
+    #[test]
+    fn edit_body_without_a_running_timer_is_left_unstamped() {
+        let inner = data_message("fixed".into(), TS, vec![], WireRich::default());
+        for stored in [Some((0, 3)), None] {
+            let dm = with_thread_timer(inner.clone(), stored);
+            assert_eq!(dm.expire_timer, None, "{stored:?}");
+            assert_eq!(dm.expire_timer_version, None, "{stored:?}");
+            assert_eq!(dm, inner, "{stored:?}");
+        }
+    }
+
+    /// The stamp survives the edit wrapper and a group context, and the
+    /// receiving side still reads it as an edit (not a timer change).
+    #[test]
+    fn stamped_group_edit_keeps_timer_inside_the_edit() {
+        let mk: GroupMasterKeyBytes = [5u8; 32];
+        let inner = with_group_context(
+            with_thread_timer(
+                data_message("fixed".into(), TS, vec![], WireRich::default()),
+                Some((86_400, 2)),
+            ),
+            &mk,
+            11,
+        );
+        let edit = edit_message(ALICE_MSG_TS, inner);
+        let dm = edit.data_message.as_ref().unwrap();
+        assert_eq!(dm.expire_timer, Some(86_400));
+        assert_eq!(dm.expire_timer_version, Some(2));
+        assert!(dm.group_v2.is_some());
+        let event = only(receive_from(ALICE_ACI, ContentBody::EditMessage(edit), TS));
+        assert!(
+            matches!(event, SignalEvent::EditReceived { .. }),
+            "got {event:?}"
+        );
+    }
+
+    // --- timers: round trip vs the signal-cli parse ---
+    //
+    // U2 has no golden frame for a timer change, so these frames are built
+    // in the U2 envelope shape from the signal-cli parser's own contract
+    // (`isExpirationUpdate` + `expiresInSeconds`, parse::tests
+    // `parse_expiration`).
+
+    /// Alice sets the timer to one hour.
+    const CLI_ALICE_TIMER_1H: &str = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15551234567","sourceNumber":"+15551234567","sourceUuid":"abcdef12-3456-7890-abcd-ef1234567890","sourceName":"Alice","sourceDevice":2,"timestamp":1700000090000,"dataMessage":{"timestamp":1700000090000,"expiresInSeconds":3600,"isExpirationUpdate":true,"viewOnce":false}},"account":"+15550000000","subscription":0}}"#;
+    /// Alice turns it off.
+    const CLI_ALICE_TIMER_OFF: &str = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15551234567","sourceNumber":"+15551234567","sourceUuid":"abcdef12-3456-7890-abcd-ef1234567890","sourceName":"Alice","sourceDevice":2,"timestamp":1700000091000,"dataMessage":{"timestamp":1700000091000,"expiresInSeconds":0,"isExpirationUpdate":true,"viewOnce":false}},"account":"+15550000000","subscription":0}}"#;
+    /// The account sets one week on its chat with Bob from another device:
+    /// the transcript a native timer send produces on our other devices.
+    const CLI_OWN_TIMER_SYNC: &str = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15550000000","sourceNumber":"+15550000000","sourceUuid":"99999999-8888-7777-6666-555555555555","sourceDevice":1,"timestamp":1700000092000,"syncMessage":{"sentMessage":{"destination":"+15559876543","destinationNumber":"+15559876543","destinationUuid":"0f0f0f0f-1111-2222-3333-444444444444","timestamp":1700000092000,"expiresInSeconds":604800,"isExpirationUpdate":true,"viewOnce":false}}},"account":"+15550000000","subscription":0}}"#;
+
+    impl World {
+        /// (live timer, DB timer, reloaded timer, live system rows,
+        /// reloaded system rows) for one conversation.
+        fn timer_snapshot(&self, conv: &str) -> String {
+            let system_rows = |app: &crate::app::App| -> Vec<(i64, String)> {
+                app.store.conversations[conv]
+                    .messages
+                    .iter()
+                    .filter(|m| m.is_system)
+                    .map(|m| (m.timestamp_ms, m.body.clone()))
+                    .collect()
+            };
+            let db_timer = self
+                .app
+                .db
+                .load_conversations(0)
+                .unwrap()
+                .into_iter()
+                .find(|c| c.id == conv)
+                .map(|c| c.expiration_timer);
+            let mut fresh = crate::app::App::new(
+                ACCOUNT.into(),
+                Database::open(&self.db_path).unwrap(),
+                &self.config_path,
+            );
+            fresh.load_from_db().unwrap();
+            format!(
+                "{:?}",
+                (
+                    self.app.store.conversations[conv].expiration_timer,
+                    db_timer,
+                    fresh.store.conversations[conv].expiration_timer,
+                    system_rows(&self.app),
+                    system_rows(&fresh),
+                )
+            )
+        }
+    }
+
+    /// A peer's view of our native timer change: the same event, timer and
+    /// system row (live, in the DB, after a reload) as signal-cli's parse.
+    #[test]
+    fn timer_update_round_trips_like_signal_cli() {
+        let mut native = World::new(alices_message());
+        let mut cli = World::new(alices_message());
+
+        for (seconds, ts, frame, copy) in [
+            (
+                3600,
+                1_700_000_090_000,
+                CLI_ALICE_TIMER_1H,
+                "Disappearing messages set to 1 hour",
+            ),
+            (
+                0,
+                1_700_000_091_000,
+                CLI_ALICE_TIMER_OFF,
+                "Disappearing messages disabled",
+            ),
+        ] {
+            let native_event = only(receive_from(
+                ALICE_ACI,
+                ContentBody::DataMessage(expiration_timer_update(seconds, ts)),
+                ts,
+            ));
+            let cli_event = parse_cli(frame);
+            assert_eq!(format!("{native_event:?}"), format!("{cli_event:?}"));
+            let SignalEvent::ExpirationTimerChanged {
+                conv_id,
+                seconds: got,
+                body,
+                timestamp_ms,
+                ..
+            } = &native_event
+            else {
+                panic!("expected ExpirationTimerChanged, got {native_event:?}");
+            };
+            assert_eq!(conv_id, ALICE_NUMBER);
+            assert_eq!(*got, i64::from(seconds));
+            assert_eq!(body, copy);
+            assert_eq!(*timestamp_ms, ts as i64);
+
+            native.apply(native_event);
+            cli.apply(cli_event);
+            assert_eq!(
+                native.timer_snapshot(ALICE_NUMBER),
+                cli.timer_snapshot(ALICE_NUMBER)
+            );
+            assert_eq!(
+                native.app.store.conversations[ALICE_NUMBER].expiration_timer,
+                i64::from(seconds)
+            );
+        }
+        let rows = native.timer_snapshot(ALICE_NUMBER);
+        assert!(
+            rows.contains("set to 1 hour") && rows.contains("disabled"),
+            "both system rows, live and reloaded: {rows}"
+        );
+    }
+
+    /// Our other devices' view of a native timer change (sync transcript).
+    #[test]
+    fn own_timer_sync_round_trips_like_signal_cli() {
+        let mut native = World::new(bobs_message());
+        let mut cli = World::new(bobs_message());
+
+        let ts = 1_700_000_092_000;
+        let sync = proto::SyncMessage {
+            sent: Some(proto::sync_message::Sent {
+                destination_service_id: Some(BOB_ACI.to_string()),
+                timestamp: Some(ts),
+                message: Some(expiration_timer_update(604_800, ts)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let native_event = only(receive_from(
+            OWN_ACI,
+            ContentBody::SynchronizeMessage(sync),
+            ts,
+        ));
+        let cli_event = parse_cli(CLI_OWN_TIMER_SYNC);
+        assert_eq!(format!("{native_event:?}"), format!("{cli_event:?}"));
+        native.apply(native_event);
+        cli.apply(cli_event);
+        assert_eq!(
+            native.timer_snapshot(BOB_NUMBER),
+            cli.timer_snapshot(BOB_NUMBER)
+        );
+        assert_eq!(
+            native.app.store.conversations[BOB_NUMBER].expiration_timer,
+            604_800
+        );
     }
 }

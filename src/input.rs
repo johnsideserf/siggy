@@ -542,6 +542,19 @@ pub fn format_compact_duration(seconds: i64) -> String {
     }
 }
 
+/// Status-bar copy once a disappearing-timer change has gone to the
+/// backend (shared by every adapter so the wording cannot drift).
+pub fn disappearing_status(seconds: i64) -> String {
+    if seconds == 0 {
+        "Disappearing messages disabled".to_string()
+    } else {
+        format!(
+            "Disappearing messages set to {}",
+            format_compact_duration(seconds)
+        )
+    }
+}
+
 /// Parse a human-readable duration string into seconds.
 /// Returns Ok(seconds) or Err(message) for invalid input.
 pub fn parse_duration_to_seconds(s: &str) -> Result<i64, String> {
@@ -733,6 +746,16 @@ mod tests {
     #[case("/e rocket", InputAction::Emoji("rocket".to_string()))]
     fn command_with_argument(#[case] input: &str, #[case] expected: InputAction) {
         assert_eq!(parse_input(input), expected);
+    }
+
+    /// The status copy both adapters show once a timer change is queued.
+    #[rstest]
+    #[case(0, "Disappearing messages disabled")]
+    #[case(30, "Disappearing messages set to 30s")]
+    #[case(3600, "Disappearing messages set to 1h")]
+    #[case(604_800, "Disappearing messages set to 1w")]
+    fn disappearing_status_copy(#[case] seconds: i64, #[case] expected: &str) {
+        assert_eq!(disappearing_status(seconds), expected);
     }
 
     // --- Commands that require an argument but didn't get one ---
