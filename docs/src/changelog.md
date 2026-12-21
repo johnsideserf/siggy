@@ -7,10 +7,10 @@
 ## v1.18.0
 
 Minor release: a security update to the bundled SQLite, stricter message
-requests, received polls that show their options and real voters, edits that
-keep their styles, mentions and attachments, and replies, reactions, pins and
-votes that always go to the message's real author. The native backend preview
-also makes a lot of progress.
+requests, poll votes credited to the right person, edits that keep their
+styles, mentions and attachments, and replies, reactions, pins and votes that
+always go to the message's real author. The native backend preview also makes
+a lot of progress.
 
 ### Security
 
@@ -53,14 +53,16 @@ also makes a lot of progress.
 
 ### Fixed
 
-- **Received polls show their options and the real voters.** With
-  signal-cli 0.14.x, every received poll arrived with no options, and every
-  vote was counted as the poll author's, so polls you created showed other
-  people's votes as yours. Polls received before v1.18.0 stay without
-  options, because their option texts were never stored, and can keep one
-  stale vote. See [Polls](https://siggy.chat/user-guide/features.html#polls)
+- **Votes on your polls go to the right person.** With signal-cli 0.14.x,
+  every vote was counted as the poll author's, so polls you created in
+  siggy showed other people's votes as yours. A vote cast before v1.18.0
+  can stay as one stale vote under you. Received polls are now read with
+  their options too, but they still don't appear in the chat on signal-cli
+  0.14.x: that's a known issue, fixed in a later release. See
+  [Polls](https://siggy.chat/user-guide/features.html#polls)
   ([#902](https://github.com/johnsideserf/siggy/issues/902),
-  [#903](https://github.com/johnsideserf/siggy/issues/903)).
+  [#903](https://github.com/johnsideserf/siggy/issues/903),
+  [#910](https://github.com/johnsideserf/siggy/issues/910)).
 - **Edits keep styles, mentions and attachments.** Starting an edit now
   loads the text with its style markers and mentions. For a message with an
   attachment, only the caption is loaded and the `[image: …]` part is kept.
