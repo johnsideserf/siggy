@@ -4,6 +4,166 @@
      collapsible section, newest open. Keep this above the first entry. -->
 <div class="siggy-accordion" data-open="1"></div>
 
+## v1.18.0
+
+Minor release: a security update to the bundled SQLite, stricter message
+requests, received polls that show their options and real voters, edits that
+keep their styles, mentions and attachments, and replies, reactions, pins and
+votes that always go to the message's real author. The native backend preview
+also makes a lot of progress.
+
+### Security
+
+- **Bundled SQLite updated to 3.54.1** (rusqlite 0.41), for
+  RUSTSEC-2026-0459 (CVE-2026-119375). Older SQLite could return
+  uninitialised memory when it opened a database together with a crafted
+  `-wal` file. The risk was low: siggy only opens its own database, and
+  anyone who can write files there already has your account. The update also
+  fixes a SQLite 3.51.1 deadlock when two connections to one file close at
+  the same time. Release builds never hit it, because they keep only one
+  connection open; the native backend preview could freeze at shutdown
+  ([#776](https://github.com/johnsideserf/siggy/issues/776),
+  [#791](https://github.com/johnsideserf/siggy/issues/791)).
+
+### Changed
+
+- **Message requests follow your contact list.** A new 1:1 chat is now a
+  message request unless the person is in your Signal contact list or you
+  accepted a chat with them on another device. Before, any sender whose name
+  signal-cli knew skipped the request, which could include a stranger's own
+  profile name. Strangers' names are still shown. If you add someone on your
+  phone while siggy runs and they message you, siggy reads your contact list
+  again (at most once a minute) and moves the chat out of requests, with one
+  notification for what arrived meanwhile. The contact pickers (`/contacts`,
+  adding a group member, `/join`) now list only contacts. Conversations you
+  already have keep their state. See
+  [Message requests](https://siggy.chat/user-guide/features.html#message-requests)
+  ([#887](https://github.com/johnsideserf/siggy/issues/887)).
+- **A stranger's timer change, missed call or safety-number change opens a
+  request.** Before, these created an accepted chat that skipped the request
+  ([#892](https://github.com/johnsideserf/siggy/issues/892)).
+- **Mentions and style markers are read the same way on screen and on the
+  wire.** A mention inside monospace (`` `@Bob` ``) is now sent as plain
+  monospace text, with no mention and no notification for Bob; put `@Bob`
+  outside the backticks to mention him. `@*Bob*` (a marker inside the name)
+  stays text too. Before, both were highlighted as mentions on your screen,
+  but only `` `@Bob` `` was actually sent as one. See
+  [@mentions](https://siggy.chat/user-guide/features.html#mentions)
+  ([#882](https://github.com/johnsideserf/siggy/issues/882)).
+
+### Fixed
+
+- **Received polls show their options and the real voters.** With
+  signal-cli 0.14.x, every received poll arrived with no options, and every
+  vote was counted as the poll author's, so polls you created showed other
+  people's votes as yours. Polls received before v1.18.0 stay without
+  options, because their option texts were never stored, and can keep one
+  stale vote. See [Polls](https://siggy.chat/user-guide/features.html#polls)
+  ([#902](https://github.com/johnsideserf/siggy/issues/902),
+  [#903](https://github.com/johnsideserf/siggy/issues/903)).
+- **Edits keep styles, mentions and attachments.** Starting an edit now
+  loads the text with its style markers and mentions. For a message with an
+  attachment, only the caption is loaded and the `[image: …]` part is kept.
+  If the styles can't be written as markers, the text loads plain and the
+  status bar warns you. An empty edit is cancelled. Incoming edits keep their
+  styles and mentions instead of showing a raw placeholder character
+  ([#868](https://github.com/johnsideserf/siggy/issues/868),
+  [#875](https://github.com/johnsideserf/siggy/issues/875),
+  [#880](https://github.com/johnsideserf/siggy/issues/880)).
+- **An edit is never run as a command.** Editing a message that starts with
+  `/` or is `:q` sends it as the new text, and command completion stays
+  closed while you edit. Shortcodes already in the message, such as a literal
+  `:heart:`, stay as written; only the ones you type convert to emoji. See
+  [Reply, edit, and delete](https://siggy.chat/user-guide/features.html#reply-edit-and-delete)
+  ([#881](https://github.com/johnsideserf/siggy/issues/881),
+  [#883](https://github.com/johnsideserf/siggy/issues/883)).
+- **Text styles and mention highlights survive a restart.** Bold, italic,
+  strikethrough, monospace and spoilers used to vanish after a restart. They
+  are now saved with each message from v1.18.0 on. Mentions that resolve to a
+  name later no longer move styles onto the wrong text, mark the message as
+  edited, undo an edit, or drop an attachment's `[image: …]` prefix
+  ([#852](https://github.com/johnsideserf/siggy/issues/852),
+  [#867](https://github.com/johnsideserf/siggy/issues/867)).
+- **Mentions in the composer bind correctly.** `_@Bob_` is sent as an italic
+  mention instead of plain text, and a picked `@Al` no longer binds inside
+  `@Alice` ([#876](https://github.com/johnsideserf/siggy/issues/876),
+  [#882](https://github.com/johnsideserf/siggy/issues/882)). A mention id
+  with non-ASCII characters can no longer crash siggy
+  ([#877](https://github.com/johnsideserf/siggy/issues/877)).
+- **Replies, reactions, pins and votes go to the real author.** siggy now
+  uses the author's Signal id, not their display name. Before, if two
+  contacts shared a name, a reaction could go to the wrong one, and a
+  reaction to a group member who isn't a contact failed to send. A reply,
+  pin or vote on a very old message (stored by v0.5.0 or earlier) named you
+  as its author. When siggy can't tell who wrote a message, it now refuses
+  the action instead of guessing. Your own reaction, made on your phone and
+  again in siggy, now counts once
+  ([#854](https://github.com/johnsideserf/siggy/issues/854),
+  [#907](https://github.com/johnsideserf/siggy/pull/907)).
+- **Only the author can edit or delete a message.** A group member with the
+  same display name as the author could rewrite or delete that author's
+  message in siggy. An edit or delete could also hit the wrong message when
+  two people sent in the same millisecond, or change an attachment row
+  instead of the text
+  ([#862](https://github.com/johnsideserf/siggy/issues/862),
+  [#866](https://github.com/johnsideserf/siggy/issues/866)).
+- **No more chats named "unknown".** An event with no sender, such as a
+  safety-number change or a missed call, created a chat called "unknown".
+  These events are now dropped. A group message with no sender is kept and
+  shown as "Unknown sender", and replying, reacting, pinning or voting on it
+  is refused. Existing "unknown" chats are left alone; remove them with
+  `/delete`
+  ([#896](https://github.com/johnsideserf/siggy/issues/896),
+  [#904](https://github.com/johnsideserf/siggy/pull/904)).
+- **A group saved as a 1:1 chat is corrected** when the group list arrives,
+  so messages to it go to the group again
+  ([#897](https://github.com/johnsideserf/siggy/issues/897)).
+
+### Upgrading and downgrading
+
+The database moves to schema v21: v20 stores text styles, and v21 marks
+attachment rows so edits and mention updates reach only the text row.
+
+Going back to v1.17.x works: it opens the upgraded database without a
+warning and shows your full history. Messages it stores in the meantime
+are saved without text styles and without the attachment marker, so after
+you return to v1.18.0, an edit to one of them (or a mention in it being
+re-resolved) can replace its image or file entry with the text. Messages
+from before the downgrade aren't affected. If you might go back, copy
+`siggy.db` first and restore that copy instead.
+
+### Native backend (preview, not in release builds yet)
+
+- **Sending is close to complete:** mentions, text styles, quotes, link
+  previews, reactions, edits and remote delete (1:1 and group); typing
+  indicators, read and delivery receipts; 1:1 disappearing timers; accepting
+  or deleting message requests; and read syncs to your phone
+  ([#853](https://github.com/johnsideserf/siggy/pull/853),
+  [#855](https://github.com/johnsideserf/siggy/pull/855),
+  [#857](https://github.com/johnsideserf/siggy/pull/857),
+  [#864](https://github.com/johnsideserf/siggy/pull/864),
+  [#870](https://github.com/johnsideserf/siggy/pull/870),
+  [#873](https://github.com/johnsideserf/siggy/pull/873),
+  [#861](https://github.com/johnsideserf/siggy/issues/861), part of
+  [#643](https://github.com/johnsideserf/siggy/issues/643)).
+- **Receiving:** messages you send from your phone (including Note to Self)
+  no longer go missing, non-contacts show their profile names, a message
+  deleted "for me" on the phone is deleted in siggy too, and `/block` drops
+  blocked traffic (this device only for now)
+  ([#858](https://github.com/johnsideserf/siggy/issues/858),
+  [#878](https://github.com/johnsideserf/siggy/issues/878),
+  [#860](https://github.com/johnsideserf/siggy/issues/860),
+  [#873](https://github.com/johnsideserf/siggy/pull/873)).
+- **Hardening:** sync messages are accepted only from your own account, a
+  phone-side unblock is picked up at every session start, and presage moves
+  to upstream main, which clears the libcrux advisories, so `cargo audit`
+  passes with no ignored advisories. Building it needs Rust 1.94 and
+  `protoc`
+  ([#891](https://github.com/johnsideserf/siggy/pull/891),
+  [#895](https://github.com/johnsideserf/siggy/issues/895),
+  [#777](https://github.com/johnsideserf/siggy/issues/777),
+  [#900](https://github.com/johnsideserf/siggy/pull/900)).
+
 ## v1.17.1
 
 Patch release: jumping to a quoted message works for older messages, a send

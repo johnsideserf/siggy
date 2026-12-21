@@ -30,7 +30,9 @@ Signal formatting is rendered in the chat area:
 - **Spoiler** -- hidden behind block characters (`████`); focus the message
   with `J`/`K` in Normal mode to reveal the text while focused
 
-Styles compose correctly with @mentions and link highlighting.
+Styles compose correctly with @mentions and link highlighting. Since v1.18.0,
+styles are saved with the message and survive a restart. Messages stored by
+earlier versions load without their styles.
 
 #### Sending formatted text
 
@@ -49,14 +51,25 @@ Markers only take effect when they wrap text directly (no spaces inside) and
 sit on word boundaries, so `snake_case`, `2 * 3`, and URLs containing
 underscores are sent unchanged. A marker pair cannot span multiple lines.
 Unmatched markers are sent literally. Formatting also applies when editing a
-message, but note that editing re-opens the plain text without markers, so
-re-add them if you want the edit to stay formatted.
+message: starting an edit loads the text with its markers, so the edit keeps
+its styles. If a message's styles can't be written as markers (for example,
+two styles that overlap), the edit loads the plain text and the status bar
+warns that sending may change them.
 
 ### @mentions
 
 In group chats, type `@` to open a member autocomplete popup. Filter by name and
 press Tab to insert the mention. Works in 1:1 chats too (with the conversation
 partner). Incoming mentions are highlighted in cyan+bold.
+
+A mention can be styled as a whole: `_@Bob_` and `*@Bob*` are sent as an
+italic or bold mention. Two cases stay plain text and mention no one, both on
+your screen and for the recipient:
+
+- a mention inside monospace (`` `@Bob` ``), because monospace is for
+  literal text such as code. To mention Bob, put `@Bob` outside the
+  backticks.
+- a style marker inside the name (`@*Bob*`).
 
 ### Message reactions
 
@@ -85,12 +98,27 @@ In Normal mode, act on the focused message:
 - **`q` -- Quote reply** -- reply with a quoted block showing the original
   message. A reply indicator appears above your input while composing.
 - **`e` -- Edit** -- edit your own outgoing messages. The original text is
-  loaded into the input buffer. Edited messages display "(edited)".
+  loaded into the input buffer with its style markers and mentions. For a
+  message with an attachment, only the caption is loaded and the
+  `[image: …]` part is kept. Edited messages display "(edited)".
 - **`d` -- Delete** -- delete a message. Outgoing messages offer "delete for
   everyone" (remote delete) or "delete locally". Incoming messages can be
   deleted locally. Deleted messages show as "[deleted]".
 
 All three features sync across devices and persist in the database.
+
+While editing, what you type is always the message text. It is never run as
+a command, even if it starts with `/` or is `:q`; press `Esc` to leave the
+edit first. Emoji shortcodes already in the message (such as a literal
+`:heart:`) stay as written, and only the ones you type during the edit turn
+into emoji. Leading and trailing spaces are trimmed, as on a normal send. An
+empty edit is cancelled.
+
+Sometimes siggy can't tell who sent a message. That happens with a group
+message that arrived with no sender (shown as "Unknown sender"), or with a
+very old message whose sender name matches more than one person. On such a
+message, reply, react, pin and vote are refused with a note in the status
+bar, so nothing is sent to the wrong person.
 
 ### Forward messages
 
@@ -131,6 +159,14 @@ counts and percentages.
 Press Enter on a poll message in Normal mode to open the vote overlay. Select
 options with Space (multi-select) or Enter (single-select), then confirm. Your
 votes sync across devices.
+
+Up to v1.17.1, polls received through signal-cli 0.14.x arrived without their
+options, and every vote was counted as the poll author's. Both are fixed in
+v1.18.0. Polls received before the upgrade stay without options, because
+their option texts were never stored. A poll that got votes before the upgrade
+can also keep one stale vote, filed under the poll's author (under you, for
+your own polls). It holds the choices of the last person who voted back then,
+and it still counts.
 
 ### Sticker messages
 
@@ -372,10 +408,24 @@ Use `/group` (alias `/g`) to manage groups directly from the TUI:
 
 ### Message requests
 
-Messages from unknown senders (not in your contacts) are flagged as message
-requests. A banner appears at the top of the conversation with options to accept
-or delete. Unaccepted conversations do not trigger notifications or send read
-receipts.
+A new 1:1 conversation started by someone who isn't in your Signal contact
+list is a message request. This applies to their messages, and also to a
+disappearing-timer change, a missed call or a safety-number change from them.
+Their profile name is shown, but having one doesn't make them a contact. A
+chat you accepted on another device counts as accepted. A banner appears at
+the top of the conversation with options to accept or delete. Unaccepted
+conversations do not trigger notifications or send read receipts.
+
+If you add someone as a contact on your phone while siggy is running and they
+then message you, siggy reads your contact list again (at most once a
+minute). It then moves the chat out of requests and sends one notification
+for the messages that arrived in the meantime. For the same reason, a
+contact's very first message can show as a request for a moment at startup,
+until the contact list has loaded.
+
+The contact pickers (`/contacts`, adding a group member, `/join` completion)
+list only your contacts, not message-request senders or group members you
+haven't added.
 
 ### Block and unblock
 

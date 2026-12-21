@@ -64,7 +64,9 @@ CREATE TABLE messages (
     link_preview         TEXT,                           -- serialized preview JSON (v12)
     body_raw             TEXT,                           -- body with mention placeholders (v13)
     mentions_json        TEXT,                           -- serialized mention ranges (v13)
-    entry_seq            INTEGER NOT NULL DEFAULT 0     -- row number within one message (v16)
+    entry_seq            INTEGER NOT NULL DEFAULT 0,    -- row number within one message (v16)
+    style_ranges         TEXT,                           -- text styles JSON, NULL = none (v20)
+    is_attachment        INTEGER NOT NULL DEFAULT 0     -- attachment row, not the text row (v21)
 );
 
 CREATE INDEX idx_messages_conv_ts ON messages(conversation_id, timestamp);
@@ -220,6 +222,8 @@ Migrations are version-based and run sequentially in `Database::migrate()`:
 | 17 | Create `native_journal` table (native backend receive journal; unused under signal-cli) |
 | 18 | Create `attachment_files` table and its `(conversation_id, timestamp_ms)` index (attachment provenance for cleanup) |
 | 19 | Create `image_thumbs` table and its `src_path` index (image thumbnail cache index) |
+| 20 | Add `style_ranges` column to `messages` (text styles kept across restarts, [#852](https://github.com/johnsideserf/siggy/issues/852)) |
+| 21 | Add `is_attachment` column to `messages`, backfilled from the body shape of existing attachment rows, and clear `body_raw`/`mentions_json` on those rows ([#866](https://github.com/johnsideserf/siggy/issues/866)) |
 
 Each migration is wrapped in a transaction. The `schema_version` table tracks
 the current version.
