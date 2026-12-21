@@ -743,6 +743,17 @@ impl Database {
         Ok(())
     }
 
+    /// Mark a conversation as a group: a row an older siggy stored as a
+    /// 1:1 (#897). `upsert_conversation` never changes an existing row's
+    /// kind, so this is the one write that does.
+    pub fn mark_group(&self, id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE conversations SET is_group = 1 WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_conversation(&self, id: &str) -> Result<()> {
         self.conn.execute(
             "DELETE FROM reactions WHERE conversation_id = ?1",
