@@ -29,7 +29,14 @@ pub fn handle_input(app: &mut App) -> Option<SendRequest> {
     app.input.buffer.clear();
     app.input.cursor = 0;
 
-    let action = input::parse_input(&input);
+    // An edit sends its text as the message's new body (#881), trimmed as
+    // a send's is: text that reads as a command (`/help`, `:q`) can be a
+    // message's, and editing it must not run it.
+    let action = if app.editing_message.is_some() {
+        InputAction::SendText(trimmed.to_string())
+    } else {
+        input::parse_input(&input)
+    };
     match action {
         InputAction::SendText(raw_text) => send_text(app, raw_text),
         InputAction::Join(target) => {
@@ -210,7 +217,12 @@ pub fn handle_input(app: &mut App) -> Option<SendRequest> {
 }
 
 fn send_text(app: &mut App, raw_text: String) -> Option<SendRequest> {
-    let text = input::replace_shortcodes(&raw_text);
+    // An edit converts only the shortcodes it typed: the message's own
+    // stay text (#883).
+    let text = match &app.editing_message {
+        Some(edit) => input::replace_shortcodes_in_edit(&edit.original, &raw_text),
+        None => input::replace_shortcodes(&raw_text),
+    };
     if text.is_empty()
         && app.pending_attachment.is_none()
         && app.editing_message.is_none()
@@ -219,8 +231,8 @@ fn send_text(app: &mut App, raw_text: String) -> Option<SendRequest> {
         return None;
     }
 
-    if let Some((edit_ts, edit_conv_id)) = app.editing_message.take() {
-        return try_send_edit(app, edit_ts, edit_conv_id, &text);
+    if let Some(edit) = app.editing_message.take() {
+        return try_send_edit(app, edit.timestamp_ms, edit.conv_id, &text);
     }
 
     let Some(conv_id) = app.active_conversation.clone() else {

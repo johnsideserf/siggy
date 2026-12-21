@@ -2042,7 +2042,11 @@ mod tests {
             // confirmation match the row (impossible at human speed, and
             // the same on signal-cli).
             tokio::time::sleep(std::time::Duration::from_millis(3)).await;
-            app.editing_message = Some((original_ts, conv.to_string()));
+            app.editing_message = Some(crate::app::EditTarget {
+                timestamp_ms: original_ts,
+                conv_id: conv.to_string(),
+                original: String::new(),
+            });
             app.input.buffer = format!("hello ({outcome})");
             app.input.cursor = app.input.buffer.len();
             let req = app.handle_input().expect("edit send");
