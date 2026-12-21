@@ -174,6 +174,15 @@ impl SignalClient {
         send_rpc_impl(&self.stdin_tx, &self.pending_requests, method, params).await
     }
 
+    /// Whether the RPC `id` still awaits signal-cli's reply. False once the
+    /// reply was read, or after the stale-entry sweep dropped it.
+    pub fn is_request_pending(&self, id: &str) -> bool {
+        self.pending_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(id)
+    }
+
     /// Add a textStyle param with signal-cli's "start:length:STYLE" strings
     /// (UTF-16 offsets). No-op when there are no style ranges.
     fn set_text_styles(params: &mut serde_json::Value, text_styles: &[(usize, usize, StyleType)]) {
@@ -345,13 +354,14 @@ impl SignalClient {
         Ok(())
     }
 
-    pub async fn list_contacts(&self) -> Result<()> {
+    /// Ask for the contact list; returns the RPC id (#887: the contact
+    /// refresh gate tracks it to keep one refresh in flight).
+    pub async fn list_contacts(&self) -> Result<String> {
         self.send_rpc(
             "listContacts",
             serde_json::json!({ "account": self.account }),
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     pub async fn list_identities(&self) -> Result<()> {
@@ -891,6 +901,14 @@ async fn send_rpc_impl(
 
 #[cfg(all(test, feature = "signal-cli-backend"))]
 impl SignalClient {
+    /// Test seam: drop `id` from the pending map, as signal-cli's reply to
+    /// it would.
+    pub(crate) fn answer_for_test(&self, id: &str) {
+        self.pending_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+    }
     /// Test seam: a client whose JSON-RPC lines land on the returned
     /// receiver instead of a signal-cli stdin, so adapter tests can assert
     /// what goes on the wire. The child is a copy of the test binary that

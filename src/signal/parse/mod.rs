@@ -52,8 +52,8 @@ mod tests {
     #[test]
     fn parse_list_contacts_basic() {
         let result = json!([
-            {"number": "+15551234567", "profileName": "Alice"},
-            {"number": "+15559876543", "contactName": "Bob"}
+            {"number": "+15551234567", "name": "Alice"},
+            {"number": "+15559876543", "name": "Bob"}
         ]);
         let event = parse_rpc_result("listContacts", &result, None).unwrap();
         match event {
@@ -68,24 +68,76 @@ mod tests {
         }
     }
 
-    // --- Test 4: Contact names resolve correctly (profileName > contactName > name) ---
+    // --- Test 4: Contact names resolve correctly (#887) ---
+    //
+    // signal-cli 0.14.10's listContacts entry (JsonContact) carries the
+    // contact-assigned name as `name` (given + family), the nickname as
+    // `nickGivenName`/`nickFamilyName`, and the Signal profile nested under
+    // `profile`. Same precedence as its own envelope `sourceName`
+    // (ManagerImpl.getContactOrProfileName): nickname, contact name, then
+    // profile name.
 
     #[test]
     fn parse_list_contacts_name_priority() {
         let result = json!([
-            {"number": "+1", "profileName": "Profile", "contactName": "Contact", "name": "Name"},
-            {"number": "+2", "contactName": "Contact", "name": "Name"},
-            {"number": "+3", "name": "Name"},
-            {"number": "+4"}
+            {"number": "+1", "nickGivenName": "Nick", "nickFamilyName": "N", "name": "Contact",
+             "profileSharing": true, "profile": {"givenName": "Profile", "familyName": "P"}},
+            {"number": "+2", "nickGivenName": "Nick", "name": "Contact"},
+            {"number": "+3", "name": "Contact",
+             "profileSharing": true, "profile": {"givenName": "Profile", "familyName": "P"}},
+            {"number": "+4", "name": "", "profileSharing": true,
+             "profile": {"givenName": "Profile", "familyName": "P"}},
+            {"number": "+5", "name": "", "profileSharing": true,
+             "profile": {"givenName": null, "familyName": "Fam"}},
+            {"number": "+6", "name": "", "profileSharing": true, "profile": null}
         ]);
         let event = parse_rpc_result("listContacts", &result, None).unwrap();
         match event {
             SignalEvent::ContactList(contacts) => {
-                assert_eq!(contacts.len(), 4);
-                assert_eq!(contacts[0].name.as_deref(), Some("Profile"));
-                assert_eq!(contacts[1].name.as_deref(), Some("Contact"));
-                assert_eq!(contacts[2].name.as_deref(), Some("Name"));
-                assert_eq!(contacts[3].name, None); // no name fields
+                assert_eq!(contacts.len(), 6);
+                assert_eq!(contacts[0].name.as_deref(), Some("Nick N"));
+                assert_eq!(contacts[1].name.as_deref(), Some("Nick"));
+                assert_eq!(
+                    contacts[2].name.as_deref(),
+                    Some("Contact"),
+                    "the contact-assigned name beats the profile name"
+                );
+                assert_eq!(
+                    contacts[3].name.as_deref(),
+                    Some("Profile P"),
+                    "the profile name is the fallback"
+                );
+                assert_eq!(contacts[4].name.as_deref(), Some("Fam"));
+                assert_eq!(contacts[5].name, None); // no name anywhere
+            }
+            _ => panic!("Expected ContactList"),
+        }
+    }
+
+    /// signal-cli lists more than contacts: anyone with a disappearing
+    /// timer, a colour, a block or an archive flag passes its contact
+    /// filter (RecipientStore.SQL_IS_CONTACT). A stranger who sent one
+    /// timed message is such an entry. Without a contact-assigned name or
+    /// profile sharing (an accepted chat) it is not a contact, so it must
+    /// not reach the contact list, or the next sync accepts their request
+    /// (#887).
+    #[test]
+    fn parse_list_contacts_drops_non_contacts() {
+        let result = json!([
+            {"number": "+1", "name": "", "profileSharing": false, "messageExpirationTime": 604800,
+             "profile": {"givenName": "Mallory", "familyName": null}},
+            {"number": "+2", "name": "", "isBlocked": true,
+             "profile": {"givenName": "Eve"}},
+            {"uuid": "u-u-i-d", "username": "trent.7", "name": "", "profileSharing": false},
+            {"number": "+3", "name": "Alice", "profileSharing": false},
+            {"number": "+4", "name": "", "profileSharing": true,
+             "profile": {"givenName": "Bob"}}
+        ]);
+        let event = parse_rpc_result("listContacts", &result, None).unwrap();
+        match event {
+            SignalEvent::ContactList(contacts) => {
+                let numbers: Vec<_> = contacts.iter().map(|c| c.number.as_deref()).collect();
+                assert_eq!(numbers, vec![Some("+3"), Some("+4")]);
             }
             _ => panic!("Expected ContactList"),
         }
@@ -94,8 +146,8 @@ mod tests {
     #[test]
     fn parse_list_contacts_skips_no_number() {
         let result = json!([
-            {"profileName": "Ghost"},
-            {"number": "+1", "profileName": "Valid"}
+            {"name": "Ghost"},
+            {"number": "+1", "name": "Valid"}
         ]);
         let event = parse_rpc_result("listContacts", &result, None).unwrap();
         match event {
@@ -110,7 +162,7 @@ mod tests {
     #[test]
     fn parse_list_contacts_empty_name_becomes_none() {
         let result = json!([
-            {"number": "+1", "profileName": ""}
+            {"number": "+1", "name": "", "profileSharing": true, "profile": {"givenName": ""}}
         ]);
         let event = parse_rpc_result("listContacts", &result, None).unwrap();
         match event {
@@ -578,8 +630,8 @@ mod tests {
     #[test]
     fn parse_list_contacts_with_uuid() {
         let result = json!([
-            {"number": "+15551234567", "profileName": "Alice", "uuid": "abc-def-123"},
-            {"number": "+15559876543", "contactName": "Bob"}
+            {"number": "+15551234567", "name": "Alice", "uuid": "abc-def-123"},
+            {"number": "+15559876543", "name": "Bob"}
         ]);
         let event = parse_rpc_result("listContacts", &result, None).unwrap();
         match event {
@@ -594,8 +646,8 @@ mod tests {
     #[test]
     fn parse_list_contacts_with_username() {
         let result = json!([
-            {"number": "+15551234567", "profileName": "Alice", "uuid": "abc-def-123", "username": "alice.42"},
-            {"number": "+15559876543", "contactName": "Bob"}
+            {"number": "+15551234567", "name": "Alice", "uuid": "abc-def-123", "username": "alice.42"},
+            {"number": "+15559876543", "name": "Bob"}
         ]);
         let event = parse_rpc_result("listContacts", &result, None).unwrap();
         match event {
@@ -612,7 +664,8 @@ mod tests {
         // Username-only contacts (phone-number-privacy users) have no "number"
         // field but do carry a uuid; they must not be dropped (#612).
         let result = json!([
-            {"uuid": "u-u-i-d", "username": "carol.99", "profileName": "Carol"}
+            {"uuid": "u-u-i-d", "username": "carol.99", "name": "", "profileSharing": true,
+             "profile": {"givenName": "Carol"}}
         ]);
         let event = parse_rpc_result("listContacts", &result, None).unwrap();
         match event {

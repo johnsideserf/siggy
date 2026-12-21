@@ -460,15 +460,18 @@ fn golden_sync_read_messages() {
 // null-number (username-only) contact is kept with its uuid key.
 #[test]
 fn golden_rpc_list_contacts() {
-    let frame = r#"{"jsonrpc":"2.0","result":[{"number":"+15551234567","uuid":"abcdef12-3456-7890-abcd-ef1234567890","username":"alice.42","name":"Alice Cell","profileName":"Alice","givenName":"Alice","familyName":null,"isBlocked":false,"messageExpirationTime":0},{"number":null,"uuid":"0f0f0f0f-1111-2222-3333-444444444444","username":"carol.99","profileName":"Carol","isBlocked":false,"messageExpirationTime":0}],"id":"c0ffee00-0000-4000-8000-000000000010"}"#;
+    // JsonContact as signal-cli 0.14.10 writes it: contact name `name`,
+    // profile nested under `profile`, no top-level profile name (#887).
+    let frame = r#"{"jsonrpc":"2.0","result":[{"number":"+15551234567","uuid":"abcdef12-3456-7890-abcd-ef1234567890","username":"alice.42","name":"Alice Cell","givenName":"Alice Cell","familyName":null,"nickName":null,"nickGivenName":null,"nickFamilyName":null,"note":null,"color":null,"isArchived":false,"isBlocked":false,"isHidden":false,"messageExpirationTime":0,"profileSharing":true,"unregistered":false,"profile":{"lastUpdateTimestamp":1700000000000,"givenName":"Alice","familyName":null,"about":null,"aboutEmoji":null,"hasAvatar":false,"mobileCoinAddress":null,"badges":[]}},{"number":null,"uuid":"0f0f0f0f-1111-2222-3333-444444444444","username":"carol.99","name":"","givenName":null,"familyName":null,"nickName":null,"nickGivenName":null,"nickFamilyName":null,"note":null,"color":null,"isArchived":false,"isBlocked":false,"isHidden":false,"messageExpirationTime":0,"profileSharing":true,"unregistered":false,"profile":{"lastUpdateTimestamp":1700000000000,"givenName":"Carol","familyName":null,"about":null,"aboutEmoji":null,"hasAvatar":false,"mobileCoinAddress":null,"badges":[]}}],"id":"c0ffee00-0000-4000-8000-000000000010"}"#;
     match parse_correlated(frame, "listContacts") {
         SignalEvent::ContactList(contacts) => {
             assert_eq!(contacts.len(), 2);
             assert_eq!(contacts[0].number.as_deref(), Some(ALICE_NUMBER));
             assert_eq!(contacts[0].uuid.as_deref(), Some(ALICE_UUID));
             assert_eq!(contacts[0].username.as_deref(), Some("alice.42"));
-            // profileName wins over name (priority pinned in super::tests).
-            assert_eq!(contacts[0].name.as_deref(), Some("Alice"));
+            // The contact name wins over the profile name (#887; priority
+            // pinned in super::tests).
+            assert_eq!(contacts[0].name.as_deref(), Some("Alice Cell"));
             assert_eq!(contacts[1].number, None);
             assert_eq!(contacts[1].uuid.as_deref(), Some(BOB_UUID));
             assert_eq!(contacts[1].username.as_deref(), Some("carol.99"));

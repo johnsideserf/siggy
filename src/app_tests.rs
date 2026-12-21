@@ -5044,18 +5044,20 @@ fn action_menu_hint_roundtrips_through_char() {
 }
 
 #[rstest]
-fn unknown_sender_with_source_name_creates_accepted_conversation(mut app: App) {
-    // Regression for #421 review: a first message from an unknown sender
-    // whose envelope includes source_name should auto-accept the
-    // conversation, because remember_contact_name inserts the name into
-    // contact_names before the message-request check runs.
+fn unknown_sender_with_source_name_is_still_a_message_request(mut app: App) {
+    // #887: signal-cli fills `sourceName` with a stranger's profile name
+    // once it has their profile key (ManagerImpl.getContactOrProfileName),
+    // and every first message carries that key. A name in the envelope is
+    // not a contact: the conversation stays a request, named after them.
     let mut msg = msg_from("+1");
-    msg.source_name = Some("Alice".to_string());
+    msg.source_name = Some("Mallory".to_string());
     app.handle_signal_event(SignalEvent::MessageReceived(msg));
-    assert!(
-        app.store.conversations["+1"].accepted,
-        "sender announced their name in the envelope — conversation should not be a message request"
-    );
+    let conv = &app.store.conversations["+1"];
+    assert!(!conv.accepted, "a sourceName must not accept the request");
+    assert_eq!(conv.name, "Mallory", "the request shows the profile name");
+    assert_eq!(conv.messages[0].sender, "Mallory");
+    assert!(!app.store.contact_names.contains_key("+1"));
+    assert_eq!(app.store.person_name("+1"), Some("Mallory"));
 }
 
 #[rstest]
@@ -5913,7 +5915,9 @@ fn typing_indicator_adds_and_removes(mut app: App) {
         group_id: None,
     });
     assert!(app.typing.indicators.contains_key("+1"));
-    assert_eq!(app.store.contact_names.get("+1").unwrap(), "Alice");
+    // Display-only: a name on a typing event is not a contact (#887).
+    assert_eq!(app.store.person_name("+1"), Some("Alice"));
+    assert!(!app.store.contact_names.contains_key("+1"));
 
     app.handle_signal_event(SignalEvent::TypingIndicator {
         sender: "+1".to_string(),
@@ -13548,4 +13552,547 @@ fn delete_for_me_replay_is_idempotent(mut app: App) {
 
     assert!(msg_862(&app, ALICE_866, ts).is_deleted);
     assert!(!msg_862(&app, ALICE_866, ts + 1).is_deleted);
+}
+
+// --- #887: on signal-cli, a name in the envelope is not a contact ---
+//
+// signal-cli's `sourceName` is nickname, else contact name, else profile
+// name (ManagerImpl.getContactOrProfileName), with nothing saying which.
+// A stranger's first message carries their profile key, so their profile
+// name shows up there. Only the contact list makes someone a contact; a
+// name from an envelope (message, typing, reaction, edit, pin, vote) is
+// display-only, like a native profile name (U16 PR D).
+
+const STRANGER_887: &str = "+15550008870";
+const GROUP_887: &str = "Z3JvdXAtODg3";
+
+fn stranger_says_887(app: &mut App, ts_ms: i64) {
+    let mut m = make_msg_with_ts(STRANGER_887, Some("hi"), None, false, ts_ms);
+    m.source_name = Some("Mallory".to_string());
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+}
+
+fn in_group_887(app: &mut App, sender: &str, name: &str, ts_ms: i64) {
+    let mut m = make_msg_with_ts(sender, Some("hey"), Some(GROUP_887), false, ts_ms);
+    m.source_name = Some(name.to_string());
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+}
+
+/// An event from the stranger that carries their name (or, for a
+/// receipt, no name at all).
+fn named_event_887(kind: &str) -> SignalEvent {
+    let sender = STRANGER_887.to_string();
+    let name = Some("Mallory".to_string());
+    match kind {
+        "typing" => SignalEvent::TypingIndicator {
+            sender,
+            sender_name: name,
+            is_typing: true,
+            group_id: None,
+        },
+        "receipt" => SignalEvent::ReceiptReceived {
+            sender,
+            receipt_type: ReceiptKind::Read,
+            timestamps: vec![1_000],
+        },
+        "reaction" => SignalEvent::ReactionReceived {
+            conv_id: sender.clone(),
+            emoji: "👍".to_string(),
+            sender,
+            sender_name: name,
+            target_author: "+10000000000".to_string(),
+            target_timestamp: 1_000,
+            is_remove: false,
+        },
+        "edit" => SignalEvent::EditReceived {
+            conv_id: sender.clone(),
+            sender,
+            sender_name: name,
+            target_timestamp: 1_000,
+            new_body: "edited".to_string(),
+            mentions: vec![],
+            text_styles: vec![],
+            new_timestamp: 1_001,
+            is_outgoing: false,
+        },
+        "pin" => SignalEvent::PinReceived {
+            conv_id: sender.clone(),
+            sender: sender.clone(),
+            sender_name: name,
+            target_author: sender,
+            target_timestamp: 1_000,
+        },
+        "vote" => SignalEvent::PollVoteReceived {
+            conv_id: sender.clone(),
+            target_timestamp: 1_000,
+            voter: sender,
+            voter_name: name,
+            option_indexes: vec![0],
+            vote_count: 1,
+        },
+        other => panic!("unknown kind {other}"),
+    }
+}
+
+#[rstest]
+#[case::typing("typing")]
+#[case::receipt("receipt")]
+#[case::reaction("reaction")]
+#[case::edit("edit")]
+#[case::pin("pin")]
+#[case::vote("vote")]
+fn a_strangers_named_events_do_not_accept_their_request(mut app: App, #[case] kind: &str) {
+    app.handle_signal_event(named_event_887(kind));
+    stranger_says_887(&mut app, 2_000);
+
+    let conv = &app.store.conversations[STRANGER_887];
+    assert!(
+        !conv.accepted,
+        "a {kind} must not make the sender a contact"
+    );
+    assert_eq!(conv.name, "Mallory");
+    assert!(!app.store.contact_names.contains_key(STRANGER_887));
+}
+
+#[rstest]
+fn a_stranger_named_in_a_group_is_still_a_request_in_a_1to1(mut app: App) {
+    in_group_887(&mut app, STRANGER_887, "Mallory", 1_000);
+    stranger_says_887(&mut app, 2_000);
+    assert!(!app.store.conversations[STRANGER_887].accepted);
+}
+
+#[rstest]
+fn a_strangers_second_message_is_still_a_request(mut app: App) {
+    stranger_says_887(&mut app, 1_000);
+    stranger_says_887(&mut app, 2_000);
+    let conv = &app.store.conversations[STRANGER_887];
+    assert!(!conv.accepted);
+    assert_eq!(conv.messages.len(), 2);
+}
+
+/// Startup order on signal-cli: queued messages can land before the
+/// listContacts reply. A contact's first message then reads as a request
+/// until the contact list arrives and accepts it.
+#[rstest]
+fn a_contacts_first_message_is_accepted_once_the_contact_list_lands(mut app: App) {
+    stranger_says_887(&mut app, 1_000);
+    assert!(!app.store.conversations[STRANGER_887].accepted);
+
+    app.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some(STRANGER_887.to_string()),
+        name: Some("Mal (work)".to_string()),
+        uuid: None,
+        username: None,
+    }]));
+
+    let conv = &app.store.conversations[STRANGER_887];
+    assert!(conv.accepted);
+    assert_eq!(
+        conv.name, "Mal (work)",
+        "the contact name beats the profile name"
+    );
+    assert_eq!(app.store.person_name(STRANGER_887), Some("Mal (work)"));
+}
+
+#[rstest]
+fn a_known_contact_is_accepted_whatever_the_envelope_says(mut app: App) {
+    app.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some(STRANGER_887.to_string()),
+        name: Some("Mal (work)".to_string()),
+        uuid: None,
+        username: None,
+    }]));
+    stranger_says_887(&mut app, 1_000);
+    let conv = &app.store.conversations[STRANGER_887];
+    assert!(conv.accepted);
+    assert_eq!(
+        conv.messages[0].sender, "Mallory",
+        "rows keep the envelope name"
+    );
+}
+
+/// Existing users: a 1:1 that the old gate accepted (or the user did) is
+/// stored accepted. Nothing reclassifies it: the gate only runs when a
+/// conversation is created, and the contact list only ever accepts.
+#[test]
+fn a_conversation_accepted_before_887_stays_accepted() {
+    let (mut app, db_path) = app_with_file_db();
+    app.store
+        .get_or_create_conversation(STRANGER_887, "Mallory", false, &app.db);
+    assert!(app.store.conversations[STRANGER_887].accepted);
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    // A contact list without them, then more traffic from them.
+    fresh.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some("+15550001111".to_string()),
+        name: Some("Ada".to_string()),
+        uuid: None,
+        username: None,
+    }]));
+    fresh.handle_signal_event(named_event_887("typing"));
+    stranger_says_887(&mut fresh, 1_000);
+
+    assert!(fresh.store.conversations[STRANGER_887].accepted);
+    drop(fresh);
+    let again = restart_852(&db_path);
+    assert!(
+        again.store.conversations[STRANGER_887].accepted,
+        "persisted"
+    );
+}
+
+#[test]
+fn a_request_from_a_named_stranger_stays_a_request_across_a_restart() {
+    let (mut app, db_path) = app_with_file_db();
+    stranger_says_887(&mut app, 1_000);
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    fresh.handle_signal_event(SignalEvent::ContactList(vec![]));
+    stranger_says_887(&mut fresh, 2_000);
+    let conv = &fresh.store.conversations[STRANGER_887];
+    assert!(!conv.accepted);
+    assert_eq!(conv.name, "Mallory");
+}
+
+// Moving envelope names out of contact_names must not lose them from
+// the places that show a person: reactions, pins, quotes (#887).
+
+#[rstest]
+fn a_non_contacts_reaction_shows_their_envelope_name(mut app: App) {
+    in_group_887(&mut app, "+15550001111", "Ada", 1_000);
+    in_group_887(&mut app, STRANGER_887, "Mallory", 2_000);
+    app.handle_signal_event(SignalEvent::ReactionReceived {
+        conv_id: GROUP_887.to_string(),
+        emoji: "👍".to_string(),
+        sender: STRANGER_887.to_string(),
+        sender_name: Some("Mallory".to_string()),
+        target_author: "+15550001111".to_string(),
+        target_timestamp: 1_000,
+        is_remove: false,
+    });
+    let reactions = &msg_852(&app, GROUP_887, 1_000).reactions;
+    assert_eq!(reactions.len(), 1);
+    assert_eq!(reactions[0].sender, "Mallory");
+}
+
+#[rstest]
+fn a_non_contacts_pin_names_them(mut app: App) {
+    in_group_887(&mut app, STRANGER_887, "Mallory", 1_000);
+    app.handle_signal_event(SignalEvent::PinReceived {
+        conv_id: GROUP_887.to_string(),
+        sender: STRANGER_887.to_string(),
+        sender_name: Some("Mallory".to_string()),
+        target_author: STRANGER_887.to_string(),
+        target_timestamp: 1_000,
+    });
+    let last = app.store.conversations[GROUP_887].messages.last().unwrap();
+    assert!(last.is_system);
+    assert_eq!(last.body, "Mallory pinned a message");
+}
+
+#[rstest]
+fn a_quote_of_a_non_contact_names_them(mut app: App) {
+    in_group_887(&mut app, STRANGER_887, "Mallory", 1_000);
+    let mut reply = make_msg_with_ts("+15550001111", Some("re"), Some(GROUP_887), false, 2_000);
+    reply.source_name = Some("Ada".to_string());
+    reply.quote = Some((1_000, STRANGER_887.to_string(), "hey".to_string()));
+    app.handle_signal_event(SignalEvent::MessageReceived(reply));
+    let quote = msg_852(&app, GROUP_887, 2_000).quote.as_ref().unwrap();
+    assert_eq!(quote.author, "Mallory");
+    assert_eq!(quote.author_id, STRANGER_887);
+}
+
+// A new request asks the backend to re-read the contact list, so a
+// contact added since startup (or whose first message beat the startup
+// list) is promoted by handle_contact_list's auto-accept (#887). The
+// signal-cli adapter debounces it (backend/signal_cli.rs tests).
+
+#[rstest]
+fn a_new_request_wants_a_contact_refresh(mut app: App) {
+    assert!(!app.pending.contacts_refresh);
+    stranger_says_887(&mut app, 1_000);
+    assert!(app.pending.contacts_refresh);
+}
+
+#[rstest]
+#[case::known_contact("known")]
+#[case::outgoing("outgoing")]
+#[case::group("group")]
+#[case::existing_request("existing")]
+fn only_a_new_request_wants_a_contact_refresh(mut app: App, #[case] kind: &str) {
+    match kind {
+        "known" => {
+            app.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+                number: Some(STRANGER_887.to_string()),
+                name: Some("Mal".to_string()),
+                uuid: None,
+                username: None,
+            }]));
+            stranger_says_887(&mut app, 1_000);
+        }
+        "outgoing" => {
+            let mut m = make_msg_with_ts("+10000000000", Some("yo"), None, true, 1_000);
+            m.destination = Some(STRANGER_887.to_string());
+            app.handle_signal_event(SignalEvent::MessageReceived(m));
+        }
+        "group" => in_group_887(&mut app, STRANGER_887, "Mallory", 1_000),
+        "existing" => {
+            stranger_says_887(&mut app, 1_000);
+            app.pending.contacts_refresh = false;
+            stranger_says_887(&mut app, 2_000);
+        }
+        other => panic!("unknown kind {other}"),
+    }
+    assert!(!app.pending.contacts_refresh, "{kind}");
+}
+
+/// The refresh's reply, through the real listContacts parser: a contact
+/// added on the phone since startup is promoted, while a stranger whom
+/// signal-cli also lists (they sent a timed message) stays a request.
+#[rstest]
+fn the_refreshed_contact_list_promotes_a_contact_but_not_a_stranger(mut app: App) {
+    const ALICE: &str = "+15550001111";
+    let mut alice = make_msg_with_ts(ALICE, Some("it's me"), None, false, 1_000);
+    alice.source_name = Some("Alice".to_string());
+    app.handle_signal_event(SignalEvent::MessageReceived(alice));
+    let mut mallory = make_msg_with_ts(STRANGER_887, Some("hi"), None, false, 2_000);
+    mallory.source_name = Some("Mallory".to_string());
+    mallory.expires_in_seconds = 604_800;
+    app.handle_signal_event(SignalEvent::MessageReceived(mallory));
+    assert!(!app.store.conversations[ALICE].accepted);
+    assert!(!app.store.conversations[STRANGER_887].accepted);
+
+    let reply = serde_json::json!([
+        {"number": ALICE, "name": "Alice Cell", "profileSharing": false,
+         "messageExpirationTime": 0, "profile": {"givenName": "Alice"}},
+        {"number": STRANGER_887, "name": "", "profileSharing": false,
+         "messageExpirationTime": 604800, "profile": {"givenName": "Mallory"}}
+    ]);
+    let event = crate::signal::parse::parse_rpc_result("listContacts", &reply, None)
+        .expect("a ContactList");
+    app.handle_signal_event(event);
+
+    let alice = &app.store.conversations[ALICE];
+    assert!(alice.accepted, "promoted by the refresh");
+    assert_eq!(alice.name, "Alice Cell");
+    let mallory = &app.store.conversations[STRANGER_887];
+    assert!(!mallory.accepted, "a stranger stays a request");
+    assert_eq!(mallory.name, "Mallory");
+}
+
+// A request the contact list promotes gets the side effects its messages
+// were denied while it was a request (#887): one new-message notification
+// (same rules as a regular incoming message, newest message as the
+// content) and, if it is open, the read receipts that were withheld.
+
+const ALICE_887: &str = "+15550001111";
+
+fn alice_says_887(app: &mut App, body: &str, ts_ms: i64) {
+    let mut m = make_msg_with_ts(ALICE_887, Some(body), None, false, ts_ms);
+    m.source_name = Some("Alice".to_string());
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+}
+
+fn alice_is_a_contact_887(app: &mut App) {
+    app.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some(ALICE_887.to_string()),
+        name: Some("Alice Cell".to_string()),
+        uuid: None,
+        username: None,
+    }]));
+}
+
+/// Desktop notifications shown so far on this test thread, drained.
+fn shown_887() -> Vec<(String, String)> {
+    crate::app::DESKTOP_NOTIFICATIONS_SHOWN.with(|n| std::mem::take(&mut *n.borrow_mut()))
+}
+
+fn live_app_887() -> App {
+    let mut app = app();
+    app.sync.active = false;
+    app.notifications.desktop_notifications = true;
+    app.notifications.notification_preview = crate::domain::NotificationPreview::Full;
+    shown_887();
+    app
+}
+
+#[test]
+fn a_promoted_request_notifies_once_with_its_newest_message() {
+    let mut app = live_app_887();
+    alice_says_887(&mut app, "first", 1_000);
+    alice_says_887(&mut app, "second", 2_000);
+    assert!(!app.store.conversations[ALICE_887].accepted);
+    assert!(!app.notifications.pending_bell, "a request rings nothing");
+    assert!(shown_887().is_empty());
+
+    alice_is_a_contact_887(&mut app);
+
+    assert!(app.store.conversations[ALICE_887].accepted);
+    assert!(app.notifications.pending_bell);
+    assert_eq!(
+        shown_887(),
+        vec![("Alice".to_string(), "second".to_string())],
+        "one notification, for the newest message"
+    );
+    assert_eq!(app.store.conversations[ALICE_887].unread, 2, "unchanged");
+
+    // Already accepted: a later contact list promotes nothing.
+    app.notifications.pending_bell = false;
+    alice_is_a_contact_887(&mut app);
+    assert!(!app.notifications.pending_bell);
+    assert!(shown_887().is_empty());
+}
+
+/// What a regular incoming message from a contact produces under some
+/// settings, and what promoting a request does under the same settings.
+fn outcomes_887(setup: fn(&mut App)) -> [(bool, Vec<(String, String)>); 2] {
+    let mut regular = live_app_887();
+    setup(&mut regular);
+    alice_is_a_contact_887(&mut regular);
+    alice_says_887(&mut regular, "second", 2_000);
+    let regular_out = (regular.notifications.pending_bell, shown_887());
+
+    let mut promoted = live_app_887();
+    setup(&mut promoted);
+    alice_says_887(&mut promoted, "first", 1_000);
+    alice_says_887(&mut promoted, "second", 2_000);
+    alice_is_a_contact_887(&mut promoted);
+    let promoted_out = (promoted.notifications.pending_bell, shown_887());
+    [regular_out, promoted_out]
+}
+
+#[rstest]
+#[case::defaults(|_: &mut App| {})]
+#[case::muted(|a: &mut App| {
+    a.muted_conversations.insert(ALICE_887.to_string(), MuteState::Permanent);
+})]
+#[case::blocked(|a: &mut App| { a.blocked.conversations.insert(ALICE_887.to_string()); })]
+#[case::direct_off(|a: &mut App| a.notifications.notify_direct = false)]
+#[case::desktop_off(|a: &mut App| a.notifications.desktop_notifications = false)]
+#[case::sender_only(|a: &mut App| {
+    a.notifications.notification_preview = crate::domain::NotificationPreview::Sender;
+})]
+fn a_promoted_request_notifies_like_a_regular_message(#[case] setup: fn(&mut App)) {
+    let [regular, promoted] = outcomes_887(setup);
+    assert_eq!(promoted, regular);
+}
+
+#[test]
+fn promoting_the_open_request_notifies_nothing_and_sends_withheld_receipts() {
+    let mut app = live_app_887();
+    app.send_read_receipts = true;
+    app.active_conversation = Some(ALICE_887.to_string());
+    alice_says_887(&mut app, "first", 1_000);
+    alice_says_887(&mut app, "second", 2_000);
+    assert!(
+        app.pending.read_receipts.is_empty(),
+        "withheld from a request"
+    );
+    let syncs = app.pending.read_syncs.len();
+    assert_eq!(syncs, 2, "our devices learn of the reads regardless");
+
+    alice_is_a_contact_887(&mut app);
+
+    assert!(!app.notifications.pending_bell, "the open chat was seen");
+    assert!(shown_887().is_empty());
+    assert_eq!(
+        app.pending.read_receipts,
+        vec![(ALICE_887.to_string(), vec![1_000, 2_000])]
+    );
+    assert_eq!(app.pending.read_syncs.len(), syncs, "no second read sync");
+}
+
+#[rstest]
+#[case::receipts_off(false, true)]
+#[case::not_open(true, false)]
+fn promoting_a_request_queues_no_receipts_unless_open_and_enabled(
+    #[case] receipts_on: bool,
+    #[case] open: bool,
+) {
+    let mut app = live_app_887();
+    app.send_read_receipts = receipts_on;
+    if open {
+        app.active_conversation = Some(ALICE_887.to_string());
+    }
+    alice_says_887(&mut app, "first", 1_000);
+    alice_is_a_contact_887(&mut app);
+    assert!(app.pending.read_receipts.is_empty());
+}
+
+#[test]
+fn a_stranger_the_contact_list_does_not_promote_stays_silent() {
+    let mut app = live_app_887();
+    stranger_says_887(&mut app, 1_000);
+    alice_is_a_contact_887(&mut app);
+    assert!(!app.store.conversations[STRANGER_887].accepted);
+    assert!(!app.notifications.pending_bell);
+    assert!(shown_887().is_empty());
+}
+
+/// Promoted by the startup listing while the backlog is still draining:
+/// its messages count toward the post-sync digest, exactly as a contact's
+/// backlog messages do, instead of notifying on their own.
+#[test]
+fn a_request_promoted_during_the_sync_burst_joins_the_digest() {
+    let mut app = live_app_887();
+    app.sync.active = true;
+    alice_says_887(&mut app, "first", 1_000);
+    alice_says_887(&mut app, "second", 2_000);
+    assert!(app.sync.suppressed_notifications.is_empty(), "a request");
+
+    alice_is_a_contact_887(&mut app);
+
+    assert_eq!(
+        app.sync.suppressed_notifications.get(ALICE_887),
+        Some(&2),
+        "same count a contact's two backlog messages leave"
+    );
+    assert!(!app.notifications.pending_bell, "nothing until the digest");
+    assert!(shown_887().is_empty());
+
+    app.end_sync();
+    assert!(app.notifications.pending_bell);
+    assert_eq!(
+        shown_887(),
+        vec![(
+            "siggy".to_string(),
+            "2 new messages in 1 conversation".to_string()
+        )]
+    );
+}
+
+/// Open during the burst: backlog messages are not marked read until
+/// `end_sync`, which then sends their receipts as for any open chat.
+#[test]
+fn an_open_request_promoted_during_the_sync_burst_gets_receipts_at_sync_end() {
+    let mut app = live_app_887();
+    app.sync.active = true;
+    app.send_read_receipts = true;
+    app.active_conversation = Some(ALICE_887.to_string());
+    alice_says_887(&mut app, "first", 1_000);
+    alice_says_887(&mut app, "second", 2_000);
+
+    alice_is_a_contact_887(&mut app);
+    assert!(app.pending.read_receipts.is_empty(), "not read yet");
+
+    app.end_sync();
+    assert_eq!(
+        app.pending.read_receipts,
+        vec![(ALICE_887.to_string(), vec![1_000, 2_000])],
+        "once, at sync end"
+    );
+    assert!(shown_887().is_empty(), "an open chat is not notified");
+}
+
+#[test]
+fn a_muted_request_promoted_during_the_sync_burst_stays_out_of_the_digest() {
+    let mut app = live_app_887();
+    app.sync.active = true;
+    app.muted_conversations
+        .insert(ALICE_887.to_string(), MuteState::Permanent);
+    alice_says_887(&mut app, "first", 1_000);
+    alice_is_a_contact_887(&mut app);
+    assert!(app.sync.suppressed_notifications.is_empty());
 }

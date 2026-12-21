@@ -2077,6 +2077,9 @@ async fn run_app<B: backend::Backend>(
             backend.dispatch(&mut app, req).await;
         }
 
+        // A new message request may mean a stale contact list (#887)
+        backend.refresh_contacts_if_wanted(&mut app).await;
+
         // Expire stale typing indicators
         if app.typing.cleanup() {
             needs_redraw = true;

@@ -136,11 +136,86 @@ fn apply_disconnect(app: &mut App, msg: String) {
 
 pub struct SignalCliBackend<'a> {
     client: &'a mut SignalClient,
+    contact_refresh: ContactRefreshGate,
+}
+
+/// Shortest gap between two `listContacts` calls (#887). Matches the
+/// pending-request TTL, so a refresh still unanswered this long is lost.
+const CONTACT_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Debounce for the contact-list refresh a new message request asks for
+/// (#887): at most one `listContacts` in flight and at most one per
+/// [`CONTACT_REFRESH_INTERVAL`]. The startup and reconnect listings count.
+#[derive(Default)]
+struct ContactRefreshGate {
+    /// When the last `listContacts` went out.
+    last_sent: Option<Instant>,
+    /// Its RPC id, to tell whether signal-cli has answered yet.
+    in_flight: Option<String>,
+}
+
+enum RefreshDecision {
+    /// Send `listContacts` now.
+    Send,
+    /// A listing is in flight: its reply runs `handle_contact_list`, which
+    /// sweeps every unaccepted conversation, this one included.
+    Join,
+    /// The last listing was answered under a minute ago: keep the want
+    /// and send once the interval has passed, for all requests since.
+    Wait,
+}
+
+impl ContactRefreshGate {
+    fn decide(&self, now: Instant, in_flight: bool) -> RefreshDecision {
+        let recent = self
+            .last_sent
+            .is_some_and(|sent| now.saturating_duration_since(sent) < CONTACT_REFRESH_INTERVAL);
+        match (recent, in_flight) {
+            (false, _) => RefreshDecision::Send,
+            (true, true) => RefreshDecision::Join,
+            (true, false) => RefreshDecision::Wait,
+        }
+    }
+
+    fn record(&mut self, id: Option<String>, now: Instant) {
+        self.last_sent = Some(now);
+        self.in_flight = id;
+    }
 }
 
 impl<'a> SignalCliBackend<'a> {
     pub fn new(client: &'a mut SignalClient) -> Self {
-        Self { client }
+        Self {
+            client,
+            contact_refresh: ContactRefreshGate::default(),
+        }
+    }
+
+    /// `listContacts`, recorded as the gate's latest refresh.
+    async fn list_contacts_at(&mut self, now: Instant) {
+        let id = self.client.list_contacts().await.ok();
+        self.contact_refresh.record(id, now);
+    }
+
+    /// [`Backend::refresh_contacts_if_wanted`] at a given time (testable).
+    async fn refresh_contacts_at(&mut self, app: &mut App, now: Instant) {
+        if !app.pending.contacts_refresh {
+            return;
+        }
+        let in_flight = self
+            .contact_refresh
+            .in_flight
+            .as_deref()
+            .is_some_and(|id| self.client.is_request_pending(id));
+        match self.contact_refresh.decide(now, in_flight) {
+            RefreshDecision::Send => {
+                debug_log::log("contact refresh: new message request, listing contacts");
+                self.list_contacts_at(now).await;
+                app.pending.contacts_refresh = false;
+            }
+            RefreshDecision::Join => app.pending.contacts_refresh = false,
+            RefreshDecision::Wait => {}
+        }
     }
 
     /// The event channel closed: record why on `app.connection_error` (once)
@@ -423,9 +498,8 @@ impl Backend for SignalCliBackend<'_> {
                             .iter()
                             .map(|m| {
                                 app.store
-                                    .contact_names
-                                    .get(m)
-                                    .cloned()
+                                    .person_name(m)
+                                    .map(str::to_string)
                                     .unwrap_or_else(|| m.clone())
                             })
                             .collect();
@@ -444,9 +518,8 @@ impl Backend for SignalCliBackend<'_> {
                             .iter()
                             .map(|m| {
                                 app.store
-                                    .contact_names
-                                    .get(m)
-                                    .cloned()
+                                    .person_name(m)
+                                    .map(str::to_string)
                                     .unwrap_or_else(|| m.clone())
                             })
                             .collect();
@@ -640,10 +713,7 @@ impl Backend for SignalCliBackend<'_> {
                     _ => {
                         app.status_message = format!(
                             "Verified {}",
-                            app.store
-                                .contact_names
-                                .get(&recipient)
-                                .unwrap_or(&recipient)
+                            app.store.person_name(&recipient).unwrap_or(&recipient)
                         );
                         // Re-fetch identities to update trust levels
                         let _ = self.client.list_identities().await;
@@ -682,7 +752,7 @@ impl Backend for SignalCliBackend<'_> {
         app.startup_status = "Syncing with primary device...".to_string();
         let _ = self.client.send_sync_request().await;
         app.startup_status = "Loading contacts...".to_string();
-        let _ = self.client.list_contacts().await;
+        self.list_contacts_at(Instant::now()).await;
         app.startup_status = "Loading groups...".to_string();
         let _ = self.client.list_groups().await;
         app.startup_status = "Loading identities...".to_string();
@@ -723,9 +793,17 @@ impl Backend for SignalCliBackend<'_> {
 
     async fn resync_after_reconnect(&mut self) {
         let _ = self.client.send_sync_request().await;
-        let _ = self.client.list_contacts().await;
+        self.list_contacts_at(Instant::now()).await;
         let _ = self.client.list_groups().await;
         let _ = self.client.list_identities().await;
+    }
+
+    /// #887: re-read the contact list when a new message request appears,
+    /// so `handle_contact_list` accepts it if the sender is a contact after
+    /// all (added mid-session, or their first message beat the startup
+    /// listing). Debounced by [`ContactRefreshGate`].
+    async fn refresh_contacts_if_wanted(&mut self, app: &mut App) {
+        self.refresh_contacts_at(app, Instant::now()).await;
     }
 }
 
@@ -953,6 +1031,115 @@ mod tests {
 
         assert_eq!(line_count(&mut wire), 0, "no RPC for a read sync");
         assert_eq!(app.status_message, "connected");
+    }
+
+    // --- #887: a new message request re-reads the contact list ---
+
+    /// The methods of the RPC lines written so far, draining them.
+    fn methods(wire: &mut mpsc::Receiver<String>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(line) = wire.try_recv() {
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            out.push(v["method"].as_str().unwrap_or_default().to_string());
+        }
+        out
+    }
+
+    /// Answer the listContacts RPC written as `line`, as signal-cli's reply
+    /// would, so that refresh is no longer in flight.
+    fn answer_list_contacts(client: &SignalClient, line: &str) {
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(v["method"], "listContacts");
+        client.answer_for_test(v["id"].as_str().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_new_request_triggers_one_contact_refresh() {
+        let mut app = test_app();
+        let (mut client, mut wire) = SignalClient::for_test("+10000000000");
+        let mut backend = SignalCliBackend::new(&mut client);
+        let t0 = Instant::now();
+
+        app.pending.contacts_refresh = true;
+        backend.refresh_contacts_at(&mut app, t0).await;
+        assert_eq!(methods(&mut wire), vec!["listContacts"]);
+        assert!(!app.pending.contacts_refresh, "the want is spent");
+
+        // Nothing wanted: nothing sent, however much later.
+        backend
+            .refresh_contacts_at(&mut app, t0 + Duration::from_secs(600))
+            .await;
+        assert!(methods(&mut wire).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_second_request_within_60s_waits_and_coalesces() {
+        let mut app = test_app();
+        let (mut client, mut wire) = SignalClient::for_test("+10000000000");
+        let mut backend = SignalCliBackend::new(&mut client);
+        let t0 = Instant::now();
+        app.pending.contacts_refresh = true;
+        backend.refresh_contacts_at(&mut app, t0).await;
+        let first = wire.try_recv().expect("first refresh");
+        answer_list_contacts(backend.client, &first);
+
+        // Two more requests inside the window: no RPC, the want is kept.
+        for secs in [10, 30] {
+            app.pending.contacts_refresh = true;
+            backend
+                .refresh_contacts_at(&mut app, t0 + Duration::from_secs(secs))
+                .await;
+            assert!(methods(&mut wire).is_empty(), "at most one per 60 s");
+            assert!(app.pending.contacts_refresh, "deferred, not dropped");
+        }
+
+        // Once the window has passed: one refresh covers both.
+        backend
+            .refresh_contacts_at(&mut app, t0 + Duration::from_secs(61))
+            .await;
+        assert_eq!(methods(&mut wire), vec!["listContacts"]);
+        assert!(!app.pending.contacts_refresh);
+    }
+
+    /// A request that lands while a refresh is unanswered joins it: that
+    /// reply's contact list sweeps every unaccepted conversation.
+    #[tokio::test]
+    async fn a_request_during_an_in_flight_refresh_joins_it() {
+        let mut app = test_app();
+        let (mut client, mut wire) = SignalClient::for_test("+10000000000");
+        let mut backend = SignalCliBackend::new(&mut client);
+        let t0 = Instant::now();
+        app.pending.contacts_refresh = true;
+        backend.refresh_contacts_at(&mut app, t0).await;
+        assert_eq!(methods(&mut wire), vec!["listContacts"]);
+
+        app.pending.contacts_refresh = true;
+        backend
+            .refresh_contacts_at(&mut app, t0 + Duration::from_secs(5))
+            .await;
+        assert!(methods(&mut wire).is_empty(), "one refresh in flight");
+        assert!(!app.pending.contacts_refresh, "coalesced into it");
+    }
+
+    /// The startup listContacts counts as the first refresh, so the burst
+    /// of requests a restart replays does not list contacts twice.
+    #[tokio::test]
+    async fn the_startup_listing_counts_as_a_refresh() {
+        let mut app = test_app();
+        let (mut client, mut wire) = SignalClient::for_test("+10000000000");
+        let mut backend = SignalCliBackend::new(&mut client);
+        backend.startup(&mut app).await;
+        let startup = methods(&mut wire);
+        assert_eq!(
+            startup.iter().filter(|m| *m == "listContacts").count(),
+            1,
+            "{startup:?}"
+        );
+
+        app.pending.contacts_refresh = true;
+        backend.refresh_contacts_if_wanted(&mut app).await;
+        assert!(methods(&mut wire).is_empty());
+        assert!(!app.pending.contacts_refresh);
     }
 
     fn line_count(wire: &mut mpsc::Receiver<String>) -> usize {

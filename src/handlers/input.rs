@@ -707,9 +707,8 @@ fn build_outgoing_quote(app: &App) -> (Option<Quote>, Option<i64>, Option<String
     };
     let author_display = app
         .store
-        .contact_names
-        .get(author_phone)
-        .cloned()
+        .person_name(author_phone)
+        .map(str::to_string)
         .unwrap_or_else(|| {
             if *author_phone == app.account {
                 "you".to_string()
