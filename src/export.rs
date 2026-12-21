@@ -179,6 +179,7 @@ mod tests {
             is_deleted: false,
             is_pinned: false,
             sender_id: sender.to_string(),
+            is_attachment: false,
             expires_in_seconds: 0,
             expiration_start_ms: 0,
             poll_data: None,

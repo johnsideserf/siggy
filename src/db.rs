@@ -340,7 +340,118 @@ const MIGRATIONS: &[Migration] = &[
             COMMIT;
         ",
     },
+    // Attachment rows (#866). One message is a text row plus one row per
+    // attachment, all sharing a timestamp. Body and mention updates (edits,
+    // mention re-resolution) belong on the text row only, and nothing else
+    // tells the rows apart: entry_seq is 0 for the first attachment of a
+    // message without text, and for every row of an outgoing or pre-v16
+    // message; the body prefix is also what a locally sent row looks like
+    // (`[image: f] caption` is ONE row, text and attachment together).
+    //
+    // New rows get the flag from the code that builds them. Existing rows
+    // are classified by body shape: exactly `[image: …]`, `[attachment: …]`
+    // or `[voice ▶ …]`, alone or followed by `(file://…)`, which is what
+    // the receive path writes for an attachment entry. A local row with a
+    // caption after the bracket stays a text row. The mention columns the
+    // old (conversation, timestamp)-wide write copied onto attachment rows
+    // are cleared, or the next mention rebuild would overwrite the
+    // attachment body with the message text.
+    Migration {
+        version: 21,
+        sql: "
+            BEGIN;
+            ALTER TABLE messages ADD COLUMN is_attachment INTEGER NOT NULL DEFAULT 0;
+            UPDATE messages SET is_attachment = 1
+             WHERE is_system = 0
+               AND (body GLOB '[[]image: *]' OR body GLOB '[[]image: *](file://*)'
+                    OR body GLOB '[[]attachment: *]' OR body GLOB '[[]attachment: *](file://*)'
+                    OR body GLOB '[[]voice \u{25b6} *]' OR body GLOB '[[]voice \u{25b6} *](file://*)');
+            UPDATE messages SET body_raw = NULL, mentions_json = NULL WHERE is_attachment = 1;
+            UPDATE schema_version SET version = 21;
+            COMMIT;
+        ",
+    },
 ];
+
+/// Which rows at one `(conversation_id, timestamp_ms)` belong to the message
+/// an update is aimed at (#866). Two group members can send in the same
+/// millisecond, so the timestamp alone names a message only together with
+/// its author.
+///
+/// Rows with an empty `sender_id` (written before schema v6, or demo data)
+/// can't be tied to an author, so every one of them at the timestamp still
+/// matches, as all rows did before. System rows never match.
+///
+/// [`RowAuthor::owns`] (in memory) and [`RowAuthor::where_sql`] (SQLite)
+/// must select the same rows: keep them side by side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowAuthor {
+    /// Our own message: outgoing rows, as `DisplayMessage::is_outgoing`
+    /// tells them (a stored status, or the legacy `you` sender).
+    Me,
+    /// Someone's message: rows whose `sender_id` is one of these wire ids
+    /// (one account's phone number and ACI uuid).
+    Ids(Vec<String>),
+}
+
+/// SQL form of `DisplayMessage::is_outgoing` over a messages row. A stored
+/// status of 0 is `None`.
+const OUTGOING_ROW_SQL: &str = "(status <> 0 OR sender = 'you' OR sender_id = 'you')";
+
+impl RowAuthor {
+    /// The author of the message `m` belongs to, for an update aimed at
+    /// that message.
+    pub fn of_row(m: &DisplayMessage) -> Self {
+        if m.is_outgoing() {
+            RowAuthor::Me
+        } else {
+            RowAuthor::Ids(vec![m.sender_id.clone()])
+        }
+    }
+
+    /// Whether `m` is one of this author's rows. `text_only` narrows it to
+    /// the text row (body and mention updates); without it, every row of
+    /// the message matches (deletes).
+    pub fn owns(&self, m: &DisplayMessage, text_only: bool) -> bool {
+        if m.is_system {
+            return false;
+        }
+        if m.sender_id.is_empty() {
+            return true;
+        }
+        let by_author = match self {
+            RowAuthor::Me => m.is_outgoing(),
+            RowAuthor::Ids(ids) => ids.contains(&m.sender_id),
+        };
+        by_author && !(text_only && m.is_attachment)
+    }
+
+    /// `WHERE` condition selecting the rows [`Self::owns`] selects, with
+    /// the ids bound from parameter `?first` on (see [`Self::ids`]).
+    fn where_sql(&self, text_only: bool, first: usize) -> String {
+        let by_author = match self {
+            RowAuthor::Me => OUTGOING_ROW_SQL.to_string(),
+            RowAuthor::Ids(ids) => {
+                let slots: Vec<String> =
+                    (0..ids.len()).map(|i| format!("?{}", first + i)).collect();
+                format!("sender_id IN ({})", slots.join(", "))
+            }
+        };
+        let text = if text_only {
+            " AND is_attachment = 0"
+        } else {
+            ""
+        };
+        format!("is_system = 0 AND (sender_id = '' OR ({by_author}{text}))")
+    }
+
+    fn ids(&self) -> &[String] {
+        match self {
+            RowAuthor::Me => &[],
+            RowAuthor::Ids(ids) => ids,
+        }
+    }
+}
 
 /// Encode style ranges for the `style_ranges` column (#852): compact JSON
 /// `[[start, len, "Bold"], ...]`, byte offsets into the stored body. `None`
@@ -625,7 +736,7 @@ impl Database {
         offset: usize,
     ) -> Result<Vec<DisplayMessage>> {
         let mut msg_stmt = self.conn.prepare(
-            "SELECT sender, timestamp, body, is_system, status, timestamp_ms, is_edited, is_deleted, quote_author, quote_body, quote_ts_ms, sender_id, expires_in_seconds, expiration_start_ms, pinned, poll_data, link_preview, body_raw, mentions_json, style_ranges FROM messages
+            "SELECT sender, timestamp, body, is_system, status, timestamp_ms, is_edited, is_deleted, quote_author, quote_body, quote_ts_ms, sender_id, expires_in_seconds, expiration_start_ms, pinned, poll_data, link_preview, body_raw, mentions_json, style_ranges, is_attachment FROM messages
              WHERE conversation_id = ?1
              ORDER BY timestamp_ms DESC, rowid DESC LIMIT ?2 OFFSET ?3",
         )?;
@@ -652,6 +763,7 @@ impl Database {
                 let body_raw: Option<String> = row.get(17)?;
                 let mentions_json: Option<String> = row.get(18)?;
                 let style_ranges_json: Option<String> = row.get(19)?;
+                let is_attachment: bool = row.get::<_, i32>(20)? != 0;
                 Ok((
                     sender,
                     ts_str,
@@ -673,6 +785,7 @@ impl Database {
                     body_raw,
                     mentions_json,
                     style_ranges_json,
+                    is_attachment,
                 ))
             })?
             .filter_map(|r| r.ok())
@@ -698,6 +811,7 @@ impl Database {
                     body_raw,
                     mentions_json,
                     style_ranges_json,
+                    is_attachment,
                 )| {
                     let timestamp = chrono::DateTime::parse_from_rfc3339(&ts_str)
                         .ok()?
@@ -739,6 +853,7 @@ impl Database {
                         is_deleted,
                         is_pinned,
                         sender_id,
+                        is_attachment,
                         expires_in_seconds,
                         expiration_start_ms,
                         poll_data,
@@ -891,6 +1006,7 @@ impl Database {
                 0,
                 0,
                 &[],
+                false,
             )?
             .unwrap_or(-1))
     }
@@ -905,7 +1021,8 @@ impl Database {
     /// notification, unarchive, sidebar reorder) on `None`.
     ///
     /// `style_ranges` are byte offsets into `body`, as in
-    /// `DisplayMessage::style_ranges` (#852).
+    /// `DisplayMessage::style_ranges` (#852). `is_attachment` marks one of a
+    /// message's attachment rows, as opposed to its text row (#866).
     #[allow(clippy::too_many_arguments)]
     pub fn insert_message_full(
         &self,
@@ -924,16 +1041,17 @@ impl Database {
         expiration_start_ms: i64,
         entry_seq: i64,
         style_ranges: &[(usize, usize, StyleType)],
+        is_attachment: bool,
     ) -> Result<Option<i64>> {
         let status_i32 = status.map(|s| s.to_i32()).unwrap_or(0);
         let styles = style_ranges_json(style_ranges);
         let changed = self.conn.execute(
-            "INSERT INTO messages (conversation_id, sender, timestamp, body, is_system, status, timestamp_ms, sender_id, quote_author, quote_body, quote_ts_ms, expires_in_seconds, expiration_start_ms, entry_seq, style_ranges)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            "INSERT INTO messages (conversation_id, sender, timestamp, body, is_system, status, timestamp_ms, sender_id, quote_author, quote_body, quote_ts_ms, expires_in_seconds, expiration_start_ms, entry_seq, style_ranges, is_attachment)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
              ON CONFLICT (conversation_id, sender_id, timestamp_ms, entry_seq)
                  WHERE sender <> 'you' AND sender_id <> ''
                  DO NOTHING",
-            params![conv_id, sender, timestamp, body, is_system as i32, status_i32, timestamp_ms, sender_id, quote_author, quote_body, quote_ts_ms, expires_in_seconds, expiration_start_ms, entry_seq, styles],
+            params![conv_id, sender, timestamp, body, is_system as i32, status_i32, timestamp_ms, sender_id, quote_author, quote_body, quote_ts_ms, expires_in_seconds, expiration_start_ms, entry_seq, styles, is_attachment as i32],
         )?;
         if changed == 0 {
             return Ok(None);
@@ -979,33 +1097,27 @@ impl Database {
         Ok(())
     }
 
-    /// Author fields of the message row at `timestamp_ms`:
-    /// (sender, sender_id, is_outgoing). Used by the edit / remote-delete
-    /// author check (#482) when the target message is outside the loaded
-    /// page. Outgoing detection mirrors `DisplayMessage::is_outgoing`:
-    /// a stored status (non-zero) or the literal "you" sender.
-    pub fn message_author(
+    /// Author fields of every message row at `timestamp_ms`:
+    /// (sender, sender_id, is_outgoing), one entry per distinct author.
+    /// Two group members can send in the same millisecond, so there may be
+    /// several (#866). Used by the edit / remote-delete author check (#482)
+    /// when the target message is outside the loaded page. Outgoing
+    /// detection mirrors `DisplayMessage::is_outgoing`.
+    pub fn message_authors(
         &self,
         conv_id: &str,
         timestamp_ms: i64,
-    ) -> Result<Option<(String, String, bool)>> {
-        use rusqlite::OptionalExtension;
-        let row = self
-            .conn
-            .query_row(
-                "SELECT sender, sender_id, status FROM messages
-                 WHERE conversation_id = ?1 AND timestamp_ms = ?2 LIMIT 1",
-                params![conv_id, timestamp_ms],
-                |row| {
-                    let sender: String = row.get(0)?;
-                    let sender_id: String = row.get(1)?;
-                    let status: i32 = row.get(2)?;
-                    let outgoing = status != 0 || sender == "you";
-                    Ok((sender, sender_id, outgoing))
-                },
-            )
-            .optional()?;
-        Ok(row)
+    ) -> Result<Vec<(String, String, bool)>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT DISTINCT sender, sender_id, {OUTGOING_ROW_SQL} FROM messages
+             WHERE conversation_id = ?1 AND timestamp_ms = ?2 AND is_system = 0"
+        ))?;
+        let rows = stmt
+            .query_map(params![conv_id, timestamp_ms], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get::<_, bool>(2)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// Upgrade an outgoing message's status by timestamp alone, across all
@@ -1184,36 +1296,97 @@ impl Database {
         Ok(rows)
     }
 
-    /// Update the body and mark a message as edited. `style_ranges` (byte
-    /// offsets into `body`) replace the stored ones; empty clears them, so
-    /// old ranges are never applied to a new body (#852).
+    /// Run `UPDATE messages SET {set}` on the rows of `author`'s message at
+    /// `(conv_id, timestamp_ms)`, as [`RowAuthor::owns`] selects them (#866).
+    /// `set` binds `values` from `?3` on.
+    fn update_message_rows(
+        &self,
+        set: &str,
+        conv_id: &str,
+        timestamp_ms: i64,
+        author: &RowAuthor,
+        text_only: bool,
+        values: &[&dyn rusqlite::ToSql],
+    ) -> Result<()> {
+        let sql = format!(
+            "UPDATE messages SET {set}
+             WHERE conversation_id = ?1 AND timestamp_ms = ?2 AND {}",
+            author.where_sql(text_only, 3 + values.len())
+        );
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&conv_id, &timestamp_ms];
+        args.extend_from_slice(values);
+        args.extend(author.ids().iter().map(|id| id as &dyn rusqlite::ToSql));
+        self.conn.execute(&sql, args.as_slice())?;
+        Ok(())
+    }
+
+    /// Replace the body of `author`'s message at `timestamp_ms` and mark it
+    /// edited. Only the message's text row changes: its attachment rows,
+    /// and another sender's message in the same millisecond, keep theirs
+    /// (#866). `style_ranges` (byte offsets into `body`) replace the stored
+    /// ones; empty clears them, so old ranges are never applied to a new
+    /// body (#852).
     pub fn update_message_body(
         &self,
         conv_id: &str,
         timestamp_ms: i64,
+        author: &RowAuthor,
         body: &str,
         style_ranges: &[(usize, usize, StyleType)],
     ) -> Result<()> {
-        self.conn.execute(
-            "UPDATE messages SET body = ?3, is_edited = 1, style_ranges = ?4
-             WHERE conversation_id = ?1 AND timestamp_ms = ?2",
-            params![conv_id, timestamp_ms, body, style_ranges_json(style_ranges)],
-        )?;
-        Ok(())
+        self.update_message_rows(
+            "body = ?3, is_edited = 1, style_ranges = ?4",
+            conv_id,
+            timestamp_ms,
+            author,
+            true,
+            &[&body, &style_ranges_json(style_ranges)],
+        )
     }
 
-    /// Mark a message as deleted (locally or by its sender). Every row of the
-    /// message (text body + one per attachment) loses its body, link preview
-    /// and text styles, so no file reference survives (#787) and no range
-    /// outlives the text it styled (#852).
-    pub fn mark_message_deleted(&self, conv_id: &str, timestamp_ms: i64) -> Result<()> {
-        self.conn.execute(
-            "UPDATE messages SET is_deleted = 1, body = '[deleted]', link_preview = NULL,
-                                 style_ranges = NULL
-             WHERE conversation_id = ?1 AND timestamp_ms = ?2",
-            params![conv_id, timestamp_ms],
-        )?;
-        Ok(())
+    /// Store the body a mention re-resolution produced (#283) for the text
+    /// row of `author`'s message. Unlike [`Self::update_message_body`] this
+    /// is not an edit, so `is_edited` is left alone (#866).
+    pub fn update_mention_body(
+        &self,
+        conv_id: &str,
+        timestamp_ms: i64,
+        author: &RowAuthor,
+        body: &str,
+        style_ranges: &[(usize, usize, StyleType)],
+    ) -> Result<()> {
+        self.update_message_rows(
+            "body = ?3, style_ranges = ?4",
+            conv_id,
+            timestamp_ms,
+            author,
+            true,
+            &[&body, &style_ranges_json(style_ranges)],
+        )
+    }
+
+    /// Mark `author`'s message at `timestamp_ms` as deleted (locally or by
+    /// its sender). Every row of that message (text body + one per
+    /// attachment) loses its body, link preview, text styles and raw
+    /// mention data, so no file reference survives (#787), no range
+    /// outlives the text it styled (#852), and no mention rebuild can
+    /// restore the text. Another sender's message in the same millisecond
+    /// is left alone (#866).
+    pub fn mark_message_deleted(
+        &self,
+        conv_id: &str,
+        timestamp_ms: i64,
+        author: &RowAuthor,
+    ) -> Result<()> {
+        self.update_message_rows(
+            "is_deleted = 1, body = '[deleted]', link_preview = NULL, style_ranges = NULL,
+             body_raw = NULL, mentions_json = NULL",
+            conv_id,
+            timestamp_ms,
+            author,
+            false,
+            &[],
+        )
     }
 
     /// Record files siggy copied into the download dir for the message at
@@ -1704,22 +1877,27 @@ impl Database {
         Ok(())
     }
 
-    /// Store the raw body (with U+FFFC placeholders) and raw mentions for a message,
-    /// so later contact list updates can re-resolve the display body.
+    /// Store the raw body (with U+FFFC placeholders) and raw mentions on the
+    /// text row of `author`'s message, so later contact list updates can
+    /// re-resolve the display body. Attachment rows, and another sender's
+    /// message in the same millisecond, get none (#866).
     pub fn upsert_message_mentions(
         &self,
         conv_id: &str,
         timestamp_ms: i64,
+        author: &RowAuthor,
         body_raw: &str,
         mentions: &[Mention],
     ) -> Result<()> {
         let json = serde_json::to_string(mentions)?;
-        self.conn.execute(
-            "UPDATE messages SET body_raw = ?3, mentions_json = ?4
-             WHERE conversation_id = ?1 AND timestamp_ms = ?2",
-            params![conv_id, timestamp_ms, body_raw, json],
-        )?;
-        Ok(())
+        self.update_message_rows(
+            "body_raw = ?3, mentions_json = ?4",
+            conv_id,
+            timestamp_ms,
+            author,
+            true,
+            &[&body_raw, &json],
+        )
     }
 
     pub fn upsert_poll_vote(
@@ -1870,6 +2048,7 @@ mod tests {
                 0,
                 0,
                 &[],
+                false,
             )
             .unwrap()
         };
@@ -3041,7 +3220,8 @@ mod tests {
         db.insert_message("+1", "Alice", "t", "hello bold", false, None, 1000)
             .unwrap();
         set_stored_styles(&db, 1000, r#"[[6,4,"Bold"]]"#);
-        db.mark_message_deleted("+1", 1000).unwrap();
+        // A legacy row (no sender_id) matches any author.
+        db.mark_message_deleted("+1", 1000, &RowAuthor::Me).unwrap();
         assert_eq!(stored_styles(&db, 1000), None);
     }
 
@@ -3065,6 +3245,7 @@ mod tests {
             0,
             0,
             &styles,
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -3077,15 +3258,288 @@ mod tests {
             styles.to_vec()
         );
 
-        db.update_message_body("+1", 1000, "new text", &[(4, 8, StyleType::Italic)])
+        let alice = RowAuthor::Ids(vec!["+1".to_string()]);
+        db.update_message_body("+1", 1000, &alice, "new text", &[(4, 8, StyleType::Italic)])
             .unwrap();
         assert_eq!(
             db.load_messages_page("+1", 10, 0).unwrap()[0].style_ranges,
             vec![(4, 8, StyleType::Italic)]
         );
 
-        db.update_message_body("+1", 1000, "plain", &[]).unwrap();
+        db.update_message_body("+1", 1000, &alice, "plain", &[])
+            .unwrap();
         assert_eq!(stored_styles(&db, 1000), None, "unstyled edit clears");
+    }
+
+    // --- #866: attachment rows (v21) and row-scoped updates ---
+
+    fn is_attachment_by_body(db: &Database) -> Vec<(String, i64, Option<String>)> {
+        db.conn
+            .prepare("SELECT body, is_attachment, body_raw FROM messages ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn upgrade_from_v20_flags_attachment_rows_and_clears_their_mention_data() {
+        let db = db_at_version(20);
+        db.conn
+            .execute(
+                "INSERT INTO conversations (id, name, is_group) VALUES ('+1', 'Alice', 0)",
+                [],
+            )
+            .unwrap();
+        let rows: [(&str, i64); 9] = [
+            // The text row of a message with mentions...
+            ("@Bob look", 0),
+            // ...whose attachment row got the same raw body (#866).
+            ("[image: a.png](file:///dl/a.png)", 0),
+            ("[image: b.png]", 0),
+            ("[attachment: x.pdf](file:///dl/x.pdf)", 0),
+            ("[voice \u{25b6} v.ogg 0:03](file:///dl/v.ogg)", 0),
+            // A locally sent attachment with a caption: one row, the text.
+            ("[image: c.png] caption", 0),
+            ("[deleted]", 0),
+            ("plain [image: in the middle]", 0),
+            ("[image: sys]", 1),
+        ];
+        for (seq, (body, is_system)) in rows.into_iter().enumerate() {
+            db.conn
+                .execute(
+                    "INSERT INTO messages (conversation_id, sender, timestamp, body, sender_id,
+                                           timestamp_ms, is_system, body_raw, mentions_json,
+                                           entry_seq)
+                     VALUES ('+1', 'Alice', '2026-01-01T00:00:00Z', ?1, '+1', 1000, ?2,
+                             '\u{FFFC} look', '[]', ?3)",
+                    params![body, is_system, seq as i64],
+                )
+                .unwrap();
+        }
+
+        db.migrate().unwrap();
+
+        let v: i64 = db
+            .conn
+            .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v as usize, MIGRATIONS.len());
+        let raw = Some("\u{FFFC} look".to_string());
+        let got = is_attachment_by_body(&db);
+        let expected: Vec<(String, i64, Option<String>)> = vec![
+            ("@Bob look".into(), 0, raw.clone()),
+            ("[image: a.png](file:///dl/a.png)".into(), 1, None),
+            ("[image: b.png]".into(), 1, None),
+            ("[attachment: x.pdf](file:///dl/x.pdf)".into(), 1, None),
+            (
+                "[voice \u{25b6} v.ogg 0:03](file:///dl/v.ogg)".into(),
+                1,
+                None,
+            ),
+            ("[image: c.png] caption".into(), 0, raw.clone()),
+            ("[deleted]".into(), 0, raw.clone()),
+            ("plain [image: in the middle]".into(), 0, raw.clone()),
+            ("[image: sys]".into(), 0, raw),
+        ];
+        assert_eq!(got, expected);
+        // The loader carries the flag.
+        let flags: Vec<bool> = db
+            .load_messages_page("+1", 20, 0)
+            .unwrap()
+            .iter()
+            .filter(|m| !m.is_system)
+            .map(|m| m.is_attachment)
+            .collect();
+        assert_eq!(
+            flags,
+            vec![false, true, true, true, true, false, false, false]
+        );
+    }
+
+    /// Rows at one (conversation, timestamp) covering every kind the
+    /// author scope distinguishes. Bodies are unique so they name the row.
+    fn seed_scope_rows(db: &Database) {
+        db.upsert_conversation("g", "Group", true).unwrap();
+        // (body, sender, sender_id, status, is_attachment, entry_seq)
+        type Row<'a> = (&'a str, &'a str, &'a str, Option<MessageStatus>, bool, i64);
+        let rows: [Row; 8] = [
+            ("a text", "Alice", "+1", None, false, 0),
+            ("a image", "Alice", "+1", None, true, 1),
+            ("a by uuid", "Alice", "uuid-a", None, false, 0),
+            ("b text", "Bob", "+2", None, false, 0),
+            ("me text", "you", "+10", Some(MessageStatus::Sent), false, 0),
+            ("me image", "you", "+10", Some(MessageStatus::Sent), true, 1),
+            ("legacy", "Alice", "", None, false, 0),
+            ("legacy image", "Alice", "", None, true, 0),
+        ];
+        for (body, sender, sender_id, status, is_attachment, seq) in rows {
+            db.insert_message_full(
+                "g",
+                sender,
+                "2026-01-01T00:00:00Z",
+                body,
+                false,
+                status,
+                1000,
+                sender_id,
+                None,
+                None,
+                None,
+                0,
+                0,
+                seq,
+                &[],
+                is_attachment,
+            )
+            .unwrap()
+            .expect("row inserted");
+        }
+        db.insert_message("g", "", "2026-01-01T00:00:00Z", "sys", true, None, 1000)
+            .unwrap();
+        // Another timestamp: never selected.
+        db.insert_message_full(
+            "g",
+            "Alice",
+            "2026-01-01T00:00:00Z",
+            "a later",
+            false,
+            None,
+            2000,
+            "+1",
+            None,
+            None,
+            None,
+            0,
+            0,
+            0,
+            &[],
+            false,
+        )
+        .unwrap();
+    }
+
+    fn sql_selected(db: &Database, author: &RowAuthor, text_only: bool) -> Vec<String> {
+        let sql = format!(
+            "SELECT body FROM messages
+             WHERE conversation_id = ?1 AND timestamp_ms = ?2 AND {} ORDER BY rowid",
+            author.where_sql(text_only, 3)
+        );
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&"g", &1000_i64];
+        args.extend(author.ids().iter().map(|id| id as &dyn rusqlite::ToSql));
+        db.conn
+            .prepare(&sql)
+            .unwrap()
+            .query_map(args.as_slice(), |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    #[rstest]
+    #[case::me(RowAuthor::Me, false, &["me text", "me image", "legacy", "legacy image"])]
+    #[case::me_text(RowAuthor::Me, true, &["me text", "legacy", "legacy image"])]
+    #[case::alice_both_ids(
+        RowAuthor::Ids(vec!["+1".into(), "uuid-a".into()]),
+        false,
+        &["a text", "a image", "a by uuid", "legacy", "legacy image"]
+    )]
+    #[case::alice_text(
+        RowAuthor::Ids(vec!["+1".into()]),
+        true,
+        &["a text", "legacy", "legacy image"]
+    )]
+    #[case::bob(RowAuthor::Ids(vec!["+2".into()]), false, &["b text", "legacy", "legacy image"])]
+    #[case::legacy_row(RowAuthor::Ids(vec![String::new()]), true, &["legacy", "legacy image"])]
+    #[case::no_ids(RowAuthor::Ids(vec![]), false, &["legacy", "legacy image"])]
+    fn row_author_scope_is_the_same_in_memory_and_in_sql(
+        db: Database,
+        #[case] author: RowAuthor,
+        #[case] text_only: bool,
+        #[case] expected: &[&str],
+    ) {
+        seed_scope_rows(&db);
+        let in_memory: Vec<String> = db
+            .load_messages_page("g", 50, 0)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.timestamp_ms == 1000 && author.owns(m, text_only))
+            .map(|m| m.body)
+            .collect();
+        assert_eq!(in_memory, expected);
+        assert_eq!(sql_selected(&db, &author, text_only), expected);
+    }
+
+    #[rstest]
+    fn scoped_updates_touch_only_their_rows(db: Database) {
+        seed_scope_rows(&db);
+        let alice = RowAuthor::Ids(vec!["+1".to_string()]);
+        let bob = RowAuthor::Ids(vec!["+2".to_string()]);
+        let bodies = |db: &Database| -> Vec<String> {
+            db.load_messages_page("g", 50, 0)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.body)
+                .collect()
+        };
+
+        db.update_message_body("g", 1000, &alice, "a edited", &[])
+            .unwrap();
+        db.upsert_message_mentions("g", 1000, &bob, "\u{FFFC} raw", &[])
+            .unwrap();
+        db.mark_message_deleted("g", 1000, &RowAuthor::Me).unwrap();
+        db.update_mention_body("g", 2000, &alice, "a later resolved", &[])
+            .unwrap();
+
+        assert_eq!(
+            bodies(&db),
+            vec![
+                "a edited",
+                "a image",
+                "a by uuid",
+                "b text",
+                "[deleted]",
+                "[deleted]",
+                "[deleted]",
+                "[deleted]",
+                "sys",
+                "a later resolved",
+            ]
+        );
+        let loaded = db.load_messages_page("g", 50, 0).unwrap();
+        let raw: Vec<Option<&str>> = loaded.iter().map(|m| m.body_raw.as_deref()).collect();
+        assert_eq!(raw[3], Some("\u{FFFC} raw"), "Bob's text row");
+        assert_eq!(
+            raw.iter().filter(|r| r.is_some()).count(),
+            1,
+            "no other row gets Bob's raw body (the legacy rows were deleted after)"
+        );
+        let edited: Vec<bool> = loaded.iter().map(|m| m.is_edited).collect();
+        assert_eq!(
+            edited,
+            vec![
+                true, false, false, false, false, false, true, true, false, false
+            ],
+            "an edit marks; a mention rebuild does not"
+        );
+    }
+
+    #[rstest]
+    fn message_authors_lists_every_author_at_the_timestamp(db: Database) {
+        seed_scope_rows(&db);
+        let mut authors = db.message_authors("g", 1000).unwrap();
+        authors.sort();
+        assert_eq!(
+            authors,
+            vec![
+                ("Alice".to_string(), String::new(), false),
+                ("Alice".to_string(), "+1".to_string(), false),
+                ("Alice".to_string(), "uuid-a".to_string(), false),
+                ("Bob".to_string(), "+2".to_string(), false),
+                ("you".to_string(), "+10".to_string(), true),
+            ]
+        );
     }
 
     #[test]
@@ -3164,7 +3618,7 @@ mod tests {
             db.take_attachment_files("+1", 1000).unwrap().is_empty(),
             "a live row of the message remains"
         );
-        db.mark_message_deleted("+1", 1000).unwrap();
+        db.mark_message_deleted("+1", 1000, &RowAuthor::Me).unwrap();
         assert_eq!(
             db.take_attachment_files("+1", 1000).unwrap(),
             vec!["/dl/a.png".to_string()]
@@ -3232,6 +3686,7 @@ mod tests {
                 0,
                 0,
                 &[],
+                false,
             )
             .unwrap();
         assert!(replay.is_none(), "replayed entry must be conflict-skipped");
@@ -3253,6 +3708,7 @@ mod tests {
                 0,
                 3,
                 &[],
+                true,
             )
             .unwrap();
         assert!(new_entry.is_some());
@@ -3280,6 +3736,7 @@ mod tests {
             0,
             0,
             &[],
+            false,
         )
         .unwrap();
         // Outgoing row at a local timestamp, then rewritten to 5000.
@@ -3340,6 +3797,7 @@ mod tests {
                 0,
                 0,
                 &[],
+                false,
             )
         });
         // Let the adapter thread hit the write lock, then release it.

@@ -8,7 +8,7 @@ use chrono::{DateTime, Local, Utc};
 use ratatui::text::Line;
 use std::collections::{HashMap, HashSet};
 
-use crate::db::Database;
+use crate::db::{Database, RowAuthor};
 use crate::signal::types::{
     Group, LinkPreview, Mention, MessageStatus, PollData, PollVote, Reaction, StyleType, TextStyle,
 };
@@ -360,6 +360,12 @@ pub struct DisplayMessage {
     pub is_pinned: bool,
     /// Phone number / ID of the sender (for wire protocol; "you" for outgoing)
     pub sender_id: String,
+    /// One of a message's attachment rows, as opposed to its text row. One
+    /// received message is a text row plus one row per attachment, all at
+    /// one timestamp; edits and mention updates belong on the text row
+    /// only (#866). A locally sent attachment is a single row with its
+    /// caption, so it is a text row.
+    pub is_attachment: bool,
     /// Disappearing message timer (seconds, 0 = no expiration)
     pub expires_in_seconds: i64,
     /// When the expiration countdown started (epoch ms, 0 = not started)
@@ -409,6 +415,26 @@ impl DisplayMessage {
         } else {
             &self.sender_id
         }
+    }
+
+    /// Turn this row into a deletion tombstone, matching what
+    /// `Database::mark_message_deleted` stores: no body, styles, link
+    /// preview, image or raw mention data survives (#787, #852, #866).
+    pub fn tombstone(&mut self) {
+        self.is_deleted = true;
+        self.body = "[deleted]".to_string();
+        self.style_ranges.clear();
+        self.mention_ranges.clear();
+        self.body_raw = None;
+        self.mentions.clear();
+        self.reactions.clear();
+        self.image_path = None;
+        self.image_lines = None;
+        self.image_dims = None;
+        self.preview = None;
+        self.preview_image_path = None;
+        self.preview_image_lines = None;
+        self.preview_image_dims = None;
     }
 }
 
@@ -464,6 +490,19 @@ impl Conversation {
         } else {
             None
         }
+    }
+
+    /// The in-memory rows at `ts` that a DB update for `author` touches
+    /// (see `RowAuthor`, #866): the same rows, so memory and SQLite agree.
+    pub fn message_rows_mut(
+        &mut self,
+        ts: i64,
+        author: &RowAuthor,
+        text_only: bool,
+    ) -> impl Iterator<Item = &mut DisplayMessage> {
+        self.messages
+            .iter_mut()
+            .filter(move |m| m.timestamp_ms == ts && author.owns(m, text_only))
     }
 }
 
@@ -655,6 +694,34 @@ impl ConversationStore {
             || self.number_to_uuid.get(b).is_some_and(|uuid| uuid == a)
     }
 
+    /// Every wire id `id` is [`Self::same_account`] with: `id` itself, plus
+    /// the uuid the lists pair a number with, or the numbers paired with a
+    /// uuid.
+    pub fn account_ids(&self, id: &str) -> Vec<String> {
+        let mut ids = vec![id.to_string()];
+        if let Some(uuid) = self.number_to_uuid.get(id) {
+            ids.push(uuid.clone());
+        }
+        for (number, uuid) in &self.number_to_uuid {
+            if uuid == id && !ids.contains(number) {
+                ids.push(number.clone());
+            }
+        }
+        ids
+    }
+
+    /// The rows an edit or remote delete from wire sender `sender` may
+    /// touch (#866): our outgoing rows when it is this account (a sync
+    /// from another of our devices), else the rows stored under any of the
+    /// sender's ids.
+    pub fn row_author(&self, sender: &str, account: &str) -> RowAuthor {
+        if sender == account {
+            RowAuthor::Me
+        } else {
+            RowAuthor::Ids(self.account_ids(sender))
+        }
+    }
+
     /// Remember a contact's display name if not already known.
     /// No-op when `name` is `None`. Used by signal-event handlers to learn
     /// names from envelopes (typing indicators, reactions, edits, pins, votes).
@@ -711,7 +778,9 @@ impl ConversationStore {
         let uuid_to_name = self.uuid_to_name.clone();
         for (conv_id, conv) in self.conversations.iter_mut() {
             for msg in conv.messages.iter_mut() {
-                if msg.mentions.is_empty() {
+                // Mentions live on the text row; a tombstone has no text to
+                // re-resolve (#866).
+                if msg.mentions.is_empty() || msg.is_attachment || msg.is_deleted {
                     continue;
                 }
                 let body_raw = match &msg.body_raw {
@@ -733,14 +802,16 @@ impl ConversationStore {
                     msg.body = resolved.clone();
                     msg.mention_ranges = ranges;
                     msg.style_ranges = styles;
+                    // This row's own text row only (#866), and not an edit.
                     db_warn(
-                        db.update_message_body(
+                        db.update_mention_body(
                             conv_id,
                             msg.timestamp_ms,
+                            &RowAuthor::of_row(msg),
                             &resolved,
                             &msg.style_ranges,
                         ),
-                        "update_message_body (rebuild_mentions)",
+                        "update_mention_body (rebuild_mentions)",
                     );
                 }
             }
@@ -891,6 +962,41 @@ mod tests {
         assert_eq!(s.contact_names["+1"], "Alice");
         s.remember_contact_name("+1", Some("Overwrite?"));
         assert_eq!(s.contact_names["+1"], "Alice");
+    }
+
+    // --- #866: the rows an edit or delete from a wire sender may touch ---
+
+    #[test]
+    fn account_ids_are_exactly_the_ids_same_account_accepts() {
+        let mut s = ConversationStore::new();
+        s.number_to_uuid
+            .insert("+1".to_string(), "uuid-1".to_string());
+        s.number_to_uuid
+            .insert("+2".to_string(), "uuid-2".to_string());
+        assert_eq!(s.account_ids("+1"), vec!["+1", "uuid-1"]);
+        assert_eq!(s.account_ids("uuid-1"), vec!["uuid-1", "+1"]);
+        assert_eq!(s.account_ids("+3"), vec!["+3"]);
+        for id in ["+1", "uuid-1", "+2", "uuid-2", "+3"] {
+            for other in ["+1", "uuid-1", "+2", "uuid-2", "+3"] {
+                assert_eq!(
+                    s.account_ids(id).iter().any(|x| x == other),
+                    s.same_account(id, other),
+                    "{id} vs {other}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn row_author_is_me_only_for_this_account() {
+        let mut s = ConversationStore::new();
+        s.number_to_uuid
+            .insert("+1".to_string(), "uuid-1".to_string());
+        assert_eq!(s.row_author("+10", "+10"), RowAuthor::Me);
+        assert_eq!(
+            s.row_author("uuid-1", "+10"),
+            RowAuthor::Ids(vec!["uuid-1".to_string(), "+1".to_string()])
+        );
     }
 
     // --- #852: styles follow a mention rewrite ---

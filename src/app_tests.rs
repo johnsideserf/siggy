@@ -1726,6 +1726,7 @@ fn receipt_upgrades_outgoing_message_status(mut app: App) {
             is_deleted: false,
             is_pinned: false,
             sender_id: String::new(),
+            is_attachment: false,
             expires_in_seconds: 0,
             expiration_start_ms: 0,
             poll_data: None,
@@ -1787,6 +1788,7 @@ fn receipt_does_not_downgrade_status(mut app: App) {
             is_deleted: false,
             is_pinned: false,
             sender_id: String::new(),
+            is_attachment: false,
             expires_in_seconds: 0,
             expiration_start_ms: 0,
             poll_data: None,
@@ -1833,6 +1835,7 @@ fn outgoing_sending_msg(ts_ms: i64, body: &str) -> DisplayMessage {
         is_deleted: false,
         is_pinned: false,
         sender_id: String::new(),
+        is_attachment: false,
         expires_in_seconds: 0,
         expiration_start_ms: 0,
         poll_data: None,
@@ -1929,6 +1932,7 @@ fn send_timestamp_upgrades_sending_to_sent(mut app: App) {
             is_deleted: false,
             is_pinned: false,
             sender_id: String::new(),
+            is_attachment: false,
             expires_in_seconds: 0,
             expiration_start_ms: 0,
             poll_data: None,
@@ -1983,6 +1987,7 @@ fn send_failed_sets_failed_status(mut app: App) {
             is_deleted: false,
             is_pinned: false,
             sender_id: String::new(),
+            is_attachment: false,
             expires_in_seconds: 0,
             expiration_start_ms: 0,
             poll_data: None,
@@ -2143,6 +2148,7 @@ fn receipt_before_send_timestamp_is_buffered_and_replayed(mut app: App) {
             is_deleted: false,
             is_pinned: false,
             sender_id: String::new(),
+            is_attachment: false,
             expires_in_seconds: 0,
             expiration_start_ms: 0,
             poll_data: None,
@@ -2420,6 +2426,7 @@ fn handle_reaction_on_own_message(mut app: App) {
             is_deleted: false,
             is_pinned: false,
             sender_id: String::new(),
+            is_attachment: false,
             expires_in_seconds: 0,
             expiration_start_ms: 0,
             poll_data: None,
@@ -2753,6 +2760,7 @@ fn contact_list_resolves_reactions_and_quotes(mut app: App) {
         is_deleted: false,
         is_pinned: false,
         sender_id: "+3".to_string(), // Charlie's phone — not in contacts
+        is_attachment: false,
         expires_in_seconds: 0,
         expiration_start_ms: 0,
         poll_data: None,
@@ -2801,6 +2809,7 @@ fn contact_list_resolves_reactions_and_quotes(mut app: App) {
         is_deleted: false,
         is_pinned: false,
         sender_id: "+1".to_string(),
+        is_attachment: false,
         expires_in_seconds: 0,
         expiration_start_ms: 0,
         poll_data: None,
@@ -2836,6 +2845,7 @@ fn contact_list_resolves_reactions_and_quotes(mut app: App) {
         is_deleted: false,
         is_pinned: false,
         sender_id: "+10000000000".to_string(),
+        is_attachment: false,
         expires_in_seconds: 0,
         expiration_start_ms: 0,
         poll_data: None,
@@ -7316,6 +7326,7 @@ fn insert_db_only_862(app: &App, ts: i64, sender_id: &str) {
             0,
             0,
             &[],
+            false,
         )
         .unwrap();
 }
@@ -8646,6 +8657,440 @@ fn styles_between_two_resolved_mentions_follow_their_segments_after_reload() {
     );
 }
 
+// --- #866: body / mention / delete updates touch only their own rows ---
+//
+// One message is several rows sharing a timestamp (text + one per
+// attachment), and two group members can send in the same millisecond. A
+// body or mention update must land on the message's text row only, and a
+// delete on that message's rows only: never another row at that timestamp.
+
+const GROUP_866: &str = "group866";
+const ALICE_866: &str = "+15550000011";
+const BOB_866: &str = "+15550000012";
+const CAROL_UUID_866: &str = "cccccccc-1111-4222-8333-444444444444";
+
+fn image_866(name: &str) -> Attachment {
+    Attachment {
+        id: format!("att-{name}"),
+        content_type: "image/png".to_string(),
+        filename: Some(name.to_string()),
+        local_path: None,
+        created_by_siggy: false,
+    }
+}
+
+/// Receive a message from `source` at `ts`, in `group` or 1:1. With
+/// `mention`, the body's leading U+FFFC mentions that uuid.
+fn receive_866(
+    app: &mut App,
+    source: &str,
+    group: Option<&str>,
+    ts: i64,
+    body: Option<&str>,
+    mention: Option<&str>,
+    attachments: Vec<Attachment>,
+) {
+    let mut m = make_msg_with_ts(source, body, group, false, ts);
+    if let Some(uuid) = mention {
+        m.mentions = vec![Mention {
+            start: 0,
+            length: 1,
+            uuid: uuid.to_string(),
+        }];
+    }
+    m.attachments = attachments;
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+}
+
+fn name_carol_866(app: &mut App, name: &str) {
+    app.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some("+15550000013".to_string()),
+        name: Some(name.to_string()),
+        uuid: Some(CAROL_UUID_866.to_string()),
+        username: None,
+    }]));
+}
+
+/// `(sender_id, body, is_edited, is_deleted)` of every row at `ts`, in order.
+fn rows_866(msgs: &[DisplayMessage], ts: i64) -> Vec<(String, String, bool, bool)> {
+    msgs.iter()
+        .filter(|m| m.timestamp_ms == ts && !m.is_system)
+        .map(|m| {
+            (
+                m.sender_id.clone(),
+                m.body.clone(),
+                m.is_edited,
+                m.is_deleted,
+            )
+        })
+        .collect()
+}
+
+/// [`rows_866`] of a fresh load from the DB file, as after a restart.
+fn reloaded_rows_866(
+    db_path: &std::path::Path,
+    conv_id: &str,
+    ts: i64,
+) -> Vec<(String, String, bool, bool)> {
+    rows_866(&reload_messages(db_path, conv_id), ts)
+}
+
+/// A plain text message from `source` at `ts` in `GROUP_866`.
+fn group_text_866(app: &mut App, source: &str, ts: i64, text: &str) {
+    receive_866(app, source, Some(GROUP_866), ts, Some(text), None, vec![]);
+}
+
+fn row_866(sender: &str, body: &str, edited: bool, deleted: bool) -> (String, String, bool, bool) {
+    (sender.to_string(), body.to_string(), edited, deleted)
+}
+
+fn live_rows_866(app: &App, conv_id: &str, ts: i64) -> Vec<(String, String, bool, bool)> {
+    rows_866(&app.store.conversations[conv_id].messages, ts)
+}
+
+#[test]
+fn mention_rebuild_leaves_the_image_row_of_its_message_intact() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    receive_866(
+        &mut app,
+        ALICE_866,
+        None,
+        ts,
+        Some("\u{FFFC} look"),
+        Some(CAROL_UUID_866),
+        vec![image_866("pic.png")],
+    );
+    let expected = |name: &str| {
+        vec![
+            row_866(ALICE_866, &format!("@{name} look"), false, false),
+            row_866(ALICE_866, "[image: pic.png]", false, false),
+        ]
+    };
+    assert_eq!(live_rows_866(&app, ALICE_866, ts), expected("cccccccc"));
+
+    // Live: the contact list resolves the mention.
+    name_carol_866(&mut app, "Carol");
+    assert_eq!(live_rows_866(&app, ALICE_866, ts), expected("Carol"));
+    drop(app);
+    let reloaded = reload_messages(&db_path, ALICE_866);
+    assert_eq!(rows_866(&reloaded, ts), expected("Carol"));
+    let image = &reloaded[1];
+    assert_eq!(image.body_raw, None, "no raw body stored on the image row");
+    assert!(
+        image.mentions.is_empty(),
+        "no mentions stored on the image row"
+    );
+
+    // After a restart, a renamed contact re-resolves the mention again.
+    let mut fresh = restart_852(&db_path);
+    name_carol_866(&mut fresh, "Caroline");
+    assert_eq!(live_rows_866(&fresh, ALICE_866, ts), expected("Caroline"));
+    drop(fresh);
+    assert_eq!(
+        rows_866(&reload_messages(&db_path, ALICE_866), ts),
+        expected("Caroline")
+    );
+}
+
+#[test]
+fn edit_of_text_and_attachment_message_changes_only_the_text_row() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    receive_866(
+        &mut app,
+        ALICE_866,
+        None,
+        ts,
+        Some("original"),
+        None,
+        vec![image_866("pic.png")],
+    );
+
+    edit_862(&mut app, ALICE_866, ALICE_866, ts, "fixed");
+
+    let expected = vec![
+        row_866(ALICE_866, "fixed", true, false),
+        row_866(ALICE_866, "[image: pic.png]", false, false),
+    ];
+    assert_eq!(live_rows_866(&app, ALICE_866, ts), expected);
+    drop(app);
+    assert_eq!(reloaded_rows_866(&db_path, ALICE_866, ts), expected);
+}
+
+#[test]
+fn composer_edit_of_synced_text_and_attachment_message_changes_only_the_text_row() {
+    // Our own message sent from another device: the sync transcript stores
+    // it as a text row plus an attachment row, like an incoming one.
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    let mut m = make_msg_with_ts(&app.account.clone(), Some("mine"), None, true, ts);
+    m.destination = Some("+1".to_string());
+    m.attachments = vec![image_866("pic.png")];
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+    let me = app.account.clone();
+
+    app.editing_message = Some((ts, "+1".to_string()));
+    compose_852(&mut app, "mine fixed");
+
+    let expected = vec![
+        row_866(&me, "mine fixed", true, false),
+        row_866(&me, "[image: pic.png]", false, false),
+    ];
+    assert_eq!(live_rows_866(&app, "+1", ts), expected);
+    drop(app);
+    assert_eq!(rows_866(&reload_messages(&db_path, "+1"), ts), expected);
+}
+
+#[test]
+fn remote_delete_tombstones_the_text_and_attachment_rows_of_its_message() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    receive_866(
+        &mut app,
+        ALICE_866,
+        None,
+        ts,
+        Some("original"),
+        None,
+        vec![image_866("pic.png")],
+    );
+
+    delete_862(&mut app, ALICE_866, ALICE_866, ts);
+
+    let expected = vec![
+        row_866(ALICE_866, "[deleted]", false, true),
+        row_866(ALICE_866, "[deleted]", false, true),
+    ];
+    assert_eq!(live_rows_866(&app, ALICE_866, ts), expected);
+    drop(app);
+    assert_eq!(reloaded_rows_866(&db_path, ALICE_866, ts), expected);
+}
+
+/// Alice then Bob post in `GROUP_866` in the same millisecond.
+fn same_ms_pair_866(app: &mut App, ts: i64) {
+    group_text_866(app, ALICE_866, ts, "from alice");
+    group_text_866(app, BOB_866, ts, "from bob");
+}
+
+#[test]
+fn same_ms_group_edit_changes_only_the_editors_message() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    same_ms_pair_866(&mut app, ts);
+
+    // Alice's message is not the last row at `ts`: her edit must still
+    // find it.
+    edit_862(&mut app, GROUP_866, ALICE_866, ts, "alice fixed");
+    let expected = vec![
+        row_866(ALICE_866, "alice fixed", true, false),
+        row_866(BOB_866, "from bob", false, false),
+    ];
+    assert_eq!(live_rows_866(&app, GROUP_866, ts), expected);
+    assert_eq!(reloaded_rows_866(&db_path, GROUP_866, ts), expected);
+
+    edit_862(&mut app, GROUP_866, BOB_866, ts, "bob fixed");
+    let expected = vec![
+        row_866(ALICE_866, "alice fixed", true, false),
+        row_866(BOB_866, "bob fixed", true, false),
+    ];
+    assert_eq!(live_rows_866(&app, GROUP_866, ts), expected);
+    drop(app);
+    assert_eq!(reloaded_rows_866(&db_path, GROUP_866, ts), expected);
+}
+
+#[test]
+fn same_ms_group_remote_delete_removes_only_the_deleters_message() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    receive_866(
+        &mut app,
+        ALICE_866,
+        Some(GROUP_866),
+        ts,
+        Some("from alice"),
+        None,
+        vec![image_866("a.png")],
+    );
+    receive_866(
+        &mut app,
+        BOB_866,
+        Some(GROUP_866),
+        ts,
+        Some("from bob"),
+        None,
+        vec![image_866("b.png")],
+    );
+
+    delete_862(&mut app, GROUP_866, BOB_866, ts);
+
+    let expected = vec![
+        row_866(ALICE_866, "from alice", false, false),
+        row_866(ALICE_866, "[image: a.png]", false, false),
+        row_866(BOB_866, "[deleted]", false, true),
+        row_866(BOB_866, "[deleted]", false, true),
+    ];
+    assert_eq!(live_rows_866(&app, GROUP_866, ts), expected);
+    drop(app);
+    assert_eq!(reloaded_rows_866(&db_path, GROUP_866, ts), expected);
+}
+
+#[test]
+fn same_ms_group_mention_updates_stay_on_their_own_message() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    for (source, text) in [(ALICE_866, "from alice"), (BOB_866, "from bob")] {
+        receive_866(
+            &mut app,
+            source,
+            Some(GROUP_866),
+            ts,
+            Some(&format!("\u{FFFC} {text}")),
+            Some(CAROL_UUID_866),
+            vec![],
+        );
+    }
+    let expected = |name: &str| {
+        vec![
+            row_866(ALICE_866, &format!("@{name} from alice"), false, false),
+            row_866(BOB_866, &format!("@{name} from bob"), false, false),
+        ]
+    };
+
+    name_carol_866(&mut app, "Carol");
+    assert_eq!(live_rows_866(&app, GROUP_866, ts), expected("Carol"));
+    drop(app);
+    assert_eq!(
+        rows_866(&reload_messages(&db_path, GROUP_866), ts),
+        expected("Carol")
+    );
+
+    // Each row re-resolves from its own stored raw body after a restart.
+    let mut fresh = restart_852(&db_path);
+    name_carol_866(&mut fresh, "Caroline");
+    assert_eq!(live_rows_866(&fresh, GROUP_866, ts), expected("Caroline"));
+    drop(fresh);
+    assert_eq!(
+        rows_866(&reload_messages(&db_path, GROUP_866), ts),
+        expected("Caroline")
+    );
+}
+
+#[test]
+fn local_delete_tombstones_only_the_focused_message() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    receive_866(
+        &mut app,
+        ALICE_866,
+        Some(GROUP_866),
+        ts,
+        Some("from alice"),
+        None,
+        vec![image_866("a.png")],
+    );
+    group_text_866(&mut app, BOB_866, ts, "from bob");
+    app.active_conversation = Some(GROUP_866.to_string());
+    let idx = app.store.conversations[GROUP_866]
+        .messages
+        .iter()
+        .position(|m| m.body == "from alice")
+        .unwrap();
+    app.scroll.focused_index = Some(idx);
+
+    assert!(app.handle_delete_confirm_key(KeyCode::Char('l')).is_none());
+
+    let expected = vec![
+        row_866(ALICE_866, "[deleted]", false, true),
+        row_866(ALICE_866, "[deleted]", false, true),
+        row_866(BOB_866, "from bob", false, false),
+    ];
+    assert_eq!(live_rows_866(&app, GROUP_866, ts), expected);
+    drop(app);
+    assert_eq!(reloaded_rows_866(&db_path, GROUP_866, ts), expected);
+}
+
+#[test]
+fn deleted_message_with_a_mention_stays_deleted_when_the_mention_resolves() {
+    // A tombstone drops the raw body and mentions with the text, so a later
+    // contact list has nothing to re-resolve back into the deleted row.
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    receive_866(
+        &mut app,
+        ALICE_866,
+        None,
+        ts,
+        Some("\u{FFFC} secret"),
+        Some(CAROL_UUID_866),
+        vec![],
+    );
+    delete_862(&mut app, ALICE_866, ALICE_866, ts);
+    let expected = vec![row_866(ALICE_866, "[deleted]", false, true)];
+
+    name_carol_866(&mut app, "Carol");
+    assert_eq!(live_rows_866(&app, ALICE_866, ts), expected);
+    drop(app);
+    assert_eq!(reloaded_rows_866(&db_path, ALICE_866, ts), expected);
+
+    let mut fresh = restart_852(&db_path);
+    name_carol_866(&mut fresh, "Caroline");
+    assert_eq!(live_rows_866(&fresh, ALICE_866, ts), expected);
+    drop(fresh);
+    assert_eq!(reloaded_rows_866(&db_path, ALICE_866, ts), expected);
+}
+
+#[test]
+fn legacy_rows_without_sender_id_keep_conversation_timestamp_matching() {
+    // Rows from before the sender_id column (schema v6) can't be scoped to
+    // an author, so they keep the old (conversation, timestamp) matching:
+    // every legacy row at the timestamp changes, as before. A same-ms row
+    // that does carry a sender_id is still left alone.
+    let (app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    app.db
+        .upsert_conversation(GROUP_866, "Group", true)
+        .unwrap();
+    for body in ["original", "[image: pic.png]"] {
+        app.db
+            .insert_message(
+                GROUP_866,
+                "Alice",
+                "2023-11-14T22:13:20+00:00",
+                body,
+                false,
+                None,
+                ts,
+            )
+            .unwrap();
+    }
+    drop(app);
+    let mut app = restart_852(&db_path);
+    app.store
+        .contact_names
+        .insert(ALICE_866.to_string(), "Alice".to_string());
+    group_text_866(&mut app, BOB_866, ts, "from bob");
+
+    edit_862(&mut app, GROUP_866, ALICE_866, ts, "fixed");
+    let expected = vec![
+        row_866("", "fixed", true, false),
+        row_866("", "fixed", true, false),
+        row_866(BOB_866, "from bob", false, false),
+    ];
+    assert_eq!(live_rows_866(&app, GROUP_866, ts), expected);
+    assert_eq!(reloaded_rows_866(&db_path, GROUP_866, ts), expected);
+
+    delete_862(&mut app, GROUP_866, ALICE_866, ts);
+    let expected = vec![
+        row_866("", "[deleted]", true, true),
+        row_866("", "[deleted]", true, true),
+        row_866(BOB_866, "from bob", false, false),
+    ];
+    assert_eq!(live_rows_866(&app, GROUP_866, ts), expected);
+    drop(app);
+    assert_eq!(reloaded_rows_866(&db_path, GROUP_866, ts), expected);
+}
+
 // --- U6 (#640): incoming replay idempotency ---
 //
 // At-least-once delivery (reconnect replays, the native backend's ack
@@ -9497,6 +9942,7 @@ mod attachment_cleanup_787 {
                 1,
                 0,
                 &[],
+                false,
             )
             .unwrap();
     }

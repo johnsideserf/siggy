@@ -58,6 +58,7 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
             is_deleted: false,
             is_pinned: false,
             sender_id: String::new(),
+            is_attachment: false,
             expires_in_seconds: 0,
             expiration_start_ms: 0,
             poll_data: None,

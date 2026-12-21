@@ -17,7 +17,7 @@ use crate::app::{
 use crate::conversation_store::{
     Conversation, DisplayMessage, OUTGOING_SENDER, Quote, db_warn, short_name,
 };
-use crate::db::Database;
+use crate::db::{Database, RowAuthor};
 use crate::signal::types::{
     Contact, Group, IdentityInfo, LinkPreview, Mention, MessageStatus, PollData, PollVote,
     Reaction, ReceiptKind, SignalEvent, SignalMessage, StyleType,
@@ -340,6 +340,8 @@ struct ResolvedEntry {
     quote: Option<Quote>,
     body_raw: Option<String>,
     mentions: Vec<Mention>,
+    /// An attachment entry, not the text body (#866).
+    is_attachment: bool,
 }
 
 /// An incoming `SignalMessage` after all pure-read resolution: identity, body
@@ -514,6 +516,7 @@ fn resolve_incoming(app: &App, msg: &SignalMessage) -> Option<ResolvedMessage> {
             quote: display_quote,
             body_raw: raw_body_for_msg,
             mentions: mentions_for_msg,
+            is_attachment: false,
         });
     }
 
@@ -541,6 +544,7 @@ fn resolve_incoming(app: &App, msg: &SignalMessage) -> Option<ResolvedMessage> {
                 quote: None,
                 body_raw: None,
                 mentions: Vec::new(),
+                is_attachment: true,
             });
         } else if crate::audio::is_audio(&att.content_type) {
             // Voice notes / audio: a play affordance instead of a generic
@@ -560,6 +564,7 @@ fn resolve_incoming(app: &App, msg: &SignalMessage) -> Option<ResolvedMessage> {
                 quote: None,
                 body_raw: None,
                 mentions: Vec::new(),
+                is_attachment: true,
             });
         } else {
             entries.push(ResolvedEntry {
@@ -570,6 +575,7 @@ fn resolve_incoming(app: &App, msg: &SignalMessage) -> Option<ResolvedMessage> {
                 quote: None,
                 body_raw: None,
                 mentions: Vec::new(),
+                is_attachment: true,
             });
         }
     }
@@ -781,6 +787,7 @@ fn append_entries(app: &mut App, r: &ResolvedMessage) -> bool {
             is_deleted: false,
             is_pinned: false,
             sender_id: r.sender_id.clone(),
+            is_attachment: entry.is_attachment,
             expires_in_seconds: r.msg_expires_in,
             expiration_start_ms: r.msg_expiration_start,
             poll_data: deferred_poll.take(),
@@ -818,9 +825,12 @@ fn persist_message_extras(app: &mut App, r: &ResolvedMessage) {
         );
     }
     if let Some((raw, mentions)) = &r.raw_body_for_mentions_db {
+        // The text row just stored under this sender_id, not its
+        // attachment rows or a same-ms message from someone else (#866).
+        let author = RowAuthor::Ids(vec![r.sender_id.clone()]);
         db_warn(
             app.db
-                .upsert_message_mentions(&r.conv_id, r.msg_ts_ms, raw, mentions),
+                .upsert_message_mentions(&r.conv_id, r.msg_ts_ms, &author, raw, mentions),
             "upsert_message_mentions",
         );
     }
@@ -1029,6 +1039,7 @@ fn queue_trigger_reply(app: &mut App, conv_id: String, is_group: bool, text: Str
         is_deleted: false,
         is_pinned: false,
         sender_id: app.account.clone(),
+        is_attachment: false,
         expires_in_seconds: out_expires,
         expiration_start_ms: if out_expires > 0 { local_ts_ms } else { 0 },
         poll_data: None,
@@ -1097,6 +1108,7 @@ pub(super) fn handle_system_message(
         is_deleted: false,
         is_pinned: false,
         sender_id: String::new(),
+        is_attachment: false,
         expires_in_seconds: 0,
         expiration_start_ms: 0,
         poll_data: None,
@@ -1201,45 +1213,45 @@ fn handle_reaction(
 /// may therefore edit or remote-delete it. The Signal server does not
 /// enforce author-match on edit/delete envelopes; official clients verify
 /// client-side, and skipping the check lets any conversation member rewrite
-/// or delete someone else's message locally (#482). Checks the in-memory
-/// message first, falling back to the DB row for messages outside the
-/// loaded page; a message found nowhere yields false (nothing to mutate).
+/// or delete someone else's message locally (#482). Two group members can
+/// send in the same millisecond, so it asks whether ANY message at the
+/// timestamp is the sender's (#866); the mutation then touches only that
+/// sender's rows. Checks the in-memory rows first, falling back to the DB
+/// for messages outside the loaded page; a message found nowhere yields
+/// false (nothing to mutate).
 fn sender_may_mutate(app: &App, conv_id: &str, target_timestamp: i64, sender: &str) -> bool {
-    let author = app
-        .store
-        .conversations
-        .get(conv_id)
-        .and_then(|conv| {
-            conv.find_msg_idx(target_timestamp).map(|idx| {
-                let m = &conv.messages[idx];
-                (m.sender.clone(), m.sender_id.clone(), m.is_outgoing())
-            })
-        })
-        .or_else(|| {
-            app.db
-                .message_author(conv_id, target_timestamp)
-                .ok()
-                .flatten()
-        });
-    let Some((msg_sender, msg_sender_id, outgoing)) = author else {
-        return false;
+    let authored_by_sender = |msg_sender: &str, msg_sender_id: &str, outgoing: bool| {
+        if outgoing {
+            // Only this account (sync from another of our devices) may
+            // touch our own messages.
+            return sender == app.account;
+        }
+        // Incoming message: the mutating sender must be its author, matched
+        // by wire id only. Display names are user-chosen and not unique, so
+        // a same-name group member must not pass (#862).
+        if !msg_sender_id.is_empty() {
+            return app.store.same_account(msg_sender_id, sender);
+        }
+        // Rows from before the sender_id column (schema v6), and demo data,
+        // carry only the display name: keep the old name match for those,
+        // as message_author_id does for reaction targets.
+        msg_sender == sender
+            || app.store.contact_names.get(sender).map(String::as_str) == Some(msg_sender)
     };
-    if outgoing {
-        // Only this account (sync from another of our devices) may touch
-        // our own messages.
-        return sender == app.account;
-    }
-    // Incoming message: the mutating sender must be its author, matched by
-    // wire id only. Display names are user-chosen and not unique, so a
-    // same-name group member must not pass (#862).
-    if !msg_sender_id.is_empty() {
-        return app.store.same_account(&msg_sender_id, sender);
-    }
-    // Rows from before the sender_id column (schema v6), and demo data,
-    // carry only the display name: keep the old name match for those, as
-    // message_author_id does for reaction targets.
-    msg_sender == sender
-        || app.store.contact_names.get(sender).map(String::as_str) == Some(msg_sender.as_str())
+    let in_memory = app.store.conversations.get(conv_id).is_some_and(|conv| {
+        conv.messages.iter().any(|m| {
+            m.timestamp_ms == target_timestamp
+                && !m.is_system
+                && authored_by_sender(&m.sender, &m.sender_id, m.is_outgoing())
+        })
+    });
+    in_memory
+        || app
+            .db
+            .message_authors(conv_id, target_timestamp)
+            .unwrap_or_default()
+            .iter()
+            .any(|(s, id, outgoing)| authored_by_sender(s, id, *outgoing))
 }
 
 fn handle_edit_received(
@@ -1256,19 +1268,22 @@ fn handle_edit_received(
         ));
         return;
     }
+    // Only the text row of the sender's message changes: not its attachment
+    // rows, nor another member's message in the same millisecond (#866).
     // EditReceived carries no text styles (from either engine), so the new
     // body is unstyled: the old byte ranges must not land on it (#852), where
     // they could also split a multi-byte character the renderer slices at.
-    if let Some(conv) = app.store.conversations.get_mut(conv_id)
-        && let Some(idx) = conv.find_msg_idx(target_timestamp)
-    {
-        conv.messages[idx].body = new_body.to_string();
-        conv.messages[idx].style_ranges.clear();
-        conv.messages[idx].is_edited = true;
+    let author = app.store.row_author(sender, &app.account);
+    if let Some(conv) = app.store.conversations.get_mut(conv_id) {
+        for m in conv.message_rows_mut(target_timestamp, &author, true) {
+            m.body = new_body.to_string();
+            m.style_ranges.clear();
+            m.is_edited = true;
+        }
     }
     app.db_warn_visible(
         app.db
-            .update_message_body(conv_id, target_timestamp, new_body, &[]),
+            .update_message_body(conv_id, target_timestamp, &author, new_body, &[]),
         "update_message_body",
     );
 }
@@ -1281,6 +1296,9 @@ fn handle_remote_delete(app: &mut App, conv_id: &str, sender: &str, target_times
         ));
         return;
     }
+    // The sender's message only: another member's message in the same
+    // millisecond stays (#866).
+    let author = app.store.row_author(sender, &app.account);
     // Evict the cached thumbnails of every image the message showed (#788),
     // before its paths are wiped below. Our own cache, so always safe, even
     // for an original siggy doesn't own (e.g. an outgoing photo).
@@ -1289,7 +1307,7 @@ fn handle_remote_delete(app: &mut App, conv_id: &str, sender: &str, target_times
         for m in conv
             .messages
             .iter()
-            .filter(|m| m.timestamp_ms == target_timestamp)
+            .filter(|m| m.timestamp_ms == target_timestamp && author.owns(m, false))
         {
             crate::thumb_cache::message_image_paths(m, &mut image_paths);
         }
@@ -1302,26 +1320,13 @@ fn handle_remote_delete(app: &mut App, conv_id: &str, sender: &str, target_times
     // One message is several rows sharing its timestamp (text body + one per
     // attachment): mark them all, not just the first match.
     if let Some(conv) = app.store.conversations.get_mut(conv_id) {
-        for m in conv
-            .messages
-            .iter_mut()
-            .filter(|m| m.timestamp_ms == target_timestamp)
-        {
-            m.is_deleted = true;
-            m.body = "[deleted]".to_string();
-            m.style_ranges.clear();
-            m.reactions.clear();
-            m.image_path = None;
-            m.image_lines = None;
-            m.image_dims = None;
-            m.preview = None;
-            m.preview_image_path = None;
-            m.preview_image_lines = None;
-            m.preview_image_dims = None;
+        for m in conv.message_rows_mut(target_timestamp, &author, false) {
+            m.tombstone();
         }
     }
     app.db_warn_visible(
-        app.db.mark_message_deleted(conv_id, target_timestamp),
+        app.db
+            .mark_message_deleted(conv_id, target_timestamp, &author),
         "mark_message_deleted",
     );
     // The sender deleted the message, so the files siggy copied for it go

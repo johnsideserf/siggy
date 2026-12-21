@@ -11,6 +11,7 @@ use chrono::Utc;
 
 use crate::app::{App, GroupMenuState, OverlayKind, SendRequest, WireQuote};
 use crate::conversation_store::{DisplayMessage, Quote, db_warn};
+use crate::db::RowAuthor;
 use crate::domain::EmojiPickerSource;
 use crate::input::{self, InputAction};
 use crate::mute::MuteState;
@@ -316,6 +317,9 @@ fn send_text(app: &mut App, raw_text: String) -> Option<SendRequest> {
         is_deleted: false,
         is_pinned: false,
         sender_id: app.account.clone(),
+        // One row for the attachment and its caption together: the text
+        // row of this message.
+        is_attachment: false,
         expires_in_seconds: out_expires,
         expiration_start_ms: out_expiry_start,
         poll_data: None,
@@ -394,24 +398,27 @@ fn try_send_edit(
     if text.is_empty() {
         return None;
     }
+    // Our own message's text row (#866): a message sent from another device
+    // is a text row plus attachment rows at one timestamp, and the quote
+    // lives on the text row.
     let original_quote = app
         .store
         .conversations
         .get(&edit_conv_id)
-        .and_then(|conv| conv.find_msg_idx(edit_ts).map(|idx| &conv.messages[idx]))
-        .filter(|msg| msg.is_outgoing())
+        .and_then(|conv| {
+            conv.messages.iter().find(|m| {
+                m.timestamp_ms == edit_ts && m.is_outgoing() && RowAuthor::Me.owns(m, true)
+            })
+        })
         .and_then(|msg| msg.quote.as_ref())
         .map(|q| (q.timestamp_ms, q.author_id.clone(), q.body.clone()));
 
     let display_markup = crate::compose::parse_markup(text);
     let conv = app.store.conversations.get_mut(&edit_conv_id)?;
-    if let Some(idx) = conv
-        .find_msg_idx(edit_ts)
-        .filter(|&idx| conv.messages[idx].is_outgoing())
-    {
-        conv.messages[idx].body = display_markup.body.clone();
-        conv.messages[idx].style_ranges = display_markup.byte_ranges.clone();
-        conv.messages[idx].is_edited = true;
+    for m in conv.message_rows_mut(edit_ts, &RowAuthor::Me, true) {
+        m.body = display_markup.body.clone();
+        m.style_ranges = display_markup.byte_ranges.clone();
+        m.is_edited = true;
     }
     let is_group = conv.is_group;
     let wire = prepare_wire_text(app, text);
@@ -420,6 +427,7 @@ fn try_send_edit(
         app.db.update_message_body(
             &edit_conv_id,
             edit_ts,
+            &RowAuthor::Me,
             &display_markup.body,
             &display_markup.byte_ranges,
         ),
@@ -878,6 +886,7 @@ fn create_poll(
         is_deleted: false,
         is_pinned: false,
         sender_id: app.account.clone(),
+        is_attachment: false,
         expires_in_seconds: 0,
         expiration_start_ms: 0,
         poll_data: Some(poll_data),
