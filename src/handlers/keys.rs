@@ -61,7 +61,9 @@ pub(crate) fn execute_reply(app: &mut App) -> Option<SendRequest> {
 }
 
 /// Start editing the focused message (own, non-deleted messages only) with
-/// its body pre-loaded into the composer.
+/// its body pre-loaded into the composer and its mentions restored as
+/// picked mentions, so the edit keeps every mention whose `@Name` it still
+/// contains.
 pub(crate) fn execute_edit(app: &mut App) -> Option<SendRequest> {
     if let Some(msg) = app.selected_message()
         && msg.is_outgoing()
@@ -69,10 +71,30 @@ pub(crate) fn execute_edit(app: &mut App) -> Option<SendRequest> {
         && !msg.is_system
     {
         let ts = msg.timestamp_ms;
-        let body = msg.body.clone();
+        // The caption only: an attachment prefix is not part of the text
+        // the edit replaces, and the edit keeps it (#875).
+        let caption =
+            crate::handlers::input::outgoing_caption(&msg.body, msg.image_path.as_deref());
+        let caption_start = msg.body.len() - caption.len();
+        // Each shown mention becomes a pick of the name it shows, which the
+        // send path binds back to its `@Name` (#876). Picks left from a
+        // draft the edit replaces are dropped with it.
+        let picks: Vec<(String, Option<String>)> = crate::conversation_store::shown_mentions(
+            &msg.body,
+            msg.body_raw.as_deref(),
+            &msg.mentions,
+            &msg.mention_ranges,
+            &app.store.uuid_to_name,
+        )
+        .into_iter()
+        .filter(|&(start, end, _)| start >= caption_start && end > start + 1)
+        .map(|(start, end, uuid)| (msg.body[start + 1..end].to_string(), Some(uuid.to_string())))
+        .collect();
+        let body = caption.to_string();
         if let Some(ref conv_id) = app.active_conversation {
             let conv_id = conv_id.clone();
             app.editing_message = Some((ts, conv_id));
+            app.autocomplete.pending_mentions = picks;
             app.input.buffer = body;
             app.input.cursor = app.input.buffer.len();
             app.mode = InputMode::Insert;

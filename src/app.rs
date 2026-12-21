@@ -3446,31 +3446,21 @@ impl App {
             return (text.to_string(), Vec::new());
         }
 
-        let mut wire = text.to_string();
+        // Each pick's own `@Name`, in text order (#876); a pick without a
+        // uuid has nothing to mention and stays text on the wire.
+        let mut wire = String::with_capacity(text.len());
         let mut mentions: Vec<(usize, String)> = Vec::new();
-
-        // Process mentions in reverse order of their position in the string
-        // to avoid offset invalidation
-        let mut found: Vec<(usize, usize, String)> = Vec::new(); // (byte_start, byte_end, uuid)
-        for (name, uuid) in &self.autocomplete.pending_mentions {
-            let pattern = format!("@{name}");
-            if let Some(uuid) = uuid
-                && let Some(pos) = wire.find(&pattern)
-            {
-                found.push((pos, pos + pattern.len(), uuid.clone()));
-            }
+        let mut copied = 0;
+        for (start, end, pick) in self.autocomplete.picked_mention_spans(text, 0) {
+            let Some(uuid) = &self.autocomplete.pending_mentions[pick].1 else {
+                continue;
+            };
+            wire.push_str(&text[copied..start]);
+            mentions.push((wire.encode_utf16().count(), uuid.clone()));
+            wire.push('\u{FFFC}');
+            copied = end;
         }
-        found.sort_by_key(|b| std::cmp::Reverse(b.0)); // reverse order
-
-        for (byte_start, byte_end, uuid) in &found {
-            // Compute UTF-16 offset before replacement
-            let utf16_offset = wire[..*byte_start].encode_utf16().count();
-            wire.replace_range(*byte_start..*byte_end, "\u{FFFC}");
-            mentions.push((utf16_offset, uuid.clone()));
-        }
-
-        // Re-sort mentions by UTF-16 offset ascending for the RPC
-        mentions.sort_by_key(|(off, _)| *off);
+        wire.push_str(&text[copied..]);
 
         (wire, mentions)
     }
