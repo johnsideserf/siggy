@@ -553,6 +553,157 @@ fn golden_sync_read_messages() {
     }
 }
 
+// --- #902 / #903: polls ---
+//
+// Frames in signal-cli v0.14.10's shape: JsonPollCreate writes `options`
+// as a plain string list (the proto's `repeated string`), and a vote's
+// `optionIndexes` index into that list. JsonPollVote.from fills
+// `author`/`authorNumber`/`authorUuid` from `targetAuthor()`, the author
+// of the poll being voted on; the voter is the envelope's source.
+// JsonPollTerminate carries only the target timestamp.
+
+/// (question, allow_multiple, [(id, text)]) of a poll-create frame, plus
+/// its conversation.
+fn poll_create_fields(frame: &str) -> (String, String, bool, Vec<(i64, String)>) {
+    match parse_notification(frame) {
+        SignalEvent::PollCreated {
+            conv_id, poll_data, ..
+        } => (
+            conv_id,
+            poll_data.question,
+            poll_data.allow_multiple,
+            poll_data
+                .options
+                .into_iter()
+                .map(|o| (o.id, o.text))
+                .collect(),
+        ),
+        other => panic!("Expected PollCreated, got {other:?}"),
+    }
+}
+
+/// (conv_id, target_timestamp, voter, voter_name, option_indexes) of a
+/// vote frame.
+fn poll_vote_fields(frame: &str) -> (String, i64, String, Option<String>, Vec<i64>) {
+    match parse_notification(frame) {
+        SignalEvent::PollVoteReceived {
+            conv_id,
+            target_timestamp,
+            voter,
+            voter_name,
+            option_indexes,
+            ..
+        } => (conv_id, target_timestamp, voter, voter_name, option_indexes),
+        other => panic!("Expected PollVoteReceived, got {other:?}"),
+    }
+}
+
+fn options(texts: &[&str]) -> Vec<(i64, String)> {
+    texts
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (i as i64, t.to_string()))
+        .collect()
+}
+
+// Pins (#902): a received poll keeps its options, ids by position.
+#[test]
+fn golden_incoming_poll_create_1to1() {
+    let frame = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15551234567","sourceNumber":"+15551234567","sourceUuid":"abcdef12-3456-7890-abcd-ef1234567890","sourceName":"Alice","sourceDevice":1,"timestamp":1700000300000,"serverReceivedTimestamp":1700000300050,"serverDeliveredTimestamp":1700000300100,"dataMessage":{"timestamp":1700000300000,"message":null,"expiresInSeconds":0,"isExpirationUpdate":false,"viewOnce":false,"isEndSession":false,"isProfileKeyUpdate":false,"hasProfileKey":true,"pollCreate":{"question":"What for lunch?","allowMultiple":true,"options":["Pizza","Sushi","Tacos"]}}},"account":"+15550000000","subscription":0}}"#;
+    assert_eq!(
+        poll_create_fields(frame),
+        (
+            ALICE_NUMBER.to_string(),
+            "What for lunch?".to_string(),
+            true,
+            options(&["Pizza", "Sushi", "Tacos"]),
+        )
+    );
+}
+
+// Pins (#902): our own poll from another device, in a group, keeps its
+// options too.
+#[test]
+fn golden_sent_sync_poll_create_group() {
+    let frame = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15550000000","sourceNumber":"+15550000000","sourceUuid":"99999999-8888-7777-6666-555555555555","sourceName":"Me","sourceDevice":2,"timestamp":1700000301000,"serverReceivedTimestamp":1700000301050,"serverDeliveredTimestamp":1700000301100,"syncMessage":{"sentMessage":{"destination":null,"destinationNumber":null,"destinationUuid":null,"timestamp":1700000301000,"message":null,"expiresInSeconds":0,"isExpirationUpdate":false,"viewOnce":false,"isEndSession":false,"isProfileKeyUpdate":false,"hasProfileKey":true,"pollCreate":{"question":"Friday?","allowMultiple":false,"options":["yes","no"]},"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":7,"type":"DELIVER"}}}},"account":"+15550000000","subscription":0}}"#;
+    assert_eq!(
+        poll_create_fields(frame),
+        (
+            GROUP_ID.to_string(),
+            "Friday?".to_string(),
+            false,
+            options(&["yes", "no"]),
+        )
+    );
+}
+
+// Pins (#903): Bob votes on Alice's poll in a group. `authorNumber` names
+// Alice (the poll's author); the vote is Bob's.
+#[test]
+fn golden_incoming_poll_vote_is_the_senders() {
+    let frame = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15559876543","sourceNumber":"+15559876543","sourceUuid":"0f0f0f0f-1111-2222-3333-444444444444","sourceName":"Bob","sourceDevice":1,"timestamp":1700000302000,"serverReceivedTimestamp":1700000302050,"serverDeliveredTimestamp":1700000302100,"dataMessage":{"timestamp":1700000302000,"message":null,"expiresInSeconds":0,"isExpirationUpdate":false,"viewOnce":false,"isEndSession":false,"isProfileKeyUpdate":false,"hasProfileKey":true,"pollVote":{"author":"+15551234567","authorNumber":"+15551234567","authorUuid":"abcdef12-3456-7890-abcd-ef1234567890","targetSentTimestamp":1700000300000,"optionIndexes":[0,2],"voteCount":1},"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":7,"type":"DELIVER"}}},"account":"+15550000000","subscription":0}}"#;
+    assert_eq!(
+        poll_vote_fields(frame),
+        (
+            GROUP_ID.to_string(),
+            1700000300000,
+            BOB_NUMBER.to_string(),
+            Some("Bob".to_string()),
+            vec![0, 2],
+        )
+    );
+}
+
+// Pins (#903): a voter who shares no number is keyed by their uuid, not
+// by the poll author's number.
+#[test]
+fn golden_incoming_poll_vote_from_uuid_only_sender() {
+    let frame = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"0f0f0f0f-1111-2222-3333-444444444444","sourceNumber":null,"sourceUuid":"0f0f0f0f-1111-2222-3333-444444444444","sourceName":"Bob","sourceDevice":1,"timestamp":1700000303000,"serverReceivedTimestamp":1700000303050,"serverDeliveredTimestamp":1700000303100,"dataMessage":{"timestamp":1700000303000,"message":null,"expiresInSeconds":0,"isExpirationUpdate":false,"viewOnce":false,"isEndSession":false,"isProfileKeyUpdate":false,"hasProfileKey":true,"pollVote":{"author":"+15551234567","authorNumber":"+15551234567","authorUuid":"abcdef12-3456-7890-abcd-ef1234567890","targetSentTimestamp":1700000300000,"optionIndexes":[1],"voteCount":2},"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":7,"type":"DELIVER"}}},"account":"+15550000000","subscription":0}}"#;
+    let (conv, _, voter, _, indexes) = poll_vote_fields(frame);
+    assert_eq!(
+        (conv.as_str(), voter.as_str(), indexes),
+        (GROUP_ID, BOB_UUID, vec![1])
+    );
+}
+
+// Pins (#903): our own vote on Bob's 1:1 poll, sent from another device,
+// is ours (the envelope source), filed under Bob's conversation. The
+// local-vote path records `app.account` as the voter, so the two agree.
+#[test]
+fn golden_sent_sync_poll_vote_is_ours() {
+    let frame = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15550000000","sourceNumber":"+15550000000","sourceUuid":"99999999-8888-7777-6666-555555555555","sourceName":"Me","sourceDevice":2,"timestamp":1700000304000,"serverReceivedTimestamp":1700000304050,"serverDeliveredTimestamp":1700000304100,"syncMessage":{"sentMessage":{"destination":"+15559876543","destinationNumber":"+15559876543","destinationUuid":"0f0f0f0f-1111-2222-3333-444444444444","timestamp":1700000304000,"message":null,"expiresInSeconds":0,"isExpirationUpdate":false,"viewOnce":false,"isEndSession":false,"isProfileKeyUpdate":false,"hasProfileKey":true,"pollVote":{"author":"+15559876543","authorNumber":"+15559876543","authorUuid":"0f0f0f0f-1111-2222-3333-444444444444","targetSentTimestamp":1700000299000,"optionIndexes":[1],"voteCount":1}}}},"account":"+15550000000","subscription":0}}"#;
+    assert_eq!(
+        poll_vote_fields(frame),
+        (
+            BOB_NUMBER.to_string(),
+            1700000299000,
+            ACCOUNT.to_string(),
+            Some("Me".to_string()),
+            vec![1],
+        )
+    );
+}
+
+// Pins: a poll end names only its target; it is filed under the
+// conversation, incoming or from our own other device.
+#[test]
+fn golden_poll_terminate_both_directions() {
+    let incoming = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15551234567","sourceNumber":"+15551234567","sourceUuid":"abcdef12-3456-7890-abcd-ef1234567890","sourceName":"Alice","sourceDevice":1,"timestamp":1700000305000,"serverReceivedTimestamp":1700000305050,"serverDeliveredTimestamp":1700000305100,"dataMessage":{"timestamp":1700000305000,"message":null,"expiresInSeconds":0,"isExpirationUpdate":false,"viewOnce":false,"isEndSession":false,"isProfileKeyUpdate":false,"hasProfileKey":true,"pollTerminate":{"targetSentTimestamp":1700000300000},"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":7,"type":"DELIVER"}}},"account":"+15550000000","subscription":0}}"#;
+    let sync = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15550000000","sourceNumber":"+15550000000","sourceUuid":"99999999-8888-7777-6666-555555555555","sourceName":"Me","sourceDevice":2,"timestamp":1700000306000,"serverReceivedTimestamp":1700000306050,"serverDeliveredTimestamp":1700000306100,"syncMessage":{"sentMessage":{"destination":"+15559876543","destinationNumber":"+15559876543","destinationUuid":"0f0f0f0f-1111-2222-3333-444444444444","timestamp":1700000306000,"message":null,"expiresInSeconds":0,"isExpirationUpdate":false,"viewOnce":false,"isEndSession":false,"isProfileKeyUpdate":false,"hasProfileKey":true,"pollTerminate":{"targetSentTimestamp":1700000301500}}}},"account":"+15550000000","subscription":0}}"#;
+    for (frame, conv, target) in [
+        (incoming, GROUP_ID, 1700000300000),
+        (sync, BOB_NUMBER, 1700000301500),
+    ] {
+        match parse_notification(frame) {
+            SignalEvent::PollTerminated {
+                conv_id,
+                target_timestamp,
+            } => assert_eq!((conv_id.as_str(), target_timestamp), (conv, target)),
+            other => panic!("Expected PollTerminated, got {other:?}"),
+        }
+    }
+}
+
 // --- Correlated RPC results (matched by id via pending_requests) ---
 
 // Pins: listContacts result including uuid and username fields; a
