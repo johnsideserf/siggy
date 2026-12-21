@@ -16,7 +16,9 @@ use rusqlite::{Connection, params};
 
 use crate::app::{Conversation, DisplayMessage};
 use crate::mute::MuteState;
-use crate::signal::types::{LinkPreview, Mention, MessageStatus, PollData, PollVote, Reaction};
+use crate::signal::types::{
+    LinkPreview, Mention, MessageStatus, PollData, PollVote, Reaction, StyleType,
+};
 
 /// (sender, body, timestamp_ms, conversation_id, conversation_name)
 pub type SearchRow = (String, String, i64, String, String);
@@ -325,7 +327,54 @@ const MIGRATIONS: &[Migration] = &[
             COMMIT;
         ",
     },
+    // Text styles (#852): compact JSON `[[start, len, \"Bold\"], ...]` in
+    // byte offsets into the stored body, the coordinates
+    // `DisplayMessage::style_ranges` uses in memory. NULL = no styles, so
+    // every existing row loads unstyled. See `style_ranges_json`.
+    Migration {
+        version: 20,
+        sql: "
+            BEGIN;
+            ALTER TABLE messages ADD COLUMN style_ranges TEXT;
+            UPDATE schema_version SET version = 20;
+            COMMIT;
+        ",
+    },
 ];
+
+/// Encode style ranges for the `style_ranges` column (#852): compact JSON
+/// `[[start, len, "Bold"], ...]`, byte offsets into the stored body. `None`
+/// (SQL NULL) when there are no styles.
+fn style_ranges_json(ranges: &[(usize, usize, StyleType)]) -> Option<String> {
+    if ranges.is_empty() {
+        return None;
+    }
+    let rows: Vec<(usize, usize, StyleType)> = ranges
+        .iter()
+        .map(|&(start, end, style)| (start, end.saturating_sub(start), style))
+        .collect();
+    serde_json::to_string(&rows).ok()
+}
+
+/// Decode the `style_ranges` column against the row's stored `body`. A row
+/// written by an older or buggy build must never panic the renderer, which
+/// slices the body at these offsets: JSON that doesn't parse loads as no
+/// styles, and each range that is empty, out of bounds or not on a char
+/// boundary of `body` is dropped.
+fn style_ranges_from_json(json: Option<&str>, body: &str) -> Vec<(usize, usize, StyleType)> {
+    let Some(rows) =
+        json.and_then(|j| serde_json::from_str::<Vec<(usize, usize, StyleType)>>(j).ok())
+    else {
+        return Vec::new();
+    };
+    rows.into_iter()
+        .filter_map(|(start, len, style)| {
+            let end = start.checked_add(len)?;
+            crate::conversation_store::style_range_fits(body, start, end)
+                .then_some((start, end, style))
+        })
+        .collect()
+}
 
 /// One row of the `image_thumbs` index (#788).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -576,7 +625,7 @@ impl Database {
         offset: usize,
     ) -> Result<Vec<DisplayMessage>> {
         let mut msg_stmt = self.conn.prepare(
-            "SELECT sender, timestamp, body, is_system, status, timestamp_ms, is_edited, is_deleted, quote_author, quote_body, quote_ts_ms, sender_id, expires_in_seconds, expiration_start_ms, pinned, poll_data, link_preview, body_raw, mentions_json FROM messages
+            "SELECT sender, timestamp, body, is_system, status, timestamp_ms, is_edited, is_deleted, quote_author, quote_body, quote_ts_ms, sender_id, expires_in_seconds, expiration_start_ms, pinned, poll_data, link_preview, body_raw, mentions_json, style_ranges FROM messages
              WHERE conversation_id = ?1
              ORDER BY timestamp_ms DESC, rowid DESC LIMIT ?2 OFFSET ?3",
         )?;
@@ -602,6 +651,7 @@ impl Database {
                 let link_preview_json: Option<String> = row.get(16)?;
                 let body_raw: Option<String> = row.get(17)?;
                 let mentions_json: Option<String> = row.get(18)?;
+                let style_ranges_json: Option<String> = row.get(19)?;
                 Ok((
                     sender,
                     ts_str,
@@ -622,6 +672,7 @@ impl Database {
                     link_preview_json,
                     body_raw,
                     mentions_json,
+                    style_ranges_json,
                 ))
             })?
             .filter_map(|r| r.ok())
@@ -646,6 +697,7 @@ impl Database {
                     link_preview_json,
                     body_raw,
                     mentions_json,
+                    style_ranges_json,
                 )| {
                     let timestamp = chrono::DateTime::parse_from_rfc3339(&ts_str)
                         .ok()?
@@ -667,6 +719,7 @@ impl Database {
                         .as_deref()
                         .and_then(|j| serde_json::from_str(j).ok())
                         .unwrap_or_default();
+                    let style_ranges = style_ranges_from_json(style_ranges_json.as_deref(), &body);
                     Some(DisplayMessage {
                         sender,
                         timestamp,
@@ -678,7 +731,7 @@ impl Database {
                         timestamp_ms,
                         reactions: Vec::new(),
                         mention_ranges: Vec::new(),
-                        style_ranges: Vec::new(),
+                        style_ranges,
                         body_raw,
                         mentions,
                         quote,
@@ -837,6 +890,7 @@ impl Database {
                 0,
                 0,
                 0,
+                &[],
             )?
             .unwrap_or(-1))
     }
@@ -849,6 +903,9 @@ impl Database {
     /// violation still surfaces as an error rather than being swallowed.
     /// Callers must skip the full side-effect chain (in-memory append,
     /// notification, unarchive, sidebar reorder) on `None`.
+    ///
+    /// `style_ranges` are byte offsets into `body`, as in
+    /// `DisplayMessage::style_ranges` (#852).
     #[allow(clippy::too_many_arguments)]
     pub fn insert_message_full(
         &self,
@@ -866,15 +923,17 @@ impl Database {
         expires_in_seconds: i64,
         expiration_start_ms: i64,
         entry_seq: i64,
+        style_ranges: &[(usize, usize, StyleType)],
     ) -> Result<Option<i64>> {
         let status_i32 = status.map(|s| s.to_i32()).unwrap_or(0);
+        let styles = style_ranges_json(style_ranges);
         let changed = self.conn.execute(
-            "INSERT INTO messages (conversation_id, sender, timestamp, body, is_system, status, timestamp_ms, sender_id, quote_author, quote_body, quote_ts_ms, expires_in_seconds, expiration_start_ms, entry_seq)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            "INSERT INTO messages (conversation_id, sender, timestamp, body, is_system, status, timestamp_ms, sender_id, quote_author, quote_body, quote_ts_ms, expires_in_seconds, expiration_start_ms, entry_seq, style_ranges)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT (conversation_id, sender_id, timestamp_ms, entry_seq)
                  WHERE sender <> 'you' AND sender_id <> ''
                  DO NOTHING",
-            params![conv_id, sender, timestamp, body, is_system as i32, status_i32, timestamp_ms, sender_id, quote_author, quote_body, quote_ts_ms, expires_in_seconds, expiration_start_ms, entry_seq],
+            params![conv_id, sender, timestamp, body, is_system as i32, status_i32, timestamp_ms, sender_id, quote_author, quote_body, quote_ts_ms, expires_in_seconds, expiration_start_ms, entry_seq, styles],
         )?;
         if changed == 0 {
             return Ok(None);
@@ -1125,22 +1184,32 @@ impl Database {
         Ok(rows)
     }
 
-    /// Update the body and mark a message as edited.
-    pub fn update_message_body(&self, conv_id: &str, timestamp_ms: i64, body: &str) -> Result<()> {
+    /// Update the body and mark a message as edited. `style_ranges` (byte
+    /// offsets into `body`) replace the stored ones; empty clears them, so
+    /// old ranges are never applied to a new body (#852).
+    pub fn update_message_body(
+        &self,
+        conv_id: &str,
+        timestamp_ms: i64,
+        body: &str,
+        style_ranges: &[(usize, usize, StyleType)],
+    ) -> Result<()> {
         self.conn.execute(
-            "UPDATE messages SET body = ?3, is_edited = 1
+            "UPDATE messages SET body = ?3, is_edited = 1, style_ranges = ?4
              WHERE conversation_id = ?1 AND timestamp_ms = ?2",
-            params![conv_id, timestamp_ms, body],
+            params![conv_id, timestamp_ms, body, style_ranges_json(style_ranges)],
         )?;
         Ok(())
     }
 
     /// Mark a message as deleted (locally or by its sender). Every row of the
-    /// message (text body + one per attachment) loses its body and link
-    /// preview, so no file reference survives (#787).
+    /// message (text body + one per attachment) loses its body, link preview
+    /// and text styles, so no file reference survives (#787) and no range
+    /// outlives the text it styled (#852).
     pub fn mark_message_deleted(&self, conv_id: &str, timestamp_ms: i64) -> Result<()> {
         self.conn.execute(
-            "UPDATE messages SET is_deleted = 1, body = '[deleted]', link_preview = NULL
+            "UPDATE messages SET is_deleted = 1, body = '[deleted]', link_preview = NULL,
+                                 style_ranges = NULL
              WHERE conversation_id = ?1 AND timestamp_ms = ?2",
             params![conv_id, timestamp_ms],
         )?;
@@ -1800,6 +1869,7 @@ mod tests {
                 0,
                 0,
                 0,
+                &[],
             )
             .unwrap()
         };
@@ -2810,7 +2880,7 @@ mod tests {
             .conn
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 19);
+        assert_eq!(v as usize, MIGRATIONS.len());
         assert_eq!(db.thumb_total_bytes().unwrap(), 0, "starts empty");
         assert_eq!(db.load_messages_page("+1", 10, 0).unwrap().len(), 1);
         assert_eq!(
@@ -2842,6 +2912,180 @@ mod tests {
             }],
             "upsert, not a second row"
         );
+    }
+
+    // --- #852: text style ranges (v20) ---
+
+    fn stored_styles(db: &Database, ts: i64) -> Option<String> {
+        db.conn
+            .query_row(
+                "SELECT style_ranges FROM messages WHERE timestamp_ms = ?1",
+                params![ts],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    fn set_stored_styles(db: &Database, ts: i64, json: &str) {
+        db.conn
+            .execute(
+                "UPDATE messages SET style_ranges = ?2 WHERE timestamp_ms = ?1",
+                params![ts, json],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn upgrade_from_v19_adds_style_ranges_and_keeps_messages() {
+        let db = db_at_version(19);
+        db.conn
+            .execute(
+                "INSERT INTO conversations (id, name, is_group) VALUES ('+1', 'Alice', 0)",
+                [],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO messages (conversation_id, sender, timestamp, body, sender_id, timestamp_ms)
+                 VALUES ('+1', 'Alice', '2026-01-01T00:00:00Z', 'hello bold', '+1', 1000)",
+                [],
+            )
+            .unwrap();
+        assert!(
+            db.conn
+                .query_row("SELECT style_ranges FROM messages", [], |_| Ok(()))
+                .is_err(),
+            "column does not exist before the migration"
+        );
+
+        db.migrate().unwrap();
+
+        let v: i64 = db
+            .conn
+            .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v as usize, MIGRATIONS.len());
+        assert_eq!(stored_styles(&db, 1000), None, "existing rows get NULL");
+        let msgs = db.load_messages_page("+1", 10, 0).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].body, "hello bold");
+        assert!(msgs[0].style_ranges.is_empty(), "NULL loads as no styles");
+        // The upgraded column takes values.
+        set_stored_styles(&db, 1000, r#"[[6,4,"Bold"]]"#);
+        assert_eq!(
+            db.load_messages_page("+1", 10, 0).unwrap()[0].style_ranges,
+            vec![(6, 10, StyleType::Bold)]
+        );
+    }
+
+    /// Stored ranges are validated against the stored body on read: a
+    /// corrupt or legacy row loads with no (or fewer) styles, never a range
+    /// the renderer would slice out of bounds or inside a character.
+    #[rstest]
+    #[case::valid("hello bold", r#"[[6,4,"Bold"]]"#, vec![(6, 10, StyleType::Bold)])]
+    #[case::two_ranges(
+        "hello bold",
+        r#"[[0,5,"Italic"],[6,4,"Spoiler"]]"#,
+        vec![(0, 5, StyleType::Italic), (6, 10, StyleType::Spoiler)]
+    )]
+    #[case::not_json("hello bold", "not json", vec![])]
+    #[case::wrong_shape("hello bold", r#"{"start":0}"#, vec![])]
+    #[case::unknown_style("hello bold", r#"[[0,5,"Blink"]]"#, vec![])]
+    #[case::negative("hello bold", r#"[[-1,5,"Bold"]]"#, vec![])]
+    #[case::past_the_end("hello bold", r#"[[6,40,"Bold"]]"#, vec![])]
+    #[case::start_past_the_end("hello bold", r#"[[11,0,"Bold"]]"#, vec![])]
+    #[case::empty_range("hello bold", r#"[[3,0,"Bold"]]"#, vec![])]
+    #[case::overflow("hello bold", r#"[[18446744073709551615,2,"Bold"]]"#, vec![])]
+    #[case::keeps_valid_drops_bad(
+        "hello bold",
+        r#"[[0,5,"Italic"],[6,40,"Bold"]]"#,
+        vec![(0, 5, StyleType::Italic)]
+    )]
+    // "h\u{e9}llo": é occupies bytes 1..3, so 2 is inside it.
+    #[case::start_inside_char("h\u{e9}llo bold", r#"[[2,3,"Bold"]]"#, vec![])]
+    #[case::end_inside_char("h\u{e9}llo bold", r#"[[0,2,"Bold"]]"#, vec![])]
+    #[case::multibyte_ok(
+        "h\u{e9}llo bold",
+        r#"[[0,6,"Bold"]]"#,
+        vec![(0, 6, StyleType::Bold)]
+    )]
+    fn stored_style_ranges_are_validated_on_load(
+        db: Database,
+        #[case] body: &str,
+        #[case] json: &str,
+        #[case] expected: Vec<(usize, usize, StyleType)>,
+    ) {
+        db.upsert_conversation("+1", "Alice", false).unwrap();
+        db.insert_message(
+            "+1",
+            "Alice",
+            "2026-01-01T00:00:00Z",
+            body,
+            false,
+            None,
+            1000,
+        )
+        .unwrap();
+        set_stored_styles(&db, 1000, json);
+        let msgs = db.load_messages_page("+1", 10, 0).unwrap();
+        assert_eq!(msgs.len(), 1, "the row itself always loads");
+        assert_eq!(msgs[0].style_ranges, expected);
+        for &(s, e, _) in &msgs[0].style_ranges {
+            let _ = &msgs[0].body[s..e]; // must not panic
+        }
+    }
+
+    #[rstest]
+    fn mark_message_deleted_clears_style_ranges(db: Database) {
+        db.upsert_conversation("+1", "Alice", false).unwrap();
+        db.insert_message("+1", "Alice", "t", "hello bold", false, None, 1000)
+            .unwrap();
+        set_stored_styles(&db, 1000, r#"[[6,4,"Bold"]]"#);
+        db.mark_message_deleted("+1", 1000).unwrap();
+        assert_eq!(stored_styles(&db, 1000), None);
+    }
+
+    #[rstest]
+    fn style_ranges_store_as_start_len_json_and_edits_replace_them(db: Database) {
+        db.upsert_conversation("+1", "Alice", false).unwrap();
+        let styles = [(6, 10, StyleType::Bold), (0, 5, StyleType::Monospace)];
+        db.insert_message_full(
+            "+1",
+            "Alice",
+            "2026-01-01T00:00:00Z",
+            "hello bold",
+            false,
+            None,
+            1000,
+            "+1",
+            None,
+            None,
+            None,
+            0,
+            0,
+            0,
+            &styles,
+        )
+        .unwrap();
+        assert_eq!(
+            stored_styles(&db, 1000).as_deref(),
+            Some(r#"[[6,4,"Bold"],[0,5,"Monospace"]]"#),
+            "compact [start, len, style], byte offsets"
+        );
+        assert_eq!(
+            db.load_messages_page("+1", 10, 0).unwrap()[0].style_ranges,
+            styles.to_vec()
+        );
+
+        db.update_message_body("+1", 1000, "new text", &[(4, 8, StyleType::Italic)])
+            .unwrap();
+        assert_eq!(
+            db.load_messages_page("+1", 10, 0).unwrap()[0].style_ranges,
+            vec![(4, 8, StyleType::Italic)]
+        );
+
+        db.update_message_body("+1", 1000, "plain", &[]).unwrap();
+        assert_eq!(stored_styles(&db, 1000), None, "unstyled edit clears");
     }
 
     #[test]
@@ -2906,7 +3150,10 @@ mod tests {
 
     #[test]
     fn take_attachment_files_waits_for_the_last_live_row() {
-        let db = db_at_version(18);
+        // Fully migrated: the Database API writes the current schema (the
+        // v20 style_ranges column included), so a v18-only file can't take
+        // its inserts.
+        let db = Database::open_in_memory().unwrap();
         db.upsert_conversation("+1", "Alice", false).unwrap();
         db.insert_message("+1", "Alice", "t", "hi", false, None, 1000)
             .unwrap();
@@ -2984,6 +3231,7 @@ mod tests {
                 0,
                 0,
                 0,
+                &[],
             )
             .unwrap();
         assert!(replay.is_none(), "replayed entry must be conflict-skipped");
@@ -3004,6 +3252,7 @@ mod tests {
                 0,
                 0,
                 3,
+                &[],
             )
             .unwrap();
         assert!(new_entry.is_some());
@@ -3016,7 +3265,21 @@ mod tests {
     fn outgoing_rewrite_onto_incoming_timestamp_succeeds(db: Database) {
         db.upsert_conversation("+1", "Alice", false).unwrap();
         db.insert_message_full(
-            "+1", "Alice", "t", "incoming", false, None, 5000, "+1", None, None, None, 0, 0, 0,
+            "+1",
+            "Alice",
+            "t",
+            "incoming",
+            false,
+            None,
+            5000,
+            "+1",
+            None,
+            None,
+            None,
+            0,
+            0,
+            0,
+            &[],
         )
         .unwrap();
         // Outgoing row at a local timestamp, then rewritten to 5000.
@@ -3076,6 +3339,7 @@ mod tests {
                 0,
                 0,
                 0,
+                &[],
             )
         });
         // Let the adapter thread hit the write lock, then release it.

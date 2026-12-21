@@ -105,6 +105,194 @@ pub fn resolve_mentions_with(
     (resolved, ranges)
 }
 
+/// Whether the byte range `start..end` can style `body`: non-empty, in
+/// bounds and on char boundaries, so the renderer can slice the body there
+/// (#852).
+pub(crate) fn style_range_fits(body: &str, start: usize, end: usize) -> bool {
+    start < end && end <= body.len() && body.is_char_boundary(start) && body.is_char_boundary(end)
+}
+
+/// The text of `body_raw` between its mentions: one more segment than there
+/// are mentions. Every resolution of the body shares these verbatim; only
+/// the `@Name` between them changes. `None` when the mentions don't cut
+/// `body_raw` cleanly (overlapping, out of range, or inside a character).
+fn raw_segments<'a>(body_raw: &'a str, mentions: &[Mention]) -> Option<Vec<&'a str>> {
+    // UTF-16 offset -> byte offset, defined at char boundaries only.
+    let mut byte_at: Vec<Option<usize>> = Vec::with_capacity(body_raw.len() + 1);
+    for (byte, ch) in body_raw.char_indices() {
+        byte_at.push(Some(byte));
+        if ch.len_utf16() == 2 {
+            byte_at.push(None);
+        }
+    }
+    byte_at.push(Some(body_raw.len()));
+    let at = |u16_off: usize| byte_at.get(u16_off).copied().flatten();
+
+    let mut sorted: Vec<&Mention> = mentions.iter().collect();
+    sorted.sort_by_key(|m| m.start);
+    let mut segments = Vec::with_capacity(sorted.len() + 1);
+    let mut prev = 0;
+    for m in sorted {
+        let start = at(m.start)?;
+        let end = at(m.start.checked_add(m.length)?)?;
+        if start < prev {
+            return None;
+        }
+        segments.push(&body_raw[prev..start]);
+        prev = end;
+    }
+    segments.push(&body_raw[prev..]);
+    Some(segments)
+}
+
+/// Whether `spans` (byte ranges of the mentions in `body`, in order) cut
+/// `body` into exactly `segments`, with each mention starting at an '@'.
+fn spans_fit(body: &str, segments: &[&str], spans: &[(usize, usize)]) -> bool {
+    if spans.len() + 1 != segments.len() {
+        return false;
+    }
+    let mut pos = 0;
+    for (seg, &(start, end)) in segments.iter().zip(spans) {
+        if body.get(pos..start) != Some(*seg)
+            || !body.get(start..end).is_some_and(|m| m.starts_with('@'))
+        {
+            return false;
+        }
+        pos = end;
+    }
+    body.get(pos..) == segments.last().copied()
+}
+
+/// Recover the mention spans of `body`, a resolution of a raw body cut into
+/// `segments`, when the names it was resolved with are no longer known (a
+/// message loaded from the DB carries no mention ranges). Only a unique
+/// answer counts: a name can contain the text between two mentions ("@Al Bo
+/// @Cy"), and a guess would move styles onto the wrong words.
+fn find_mention_spans(body: &str, segments: &[&str]) -> Option<Vec<(usize, usize)>> {
+    let (first, rest) = segments.split_first()?;
+    if !body.starts_with(first) {
+        return None;
+    }
+    let mut search = SpanSearch {
+        body,
+        current: Vec::new(),
+        found: Vec::new(),
+        budget: 1_000,
+    };
+    search.from(first.len(), rest);
+    (search.budget > 0 && search.found.len() == 1).then(|| search.found.remove(0))
+}
+
+/// Depth-first search state for [`find_mention_spans`]. Stops at a second
+/// solution (ambiguous) or when the step budget runs out.
+struct SpanSearch<'a> {
+    body: &'a str,
+    current: Vec<(usize, usize)>,
+    found: Vec<Vec<(usize, usize)>>,
+    budget: usize,
+}
+
+impl SpanSearch<'_> {
+    /// A mention starts at byte `start`; `rest` are the segments after it.
+    fn from(&mut self, start: usize, rest: &[&str]) {
+        if self.found.len() > 1 || self.budget == 0 {
+            return;
+        }
+        self.budget -= 1;
+        let body = self.body;
+        let Some((seg, tail)) = rest.split_first() else {
+            return;
+        };
+        if !body.get(start..).is_some_and(|s| s.starts_with('@')) {
+            return;
+        }
+        if tail.is_empty() {
+            // Last mention: the final segment is the rest of the body.
+            if let Some(end) = body.len().checked_sub(seg.len())
+                && end > start
+                && body.get(end..) == Some(*seg)
+            {
+                self.current.push((start, end));
+                self.found.push(self.current.clone());
+                self.current.pop();
+            }
+            return;
+        }
+        // '@' is one byte, so the name starts on a boundary at start + 1.
+        for (rel, _) in body[start + 1..].char_indices() {
+            let end = start + 1 + rel;
+            if !body[end..].starts_with(seg) {
+                continue;
+            }
+            self.current.push((start, end));
+            self.from(end + seg.len(), tail);
+            self.current.pop();
+            if self.found.len() > 1 || self.budget == 0 {
+                return;
+            }
+        }
+    }
+}
+
+/// Move style ranges from `old_body` to `new_body`, two resolutions of the
+/// same `body_raw` that differ only in the mention names (#852). Offsets in
+/// the text between mentions keep their place in that text; an offset inside
+/// a mention snaps to the new mention's start (range start) or end (range
+/// end). Old mention spans come from `old_mention_ranges` when they fit
+/// `old_body` (the live path), else are recovered from the segments (a row
+/// loaded from the DB). Styles that can't be placed exactly are dropped
+/// rather than left on the wrong text.
+pub(crate) fn remap_styles_across_mentions(
+    styles: &[(usize, usize, StyleType)],
+    body_raw: &str,
+    mentions: &[Mention],
+    old_body: &str,
+    old_mention_ranges: &[(usize, usize)],
+    new_body: &str,
+    new_mention_ranges: &[(usize, usize)],
+) -> Vec<(usize, usize, StyleType)> {
+    if styles.is_empty() {
+        return Vec::new();
+    }
+    let Some(segments) = raw_segments(body_raw, mentions) else {
+        return Vec::new();
+    };
+    let old_spans = if spans_fit(old_body, &segments, old_mention_ranges) {
+        old_mention_ranges.to_vec()
+    } else {
+        match find_mention_spans(old_body, &segments) {
+            Some(spans) => spans,
+            None => return Vec::new(),
+        }
+    };
+    let new_spans = new_mention_ranges;
+    if !spans_fit(new_body, &segments, new_spans) {
+        return Vec::new();
+    }
+    let map = |off: usize, is_end: bool| -> usize {
+        let mut seg_old = 0;
+        let mut seg_new = 0;
+        for (&(ms, me), &(ns, ne)) in old_spans.iter().zip(new_spans) {
+            if off <= ms {
+                return seg_new + (off - seg_old);
+            }
+            if off < me {
+                return if is_end { ne } else { ns };
+            }
+            seg_old = me;
+            seg_new = ne;
+        }
+        seg_new + (off - seg_old)
+    };
+    styles
+        .iter()
+        .filter_map(|&(start, end, style)| {
+            let (start, end) = (map(start, false), map(end, true));
+            style_range_fits(new_body, start, end).then_some((start, end, style))
+        })
+        .collect()
+}
+
 /// Shorten a phone number for display: +15551234567 -> +1***4567
 pub(crate) fn short_name(number: &str) -> String {
     let chars: Vec<char> = number.chars().collect();
@@ -515,6 +703,10 @@ impl ConversationStore {
     /// Fix for #283: before this, the first render of a message with mentions
     /// that arrived before the contact list would bake the truncated UUID into
     /// the display body forever.
+    ///
+    /// Style ranges are byte offsets into the body, so a rewrite moves them
+    /// with it (live and after a reload alike) and stores the moved ranges
+    /// beside the new body (#852).
     pub fn rebuild_mention_display(&mut self, db: &Database) {
         let uuid_to_name = self.uuid_to_name.clone();
         for (conv_id, conv) in self.conversations.iter_mut() {
@@ -529,10 +721,25 @@ impl ConversationStore {
                 let (resolved, ranges) =
                     resolve_mentions_with(&body_raw, &msg.mentions, &uuid_to_name);
                 if resolved != msg.body {
+                    let styles = remap_styles_across_mentions(
+                        &msg.style_ranges,
+                        &body_raw,
+                        &msg.mentions,
+                        &msg.body,
+                        &msg.mention_ranges,
+                        &resolved,
+                        &ranges,
+                    );
                     msg.body = resolved.clone();
                     msg.mention_ranges = ranges;
+                    msg.style_ranges = styles;
                     db_warn(
-                        db.update_message_body(conv_id, msg.timestamp_ms, &resolved),
+                        db.update_message_body(
+                            conv_id,
+                            msg.timestamp_ms,
+                            &resolved,
+                            &msg.style_ranges,
+                        ),
                         "update_message_body (rebuild_mentions)",
                     );
                 }
@@ -684,5 +891,112 @@ mod tests {
         assert_eq!(s.contact_names["+1"], "Alice");
         s.remember_contact_name("+1", Some("Overwrite?"));
         assert_eq!(s.contact_names["+1"], "Alice");
+    }
+
+    // --- #852: styles follow a mention rewrite ---
+
+    fn mention(start: usize, uuid: &str) -> Mention {
+        Mention {
+            start,
+            length: 1,
+            uuid: uuid.to_string(),
+        }
+    }
+
+    /// Resolve `raw` under `names` (uuid, name) pairs.
+    fn resolve(
+        raw: &str,
+        mentions: &[Mention],
+        names: &[(&str, &str)],
+    ) -> (String, Vec<(usize, usize)>) {
+        let map = names
+            .iter()
+            .map(|(u, n)| (u.to_string(), n.to_string()))
+            .collect();
+        resolve_mentions_with(raw, mentions, &map)
+    }
+
+    #[test]
+    fn remap_uses_live_mention_ranges_and_snaps_inside_mentions() {
+        let raw = "hi \u{FFFC}!";
+        let mentions = [mention(3, "u1")];
+        let (old, old_ranges) = resolve(raw, &mentions, &[("u1", "Al")]);
+        let (new, new_ranges) = resolve(raw, &mentions, &[("u1", "Alexandra")]);
+        assert_eq!(old, "hi @Al!");
+        // "hi" bold, "l" (inside the mention) italic, "!" struck.
+        let styles = [
+            (0, 2, StyleType::Bold),
+            (5, 6, StyleType::Italic),
+            (6, 7, StyleType::Strikethrough),
+        ];
+        let moved = remap_styles_across_mentions(
+            &styles,
+            raw,
+            &mentions,
+            &old,
+            &old_ranges,
+            &new,
+            &new_ranges,
+        );
+        assert_eq!(
+            moved,
+            vec![
+                (0, 2, StyleType::Bold),
+                (3, 13, StyleType::Italic), // grows to the whole new mention
+                (13, 14, StyleType::Strikethrough),
+            ]
+        );
+    }
+
+    #[test]
+    fn remap_drops_styles_when_old_mentions_are_ambiguous() {
+        // Old names "Al Bo" and "Cy" vs "Al" and "Bo Cy" both give
+        // "@Al Bo @Cy": without the live ranges the split can't be known.
+        let raw = "\u{FFFC} \u{FFFC} end";
+        let mentions = [mention(0, "u1"), mention(2, "u2")];
+        let (old, _) = resolve(raw, &mentions, &[("u1", "Al Bo"), ("u2", "Cy")]);
+        assert_eq!(old, "@Al Bo @Cy end");
+        let (alt, _) = resolve(raw, &mentions, &[("u1", "Al"), ("u2", "Bo @Cy")]);
+        assert_eq!(alt, "@Al @Bo @Cy end", "names may hold '@' and spaces");
+        let (new, new_ranges) = resolve(raw, &mentions, &[("u1", "A"), ("u2", "B")]);
+        let styles = [(11, 14, StyleType::Bold)];
+        assert!(
+            find_mention_spans(&alt, &raw_segments(raw, &mentions).unwrap()).is_none(),
+            "two splits fit"
+        );
+        assert!(
+            remap_styles_across_mentions(&styles, raw, &mentions, &alt, &[], &new, &new_ranges)
+                .is_empty()
+        );
+        // The unambiguous body recovers exactly.
+        let moved =
+            remap_styles_across_mentions(&styles, raw, &mentions, &old, &[], &new, &new_ranges);
+        assert_eq!(new, "@A @B end");
+        assert_eq!(moved, vec![(6, 9, StyleType::Bold)]);
+    }
+
+    #[test]
+    fn remap_drops_styles_for_malformed_mentions() {
+        let styles = [(0, 2, StyleType::Bold)];
+        // Mention past the end of the raw body.
+        let bad = [mention(40, "u1")];
+        assert!(
+            remap_styles_across_mentions(&styles, "hi", &bad, "hi", &[], "hi!", &[]).is_empty()
+        );
+        // Mention splitting a surrogate pair (😀 is two UTF-16 units).
+        let split = [mention(1, "u1")];
+        assert!(
+            remap_styles_across_mentions(&styles, "\u{1F600}x", &split, "ab", &[], "cd", &[])
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn style_range_fits_requires_bounds_and_boundaries() {
+        assert!(style_range_fits("h\u{e9}llo", 0, 3));
+        assert!(!style_range_fits("h\u{e9}llo", 0, 2), "inside é");
+        assert!(!style_range_fits("hello", 2, 2), "empty");
+        assert!(!style_range_fits("hello", 3, 2), "reversed");
+        assert!(!style_range_fits("hello", 0, 6), "past the end");
     }
 }

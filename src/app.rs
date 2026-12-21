@@ -180,6 +180,7 @@ impl App {
         let timestamp_ms = msg.timestamp_ms;
         let expires_in_seconds = msg.expires_in_seconds;
         let expiration_start_ms = msg.expiration_start_ms;
+        let style_ranges = msg.style_ranges.clone();
 
         if !self.store.conversations.contains_key(conv_id) {
             return None;
@@ -226,6 +227,7 @@ impl App {
                 expires_in_seconds,
                 expiration_start_ms,
                 entry_seq,
+                &style_ranges,
             )
         };
         let was_duplicate = matches!(db_result, Ok(None));

@@ -417,8 +417,12 @@ fn try_send_edit(
     let wire = prepare_wire_text(app, text);
     app.autocomplete.pending_mentions.clear();
     app.db_warn_visible(
-        app.db
-            .update_message_body(&edit_conv_id, edit_ts, &display_markup.body),
+        app.db.update_message_body(
+            &edit_conv_id,
+            edit_ts,
+            &display_markup.body,
+            &display_markup.byte_ranges,
+        ),
         "update_message_body",
     );
     let now = Utc::now();

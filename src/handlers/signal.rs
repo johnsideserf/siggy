@@ -1256,15 +1256,19 @@ fn handle_edit_received(
         ));
         return;
     }
+    // EditReceived carries no text styles (from either engine), so the new
+    // body is unstyled: the old byte ranges must not land on it (#852), where
+    // they could also split a multi-byte character the renderer slices at.
     if let Some(conv) = app.store.conversations.get_mut(conv_id)
         && let Some(idx) = conv.find_msg_idx(target_timestamp)
     {
         conv.messages[idx].body = new_body.to_string();
+        conv.messages[idx].style_ranges.clear();
         conv.messages[idx].is_edited = true;
     }
     app.db_warn_visible(
         app.db
-            .update_message_body(conv_id, target_timestamp, new_body),
+            .update_message_body(conv_id, target_timestamp, new_body, &[]),
         "update_message_body",
     );
 }
@@ -1305,6 +1309,7 @@ fn handle_remote_delete(app: &mut App, conv_id: &str, sender: &str, target_times
         {
             m.is_deleted = true;
             m.body = "[deleted]".to_string();
+            m.style_ranges.clear();
             m.reactions.clear();
             m.image_path = None;
             m.image_lines = None;
