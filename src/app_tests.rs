@@ -2656,6 +2656,157 @@ fn reaction_targets_sender_id_for_group_member_without_contact(mut app: App) {
     assert_eq!(react_to(&mut app, GROUP_854, 2_000, "👍"), uuid);
 }
 
+/// A group message whose envelope named nobody (empty `source`) is kept in
+/// its group, shown from an unknown sender. The empty id never becomes a
+/// conversation, a contact or a cached name (#896 follow-up, KTD-2).
+#[rstest]
+fn group_message_without_sender_lands_in_group_as_unknown_sender(mut app: App) {
+    use crate::conversation_store::UNKNOWN_SENDER;
+    receive_group_msg(&mut app, "", None, 1_000);
+
+    let conv = &app.store.conversations[GROUP_854];
+    let msg = &conv.messages[conv.find_msg_idx(1_000).expect("message kept")];
+    assert_eq!(msg.body, "hi");
+    assert_eq!(msg.sender, UNKNOWN_SENDER);
+    assert_eq!(msg.sender_id, "", "no made-up author id");
+
+    assert_eq!(
+        app.store.conversations.keys().collect::<Vec<_>>(),
+        vec![GROUP_854],
+        "no 1:1 conversation for the missing sender"
+    );
+    assert!(!app.store.contact_names.contains_key(""));
+    assert!(!app.store.profile_names.contains_key(""));
+    assert!(!app.store.contact_names.contains_key(UNKNOWN_SENDER));
+    assert!(!app.store.profile_names.contains_key(UNKNOWN_SENDER));
+
+    // The placeholder is what a restart reloads too.
+    let rows = app.db.load_messages_page(GROUP_854, 50, 0).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].sender, UNKNOWN_SENDER);
+}
+
+/// Nobody can prove they wrote an unknown-sender message, so nobody may
+/// edit or delete it: not even a member whose profile name is the
+/// placeholder itself (the empty-id rows' legacy name match).
+#[rstest]
+fn unknown_sender_message_cannot_be_edited_or_deleted_by_name(mut app: App) {
+    use crate::conversation_store::UNKNOWN_SENDER;
+    const IMPOSTOR: &str = "+15550000009";
+    receive_group_msg(&mut app, IMPOSTOR, Some(UNKNOWN_SENDER), 500);
+    receive_group_msg(&mut app, "", None, 1_000);
+
+    app.handle_signal_event(SignalEvent::EditReceived {
+        conv_id: GROUP_854.to_string(),
+        sender: IMPOSTOR.to_string(),
+        sender_name: Some(UNKNOWN_SENDER.to_string()),
+        target_timestamp: 1_000,
+        new_body: "rewritten".to_string(),
+        mentions: vec![],
+        text_styles: vec![],
+        new_timestamp: 2_000,
+        is_outgoing: false,
+    });
+    app.handle_signal_event(SignalEvent::RemoteDeleteReceived {
+        conv_id: GROUP_854.to_string(),
+        sender: IMPOSTOR.to_string(),
+        target_timestamp: 1_000,
+    });
+
+    let conv = &app.store.conversations[GROUP_854];
+    let msg = &conv.messages[conv.find_msg_idx(1_000).expect("message kept")];
+    assert_eq!(msg.body, "hi");
+    assert!(!msg.is_edited && !msg.is_deleted);
+}
+
+/// Focus a fresh unknown-sender group message (a poll, so Vote is offered
+/// too) and return its timestamp.
+fn focus_unknown_sender_row(app: &mut App) -> i64 {
+    let ts = 1_000;
+    receive_group_msg(app, "", None, ts);
+    app.active_conversation = Some(GROUP_854.to_string());
+    let conv = app.store.conversations.get_mut(GROUP_854).unwrap();
+    let idx = conv.find_msg_idx(ts).expect("message kept");
+    conv.messages[idx].poll_data = Some(PollData {
+        question: "Lunch?".to_string(),
+        options: vec![PollOption {
+            id: 0,
+            text: "yes".to_string(),
+        }],
+        allow_multiple: false,
+        closed: false,
+    });
+    app.scroll.focused_index = Some(idx);
+    ts
+}
+
+const UNKNOWN_SENDER_REFUSAL_REACT: &str = "can't react: this message's sender is unknown";
+
+/// Every action that targets a message's author refuses an unknown-sender
+/// row with a status line, instead of sending a made-up target. (An empty
+/// sender_id would otherwise route to our own account, or to the
+/// placeholder name.)
+#[rstest]
+#[case::reply(ActionMenuHint::Reply, "can't reply: this message's sender is unknown")]
+#[case::react(ActionMenuHint::React, UNKNOWN_SENDER_REFUSAL_REACT)]
+#[case::edit(ActionMenuHint::Edit, "can't edit: this message's sender is unknown")]
+#[case::pin(
+    ActionMenuHint::PinToggle,
+    "can't pin: this message's sender is unknown"
+)]
+#[case::vote(ActionMenuHint::Vote, "can't vote: this message's sender is unknown")]
+fn unknown_sender_row_refuses_targeted_actions(
+    mut app: App,
+    #[case] hint: ActionMenuHint,
+    #[case] status: &str,
+) {
+    let ts = focus_unknown_sender_row(&mut app);
+
+    let send = app.execute_action_by_hint(hint);
+
+    assert!(send.is_none(), "nothing sent");
+    assert_eq!(app.status_message, status);
+    assert!(!app.has_overlay(), "no picker opened");
+    assert!(app.reply_target.is_none());
+    assert!(app.editing_message.is_none());
+    assert!(app.poll_vote.pending.is_none());
+    let conv = &app.store.conversations[GROUP_854];
+    let msg = &conv.messages[conv.find_msg_idx(ts).unwrap()];
+    assert!(!msg.is_pinned);
+    assert!(msg.reactions.is_empty());
+}
+
+/// The reaction send itself is refused too, for every way to pick an emoji
+/// (quick react, emoji picker), not only the picker's open.
+#[rstest]
+fn unknown_sender_row_refuses_reaction_send(mut app: App) {
+    let ts = focus_unknown_sender_row(&mut app);
+
+    assert!(app.prepare_reaction_send_emoji("👍").is_none());
+
+    assert_eq!(app.status_message, UNKNOWN_SENDER_REFUSAL_REACT);
+    let conv = &app.store.conversations[GROUP_854];
+    assert!(
+        conv.messages[conv.find_msg_idx(ts).unwrap()]
+            .reactions
+            .is_empty()
+    );
+}
+
+/// An incoming 1:1 message with no sender has no conversation to land in
+/// and nobody to answer: nothing is created (defence behind the parser,
+/// which already drops it).
+#[rstest]
+fn one_to_one_message_without_sender_creates_nothing(mut app: App) {
+    let m = make_msg_with_ts("", Some("hi"), None, false, 1_000);
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+    assert!(
+        app.store.conversations.is_empty(),
+        "got {:?}",
+        app.store.conversations.keys().collect::<Vec<_>>()
+    );
+}
+
 #[rstest]
 fn reaction_to_outgoing_message_targets_own_account(mut app: App) {
     let mut m = make_msg_with_ts("+10000000000", Some("mine"), Some(GROUP_854), true, 1_000);

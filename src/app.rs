@@ -1945,6 +1945,11 @@ impl App {
     /// Build a SendRequest::Reaction for an arbitrary emoji string.
     /// If the user already reacted with the same emoji, removes it instead (toggle behavior).
     pub(crate) fn prepare_reaction_send_emoji(&mut self, emoji: &str) -> Option<SendRequest> {
+        // The send itself refuses, whichever way the emoji was picked: an
+        // unknown sender has no id to target (#896 follow-up).
+        if crate::handlers::keys::refuse_unknown_sender(self, "react") {
+            return None;
+        }
         let conv_id = self.active_conversation.clone()?;
         let conv = self.store.conversations.get(&conv_id)?;
         let is_group = conv.is_group;
@@ -2128,7 +2133,10 @@ impl App {
             ActionMenuHint::Delete => keys::execute_delete_confirm(self),
             ActionMenuHint::PinToggle => keys::execute_pin_toggle(self),
             ActionMenuHint::Vote => {
-                // Vote on poll
+                // Vote on poll. A vote targets the poll's author.
+                if keys::refuse_unknown_sender(self, "vote") {
+                    return None;
+                }
                 if let Some(msg) = self.selected_message()
                     && let Some(ref poll) = msg.poll_data
                     && !poll.closed
