@@ -262,7 +262,8 @@ fn send_text(app: &mut App, raw_text: String) -> Option<SendRequest> {
         .map(|c| c.is_group)
         .unwrap_or(false);
 
-    let display_markup = crate::compose::parse_markup(&text);
+    let composed = compose_text(app, &text);
+    let display_markup = &composed.markup;
     let (display_body, outgoing_image_path) =
         build_outgoing_attachment_body(app, &display_markup.body, attachment.as_deref());
     // The stripped text is a suffix of display_body (an attachment prefix may
@@ -274,9 +275,9 @@ fn send_text(app: &mut App, raw_text: String) -> Option<SendRequest> {
         .map(|&(s, e, st)| (s + prefix_len, e + prefix_len, st))
         .collect();
 
-    let mention_ranges = picked_mention_ranges(app, &display_body, prefix_len);
+    let mention_ranges = composed.mention_ranges(prefix_len);
 
-    let wire = prepare_wire_text(app, &text);
+    let wire = composed.wire(app);
     app.autocomplete.pending_mentions.clear();
     // The raw body behind display_body: the wire body behind the same
     // attachment prefix, so re-resolving its mentions reproduces the body
@@ -374,91 +375,153 @@ fn send_text(app: &mut App, raw_text: String) -> Option<SendRequest> {
     })
 }
 
-/// The wire form of composer text: mention placeholders substituted, style
-/// markers stripped, and all offsets in wire-body coordinates.
-struct WireText {
-    body: String,
+/// The wire form of composer text: style markers stripped, mention
+/// placeholders substituted, and all offsets in wire-body coordinates.
+#[derive(Debug, PartialEq)]
+pub(crate) struct WireText {
+    pub(crate) body: String,
     /// Mention (UTF-16 offset, uuid) pairs.
-    mentions: Vec<(usize, String)>,
+    pub(crate) mentions: Vec<(usize, String)>,
     /// UTF-16 (start, length, style) ranges.
-    styles: Vec<(usize, usize, StyleType)>,
+    pub(crate) styles: Vec<(usize, usize, StyleType)>,
 }
 
-/// Build the wire form of composer text. Mentions are substituted first, then
-/// markup is parsed on the substituted text; the mention offsets shift left by
-/// one UTF-16 unit per marker char removed before them (all markers are ASCII).
-fn prepare_wire_text(app: &App, text: &str) -> WireText {
-    let (marked_body, marked_mentions) = app.prepare_outgoing_mentions(text);
-    let markup = crate::compose::parse_markup(&marked_body);
-    let mentions = marked_mentions
-        .into_iter()
-        .map(|(off, uuid)| {
-            let shift = markup.removed_utf16.iter().filter(|&&r| r < off).count();
-            (off - shift, uuid)
-        })
-        .collect();
-    WireText {
-        body: markup.body,
-        mentions,
-        styles: markup.utf16_ranges,
+/// Composer text read for sending: its markup parsed out, then its picked
+/// mentions bound in what is left (#882).
+pub(crate) struct Composed {
+    /// The text with its markup parsed out: the shown body and its styles.
+    pub(crate) markup: crate::compose::Markup,
+    /// The picked mentions bound in `markup.body`: (byte start, byte end,
+    /// index into the picks), in body order.
+    pub(crate) spans: Vec<(usize, usize, usize)>,
+}
+
+impl Composed {
+    /// The byte ranges of the bound mentions in a shown body that has
+    /// `prefix_len` bytes (an attachment prefix) before `markup.body`.
+    fn mention_ranges(&self, prefix_len: usize) -> Vec<(usize, usize)> {
+        self.spans
+            .iter()
+            .map(|&(start, end, _)| (start + prefix_len, end + prefix_len))
+            .collect()
     }
+
+    /// The wire form: each bound mention with a uuid becomes one U+FFFC
+    /// (a pick without one has nothing to mention and stays text), and
+    /// each style range moves to wire UTF-16 offsets around them.
+    pub(crate) fn wire(&self, app: &App) -> WireText {
+        let body = &self.markup.body;
+        let mentioned: Vec<(usize, usize, &str)> = self
+            .spans
+            .iter()
+            .filter_map(|&(start, end, pick)| {
+                let uuid = app.autocomplete.pending_mentions[pick].1.as_deref()?;
+                Some((start, end, uuid))
+            })
+            .collect();
+        let mut wire = String::with_capacity(body.len());
+        let mut mentions = Vec::with_capacity(mentioned.len());
+        let mut copied = 0;
+        for &(start, end, uuid) in &mentioned {
+            wire.push_str(&body[copied..start]);
+            mentions.push((wire.encode_utf16().count(), uuid.to_string()));
+            wire.push('\u{FFFC}');
+            copied = end;
+        }
+        wire.push_str(&body[copied..]);
+        // A body byte offset in wire UTF-16 units: each mention before it
+        // collapsed to one unit. No style range ends inside a bound
+        // mention (see `bound_mention_spans`), so a range over one covers
+        // its whole placeholder.
+        let to_wire = |b: usize| -> usize {
+            let lost: usize = mentioned
+                .iter()
+                .filter(|&&(_, end, _)| end <= b)
+                .map(|&(start, end, _)| body[start..end].encode_utf16().count() - 1)
+                .sum();
+            body[..b].encode_utf16().count() - lost
+        };
+        let styles = self
+            .markup
+            .byte_ranges
+            .iter()
+            .map(|&(start, end, style)| {
+                let ws = to_wire(start);
+                (ws, to_wire(end) - ws, style)
+            })
+            .collect();
+        WireText {
+            body: wire,
+            mentions,
+            styles,
+        }
+    }
+}
+
+/// Read composer `text` for sending (#882). Markup is parsed first, on the
+/// text as typed, and the picked mentions are bound in the stripped body
+/// after, so the shown message and the wire agree on both: a marker next
+/// to an `@Name` (`_@Bob_`) is a boundary exactly when it is a marker, and
+/// a literal one (`@Bob*x*`, no style) stays literal on both sides.
+pub(crate) fn compose_text(app: &App, text: &str) -> Composed {
+    let markup = crate::compose::parse_markup(text);
+    let spans = bound_mention_spans(app, &markup.body, &markup.byte_ranges);
+    Composed { markup, spans }
+}
+
+/// The picked mentions that bind in `body`, styled by `ranges` (byte
+/// ranges into `body`): `(start, end, pick)` in body order. A pick does
+/// not bind an `@Name`:
+/// - that a style range starts or ends inside, since the mention's one
+///   placeholder can't carry part of a style;
+/// - under monospace, which is literal text, like a code span: Signal
+///   clients don't render a mention inside monospace alike, and the `@`
+///   popup opens inside a code span too, so a pick there is no sure sign
+///   of a mention. Every client shows a monospace `@Name` the same way.
+fn bound_mention_spans(
+    app: &App,
+    body: &str,
+    ranges: &[(usize, usize, StyleType)],
+) -> Vec<(usize, usize, usize)> {
+    app.autocomplete.picked_mention_spans(body, |start, end| {
+        ranges.iter().all(|&(rs, re, style)| {
+            let cuts = (start < rs && rs < end) || (start < re && re < end);
+            let code = style == StyleType::Monospace && rs < end && start < re;
+            !cuts && !code
+        })
+    })
 }
 
 /// The composer text that edits a message whose caption is `caption`,
 /// styled by `ranges` (byte offsets into `caption`), with the caption's
-/// mentions already in the composer's picks (#880). Sent unchanged, it
-/// reproduces the caption, its styles and its mentions on both the display
-/// and the wire side. `None` when markup can't write the styles
-/// losslessly (see [`crate::compose::to_markup`]) or a marker would split
-/// a mention's `@Name`.
+/// mentions already in the composer's picks and `shown` their byte spans
+/// in `caption` (#880). Sent unchanged, it reproduces the caption and its
+/// styles on both the display and the wire side, and binds the mentions
+/// shown (or at least those the plain caption would). `None` when markup
+/// can't write the styles losslessly (see [`crate::compose::to_markup`])
+/// or would keep a mention from binding: a marker inside its `@Name`, or
+/// monospace over it (#882).
 pub(crate) fn edit_markup(
     app: &App,
     caption: &str,
     ranges: &[(usize, usize, StyleType)],
+    shown: &[(usize, usize)],
 ) -> Option<String> {
     let text = crate::compose::to_markup(caption, ranges)?;
-    // The wire side: each mention collapses to one placeholder, so a style
-    // offset moves left by what the mentions before it lose.
-    let (plain_wire, plain_mentions) = app.prepare_outgoing_mentions(caption);
-    let spans: Vec<(usize, usize)> = app
-        .autocomplete
-        .picked_mention_spans(caption, 0)
-        .into_iter()
-        .filter(|&(_, _, pick)| app.autocomplete.pending_mentions[pick].1.is_some())
-        .map(|(start, end, _)| (start, end))
-        .collect();
-    let to_wire = |b: usize| -> Option<usize> {
-        if spans.iter().any(|&(s, e)| s < b && b < e) {
-            return None;
-        }
-        let lost: usize = spans
-            .iter()
-            .filter(|&&(_, e)| e <= b)
-            .map(|&(s, e)| caption[s..e].encode_utf16().count() - 1)
-            .sum();
-        Some(caption[..b].encode_utf16().count() - lost)
+    // `text` parses back to `caption` styled by `ranges`, so sending it
+    // binds what `compose_text` binds in `caption` under those styles.
+    let mentioned = |composed: Composed| -> Vec<(usize, usize)> {
+        composed
+            .spans
+            .into_iter()
+            .filter(|&(_, _, pick)| app.autocomplete.pending_mentions[pick].1.is_some())
+            .map(|(start, end, _)| (start, end))
+            .collect()
     };
-    let mut sorted = ranges.to_vec();
-    sorted.sort_by_key(|&(s, e, _)| (s, e));
-    let mut expected = Vec::with_capacity(sorted.len());
-    for (start, end, style) in sorted {
-        let (ws, we) = (to_wire(start)?, to_wire(end)?);
-        expected.push((ws, we - ws, style));
-    }
-    let wire = prepare_wire_text(app, &text);
-    (wire.body == plain_wire && wire.mentions == plain_mentions && wire.styles == expected)
-        .then_some(text)
-}
-
-/// Byte ranges of the picked mentions' `@Name` in `display_body`, found at
-/// or after byte `from` (past an attachment prefix, whose file name could
-/// contain one), in body order. Matched as the wire body's are (#876).
-fn picked_mention_ranges(app: &App, display_body: &str, from: usize) -> Vec<(usize, usize)> {
-    app.autocomplete
-        .picked_mention_spans(display_body, from)
-        .into_iter()
-        .map(|(start, end, _)| (start, end))
-        .collect()
+    let styled = mentioned(compose_text(app, &text));
+    let mut shown = shown.to_vec();
+    shown.sort_unstable();
+    (styled == shown || styled == mentioned(compose_text(app, caption))).then_some(text)
 }
 
 /// The stored raw body and mentions of a composed message: `wire`'s body
@@ -507,7 +570,8 @@ fn try_send_edit(
     let attachment_prefix = text_row.and_then(|msg| {
         outgoing_attachment_prefix(&msg.body, msg.image_path.as_deref()).map(str::to_string)
     });
-    let display_markup = crate::compose::parse_markup(text);
+    let composed = compose_text(app, text);
+    let display_markup = &composed.markup;
     let display_body = match &attachment_prefix {
         Some(prefix) if display_markup.body.is_empty() => prefix.clone(),
         Some(prefix) => format!("{prefix} {}", display_markup.body),
@@ -521,8 +585,8 @@ fn try_send_edit(
         .iter()
         .map(|&(s, e, st)| (s + prefix_len, e + prefix_len, st))
         .collect();
-    let mention_ranges = picked_mention_ranges(app, &display_body, prefix_len);
-    let wire = prepare_wire_text(app, text);
+    let mention_ranges = composed.mention_ranges(prefix_len);
+    let wire = composed.wire(app);
     app.autocomplete.pending_mentions.clear();
     // The edit's raw body + mentions replace the old ones (none clears
     // them), so a mention rebuild re-resolves the edit, not the text it

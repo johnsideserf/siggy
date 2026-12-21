@@ -81,7 +81,7 @@ pub(crate) fn execute_edit(app: &mut App) -> Option<SendRequest> {
         // Each shown mention becomes a pick of the name it shows, which the
         // send path binds back to its `@Name` (#876). Picks left from a
         // draft the edit replaces are dropped with it.
-        let picks: Vec<(String, Option<String>)> = crate::conversation_store::shown_mentions(
+        let shown: Vec<(usize, usize, &str)> = crate::conversation_store::shown_mentions(
             &msg.body,
             msg.body_raw.as_deref(),
             &msg.mentions,
@@ -90,8 +90,18 @@ pub(crate) fn execute_edit(app: &mut App) -> Option<SendRequest> {
         )
         .into_iter()
         .filter(|&(start, end, _)| start >= caption_start && end > start + 1)
-        .map(|(start, end, uuid)| (msg.body[start + 1..end].to_string(), Some(uuid.to_string())))
         .collect();
+        let picks: Vec<(String, Option<String>)> = shown
+            .iter()
+            .map(|&(start, end, uuid)| {
+                (msg.body[start + 1..end].to_string(), Some(uuid.to_string()))
+            })
+            .collect();
+        // Where they sit in the caption, for the markup to bind them there.
+        let shown: Vec<(usize, usize)> = shown
+            .iter()
+            .map(|&(start, end, _)| (start - caption_start, end - caption_start))
+            .collect();
         // The caption's styles, written back as markup (#880). A range
         // reaching into the attachment prefix (or a malformed one) can't be.
         let ranges: Option<Vec<_>> = msg
@@ -106,7 +116,7 @@ pub(crate) fn execute_edit(app: &mut App) -> Option<SendRequest> {
             let conv_id = conv_id.clone();
             app.autocomplete.pending_mentions = picks;
             let body = match ranges
-                .and_then(|r| crate::handlers::input::edit_markup(app, &caption, &r))
+                .and_then(|r| crate::handlers::input::edit_markup(app, &caption, &r, &shown))
             {
                 Some(marked) => marked,
                 None => {

@@ -3069,18 +3069,18 @@ fn apply_mention_autocomplete(mut app: App) {
 fn prepare_outgoing_mentions(mut app: App) {
     app.autocomplete.pending_mentions = vec![("Alice".to_string(), Some("uuid-alice".to_string()))];
 
-    let (wire, mentions) = app.prepare_outgoing_mentions("Hey @Alice what's up");
-    assert_eq!(wire, "Hey \u{FFFC} what's up");
-    assert_eq!(mentions.len(), 1);
-    assert_eq!(mentions[0].0, 4); // UTF-16 offset of U+FFFC
-    assert_eq!(mentions[0].1, "uuid-alice");
+    let wire = crate::handlers::input::compose_text(&app, "Hey @Alice what's up").wire(&app);
+    assert_eq!(wire.body, "Hey \u{FFFC} what's up");
+    assert_eq!(wire.mentions.len(), 1);
+    assert_eq!(wire.mentions[0].0, 4); // UTF-16 offset of U+FFFC
+    assert_eq!(wire.mentions[0].1, "uuid-alice");
 }
 
 #[rstest]
 fn prepare_outgoing_no_pending_mentions(app: App) {
-    let (wire, mentions) = app.prepare_outgoing_mentions("Hello world");
-    assert_eq!(wire, "Hello world");
-    assert!(mentions.is_empty());
+    let wire = crate::handlers::input::compose_text(&app, "Hello world").wire(&app);
+    assert_eq!(wire.body, "Hello world");
+    assert!(wire.mentions.is_empty());
 }
 
 #[rstest]
@@ -11843,7 +11843,8 @@ fn picks_876(picks: &[(&str, &str)]) -> Vec<(String, Option<String>)> {
 /// Wire body and mentions of `text` composed with `picks`.
 fn wire_876(app: &mut App, text: &str, picks: &[(&str, &str)]) -> (String, Vec<(usize, String)>) {
     app.autocomplete.pending_mentions = picks_876(picks);
-    app.prepare_outgoing_mentions(text)
+    let wire = crate::handlers::input::compose_text(app, text).wire(app);
+    (wire.body, wire.mentions)
 }
 
 /// Send `text` with `picks`; the local echo's highlighted mention texts.
@@ -11957,8 +11958,8 @@ fn a_typed_name_that_was_not_picked_stays_plain_text(mut app: App) {
 fn a_picked_mention_inside_markup_still_binds(mut app: App) {
     let picks = &[("Al", AL_UUID_876)];
     let (wire, mentions) = wire_876(&mut app, "*@Al*", picks);
-    assert_eq!(wire, "*\u{FFFC}*");
-    assert_eq!(mentions, vec![(1, AL_UUID_876.to_string())]);
+    assert_eq!(wire, "\u{FFFC}");
+    assert_eq!(mentions, vec![(0, AL_UUID_876.to_string())]);
 }
 
 // --- starting an edit restores the message's picked mentions ---
@@ -12299,8 +12300,6 @@ fn edit_by_key_round_trips_styles_and_mentions_together() {
         ("Alice".to_string(), Some(ALICE_UUID_867.to_string())),
         ("Bob".to_string(), Some(BOB_UUID_852.to_string())),
     ];
-    // Not `_@Bob_`: a `_` right after a name never binds the mention, on
-    // the first send either (see the boundary test below).
     let text = "*hi @Alice* and ~@Bob~ ok";
     let ts = compose_852(&mut app, text);
     let expect = |req: &SendRequest| {
@@ -12408,12 +12407,12 @@ fn edit_by_key_of_unwritable_styles_loads_plain_text(
     assert!(msg_852(&app, "+1", ts).style_ranges.is_empty());
 }
 
-/// A marker that would break a mention's binding: inside its `@Name`
-/// (bold on "Alice" but not its "@"), or a `_` right after the name,
-/// which the mention rule reads as part of a longer word.
+/// Markup that would break a mention's binding: a marker inside its
+/// `@Name` (bold on "Alice" but not its "@"), or monospace over it (as a
+/// message from another device may carry), which keeps it text (#882).
 #[rstest]
 #[case::inside_the_name((4, 9, StyleType::Bold))]
-#[case::italic_closer_after_the_name((3, 9, StyleType::Italic))]
+#[case::monospace_over_the_name((3, 9, StyleType::Monospace))]
 fn edit_by_key_with_a_marker_that_breaks_a_mention_loads_plain_text(
     #[case] range: (usize, usize, StyleType),
 ) {
@@ -12767,6 +12766,240 @@ fn a_new_message_still_converts_every_shortcode() {
         msg_852(&app, "+1", ts).body,
         format!("I {} it", emoji_883(":heart:"))
     );
+}
+
+// --- #882: a picked mention wrapped in style markers ---
+
+/// A message's wire (body, mentions, styles), owned.
+type Wire882 = (String, Vec<(usize, String)>, Vec<(usize, usize, StyleType)>);
+
+/// Send `text` in the 1:1 with "+1" with Bob picked; the request's wire and
+/// the local echo's timestamp.
+fn send_with_bob_882(app: &mut App, text: &str) -> (Wire882, i64) {
+    app.store
+        .uuid_to_name
+        .insert(BOB_UUID_852.to_string(), "Bob".to_string());
+    app.autocomplete.pending_mentions = vec![("Bob".to_string(), Some(BOB_UUID_852.to_string()))];
+    if !app.store.conversations.contains_key("+1") {
+        app.store
+            .get_or_create_conversation("+1", "Alice", false, &app.db);
+    }
+    app.active_conversation = Some("+1".to_string());
+    app.input.buffer = text.to_string();
+    app.input.cursor = app.input.buffer.len();
+    let Some(SendRequest::Message {
+        body,
+        mentions,
+        text_styles,
+        ..
+    }) = app.handle_input()
+    else {
+        panic!("expected SendRequest::Message");
+    };
+    let ts = app.store.conversations["+1"]
+        .messages
+        .last()
+        .unwrap()
+        .timestamp_ms;
+    ((body, mentions, text_styles), ts)
+}
+
+/// Edit the message at `ts` by key and send it unchanged: the composer text
+/// the edit loaded, and the edit's wire.
+fn unchanged_edit_882(app: &mut App, ts: i64) -> (String, Wire882) {
+    start_edit_by_key(app, ts);
+    let loaded = app.input.buffer.clone();
+    let req = send_edit_req_880(app);
+    let (body, mentions, styles) = edit_wire_880(&req);
+    (loaded, (body.to_string(), mentions.clone(), styles.clone()))
+}
+
+/// The shown (body, mention texts, styled texts) of `msg`.
+fn shown_882(msg: &DisplayMessage) -> (String, Vec<String>, Vec<(String, StyleType)>) {
+    (
+        msg.body.clone(),
+        mention_texts_867(msg)
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        styled_texts_867(msg)
+            .into_iter()
+            .map(|(t, st)| (t.to_string(), st))
+            .collect(),
+    )
+}
+
+/// Each style marker around a picked mention binds it (the `_` closer
+/// right after the name used not to), with the mention and the style over
+/// the same placeholder on the wire. The same holds after a restart and
+/// through an unchanged edit started by key.
+#[rstest]
+#[case::italic("hi _@Bob_ ok", StyleType::Italic, "hi \u{FFFC} ok", 3, (3, 1), "@Bob")]
+#[case::italic_alone("_@Bob_", StyleType::Italic, "\u{FFFC}", 0, (0, 1), "@Bob")]
+#[case::italic_span_ends_on_name("_hi @Bob_ ok", StyleType::Italic, "hi \u{FFFC} ok", 3, (0, 4), "hi @Bob")]
+#[case::italic_span_starts_on_name("_@Bob hi_", StyleType::Italic, "\u{FFFC} hi", 0, (0, 4), "@Bob hi")]
+#[case::bold("hi *@Bob* ok", StyleType::Bold, "hi \u{FFFC} ok", 3, (3, 1), "@Bob")]
+#[case::strikethrough("hi ~@Bob~ ok", StyleType::Strikethrough, "hi \u{FFFC} ok", 3, (3, 1), "@Bob")]
+#[case::spoiler("hi ||@Bob|| ok", StyleType::Spoiler, "hi \u{FFFC} ok", 3, (3, 1), "@Bob")]
+#[case::spoiler_alone("||@Bob||", StyleType::Spoiler, "\u{FFFC}", 0, (0, 1), "@Bob")]
+fn a_styled_mention_binds_on_send_reload_and_edit(
+    #[case] text: &str,
+    #[case] style: StyleType,
+    #[case] wire_body: &str,
+    #[case] mention_at: usize,
+    #[case] wire_style: (usize, usize),
+    #[case] styled_text: &str,
+) {
+    let (mut app, db_path) = app_with_file_db();
+    let expected_wire: Wire882 = (
+        wire_body.to_string(),
+        vec![(mention_at, BOB_UUID_852.to_string())],
+        vec![(wire_style.0, wire_style.1, style)],
+    );
+    let body = parse_markup_body_882(text);
+    let expected_shown = (
+        body.clone(),
+        vec!["@Bob".to_string()],
+        vec![(styled_text.to_string(), style)],
+    );
+
+    let (wire, ts) = send_with_bob_882(&mut app, text);
+    assert_eq!(wire, expected_wire, "first send");
+    assert_eq!(shown_882(msg_852(&app, "+1", ts)), expected_shown);
+
+    let (loaded, wire) = unchanged_edit_882(&mut app, ts);
+    assert_eq!(loaded, text, "edit loads the markup back");
+    assert!(
+        !app.status_message.contains("styles"),
+        "{}",
+        app.status_message
+    );
+    assert_eq!(wire, expected_wire, "edit");
+    assert_eq!(shown_882(msg_852(&app, "+1", ts)), expected_shown);
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    fresh
+        .store
+        .uuid_to_name
+        .insert(BOB_UUID_852.to_string(), "Bob".to_string());
+    assert_eq!(
+        shown_882(msg_852(&fresh, "+1", ts)),
+        expected_shown,
+        "reload"
+    );
+    let (loaded, wire) = unchanged_edit_882(&mut fresh, ts);
+    assert_eq!(loaded, text, "edit after reload loads the markup back");
+    assert_eq!(wire, expected_wire, "edit after reload");
+    assert_eq!(shown_882(msg_852(&fresh, "+1", ts)), expected_shown);
+}
+
+fn parse_markup_body_882(text: &str) -> String {
+    crate::compose::parse_markup(text).body
+}
+
+/// Monospace is literal text, like a code span: a picked `@Name` inside
+/// one stays text on the wire and on screen, so every client shows the
+/// same monospace `@Bob` and nobody is notified. One outside it binds.
+#[rstest]
+#[case::alone("`@Bob`", "@Bob", vec![], vec![(0, 4)])]
+#[case::in_a_span("hi `ping @Bob` ok", "hi ping @Bob ok", vec![], vec![(3, 9)])]
+#[case::second_one_outside("`@Bob` and @Bob", "@Bob and \u{FFFC}", vec![9], vec![(0, 4)])]
+fn a_mention_inside_monospace_stays_text(
+    #[case] text: &str,
+    #[case] wire_body: &str,
+    #[case] mention_at: Vec<usize>,
+    #[case] mono: Vec<(usize, usize)>,
+) {
+    let (mut app, db_path) = app_with_file_db();
+    let expected_wire: Wire882 = (
+        wire_body.to_string(),
+        mention_at
+            .iter()
+            .map(|&at| (at, BOB_UUID_852.to_string()))
+            .collect(),
+        mono.iter()
+            .map(|&(s, l)| (s, l, StyleType::Monospace))
+            .collect(),
+    );
+    let (wire, ts) = send_with_bob_882(&mut app, text);
+    assert_eq!(wire, expected_wire);
+    let live = msg_852(&app, "+1", ts).clone();
+    assert_eq!(live.body, parse_markup_body_882(text));
+    // On screen, the mention highlight matches the wire: only an @Bob
+    // outside the monospace span is one.
+    let highlighted: Vec<(usize, usize)> = live.mention_ranges.clone();
+    assert_eq!(highlighted.len(), mention_at.len());
+    for &(s, _) in &highlighted {
+        assert!(
+            !live
+                .style_ranges
+                .iter()
+                .any(|&(ms, me, st)| st == StyleType::Monospace && ms <= s && s < me),
+            "mention highlighted inside monospace"
+        );
+    }
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    fresh
+        .store
+        .uuid_to_name
+        .insert(BOB_UUID_852.to_string(), "Bob".to_string());
+    assert_eq!(msg_852(&fresh, "+1", ts).mention_ranges, highlighted);
+    assert_eq!(msg_852(&fresh, "+1", ts).style_ranges, live.style_ranges);
+    let (loaded, wire) = unchanged_edit_882(&mut fresh, ts);
+    assert_eq!(loaded, text);
+    assert_eq!(wire, expected_wire, "edit after reload");
+}
+
+/// A marker inside the `@Name` cuts the mention: it stays text on the wire
+/// and is not highlighted on screen either.
+#[rstest]
+fn a_marker_inside_the_name_leaves_it_text_on_both_sides() {
+    let (mut app, _db_path) = app_with_file_db();
+    let (wire, ts) = send_with_bob_882(&mut app, "hi @*Bob*");
+    assert_eq!(
+        wire,
+        ("hi @Bob".to_string(), vec![], vec![(4, 3, StyleType::Bold)])
+    );
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, "hi @Bob");
+    assert!(live.mention_ranges.is_empty(), "highlighted but not sent");
+}
+
+/// Markers are read on the text as typed, then the mention is bound, so a
+/// marker that is literal on screen stays literal on the wire: `@Bob*x*`
+/// is not bold (a letter precedes the `*`), even though the placeholder
+/// that replaces `@Bob` on the wire is not a letter.
+#[rstest]
+fn a_literal_marker_after_a_mention_stays_literal_on_the_wire() {
+    let (mut app, _db_path) = app_with_file_db();
+    let (wire, ts) = send_with_bob_882(&mut app, "@Bob*x*");
+    assert_eq!(
+        wire,
+        (
+            "\u{FFFC}*x*".to_string(),
+            vec![(0, BOB_UUID_852.to_string())],
+            vec![]
+        )
+    );
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, "@Bob*x*");
+    assert!(live.style_ranges.is_empty());
+    assert_eq!(mention_texts_867(live), vec!["@Bob"]);
+}
+
+/// A literal `_` (not a closing marker) right after the name still reads
+/// as part of a longer word.
+#[rstest]
+#[case("hi @Bob_jr")]
+#[case("_x @Bob_jr_")]
+fn a_literal_underscore_after_the_name_still_blocks_the_mention(#[case] text: &str) {
+    let (mut app, _db_path) = app_with_file_db();
+    let (wire, ts) = send_with_bob_882(&mut app, text);
+    assert!(wire.1.is_empty(), "{wire:?}");
+    assert!(msg_852(&app, "+1", ts).mention_ranges.is_empty());
 }
 // --- U16 PR D (#643): profile names for non-contacts ---
 //

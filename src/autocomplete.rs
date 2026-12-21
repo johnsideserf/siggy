@@ -73,22 +73,28 @@ impl AutocompleteState {
         self.index = 0;
     }
 
-    /// Where each picked mention's `@Name` sits in `text`, at or after byte
-    /// `from`: `(byte_start, byte_end, index into pending_mentions)`, in
-    /// text order (#876).
+    /// Where each picked mention's `@Name` sits in `text`:
+    /// `(byte_start, byte_end, index into pending_mentions)`, in text
+    /// order (#876).
     ///
     /// The composer records only which names were picked, not where (the
     /// buffer is edited freely afterwards), so each pick claims the first
     /// free `@Name` that stands as a whole word: the `@` not preceded by a
-    /// letter or digit, the name not followed by one (or `_`). Longer names
+    /// letter or digit, the name not followed by one (or `_`; see
+    /// `is_whole_mention` for where style markers fit in). Longer names
     /// claim first and no span is claimed twice, so `@Al` never binds
     /// inside `@Alice` or `@Al Smith`, a name picked twice binds two
     /// mentions, and an `@Name` nobody picked stays text. When one name
     /// was picked once but appears twice, the first appearance binds.
-    pub fn picked_mention_spans(&self, text: &str, from: usize) -> Vec<(usize, usize, usize)> {
-        let Some(tail) = text.get(from..) else {
-            return Vec::new();
-        };
+    ///
+    /// Only an `@Name` span `(byte_start, byte_end)` that `allowed`
+    /// accepts is free to claim: one it refuses stays text, and the pick
+    /// may claim a later appearance (#882).
+    pub fn picked_mention_spans(
+        &self,
+        text: &str,
+        allowed: impl Fn(usize, usize) -> bool,
+    ) -> Vec<(usize, usize, usize)> {
         let mut order: Vec<usize> = (0..self.pending_mentions.len()).collect();
         order.sort_by_key(|&i| std::cmp::Reverse(self.pending_mentions[i].0.len()));
         let mut spans: Vec<(usize, usize, usize)> = Vec::new();
@@ -98,11 +104,12 @@ impl AutocompleteState {
                 continue;
             }
             let needle = format!("@{name}");
-            let free = tail
+            let free = text
                 .match_indices(&needle)
-                .map(|(pos, _)| (from + pos, from + pos + needle.len()))
+                .map(|(pos, _)| (pos, pos + needle.len()))
                 .find(|&(start, end)| {
                     is_whole_mention(text, start, end)
+                        && allowed(start, end)
                         && !spans.iter().any(|&(s, e, _)| start < e && s < end)
                 });
             if let Some((start, end)) = free {
@@ -116,6 +123,9 @@ impl AutocompleteState {
 
 /// Whether `text[start..end]` (an `@Name`) is a whole word: no letter or
 /// digit right before the `@`, and none (nor `_`) right after the name.
+/// The send path binds mentions in the text with its style markers already
+/// stripped (#882), so a `_` here is a literal one: `_@Bob_` binds, while
+/// `@Bob_jr` stays text.
 fn is_whole_mention(text: &str, start: usize, end: usize) -> bool {
     let before_ok = text[..start]
         .chars()
