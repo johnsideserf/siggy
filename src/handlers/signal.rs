@@ -1323,20 +1323,22 @@ fn sender_may_mutate(app: &App, conv_id: &str, target_timestamp: i64, sender: &s
             // touch our own messages.
             return sender == app.account;
         }
+        // A message whose envelope named nobody (#896 follow-up, and rows
+        // stored before #904 under the made-up id "unknown"): no one can
+        // prove authorship, and the placeholder is not anyone's name or id.
+        if crate::conversation_store::is_unknown_sender(msg_sender, msg_sender_id) {
+            return false;
+        }
         // Incoming message: the mutating sender must be its author, matched
         // by wire id only. Display names are user-chosen and not unique, so
         // a same-name group member must not pass (#862).
         if !msg_sender_id.is_empty() {
             return app.store.same_account(msg_sender_id, sender);
         }
-        // A message whose envelope named nobody (#896 follow-up): no one
-        // can prove authorship, and the placeholder is not anyone's name.
-        if msg_sender == crate::conversation_store::UNKNOWN_SENDER {
-            return false;
-        }
         // Rows from before the sender_id column (schema v6), and demo data,
-        // carry only the display name: keep the old name match for those,
-        // as message_author_id does for reaction targets.
+        // carry only the display name: keep the old name match for those.
+        // (Looser than `message_author_id`, which names a legacy group
+        // row's author only when one person has that name.)
         msg_sender == sender || app.store.person_name(sender) == Some(msg_sender)
     };
     let in_memory = app.store.conversations.get(conv_id).is_some_and(|conv| {

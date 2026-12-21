@@ -41,14 +41,22 @@ use crate::list_overlay::{ListKeyAction, classify_list_key};
 // idempotent no-op, which is why one implementation serves all three sites.
 // ---------------------------------------------------------------------------
 
-/// Refuse `action` on the focused message when its sender is unknown
-/// (#896 follow-up), saying so on the status line. True when refused.
+/// Wire id of the focused message's author, for an action addressed to
+/// them; `None` when it can't be named
+/// ([`ConversationStore::message_author_id`](crate::conversation_store::ConversationStore::message_author_id)).
+pub(crate) fn focused_author(app: &App) -> Option<String> {
+    let conv_id = app.active_conversation.as_deref()?;
+    let msg = app.selected_message()?;
+    app.store.message_author_id(conv_id, msg, &app.account)
+}
+
+/// Refuse `action` on the focused message when its author can't be named:
+/// a sender the envelope left out (#896 follow-up), or a pre-schema-v6
+/// group row whose display name matches nobody or several people (#904
+/// follow-up). Says so on the status line. True when refused.
 pub(crate) fn refuse_unknown_sender(app: &mut App, action: &str) -> bool {
     use crate::conversation_store::DisplayMessage;
-    if app
-        .selected_message()
-        .is_some_and(DisplayMessage::has_unknown_sender)
-    {
+    if app.selected_message().is_some() && focused_author(app).is_none() {
         app.status_message = DisplayMessage::unknown_sender_refusal(action);
         return true;
     }
@@ -63,8 +71,8 @@ pub(crate) fn execute_reply(app: &mut App) -> Option<SendRequest> {
     if let Some(msg) = app.selected_message()
         && !msg.is_system
         && !msg.is_deleted
+        && let Some(phone) = focused_author(app)
     {
-        let phone = msg.route_author(&app.account).to_string();
         let snippet: String = if msg.body.chars().count() > 50 {
             format!("{}…", msg.body.chars().take(50).collect::<String>())
         } else {
@@ -227,7 +235,7 @@ pub(crate) fn execute_pin_toggle(app: &mut App) -> Option<SendRequest> {
     }
     let was_pinned = msg.is_pinned;
     let target_timestamp = msg.timestamp_ms;
-    let target_author = msg.route_author(&app.account).to_string();
+    let target_author = focused_author(app)?;
     let conv_id = app.active_conversation.clone()?;
     let is_group = app
         .store

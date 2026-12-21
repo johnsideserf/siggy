@@ -2807,6 +2807,338 @@ fn one_to_one_message_without_sender_creates_nothing(mut app: App) {
     );
 }
 
+// --- Legacy rows: no sender_id (before schema v6) ---
+//
+// Rows written by v0.1.0-v0.5.0 carry the author's display name but an
+// empty sender_id. Nothing addressed to the author of someone else's
+// message may name our own account (#904 follow-up).
+
+const LEGACY_PEER: &str = "+15550000001";
+
+/// Store a pre-v6 row (display name `sender`, no sender_id) as a v0.5.0
+/// database holds it, load the conversation back from the DB, mark it a
+/// poll so Vote is offered, and focus it. Returns its timestamp.
+fn focus_legacy_row(app: &mut App, conv_id: &str, is_group: bool, sender: &str) -> i64 {
+    focus_stored_row(app, conv_id, is_group, sender, "")
+}
+
+/// [`focus_legacy_row`] for a row stored with `sender_id` (no status: an
+/// incoming row, or a legacy `you` row).
+fn focus_stored_row(
+    app: &mut App,
+    conv_id: &str,
+    is_group: bool,
+    sender: &str,
+    sender_id: &str,
+) -> i64 {
+    let ts = 1_000;
+    app.store
+        .get_or_create_conversation(conv_id, "Chat", is_group, &app.db);
+    app.db
+        .insert_message_full(
+            conv_id,
+            sender,
+            "2026-03-01T00:00:00Z",
+            "hi",
+            false,
+            None,
+            ts,
+            sender_id,
+            None,
+            None,
+            None,
+            0,
+            0,
+            0,
+            &[],
+            false,
+        )
+        .unwrap();
+    let rows = app.db.load_messages_page(conv_id, 50, 0).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].sender_id, sender_id);
+    let conv = app.store.conversations.get_mut(conv_id).unwrap();
+    conv.messages = rows;
+    conv.messages[0].poll_data = Some(PollData {
+        question: "Lunch?".to_string(),
+        options: vec![PollOption {
+            id: 0,
+            text: "yes".to_string(),
+        }],
+        allow_multiple: false,
+        closed: false,
+    });
+    app.active_conversation = Some(conv_id.to_string());
+    app.scroll.focused_index = Some(0);
+    ts
+}
+
+/// The author id `hint` addresses on the focused message, or `None` when
+/// the action was refused.
+fn targeted_author(app: &mut App, hint: ActionMenuHint) -> Option<String> {
+    let send = app.execute_action_by_hint(hint);
+    match hint {
+        ActionMenuHint::Reply => app.reply_target.as_ref().map(|t| t.0.clone()),
+        ActionMenuHint::React => {
+            assert!(send.is_none());
+            // The picker opens; the send itself carries the target.
+            if !app.has_overlay() {
+                return None;
+            }
+            app.close_overlay();
+            match app.prepare_reaction_send_emoji("👍") {
+                Some(SendRequest::Reaction { target_author, .. }) => Some(target_author),
+                _ => None,
+            }
+        }
+        ActionMenuHint::PinToggle => app
+            .pin_duration
+            .pending
+            .as_ref()
+            .map(|p| p.target_author.clone()),
+        ActionMenuHint::Vote => app
+            .poll_vote
+            .pending
+            .as_ref()
+            .map(|p| p.poll_author.clone()),
+        _ => unreachable!("not an author-targeted action"),
+    }
+}
+
+fn two_contacts(app: &mut App, second_name: &str) {
+    app.handle_signal_event(SignalEvent::ContactList(vec![
+        Contact {
+            number: Some(LEGACY_PEER.to_string()),
+            name: Some("Alice".to_string()),
+            uuid: None,
+            username: None,
+        },
+        Contact {
+            number: Some("+15550000002".to_string()),
+            name: Some(second_name.to_string()),
+            uuid: None,
+            username: None,
+        },
+    ]));
+}
+
+/// In a 1:1 every incoming message is the peer's: the conversation id
+/// names the author, whatever the stored display name says (here none of
+/// the contacts' names, which no lookup could resolve).
+#[rstest]
+fn legacy_row_in_one_to_one_targets_the_peer(
+    mut app: App,
+    #[values(
+        ActionMenuHint::Reply,
+        ActionMenuHint::React,
+        ActionMenuHint::PinToggle,
+        ActionMenuHint::Vote
+    )]
+    hint: ActionMenuHint,
+) {
+    two_contacts(&mut app, "Alice");
+    focus_legacy_row(&mut app, LEGACY_PEER, false, "Ally");
+
+    assert_eq!(
+        targeted_author(&mut app, hint).as_deref(),
+        Some(LEGACY_PEER),
+        "status: {}",
+        app.status_message
+    );
+}
+
+/// In a group, a display name only one known person has names that
+/// person. A group whose name is the same string is not a person.
+#[rstest]
+fn legacy_row_in_group_with_unique_name_targets_that_contact(
+    mut app: App,
+    #[values(
+        ActionMenuHint::Reply,
+        ActionMenuHint::React,
+        ActionMenuHint::PinToggle,
+        ActionMenuHint::Vote
+    )]
+    hint: ActionMenuHint,
+) {
+    two_contacts(&mut app, "Bob");
+    app.handle_signal_event(SignalEvent::GroupList(vec![Group {
+        id: "group-named-alice".to_string(),
+        name: "Alice".to_string(),
+        members: vec![],
+        member_uuids: vec![],
+    }]));
+    focus_legacy_row(&mut app, GROUP_854, true, "Alice");
+
+    assert_eq!(
+        targeted_author(&mut app, hint).as_deref(),
+        Some(LEGACY_PEER),
+        "status: {}",
+        app.status_message
+    );
+}
+
+/// A display name two people share, or one nobody has (e.g. the masked
+/// number pre-v6 builds stored for a member with no name), names nobody:
+/// the action is refused, never aimed at our own account or a name.
+#[rstest]
+fn legacy_row_in_group_with_ambiguous_or_unknown_name_is_refused(
+    mut app: App,
+    #[values("Alice", "+1***4321")] sender: &str,
+    #[values(
+        (ActionMenuHint::Reply, "reply"),
+        (ActionMenuHint::React, "react"),
+        (ActionMenuHint::PinToggle, "pin"),
+        (ActionMenuHint::Vote, "vote")
+    )]
+    case: (ActionMenuHint, &str),
+) {
+    let (hint, action) = case;
+    two_contacts(&mut app, "Alice");
+    let ts = focus_legacy_row(&mut app, GROUP_854, true, sender);
+
+    assert_eq!(targeted_author(&mut app, hint), None);
+    assert_eq!(
+        app.status_message,
+        format!("can't {action}: this message's sender is unknown")
+    );
+    assert!(!app.has_overlay(), "no picker opened");
+    let conv = &app.store.conversations[GROUP_854];
+    let msg = &conv.messages[conv.find_msg_idx(ts).unwrap()];
+    assert!(!msg.is_pinned);
+    assert!(msg.reactions.is_empty());
+}
+
+/// The reaction send refuses on its own too (quick react skips the picker).
+#[rstest]
+fn legacy_row_with_ambiguous_name_refuses_reaction_send(mut app: App) {
+    two_contacts(&mut app, "Alice");
+    focus_legacy_row(&mut app, GROUP_854, true, "Alice");
+
+    assert!(app.prepare_reaction_send_emoji("👍").is_none());
+    assert_eq!(
+        app.status_message,
+        "can't react: this message's sender is unknown"
+    );
+}
+
+/// Our own legacy rows (sender "you", no sender_id) still target our
+/// account, in a 1:1 and in a group.
+#[rstest]
+fn outgoing_legacy_row_targets_own_account(
+    mut app: App,
+    #[values(false, true)] is_group: bool,
+    #[values(
+        ActionMenuHint::Reply,
+        ActionMenuHint::React,
+        ActionMenuHint::PinToggle,
+        ActionMenuHint::Vote
+    )]
+    hint: ActionMenuHint,
+) {
+    two_contacts(&mut app, "Alice");
+    let conv_id = if is_group { GROUP_854 } else { LEGACY_PEER };
+    focus_legacy_row(&mut app, conv_id, is_group, "you");
+
+    assert_eq!(
+        targeted_author(&mut app, hint).as_deref(),
+        Some("+10000000000"),
+        "status: {}",
+        app.status_message
+    );
+}
+
+// --- Rows stored before #904: sender_id "unknown" ---
+//
+// Until #904 the signal-cli parser gave an envelope that named nobody the
+// made-up id "unknown", and a group message from it was stored under that
+// id (display name `short_name("unknown")`). Such a row is an
+// unknown-sender row: no action addresses it, and nobody may mutate it.
+
+/// What `short_name("unknown")` stored as the display name.
+const PRE_904_UNKNOWN_NAME: &str = "un***nown";
+
+#[rstest]
+#[case::reply(ActionMenuHint::Reply, "reply")]
+#[case::react(ActionMenuHint::React, "react")]
+#[case::pin(ActionMenuHint::PinToggle, "pin")]
+#[case::vote(ActionMenuHint::Vote, "vote")]
+fn pre_904_unknown_id_row_refuses_targeted_actions(
+    mut app: App,
+    #[case] hint: ActionMenuHint,
+    #[case] action: &str,
+) {
+    let ts = focus_stored_row(&mut app, GROUP_854, true, PRE_904_UNKNOWN_NAME, "unknown");
+
+    assert_eq!(targeted_author(&mut app, hint), None);
+    assert_eq!(
+        app.status_message,
+        format!("can't {action}: this message's sender is unknown")
+    );
+    assert!(!app.has_overlay(), "no picker opened");
+    let conv = &app.store.conversations[GROUP_854];
+    let msg = &conv.messages[conv.find_msg_idx(ts).unwrap()];
+    assert!(!msg.is_pinned);
+    assert!(msg.reactions.is_empty());
+}
+
+#[rstest]
+fn pre_904_unknown_id_row_refuses_reaction_send(mut app: App) {
+    focus_stored_row(&mut app, GROUP_854, true, PRE_904_UNKNOWN_NAME, "unknown");
+
+    assert!(app.prepare_reaction_send_emoji("👍").is_none());
+    assert_eq!(
+        app.status_message,
+        "can't react: this message's sender is unknown"
+    );
+}
+
+/// Nobody can prove they wrote it, not even a sender whose id or name is
+/// the old placeholder, whether the row is in memory or only in the DB.
+#[rstest]
+fn pre_904_unknown_id_row_cannot_be_remote_deleted_or_edited(
+    mut app: App,
+    #[values("+15550000009", "unknown", PRE_904_UNKNOWN_NAME)] sender: &str,
+    #[values(true, false)] in_memory: bool,
+) {
+    let ts = focus_stored_row(&mut app, GROUP_854, true, PRE_904_UNKNOWN_NAME, "unknown");
+    if !in_memory {
+        app.store
+            .conversations
+            .get_mut(GROUP_854)
+            .unwrap()
+            .messages
+            .clear();
+    }
+
+    app.handle_signal_event(SignalEvent::RemoteDeleteReceived {
+        conv_id: GROUP_854.to_string(),
+        sender: sender.to_string(),
+        target_timestamp: ts,
+    });
+    app.handle_signal_event(SignalEvent::EditReceived {
+        conv_id: GROUP_854.to_string(),
+        sender: sender.to_string(),
+        sender_name: None,
+        target_timestamp: ts,
+        new_body: "rewritten".to_string(),
+        mentions: vec![],
+        text_styles: vec![],
+        new_timestamp: ts + 1,
+        is_outgoing: false,
+    });
+
+    let rows = app.db.load_messages_page(GROUP_854, 50, 0).unwrap();
+    let row = rows.iter().find(|m| m.timestamp_ms == ts).unwrap();
+    assert!(!row.is_deleted && !row.is_edited, "db row untouched");
+    assert_eq!(row.body, "hi");
+    if in_memory {
+        let conv = &app.store.conversations[GROUP_854];
+        let msg = &conv.messages[conv.find_msg_idx(ts).unwrap()];
+        assert!(!msg.is_deleted && !msg.is_edited, "memory row untouched");
+        assert_eq!(msg.body, "hi");
+    }
+}
+
 #[rstest]
 fn reaction_to_outgoing_message_targets_own_account(mut app: App) {
     let mut m = make_msg_with_ts("+10000000000", Some("mine"), Some(GROUP_854), true, 1_000);
