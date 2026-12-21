@@ -104,7 +104,6 @@ pub(crate) fn execute_edit(app: &mut App) -> Option<SendRequest> {
         let caption = caption.to_string();
         if let Some(ref conv_id) = app.active_conversation {
             let conv_id = conv_id.clone();
-            app.editing_message = Some((ts, conv_id));
             app.autocomplete.pending_mentions = picks;
             let body = match ranges
                 .and_then(|r| crate::handlers::input::edit_markup(app, &caption, &r))
@@ -119,6 +118,11 @@ pub(crate) fn execute_edit(app: &mut App) -> Option<SendRequest> {
                     caption
                 }
             };
+            app.editing_message = Some(crate::app::EditTarget {
+                timestamp_ms: ts,
+                conv_id,
+                original: body.clone(),
+            });
             app.input.buffer = body;
             app.input.cursor = app.input.buffer.len();
             app.mode = InputMode::Insert;

@@ -3320,7 +3320,7 @@ fn clears_edit_and_reply_targets_on_next_conversation(mut app: App) {
     app.store
         .get_or_create_conversation("+2", "Bob", false, &app.db);
     app.active_conversation = Some("+1".to_string());
-    app.editing_message = Some((1000, "+1".to_string()));
+    app.editing_message = edit_target(1000, "+1");
     app.reply_target = Some(("+1".to_string(), "hi".to_string(), 1000));
     app.next_conversation();
     assert!(app.editing_message.is_none());
@@ -3334,7 +3334,7 @@ fn clears_edit_and_reply_targets_on_prev_conversation(mut app: App) {
     app.store
         .get_or_create_conversation("+2", "Bob", false, &app.db);
     app.active_conversation = Some("+1".to_string());
-    app.editing_message = Some((1000, "+1".to_string()));
+    app.editing_message = edit_target(1000, "+1");
     app.reply_target = Some(("+1".to_string(), "hi".to_string(), 1000));
     app.prev_conversation();
     assert!(app.editing_message.is_none());
@@ -3701,7 +3701,7 @@ fn clears_edit_and_reply_targets_on_join_conversation(mut app: App) {
     app.store
         .get_or_create_conversation("+2", "Bob", false, &app.db);
     app.active_conversation = Some("+1".to_string());
-    app.editing_message = Some((1000, "+1".to_string()));
+    app.editing_message = edit_target(1000, "+1");
     app.reply_target = Some(("+1".to_string(), "hi".to_string(), 1000));
     app.join_conversation("+2");
     assert!(app.editing_message.is_none());
@@ -8147,6 +8147,23 @@ fn conversation_ids_key_db_rows_by_e164_uuid_and_base64(mut app: App) {
 /// App backed by a file DB (unlike the in-memory `app()` fixture) so a test
 /// can reopen the same file and assert what a fresh process would load.
 /// Returns the app plus the DB path for reloading.
+/// An edit of the message at `ts` in `conv_id`, set without the edit key:
+/// it starts from no text, so every shortcode the composer holds converts.
+fn edit_target(ts: i64, conv_id: &str) -> Option<crate::app::EditTarget> {
+    Some(crate::app::EditTarget {
+        timestamp_ms: ts,
+        conv_id: conv_id.to_string(),
+        original: String::new(),
+    })
+}
+
+/// The (timestamp, conversation) an edit in progress targets.
+fn edit_key(app: &App) -> Option<(i64, &str)> {
+    app.editing_message
+        .as_ref()
+        .map(|e| (e.timestamp_ms, e.conv_id.as_str()))
+}
+
 fn app_with_file_db() -> (App, std::path::PathBuf) {
     let dir = crate::test_support::test_tempdir();
     let db_path = dir.join("siggy-test.db");
@@ -8507,7 +8524,7 @@ fn composer_edit_replaces_styles_and_unstyled_edit_clears_them() {
     let ts = compose_852(&mut app, "*bold* text");
 
     // An edit with different markup replaces the ranges.
-    app.editing_message = Some((ts, "+1".to_string()));
+    app.editing_message = edit_target(ts, "+1");
     compose_852(&mut app, "plain _new_");
     assert_eq!(
         msg_852(&app, "+1", ts).style_ranges,
@@ -8520,7 +8537,7 @@ fn composer_edit_replaces_styles_and_unstyled_edit_clears_them() {
     drop(fresh);
 
     // An edit without markup clears them.
-    app.editing_message = Some((ts, "+1".to_string()));
+    app.editing_message = edit_target(ts, "+1");
     compose_852(&mut app, "no styles now");
     assert!(msg_852(&app, "+1", ts).style_ranges.is_empty());
     drop(app);
@@ -8920,7 +8937,7 @@ fn composer_edit_of_synced_text_and_attachment_message_changes_only_the_text_row
     app.handle_signal_event(SignalEvent::MessageReceived(m));
     let me = app.account.clone();
 
-    app.editing_message = Some((ts, "+1".to_string()));
+    app.editing_message = edit_target(ts, "+1");
     compose_852(&mut app, "mine fixed");
 
     let expected = vec![
@@ -11465,7 +11482,7 @@ fn composer_edit_then_rename_keeps_the_edited_text() {
         .insert(ALICE_UUID_867.to_string(), "Alice".to_string());
     let ts = compose_mention_867(&mut app, "hey @Alice", "Alice", ALICE_UUID_867);
 
-    app.editing_message = Some((ts, "+1".to_string()));
+    app.editing_message = edit_target(ts, "+1");
     compose_mention_867(&mut app, "*bye* @Alice", "Alice", ALICE_UUID_867);
     assert_eq!(msg_852(&app, "+1", ts).body, "bye @Alice");
 
@@ -11492,7 +11509,7 @@ fn composer_edit_without_mentions_clears_them() {
         .insert(ALICE_UUID_867.to_string(), "Alice".to_string());
     let ts = compose_mention_867(&mut app, "hey @Alice", "Alice", ALICE_UUID_867);
 
-    app.editing_message = Some((ts, "+1".to_string()));
+    app.editing_message = edit_target(ts, "+1");
     compose_852(&mut app, "just text");
     let live = msg_852(&app, "+1", ts);
     assert!(live.body_raw.is_none());
@@ -11666,7 +11683,7 @@ fn edit_875(app: &mut App, ts: i64, text: &str, picks: &[(&str, &str)]) -> SendR
         .iter()
         .map(|(n, u)| (n.to_string(), Some(u.to_string())))
         .collect();
-    app.editing_message = Some((ts, "+1".to_string()));
+    app.editing_message = edit_target(ts, "+1");
     app.input.buffer = text.to_string();
     app.input.cursor = app.input.buffer.len();
     app.handle_input().expect("edit request built")
@@ -11770,7 +11787,7 @@ fn starting_an_edit_of_attachment_message_loads_only_its_caption() {
     app.pending_attachment = Some(std::path::PathBuf::from("/tmp/photo.jpg"));
     let ts = compose_852(&mut app, "hi there");
     crate::handlers::keys::execute_edit(&mut app);
-    assert_eq!(app.editing_message, Some((ts, "+1".to_string())));
+    assert_eq!(edit_key(&app), Some((ts, "+1")));
     assert_eq!(app.input.buffer, "hi there");
 
     // Sending the loaded caption unchanged keeps the body as it was.
@@ -11972,7 +11989,7 @@ fn start_edit_by_key(app: &mut App, ts: i64) {
     app.scroll.focused_index = Some(idx);
     app.mode = InputMode::Normal;
     assert!(route_key_edit(app, KeyCode::Char('e')).is_none());
-    assert_eq!(app.editing_message, Some((ts, "+1".to_string())));
+    assert_eq!(edit_key(app), Some((ts, "+1")));
     assert_eq!(app.mode, InputMode::Insert);
 }
 
@@ -12483,4 +12500,271 @@ fn edit_by_key_to_empty_sends_nothing(#[case] attachment: Option<&str>, #[case] 
     assert_eq!(reloaded.body, body);
     assert!(!reloaded.is_edited);
     assert_eq!(styled_texts_867(reloaded), vec![("hi", StyleType::Bold)]);
+}
+
+// --- #881: an edit sends its text as the body, never as a command ---
+
+/// Our own message with `body`, sent to "+1" from another device: sync
+/// (or another client) can bring text that reads as a command.
+fn synced_own_881(app: &mut App, ts: i64, body: &str) {
+    let mut m = make_msg_with_ts(&app.account.clone(), Some(body), None, true, ts);
+    m.destination = Some("+1".to_string());
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+    assert_eq!(msg_852(app, "+1", ts).body, body);
+}
+
+/// Once an edit is sent: no command ran and the composer left edit mode.
+fn assert_sent_as_edit_881(app: &App, sidebar_visible: bool) {
+    assert!(!app.should_quit, "a quit command ran");
+    assert_eq!(app.active_overlay(), None);
+    assert_eq!(app.active_conversation.as_deref(), Some("+1"));
+    assert_eq!(app.sidebar_visible, sidebar_visible);
+    assert!(app.editing_message.is_none(), "still in edit mode");
+    assert!(app.input.buffer.is_empty());
+}
+
+#[rstest]
+#[case::help("/help")]
+#[case::quit_alias(":q")]
+#[case::quit_long_alias(":quit")]
+#[case::quit("/quit")]
+#[case::part("/part")]
+#[case::join("/join +2")]
+#[case::sidebar("/sb")]
+#[case::unknown("/bogus")]
+fn edit_by_key_of_command_text_sends_it_as_the_body(#[case] body: &str) {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    synced_own_881(&mut app, ts, body);
+    let sidebar = app.sidebar_visible;
+
+    // Unchanged: Enter sends the text back as the edit.
+    start_edit_by_key(&mut app, ts);
+    assert_eq!(app.input.buffer, body);
+    let (wire, _) = send_edit_by_key(&mut app);
+    assert_eq!(wire, body);
+    assert_sent_as_edit_881(&app, sidebar);
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, body);
+    assert!(live.is_edited);
+    drop(app);
+
+    // After a restart, a changed edit (which can open /join's contact
+    // completion) is sent as text too.
+    let mut fresh = restart_852(&db_path);
+    assert_eq!(msg_852(&fresh, "+1", ts).body, body);
+    assert!(msg_852(&fresh, "+1", ts).is_edited);
+    let sidebar = fresh.sidebar_visible;
+    start_edit_by_key(&mut fresh, ts);
+    type_keys(&mut fresh, " again");
+    let (wire, _) = send_edit_by_key(&mut fresh);
+    let expected = format!("{body} again");
+    assert_eq!(wire, expected);
+    assert_sent_as_edit_881(&fresh, sidebar);
+    assert_eq!(msg_852(&fresh, "+1", ts).body, expected);
+    drop(fresh);
+    assert_eq!(msg_852(&restart_852(&db_path), "+1", ts).body, expected);
+}
+
+#[test]
+fn edit_by_key_typed_into_a_command_sends_it_as_the_body() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = compose_852(&mut app, "hi");
+    let sidebar = app.sidebar_visible;
+
+    start_edit_by_key(&mut app, ts);
+    backspace_keys(&mut app, 2);
+    // No command completion in an edit: Enter on it would rewrite the
+    // text and run the command.
+    type_keys(&mut app, "/hel");
+    assert_eq!(app.active_overlay(), None);
+    type_keys(&mut app, "p");
+    assert_eq!(app.active_overlay(), None);
+    let (wire, _) = send_edit_by_key(&mut app);
+    assert_eq!(wire, "/help");
+    assert_sent_as_edit_881(&app, sidebar);
+    assert_eq!(msg_852(&app, "+1", ts).body, "/help");
+    drop(app);
+    assert_eq!(msg_852(&restart_852(&db_path), "+1", ts).body, "/help");
+}
+
+#[test]
+fn edit_by_key_still_completes_mentions() {
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = compose_852(&mut app, "hi");
+    start_edit_by_key(&mut app, ts);
+    type_keys(&mut app, " @");
+    assert_eq!(app.active_overlay(), Some(OverlayKind::Autocomplete));
+}
+
+/// An edit's text is trimmed exactly as a send's is: the ends lose their
+/// whitespace, the inside keeps it.
+#[test]
+fn edit_by_key_trims_the_ends_like_a_send_and_keeps_inner_whitespace() {
+    let (mut app, db_path) = app_with_file_db();
+    let sent_ts = compose_852(&mut app, "  a \n\n  b  ");
+    let sent = msg_852(&app, "+1", sent_ts).body.clone();
+    assert_eq!(sent, "a \n\n  b");
+
+    let ts = compose_852(&mut app, "x");
+    start_edit_by_key(&mut app, ts);
+    backspace_keys(&mut app, 1);
+    type_keys(&mut app, "  a ");
+    let newline = app.handle_insert_key(KeyModifiers::SHIFT, KeyCode::Enter);
+    assert_composer_key(newline);
+    let newline = app.handle_insert_key(KeyModifiers::SHIFT, KeyCode::Enter);
+    assert_composer_key(newline);
+    type_keys(&mut app, "  b  ");
+    assert_eq!(app.input.buffer, "  a \n\n  b  ");
+    let (wire, _) = send_edit_by_key(&mut app);
+    assert_eq!(wire, sent);
+    assert!(app.editing_message.is_none());
+    assert_eq!(msg_852(&app, "+1", ts).body, sent);
+    drop(app);
+    assert_eq!(msg_852(&restart_852(&db_path), "+1", ts).body, sent);
+}
+
+#[test]
+fn edit_by_key_of_untrimmed_synced_text_is_trimmed_like_a_send() {
+    // Another client may send ends a send from here would trim; an edit
+    // from here sends what a send from here would.
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    synced_own_881(&mut app, ts, "  indented  ");
+    start_edit_by_key(&mut app, ts);
+    assert_eq!(app.input.buffer, "  indented  ");
+    let (wire, _) = send_edit_by_key(&mut app);
+    assert_eq!(wire, "indented");
+    assert_eq!(msg_852(&app, "+1", ts).body, "indented");
+}
+
+#[test]
+fn edit_by_key_to_whitespace_only_sends_nothing_and_leaves_edit_mode() {
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = compose_852(&mut app, "hi");
+    start_edit_by_key(&mut app, ts);
+    backspace_keys(&mut app, 2);
+    type_keys(&mut app, "   ");
+    let req = route_key_edit(&mut app, KeyCode::Enter);
+    assert!(!matches!(req, Some(SendRequest::Edit { .. })));
+    assert!(app.status_message.contains("empty"));
+    assert!(app.editing_message.is_none());
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, "hi");
+    assert!(!live.is_edited);
+}
+
+#[test]
+fn edit_by_key_cancelled_with_esc_leaves_edit_mode_and_the_message() {
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    synced_own_881(&mut app, ts, "/help");
+    start_edit_by_key(&mut app, ts);
+    type_keys(&mut app, "!");
+    assert!(route_key_edit(&mut app, KeyCode::Esc).is_none());
+    assert!(app.editing_message.is_none());
+    assert_eq!(app.active_overlay(), None);
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, "/help");
+    assert!(!live.is_edited);
+}
+
+// --- #883: an edit converts only the shortcodes typed during it ---
+
+/// The emoji a shortcode converts to.
+fn emoji_883(code: &str) -> String {
+    let emoji = crate::input::replace_shortcodes(code);
+    assert_ne!(emoji, code, "{code} is a shortcode");
+    emoji
+}
+
+#[test]
+fn edit_by_key_keeps_the_originals_literal_shortcodes() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    synced_own_881(&mut app, ts, "I :heart: it");
+
+    start_edit_by_key(&mut app, ts);
+    let (wire, _) = send_edit_by_key(&mut app);
+    assert_eq!(wire, "I :heart: it");
+    assert_eq!(msg_852(&app, "+1", ts).body, "I :heart: it");
+    drop(app);
+
+    // After a restart, the shortcodes an edit types convert, the same
+    // code included, and the original's still don't.
+    let mut fresh = restart_852(&db_path);
+    assert_eq!(msg_852(&fresh, "+1", ts).body, "I :heart: it");
+    start_edit_by_key(&mut fresh, ts);
+    type_keys(&mut fresh, " :smile: :heart:");
+    let (wire, _) = send_edit_by_key(&mut fresh);
+    let expected = format!(
+        "I :heart: it {} {}",
+        emoji_883(":smile:"),
+        emoji_883(":heart:")
+    );
+    assert_eq!(wire, expected);
+    assert_eq!(msg_852(&fresh, "+1", ts).body, expected);
+    drop(fresh);
+    assert_eq!(msg_852(&restart_852(&db_path), "+1", ts).body, expected);
+}
+
+#[test]
+fn edit_by_key_converts_a_shortcode_completed_by_typing() {
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    synced_own_881(&mut app, ts, "say :heart");
+    start_edit_by_key(&mut app, ts);
+    type_keys(&mut app, ":");
+    let (wire, _) = send_edit_by_key(&mut app);
+    assert_eq!(wire, format!("say {}", emoji_883(":heart:")));
+}
+
+#[test]
+fn edit_by_key_converts_a_shortcode_formed_by_deleting() {
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    synced_own_881(&mut app, ts, "x :heartt:");
+    start_edit_by_key(&mut app, ts);
+    assert_composer_key(route_key_edit(&mut app, KeyCode::Left));
+    backspace_keys(&mut app, 1);
+    assert_eq!(app.input.buffer, "x :heart:");
+    let (wire, _) = send_edit_by_key(&mut app);
+    assert_eq!(wire, format!("x {}", emoji_883(":heart:")));
+}
+
+#[test]
+fn edit_by_key_typed_between_and_around_literal_shortcodes_converts_only_its_own() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    synced_own_881(&mut app, ts, "a :heart: b :heart: c");
+    start_edit_by_key(&mut app, ts);
+    assert_composer_key(route_key_edit(&mut app, KeyCode::Home));
+    type_keys(&mut app, ":wave: ");
+    for _ in 0.."a :heart: b".chars().count() {
+        assert_composer_key(route_key_edit(&mut app, KeyCode::Right));
+    }
+    type_keys(&mut app, " :smile:");
+    assert_composer_key(route_key_edit(&mut app, KeyCode::End));
+    type_keys(&mut app, " :heart:");
+    let (wire, _) = send_edit_by_key(&mut app);
+    let expected = format!(
+        "{} a :heart: b {} :heart: c {}",
+        emoji_883(":wave:"),
+        emoji_883(":smile:"),
+        emoji_883(":heart:")
+    );
+    assert_eq!(wire, expected);
+    assert_eq!(msg_852(&app, "+1", ts).body, expected);
+    drop(app);
+    assert_eq!(msg_852(&restart_852(&db_path), "+1", ts).body, expected);
+}
+
+#[test]
+fn a_new_message_still_converts_every_shortcode() {
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = compose_852(&mut app, "I :heart: it");
+    assert_eq!(
+        msg_852(&app, "+1", ts).body,
+        format!("I {} it", emoji_883(":heart:"))
+    );
 }

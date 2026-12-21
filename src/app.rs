@@ -122,6 +122,16 @@ pub struct WireQuote {
     pub timestamp: Option<i64>,
 }
 
+/// The message an edit in the composer replaces.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EditTarget {
+    pub timestamp_ms: i64,
+    pub conv_id: String,
+    /// The composer text the edit started from. Shortcodes it already
+    /// held are the message's text, not codes to convert (#883).
+    pub original: String,
+}
+
 impl App {
     /// Like `db_warn` but also surfaces the error in the status bar so the user sees it.
     pub(crate) fn db_warn_visible<T>(
@@ -663,8 +673,9 @@ pub struct App {
     pub pending_paste_cleanups: HashMap<crate::signal::types::SendToken, (PathBuf, Instant)>,
     /// Reply target: (author_phone, body_snippet, timestamp_ms)
     pub reply_target: Option<(String, String, i64)>,
-    /// Message being edited: (timestamp_ms, conv_id)
-    pub editing_message: Option<(i64, String)>,
+    /// Message being edited. Enter sends the composer text as its new
+    /// body, never as a command (#881).
+    pub editing_message: Option<EditTarget>,
     /// Search overlay state
     pub search: SearchState,
     /// Send read receipts to message senders when viewing conversations
@@ -3474,9 +3485,12 @@ impl App {
     /// Called after every input change in Insert mode.
     pub fn update_autocomplete(&mut self) {
         let buf = &self.input.buffer;
+        // An edit's text is never a command (#881), so it completes none:
+        // accepting one would rewrite the text and send it.
+        let commands = self.editing_message.is_none();
 
         // Try command autocomplete first: starts with '/' and no space yet
-        if buf.starts_with('/') && !buf.contains(' ') {
+        if commands && buf.starts_with('/') && !buf.contains(' ') {
             let prefix = buf.to_lowercase();
             let mut candidates = Vec::new();
             for (i, cmd) in COMMANDS.iter().enumerate() {
@@ -3502,7 +3516,9 @@ impl App {
         }
 
         // Try /join autocomplete: starts with "/join " or "/j "
-        let join_prefix = if buf.starts_with("/join ") {
+        let join_prefix = if !commands {
+            None
+        } else if buf.starts_with("/join ") {
             Some("/join ".len())
         } else if buf.starts_with("/j ") {
             Some("/j ".len())

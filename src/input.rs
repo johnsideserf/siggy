@@ -614,34 +614,157 @@ pub fn format_mute_remaining(seconds: i64) -> String {
 /// Replace `:shortcode:` patterns in text with their corresponding emoji.
 /// Unrecognized shortcodes are left as-is.
 pub fn replace_shortcodes(input: &str) -> String {
-    let mut result = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(start) = rest.find(':') {
-        result.push_str(&rest[..start]);
-        let after_colon = &rest[start + 1..];
-        if let Some(end) = after_colon.find(':') {
-            let candidate = &after_colon[..end];
+    let spans = shortcode_spans(input);
+    replace_spans(input, &spans, |_| true)
+}
+
+/// [`replace_shortcodes`] for the text of an edit (#883). `original` is
+/// the composer text the edit started from, `edited` the text it sends.
+/// A shortcode converts only if the edit made it: one the edit left in
+/// place stays text, since the message already showed it as text.
+///
+/// Both texts are split into tokens, each shortcode one token and every
+/// other char its own, and diffed (longest common subsequence). A
+/// shortcode of `edited` the diff matches to the same shortcode in
+/// `original` was left in place; every other one was typed, completed or
+/// formed by the edit (a closing colon typed, a char deleted), and
+/// converts, the same code as a literal one beside it included.
+pub fn replace_shortcodes_in_edit(original: &str, edited: &str) -> String {
+    let edited_spans = shortcode_spans(edited);
+    let a = shortcode_tokens(original, &shortcode_spans(original));
+    let b = shortcode_tokens(edited, &edited_spans);
+    let kept = kept_tokens(&a, &b);
+    // The k-th shortcode token of `b` is edited_spans[k].
+    let typed: Vec<bool> = b
+        .iter()
+        .zip(&kept)
+        .filter(|((is_code, _), _)| *is_code)
+        .map(|(_, &kept)| !kept)
+        .collect();
+    replace_spans(edited, &edited_spans, |k| typed[k])
+}
+
+/// A shortcode found in a text: its byte range, colons included, and the
+/// emoji it names.
+type ShortcodeSpan = (usize, usize, &'static emojis::Emoji);
+
+/// The shortcodes of `input`, in order, as [`replace_shortcodes`] reads
+/// them: a colon that doesn't open a valid one can still close it or
+/// open the next, and a valid one's closing colon is its own.
+fn shortcode_spans(input: &str) -> Vec<ShortcodeSpan> {
+    let mut spans = Vec::new();
+    let mut pos = 0;
+    while let Some(found) = input[pos..].find(':') {
+        let start = pos + found;
+        let after_colon = start + 1;
+        if let Some(len) = input[after_colon..].find(':') {
+            let candidate = &input[after_colon..after_colon + len];
             if !candidate.is_empty()
                 && candidate
                     .chars()
                     .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '+')
                 && let Some(emoji) = emojis::get_by_shortcode(candidate)
             {
-                result.push_str(emoji.as_str());
-                rest = &after_colon[end + 1..];
+                let end = after_colon + len + 1;
+                spans.push((start, end, emoji));
+                pos = end;
                 continue;
             }
-            // Not a valid shortcode — emit the colon and continue
-            result.push(':');
-            rest = after_colon;
+        }
+        pos = after_colon;
+    }
+    spans
+}
+
+/// `input` with each shortcode of `spans` for which `convert(k)` holds
+/// (k its index in `spans`) replaced by its emoji.
+fn replace_spans(input: &str, spans: &[ShortcodeSpan], convert: impl Fn(usize) -> bool) -> String {
+    let mut result = String::with_capacity(input.len());
+    let mut pos = 0;
+    for (k, &(start, end, emoji)) in spans.iter().enumerate() {
+        result.push_str(&input[pos..start]);
+        if convert(k) {
+            result.push_str(emoji.as_str());
         } else {
-            // No closing colon found
-            result.push(':');
-            rest = after_colon;
+            result.push_str(&input[start..end]);
+        }
+        pos = end;
+    }
+    result.push_str(&input[pos..]);
+    result
+}
+
+/// `input` as diff tokens: (is a shortcode, its text), each shortcode of
+/// `spans` one token and every other char its own.
+fn shortcode_tokens<'a>(input: &'a str, spans: &[ShortcodeSpan]) -> Vec<(bool, &'a str)> {
+    fn push_chars<'a>(tokens: &mut Vec<(bool, &'a str)>, text: &'a str) {
+        tokens.extend(
+            text.char_indices()
+                .map(|(i, c)| (false, &text[i..i + c.len_utf8()])),
+        );
+    }
+    let mut tokens = Vec::with_capacity(input.len());
+    let mut pos = 0;
+    for &(start, end, _) in spans {
+        push_chars(&mut tokens, &input[pos..start]);
+        tokens.push((true, &input[start..end]));
+        pos = end;
+    }
+    push_chars(&mut tokens, &input[pos..]);
+    tokens
+}
+
+/// The most cells the diff in [`kept_tokens`] fills (2 bytes each). Past
+/// it, the changed middle counts as typed.
+const EDIT_DIFF_MAX_CELLS: usize = 1 << 20;
+
+/// For each token of `b`, whether a diff of `a` and `b` (longest common
+/// subsequence) keeps it from `a`. The common prefix and suffix are kept
+/// first, so the table covers only the changed middle; a middle too big
+/// for [`EDIT_DIFF_MAX_CELLS`] counts as all new.
+fn kept_tokens<T: PartialEq>(a: &[T], b: &[T]) -> Vec<bool> {
+    let mut kept = vec![false; b.len()];
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    kept[..prefix].fill(true);
+    kept[b.len() - suffix..].fill(true);
+    let am = &a[prefix..a.len() - suffix];
+    let bm = &b[prefix..b.len() - suffix];
+    let (n, m) = (am.len(), bm.len());
+    if n == 0 || m == 0 || (n + 1) * (m + 1) > EDIT_DIFF_MAX_CELLS {
+        return kept;
+    }
+    // lcs[i * w + j] = the LCS length of am[i..] and bm[j..]. Within the
+    // cap min(n, m) < 1024, so u16 holds every length.
+    let w = m + 1;
+    let mut lcs = vec![0u16; (n + 1) * w];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            lcs[i * w + j] = if am[i] == bm[j] {
+                lcs[(i + 1) * w + j + 1] + 1
+            } else {
+                lcs[(i + 1) * w + j].max(lcs[i * w + j + 1])
+            };
         }
     }
-    result.push_str(rest);
-    result
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if am[i] == bm[j] {
+            kept[prefix + j] = true;
+            i += 1;
+            j += 1;
+        } else if lcs[(i + 1) * w + j] >= lcs[i * w + j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    kept
 }
 
 #[cfg(test)]
@@ -944,5 +1067,57 @@ mod tests {
     #[test]
     fn shortcode_with_spaces_not_replaced() {
         assert_eq!(replace_shortcodes(":has spaces:"), ":has spaces:");
+    }
+
+    // --- Shortcodes in an edit (#883) ---
+
+    const UP: &str = "\u{1f44d}";
+    const ROCKET: &str = "\u{1f680}";
+
+    #[rstest]
+    #[case::unchanged("a :+1: b", "a :+1: b", "a :+1: b")]
+    #[case::typed_after("a :+1:", "a :+1: :rocket:", &format!("a :+1: {ROCKET}"))]
+    #[case::typed_before(":+1: a", ":rocket: :+1: a", &format!("{ROCKET} :+1: a"))]
+    #[case::same_code_typed("a :+1: b", "a :+1: b :+1:", &format!("a :+1: b {UP}"))]
+    #[case::closing_colon_typed("a :+1", "a :+1:", &format!("a {UP}"))]
+    #[case::opening_colon_typed("a +1:", "a :+1:", &format!("a {UP}"))]
+    #[case::formed_by_deleting("a :+1x:", "a :+1:", &format!("a {UP}"))]
+    #[case::formed_by_joining("a :+ 1:", "a :+1:", &format!("a {UP}"))]
+    #[case::text_changed_around("é :+1: ü", "ö :+1: ä", "ö :+1: ä")]
+    #[case::trimmed_ends("  :+1:  ", ":+1:", ":+1:")]
+    #[case::edits_on_both_sides(
+        ":+1: x :rocket:",
+        "y :+1: x :rocket: z :+1:",
+        &format!("y :+1: x :rocket: z {UP}")
+    )]
+    #[case::no_original("", "a :+1:", &format!("a {UP}"))]
+    #[case::all_deleted_and_retyped(":rocket:", ":+1:", UP)]
+    fn shortcodes_in_edit(#[case] original: &str, #[case] edited: &str, #[case] expected: &str) {
+        assert_eq!(replace_shortcodes_in_edit(original, edited), expected);
+    }
+
+    #[test]
+    fn shortcodes_in_edit_kept_literal_still_consume_their_colons() {
+        // The scan is replace_shortcodes's: a literal ":+1:" consumes its
+        // closing colon, so "1:rocket" after it isn't read as a code.
+        let text = "a :+1:rocket: b";
+        assert_eq!(replace_shortcodes(text), format!("a {UP}rocket: b"));
+        assert_eq!(replace_shortcodes_in_edit(text, text), text);
+    }
+
+    #[test]
+    fn shortcodes_in_edit_too_big_to_diff_convert_the_changed_middle() {
+        // Changed from the first char to the last of a long text, past
+        // the diff's size cap: the middle counts as typed, as before #883.
+        let original = format!("a{}:+1:{}b", "x".repeat(2000), "x".repeat(2000));
+        let edited = format!("c{}:+1:{}d", "x".repeat(2000), "x".repeat(2000));
+        let expected = format!("c{}{UP}{}d", "x".repeat(2000), "x".repeat(2000));
+        assert_eq!(replace_shortcodes_in_edit(&original, &edited), expected);
+        // A long text changed only at one end diffs no middle and keeps it.
+        let edited = format!("{original} :rocket:");
+        assert_eq!(
+            replace_shortcodes_in_edit(&original, &edited),
+            format!("{original} {ROCKET}")
+        );
     }
 }
