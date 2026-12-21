@@ -18,11 +18,14 @@
 //! - presage sends delivery receipts itself, for sealed-sender
 //!   DataMessages and EditMessages (Signal-Android's rule), batched until
 //!   the queue drains. siggy sends none of its own.
-//! - Contacts come from the storage service. presage syncs at link time
-//!   and when another device announces a change (a FetchLatest sync for
-//!   the storage manifest, after which this loop reloads the directory);
-//!   siggy syncs once more at session start when the store has no
-//!   contacts or a #878 repair waits for one.
+//! - Contacts, and the block flags presage filters by, come from the
+//!   storage service. presage syncs at link time and when another device
+//!   announces a change (a FetchLatest sync for the storage manifest,
+//!   after which this loop reloads the directory); siggy syncs once more
+//!   at every session start, before receive (#895). presage drops and
+//!   acks content from threads its store marks blocked, so a stale flag
+//!   after a phone-side unblock loses messages server-side: see
+//!   [`session_start_sync`].
 //!
 //! Reconnect policy (plan flow question Q4 default): network-class errors
 //! retry indefinitely with capped exponential backoff - a laptop that
@@ -294,20 +297,22 @@ async fn run_session(
     // (native twin of the startup listContacts/listGroups round-trip).
     let mut resolver = reload_directory(&store_handle, &own_aci, &own_e164, event_tx).await;
 
-    // Contacts come from the storage service (#777). presage syncs at link
-    // time and whenever another device announces a change; sync here too
-    // on a store with no contacts, and while a repair waits for the real
-    // names and numbers. Best-effort and bounded: an error or a timeout is
-    // logged, the session goes on with the directory above, and the next
-    // session start (or a FetchLatest) tries again. Only a completed sync
-    // re-sends the directory.
-    if (repair == profiles::Repair::SyncNeeded || !resolver.has_synced_contacts(&own_aci))
-        && profiles::run_storage_sync(
-            manager.sync_from_storage_service(),
-            &repair_marker,
-            profiles::STORAGE_SYNC_TIMEOUT,
-        )
-        .await
+    // Contacts and block flags come from the storage service (#777). Sync
+    // at every session start, before receive, even on a store that has
+    // contacts: a stale block flag makes presage drop and ack a sender's
+    // messages (#895, see `session_start_sync`). Best-effort and bounded:
+    // an error or a timeout is logged, the session goes on with the
+    // directory above, and the next session start (or a FetchLatest)
+    // tries again. Only a completed sync re-sends the directory.
+    let has_contacts = resolver.has_synced_contacts(&own_aci);
+    if session_start_sync(
+        || manager.sync_from_storage_service(),
+        store_file,
+        repair,
+        has_contacts,
+        profiles::STORAGE_SYNC_TIMEOUT,
+    )
+    .await
     {
         resolver = reload_directory(&store_handle, &own_aci, &own_e164, event_tx).await;
     }
@@ -414,6 +419,45 @@ async fn run_session(
         }
     }
     SessionEnd::Retry("receive stream ended".into())
+}
+
+/// siggy's storage-service sync at session start (#777, #895), bounded by
+/// `timeout`. Returns whether it completed, i.e. whether the store's
+/// contacts changed and the directory needs a reload.
+///
+/// It runs at every session start, contacts or not, because presage
+/// drops *and acks* content from any thread its store marks blocked
+/// (Signal-Android's `shouldIgnore` rule), and those flags only change on
+/// a storage sync. presage's own syncs run at link time and on a
+/// FetchLatest, and it only logs their failures; if one fails, a
+/// phone-side unblock is missed and that person's messages are dropped
+/// server-side, without a trace in siggy, until a later sync works.
+/// Syncing before `receive_messages` means the backlog is filtered with
+/// fresh flags.
+///
+/// The one skip: the first session right after a link, where presage has
+/// just synced (`profiles::note_link_sync`), as long as that sync
+/// evidently worked (the store has contacts) and no #878 repair waits for
+/// one. An error or a timeout is logged and the session goes on: receive
+/// must start regardless.
+async fn session_start_sync<F, Fut, E>(
+    sync: F,
+    store_file: &std::path::Path,
+    repair: profiles::Repair,
+    has_contacts: bool,
+    timeout: Duration,
+) -> bool
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), E>>,
+    E: std::fmt::Display,
+{
+    let just_linked = profiles::take_link_sync(store_file, std::time::SystemTime::now());
+    if just_linked && repair == profiles::Repair::Done && has_contacts {
+        debug_log::log("storage sync skipped: presage synced at link time");
+        return false;
+    }
+    profiles::run_storage_sync(sync(), &profiles::repair_marker(store_file), timeout).await
 }
 
 /// Whether a stream item is our own device's "fetch the latest storage
@@ -1854,5 +1898,148 @@ mod tests {
         assert_eq!(erin.name, "Erin");
         assert!(erin.accepted);
         assert_eq!(app.store.conversations[ALICE_NUMBER].name, "Alice");
+    }
+
+    // --- #895: the session-start storage sync always runs ---
+
+    /// A sync closure that counts its calls and resolves to `outcome`.
+    fn counted_sync(
+        calls: &std::cell::Cell<u32>,
+        outcome: Result<(), &'static str>,
+    ) -> impl FnOnce() -> std::future::Ready<Result<(), &'static str>> {
+        move || {
+            calls.set(calls.get() + 1);
+            std::future::ready(outcome)
+        }
+    }
+
+    const LONG: Duration = Duration::from_secs(60);
+
+    /// presage drops and acks content from threads its store marks
+    /// blocked, and those flags only change on a storage sync. A store
+    /// that already has contacts must still sync at every session start,
+    /// or a phone-side unblock is missed and that person's messages are
+    /// dropped server-side.
+    #[tokio::test]
+    async fn the_storage_sync_runs_at_every_session_start_with_contacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_file = dir.path().join("store.sqlite");
+        let mut store = fx::open_store(dir.path()).await;
+        fx::save_contact(
+            &mut store,
+            fx::contact(ALICE, Some(ALICE_NUMBER), "Alice", None),
+        )
+        .await;
+        let has_contacts = load_resolver(&store, OWN, OWN_NUMBER)
+            .await
+            .has_synced_contacts(OWN);
+        assert!(has_contacts);
+
+        let calls = std::cell::Cell::new(0);
+        for start in 1..=2 {
+            let synced = session_start_sync(
+                counted_sync(&calls, Ok(())),
+                &store_file,
+                Repair::Done,
+                has_contacts,
+                LONG,
+            )
+            .await;
+            assert!(synced, "session start {start}: a completed sync reloads");
+            assert_eq!(calls.get(), start, "session start {start} synced");
+        }
+
+        // A failed sync is only logged: the session goes on, no reload.
+        let synced = session_start_sync(
+            counted_sync(&calls, Err("offline")),
+            &store_file,
+            Repair::Done,
+            has_contacts,
+            LONG,
+        )
+        .await;
+        assert!(!synced);
+        assert_eq!(calls.get(), 3);
+    }
+
+    /// Receive must start regardless: a hung sync is given up after the
+    /// timeout and the session goes on without a reload.
+    #[tokio::test]
+    async fn a_hung_session_start_sync_times_out_and_the_session_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_file = dir.path().join("store.sqlite");
+        let start = std::time::Instant::now();
+        let synced = session_start_sync(
+            std::future::pending::<Result<(), &'static str>>,
+            &store_file,
+            Repair::Done,
+            true,
+            Duration::from_millis(50),
+        )
+        .await;
+        assert!(!synced, "timed out");
+        assert!(start.elapsed() >= Duration::from_millis(50));
+        assert!(start.elapsed() < LONG);
+    }
+
+    /// presage syncs from the storage service while linking. The first
+    /// session start right after a link skips its own sync, once, when
+    /// that sync evidently worked (the store has contacts) and no repair
+    /// waits for one.
+    #[tokio::test]
+    async fn the_first_session_after_a_link_does_not_sync_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_file = dir.path().join("store.sqlite");
+        let calls = std::cell::Cell::new(0);
+
+        profiles::note_link_sync(&store_file, std::time::SystemTime::now());
+        let synced = session_start_sync(
+            counted_sync(&calls, Ok(())),
+            &store_file,
+            Repair::Done,
+            true,
+            LONG,
+        )
+        .await;
+        assert!(!synced, "nothing new to reload");
+        assert_eq!(calls.get(), 0, "presage synced at link time");
+
+        // The skip is one-time: the next session start (a reconnect, a
+        // restart) syncs.
+        assert!(
+            session_start_sync(
+                counted_sync(&calls, Ok(())),
+                &store_file,
+                Repair::Done,
+                true,
+                LONG
+            )
+            .await
+        );
+        assert_eq!(calls.get(), 1);
+    }
+
+    /// The link-time sync only stands in for ours when it evidently
+    /// worked and no repair is pending: an empty store or a pending repair
+    /// still syncs on the first session after a link.
+    #[tokio::test]
+    async fn after_a_link_an_empty_store_or_a_pending_repair_still_syncs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_file = dir.path().join("store.sqlite");
+        let calls = std::cell::Cell::new(0);
+        for (repair, has_contacts) in [(Repair::Done, false), (Repair::SyncNeeded, true)] {
+            profiles::note_link_sync(&store_file, std::time::SystemTime::now());
+            assert!(
+                session_start_sync(
+                    counted_sync(&calls, Ok(())),
+                    &store_file,
+                    repair,
+                    has_contacts,
+                    LONG,
+                )
+                .await
+            );
+        }
+        assert_eq!(calls.get(), 2);
     }
 }
