@@ -302,6 +302,15 @@ fn map_sync_message(
     own_aci: &str,
     resolver: &impl IdentityResolver,
 ) -> Vec<SignalEvent> {
+    // Sync messages are only valid from our own account.
+    if sender_aci != own_aci {
+        crate::debug_log::logf(format_args!(
+            "native receive: ignoring a {} sync message not sent by our own account",
+            sync_kind(sm)
+        ));
+        return vec![];
+    }
+
     // Outgoing echo (another of our devices sent something), including Note
     // to Self - the same envelope shape signal-cli exposes as
     // syncMessage.sentMessage (#639 spike finding).
@@ -354,17 +363,35 @@ fn map_sync_message(
     }
 
     if let Some(delete) = &sm.delete_for_me {
-        // Deletes are destructive: only our own devices may ask for one.
-        if sender_aci != own_aci {
-            crate::debug_log::logf(format_args!(
-                "native receive: ignoring a delete-for-me sync not sent by our own account"
-            ));
-            return vec![];
-        }
         return map_delete_for_me(delete, resolver);
     }
 
     vec![]
+}
+
+/// The first field a sync message carries, for logs: never its content.
+fn sync_kind(sm: &proto::SyncMessage) -> &'static str {
+    if sm.sent.is_some() {
+        "sent"
+    } else if !sm.read.is_empty() {
+        "read"
+    } else if !sm.viewed.is_empty() {
+        "viewed"
+    } else if sm.delete_for_me.is_some() {
+        "deleteForMe"
+    } else if sm.message_request_response.is_some() {
+        "messageRequestResponse"
+    } else if sm.blocked.is_some() {
+        "blocked"
+    } else if sm.contacts.is_some() {
+        "contacts"
+    } else if sm.request.is_some() {
+        "request"
+    } else if sm.keys.is_some() {
+        "keys"
+    } else {
+        "other"
+    }
 }
 
 /// "Delete for me" from another of our devices (#860). Only
@@ -1754,29 +1781,156 @@ mod tests {
         assert!(map_delete_for_me(delete, &FakeResolver::with_alice()).is_empty());
     }
 
-    /// Only our own devices may delete for us: a peer's sync message is
-    /// not one (libsignal drops those anyway; this is the mapper's guard).
-    #[test]
-    fn delete_for_me_from_a_peer_maps_to_nothing() {
-        let sm = proto::SyncMessage {
-            delete_for_me: Some(DeleteForMe {
-                message_deletes: vec![MessageDeletes {
-                    conversation: thread(Identifier::ThreadServiceId(ALICE_ACI.to_string())),
-                    messages: vec![addressable(
-                        Some(Author::AuthorServiceId(OWN_ACI.to_string())),
-                        Some(11),
-                    )],
-                }],
+    // --- sync messages are only valid from our own account ---
+
+    /// One sync message of each kind the app acts on (or may later), each
+    /// of which maps to at least one event when our own account sends it,
+    /// except the message request response, which receive does not map yet.
+    fn sync_messages_of_each_kind() -> Vec<(&'static str, proto::SyncMessage)> {
+        let sent = |dm: proto::DataMessage| proto::SyncMessage {
+            sent: Some(proto::sync_message::Sent {
+                destination_service_id_binary: Some(aci_bytes(ALICE_ACI)),
+                timestamp: dm.timestamp,
+                message: Some(dm),
                 ..Default::default()
             }),
             ..Default::default()
         };
-        let events = map_received(
-            &Received::Content(Box::new(content(ALICE_ACI, sm))),
-            OWN_ACI,
-            &FakeResolver::with_alice(),
-        );
-        assert!(events.is_empty(), "got {events:?}");
+        vec![
+            ("sent", sent(text_data_message("hi", 1_700_000_000_020))),
+            (
+                "sent edit",
+                proto::SyncMessage {
+                    sent: Some(proto::sync_message::Sent {
+                        destination_service_id_binary: Some(aci_bytes(ALICE_ACI)),
+                        timestamp: Some(1_700_000_000_022),
+                        edit_message: Some(proto::EditMessage {
+                            target_sent_timestamp: Some(1_700_000_000_020),
+                            data_message: Some(text_data_message("hi!", 1_700_000_000_022)),
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ),
+            (
+                "read",
+                proto::SyncMessage {
+                    read: vec![proto::sync_message::Read {
+                        sender_aci_binary: Some(aci_bytes(ALICE_ACI)),
+                        timestamp: Some(1_700_000_000_021),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                "deleteForMe",
+                proto::SyncMessage {
+                    delete_for_me: Some(DeleteForMe {
+                        message_deletes: vec![MessageDeletes {
+                            conversation: thread(Identifier::ThreadServiceIdBinary(aci_bytes(
+                                ALICE_ACI,
+                            ))),
+                            messages: vec![addressable(
+                                Some(Author::AuthorServiceIdBinary(aci_bytes(ALICE_ACI))),
+                                Some(1_700_000_000_021),
+                            )],
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ),
+            (
+                "messageRequestResponse",
+                proto::SyncMessage {
+                    message_request_response: Some(proto::sync_message::MessageRequestResponse {
+                        thread_aci_binary: Some(aci_bytes(ALICE_ACI)),
+                        r#type: Some(
+                            proto::sync_message::message_request_response::Type::Accept as i32,
+                        ),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ),
+        ]
+    }
+
+    fn content_from_service_id(sender: ServiceId, body: impl Into<ContentBody>) -> Content {
+        let mut metadata = metadata_from(OWN_ACI);
+        metadata.sender = sender;
+        Content::from_body(body, metadata)
+    }
+
+    /// A sync message from any other account maps to nothing, whatever it
+    /// carries: transcripts, read state, deletes, request responses.
+    #[test]
+    fn sync_messages_from_another_account_map_to_nothing() {
+        for (kind, sm) in sync_messages_of_each_kind() {
+            let events = map_received(
+                &Received::Content(Box::new(content(ALICE_ACI, sm))),
+                OWN_ACI,
+                &FakeResolver::with_alice(),
+            );
+            assert!(events.is_empty(), "{kind}: got {events:?}");
+        }
+    }
+
+    /// "Our own account" is our ACI exactly: a PNI with the same uuid
+    /// bytes is not it.
+    #[test]
+    fn sync_message_from_a_pni_sharing_our_uuid_maps_to_nothing() {
+        use presage::libsignal_service::protocol::Pni;
+        let pni: ServiceId = Pni::from(OWN_ACI.parse::<uuid::Uuid>().unwrap()).into();
+        for (kind, sm) in sync_messages_of_each_kind() {
+            let events = map_received(
+                &Received::Content(Box::new(content_from_service_id(pni, sm))),
+                OWN_ACI,
+                &FakeResolver::with_alice(),
+            );
+            assert!(events.is_empty(), "{kind}: got {events:?}");
+        }
+    }
+
+    /// The same sync messages from our own account still map.
+    #[test]
+    fn sync_messages_from_our_own_account_still_map() {
+        for (kind, sm) in sync_messages_of_each_kind() {
+            let events = map_received(
+                &Received::Content(Box::new(content(OWN_ACI, sm))),
+                OWN_ACI,
+                &FakeResolver::with_alice(),
+            );
+            match kind {
+                "sent" => assert!(
+                    matches!(&events[..], [SignalEvent::MessageReceived(m)] if m.is_outgoing),
+                    "{kind}: got {events:?}"
+                ),
+                "sent edit" => assert!(
+                    matches!(
+                        &events[..],
+                        [SignalEvent::EditReceived {
+                            is_outgoing: true,
+                            ..
+                        }]
+                    ),
+                    "{kind}: got {events:?}"
+                ),
+                "read" => assert!(
+                    matches!(&events[..], [SignalEvent::ReadSyncReceived { .. }]),
+                    "{kind}: got {events:?}"
+                ),
+                "deleteForMe" => assert!(
+                    matches!(&events[..], [SignalEvent::DeleteForMeReceived { .. }]),
+                    "{kind}: got {events:?}"
+                ),
+                // Receive does not map message request responses yet.
+                "messageRequestResponse" => assert!(events.is_empty(), "{kind}: got {events:?}"),
+                other => panic!("unexpected kind {other}"),
+            }
+        }
     }
 
     /// End to end through the production event path: the phone's delete
