@@ -9,9 +9,10 @@
 //! deletes build their own bodiless DataMessages ([`reaction_message`],
 //! [`delete_message`]); group sends of any kind add the group context with
 //! [`with_group_context`]. U16 adds the non-DataMessage bodies: typing
-//! indicators ([`typing_message`]) and delivery/read receipts
-//! ([`receipt_message`]). presage persists outgoing receipts in its own
-//! thread store (siggy never reads it); typing it skips. U16 PR B adds the
+//! indicators ([`typing_message`]) and read receipts ([`read_receipt`];
+//! delivery receipts are presage's own since #777). presage persists
+//! outgoing receipts in its own thread store (siggy never reads it);
+//! typing it skips. U16 PR B adds the
 //! 1:1 timer change ([`expiration_timer_update`]) and the thread-timer
 //! stamp edits need ([`with_thread_timer`]). U16 PR C adds the one
 //! hand-built sync message, the message-request response for our own
@@ -307,17 +308,16 @@ pub fn group_identifier(group_id: &str) -> Option<Vec<u8>> {
     (bytes.len() == 32).then_some(bytes)
 }
 
-/// A delivery or read receipt (U16) for the messages a peer sent at
-/// `timestamps`. Receipts go 1:1 to the message's author, also for group
-/// messages. Note: presage's `send_message` persists outgoing
-/// `ReceiptMessage`s in its own thread store (`save_message`); siggy never
-/// reads that table, so the only cost is slow store growth.
-pub fn receipt_message(
-    kind: proto::receipt_message::Type,
-    timestamps: Vec<u64>,
-) -> proto::ReceiptMessage {
+/// A read receipt (U16) for the messages a peer sent at `timestamps`.
+/// Receipts go 1:1 to the message's author, also for group messages.
+/// Read receipts only: presage sends delivery receipts itself since #777,
+/// so siggy has no way to build one (it would go out twice). Note:
+/// presage's `send_message` persists outgoing `ReceiptMessage`s in its own
+/// thread store (`save_message`); siggy never reads that table, so the
+/// only cost is slow store growth.
+pub fn read_receipt(timestamps: Vec<u64>) -> proto::ReceiptMessage {
     proto::ReceiptMessage {
-        r#type: Some(kind as i32),
+        r#type: Some(proto::receipt_message::Type::Read as i32),
         timestamp: timestamps,
     }
 }
@@ -380,12 +380,14 @@ pub fn message_request_response(
         RequestThread::Group(identifier) => (None, None, Some(identifier.clone())),
     };
     proto::SyncMessage {
-        message_request_response: Some(proto::sync_message::MessageRequestResponse {
-            thread_aci,
-            thread_aci_binary,
-            group_id,
-            r#type: Some(kind as i32),
-        }),
+        content: Some(proto::sync_message::Content::MessageRequestResponse(
+            proto::sync_message::MessageRequestResponse {
+                thread_aci,
+                thread_aci_binary,
+                group_id,
+                r#type: Some(kind as i32),
+            },
+        )),
         padding: Some(padding),
         ..Default::default()
     }
@@ -807,7 +809,8 @@ mod tests {
             sender: ServiceId::from(Aci::from(uuid(sender_aci))),
             destination: Aci::from(uuid(OWN_ACI)).into(),
             sender_device: 1u32.try_into().unwrap(),
-            timestamp: DateTime::from_timestamp_millis(ts as i64).unwrap(),
+            pni_verified: None,
+            client_timestamp: DateTime::from_timestamp_millis(ts as i64).unwrap(),
             server_timestamp: DateTime::from_timestamp_millis(ts as i64).unwrap(),
             needs_receipt: false,
             unidentified_sender: false,
@@ -1067,21 +1070,18 @@ mod tests {
 
     /// The sync transcript of the account's own native reaction send.
     fn native_own_reaction(remove: bool, ts: u64) -> SignalEvent {
-        let sync = proto::SyncMessage {
-            sent: Some(proto::sync_message::Sent {
-                destination_service_id: Some(BOB_ACI.to_string()),
-                timestamp: Some(ts),
-                message: Some(reaction_message(
-                    "❤️",
-                    remove,
-                    uuid(BOB_ACI),
-                    BOB_MSG_TS,
-                    ts,
-                )),
-                ..Default::default()
-            }),
+        let sync = proto::SyncMessage::from(proto::sync_message::Sent {
+            destination_service_id: Some(BOB_ACI.to_string()),
+            timestamp: Some(ts),
+            message: Some(reaction_message(
+                "❤️",
+                remove,
+                uuid(BOB_ACI),
+                BOB_MSG_TS,
+                ts,
+            )),
             ..Default::default()
-        };
+        });
         only(receive_from(
             OWN_ACI,
             ContentBody::SynchronizeMessage(sync),
@@ -1498,15 +1498,12 @@ mod tests {
 
         let ts = 1_700_000_061_000;
         let inner = data_message("edited from phone".into(), ts, vec![], WireRich::default());
-        let sync = proto::SyncMessage {
-            sent: Some(proto::sync_message::Sent {
-                destination_service_id: Some(BOB_ACI.to_string()),
-                timestamp: Some(ts),
-                edit_message: Some(edit_message(MY_MSG_TS, inner)),
-                ..Default::default()
-            }),
+        let sync = proto::SyncMessage::from(proto::sync_message::Sent {
+            destination_service_id: Some(BOB_ACI.to_string()),
+            timestamp: Some(ts),
+            edit_message: Some(edit_message(MY_MSG_TS, inner)),
             ..Default::default()
-        };
+        });
         let native_event = only(receive_from(
             OWN_ACI,
             ContentBody::SynchronizeMessage(sync),
@@ -1626,23 +1623,22 @@ mod tests {
         assert_eq!(group_identifier("Z3JvdXBpZA=="), None);
     }
 
+    /// The only receipt siggy builds is a read receipt: presage sends the
+    /// delivery receipts (#777), and a second one from siggy would double
+    /// every receipt on the sender's phone.
     #[test]
-    fn receipt_message_carries_type_and_timestamps() {
+    fn the_only_receipt_siggy_builds_is_a_read_receipt() {
         use proto::receipt_message::Type;
-        let read = receipt_message(Type::Read, vec![TS, TS + 5]);
+        let read = read_receipt(vec![TS, TS + 5]);
         assert_eq!(read.r#type, Some(Type::Read as i32));
         assert_eq!(read.timestamp, vec![TS, TS + 5]);
-
-        let delivery = receipt_message(Type::Delivery, vec![TS]);
-        assert_eq!(delivery.r#type, Some(Type::Delivery as i32));
-        assert_eq!(delivery.timestamp, vec![TS]);
     }
 
     /// A peer's view of our read receipt: the same ReceiptReceived the
     /// status ladder consumes.
     #[test]
     fn read_receipt_round_trips_as_receipt_received() {
-        let rm = receipt_message(proto::receipt_message::Type::Read, vec![TS, TS + 5]);
+        let rm = read_receipt(vec![TS, TS + 5]);
         let event = only(receive_from(ALICE_ACI, rm.into(), TS + 10));
         let SignalEvent::ReceiptReceived {
             receipt_type,
@@ -1865,15 +1861,12 @@ mod tests {
         let mut cli = World::new(bobs_message());
 
         let ts = 1_700_000_092_000;
-        let sync = proto::SyncMessage {
-            sent: Some(proto::sync_message::Sent {
-                destination_service_id: Some(BOB_ACI.to_string()),
-                timestamp: Some(ts),
-                message: Some(expiration_timer_update(604_800, ts)),
-                ..Default::default()
-            }),
+        let sync = proto::SyncMessage::from(proto::sync_message::Sent {
+            destination_service_id: Some(BOB_ACI.to_string()),
+            timestamp: Some(ts),
+            message: Some(expiration_timer_update(604_800, ts)),
             ..Default::default()
-        };
+        });
         let native_event = only(receive_from(
             OWN_ACI,
             ContentBody::SynchronizeMessage(sync),
@@ -1897,6 +1890,16 @@ mod tests {
 
     use proto::sync_message::message_request_response::Type as RequestType;
 
+    /// The response a sync carries, if that is what it carries.
+    fn response_in(
+        sync: &proto::SyncMessage,
+    ) -> Option<&proto::sync_message::MessageRequestResponse> {
+        match &sync.content {
+            Some(proto::sync_message::Content::MessageRequestResponse(mrr)) => Some(mrr),
+            _ => None,
+        }
+    }
+
     /// 1:1 accept: a SyncMessage carrying only the response (and padding),
     /// naming the thread by ACI in both the legacy string and the 16-byte
     /// binary form, exactly as libsignal-service's own (unreachable)
@@ -1907,8 +1910,8 @@ mod tests {
         let sync =
             message_request_response(&RequestThread::Aci(alice), RequestType::Accept, vec![9; 7]);
         assert_eq!(
-            sync.message_request_response,
-            Some(proto::sync_message::MessageRequestResponse {
+            response_in(&sync),
+            Some(&proto::sync_message::MessageRequestResponse {
                 thread_aci: Some(ALICE_ACI.to_string()),
                 thread_aci_binary: Some(alice.as_bytes().to_vec()),
                 group_id: None,
@@ -1918,7 +1921,7 @@ mod tests {
         assert_eq!(sync.padding, Some(vec![9; 7]));
         assert_eq!(
             proto::SyncMessage {
-                message_request_response: None,
+                content: None,
                 padding: None,
                 ..sync
             },
@@ -1934,7 +1937,7 @@ mod tests {
             RequestType::Delete,
             vec![1],
         );
-        let mrr = sync.message_request_response.expect("response set");
+        let mrr = response_in(&sync).expect("response set");
         assert_eq!(mrr.r#type, Some(RequestType::Delete as i32));
         assert_eq!(mrr.thread_aci.as_deref(), Some(BOB_ACI));
         assert_eq!(mrr.group_id, None);
@@ -1951,7 +1954,7 @@ mod tests {
             RequestType::Accept,
             vec![1],
         );
-        let mrr = sync.message_request_response.expect("response set");
+        let mrr = response_in(&sync).expect("response set");
         assert_eq!(mrr.group_id, Some(identifier));
         assert_eq!(mrr.thread_aci, None);
         assert_eq!(mrr.thread_aci_binary, None);

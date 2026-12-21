@@ -643,7 +643,7 @@ impl StyleType {
 /// A contact from the contact list. Every entry makes its person a known
 /// contact (their 1:1 is never a message request), so backends emit only
 /// real contacts here (#887).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Contact {
     /// E.164 phone number. `None` for username-only contacts
     /// (phone-number-privacy users) — those carry a uuid instead (#612).

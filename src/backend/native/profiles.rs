@@ -13,9 +13,13 @@
 //!   a row is not a synced contact ([`is_synced_contact`]) and never enters
 //!   the directory's `ContactList`, or the app would auto-accept their
 //!   message request.
-//! - [`load_profile_book`] reads cached profile names for everyone without a
-//!   contact name, keyed by their latest profile key (`profile_keys`, else
+//! - [`load_profile_book`] reads cached profile names for everyone with a
+//!   known key, keyed by their latest profile key (`profile_keys`, else
 //!   the contact row, else their group roster entry).
+//! - Since #777 contacts come from the storage service, whose names fall
+//!   back to the profile name or the bare number when the phone has no
+//!   nickname or system name for someone. The supervisor's resolver ranks
+//!   such a fallback like a profile name (the contact is still a contact).
 //! - [`ProfilePlanner`] decides who still needs a fetch: once per (person,
 //!   key) per session, never for self or named contacts, never without a key.
 //! - [`run_profile_worker`] fetches one at a time on the engine thread,
@@ -25,8 +29,10 @@
 //!   fix, where presage had overwritten contacts with profile names.
 //!
 //! Names refresh when the profile key changes (the cache is keyed by key).
-//! A rename without a key rotation is not picked up: the pinned presage has
-//! no way to bypass its profile cache.
+//! A rename without a key rotation is not picked up: siggy fetches each
+//! (person, key) once and reads presage's cache after that. (presage's own
+//! lookup refetches after a day since #777, but siggy never asks it again
+//! for a key it already has a profile for.)
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -68,9 +74,10 @@ pub(super) fn display_name(name: Option<&ProfileName<String>>) -> Option<String>
     (!joined.is_empty()).then(|| joined.to_string())
 }
 
-/// Whether a presage contact row came from the primary's contact sync: it
-/// has a number or a name. presage's first-sight row for a non-contact has
-/// neither (#878), and must not count as a contact.
+/// Whether a presage contact row came from the storage service (or, in
+/// stores from before #777, the primary's contact sync): it has a number
+/// or a name. presage's first-sight row for a non-contact has neither
+/// (#878), and must not count as a contact.
 pub(super) fn is_synced_contact(contact: &StoreContact) -> bool {
     contact.phone_number.is_some() || !contact.name.trim().is_empty()
 }
@@ -93,7 +100,6 @@ pub(super) struct ProfileBook {
 impl ProfileBook {
     /// The person's profile name, if one was fetched (possibly under an
     /// older key: a stale name beats a uuid fragment until the refetch).
-    #[cfg(test)]
     pub(super) fn name(&self, aci: &str) -> Option<&str> {
         self.fetched.get(aci).and_then(|(_, name)| name.as_deref())
     }
@@ -366,7 +372,9 @@ pub(super) fn repair_marker(store_file: &Path) -> PathBuf {
     store_file.with_file_name("first-sight-repair-v1")
 }
 
-/// Whether the store still needs a contact sync from the primary.
+/// Whether the store still needs a storage-service sync to restore the
+/// contacts the repair blanked (#777: contacts come from the storage
+/// service; presage no longer has contact sync).
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Repair {
     Done,
@@ -378,14 +386,18 @@ pub(super) enum Repair {
 /// name on the first message carrying a new profile key, and saved
 /// strangers the same way, so such a row looks like a synced contact (it
 /// has a name) while being a profile name. Blank those names - a profile
-/// name is now read from the profiles table - and ask the primary for a
-/// contact sync, which restores the real contacts' numbers and names.
-/// Strangers stay nameless, so their message requests stay requests.
+/// name is now read from the profiles table - and sync from the storage
+/// service, which rewrites the real contacts with their numbers and names.
+/// Strangers have no storage record and stay nameless, so their message
+/// requests stay requests.
 ///
 /// The marker makes it one-time: after the fix, a username-only contact
 /// can legitimately have a name, no number and a profile key. It stays
-/// "pending" until a contact sync lands ([`mark_repair_done`]), so the
-/// request repeats each session start until the primary answers.
+/// "pending" until a storage sync of siggy's own completes
+/// ([`note_storage_sync`]), so the sync repeats each session start until
+/// one does. presage's own syncs (at link time, on FetchLatest) don't
+/// count: it only logs their errors, so siggy can't tell they completed.
+/// A "done" written by a contact sync before #777 stays done.
 pub(super) async fn repair_first_sight_rows(store: &mut SqliteStore, marker: &Path) -> Repair {
     match std::fs::read_to_string(marker) {
         Ok(state) if state.trim() == MARKER_PENDING => return Repair::SyncNeeded,
@@ -434,11 +446,59 @@ pub(super) async fn repair_first_sight_rows(store: &mut SqliteStore, marker: &Pa
     outcome
 }
 
-/// A contact sync arrived: a pending repair is complete.
-pub(super) fn mark_repair_done(marker: &Path) {
+/// A storage sync completed: a pending repair is complete.
+fn mark_repair_done(marker: &Path) {
     let pending = std::fs::read_to_string(marker).is_ok_and(|s| s.trim() == MARKER_PENDING);
     if pending && let Err(e) = std::fs::write(marker, MARKER_DONE) {
         debug_log::logf(format_args!("profile repair marker write failed: {e}"));
+    }
+}
+
+/// Record the outcome of siggy's own storage-service sync and return
+/// whether it completed. A completed sync finishes a pending repair; a
+/// failed one leaves it pending, so the next session start syncs again.
+pub(super) fn note_storage_sync<E: std::fmt::Display>(
+    marker: &Path,
+    outcome: &Result<(), E>,
+) -> bool {
+    match outcome {
+        Ok(()) => {
+            mark_repair_done(marker);
+            true
+        }
+        Err(e) => {
+            debug_log::logf(format_args!("storage sync failed: {e}"));
+            false
+        }
+    }
+}
+
+/// How long the session-start storage sync may take before the session
+/// goes on without it. Receive must start regardless: a hung storage
+/// request must not keep the engine in `Connecting`.
+pub(super) const STORAGE_SYNC_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Run siggy's own storage-service sync, bounded by `timeout`, and record
+/// its outcome ([`note_storage_sync`]). A timeout counts as a failure: it
+/// is logged, the repair stays pending, and the next session start (or
+/// presage's own sync on a FetchLatest) tries again. The sync future is
+/// dropped on timeout; presage saves record by record, so whatever it had
+/// written stays, and the next sync rewrites it all. Returns whether the
+/// sync completed.
+pub(super) async fn run_storage_sync<E: std::fmt::Display>(
+    sync: impl std::future::Future<Output = Result<(), E>>,
+    marker: &Path,
+    timeout: Duration,
+) -> bool {
+    match tokio::time::timeout(timeout, sync).await {
+        Ok(outcome) => note_storage_sync(marker, &outcome),
+        Err(_) => {
+            debug_log::logf(format_args!(
+                "storage sync timed out after {}s; continuing without it",
+                timeout.as_secs()
+            ));
+            false
+        }
     }
 }
 
@@ -511,6 +571,7 @@ pub(super) mod fixtures {
                 Uuid::parse_str(uuid).unwrap(),
                 ProfileKey::create(key),
                 profile,
+                chrono::Utc::now(),
             )
             .await
             .unwrap();
@@ -741,7 +802,8 @@ mod tests {
             sender,
             destination: Aci::from(Uuid::parse_str(OWN).unwrap()).into(),
             sender_device: 1u32.try_into().unwrap(),
-            timestamp: chrono::DateTime::from_timestamp_millis(1_000).unwrap(),
+            pni_verified: None,
+            client_timestamp: chrono::DateTime::from_timestamp_millis(1_000).unwrap(),
             server_timestamp: chrono::DateTime::from_timestamp_millis(1_000).unwrap(),
             needs_receipt: false,
             unidentified_sender: false,
@@ -947,7 +1009,7 @@ mod tests {
         assert_eq!(contact_row(&store, ALICE).await.name, "Alice");
         assert_eq!(contact_row(&store, CAROL).await.name, "Carol");
 
-        // Until a contact sync lands, every session start asks again, and
+        // Until a storage sync completes, every session start syncs again, and
         // touches nothing: a post-fix username-only contact with a name and
         // a profile key must survive.
         save_contact(&mut store, contact(DAVE, None, "Dave", Some(K3))).await;
@@ -958,12 +1020,104 @@ mod tests {
         );
         assert_eq!(contact_row(&store, DAVE).await.name, "Dave");
 
-        mark_repair_done(&marker);
+        assert!(note_storage_sync(&marker, &Ok::<(), String>(())));
         assert_eq!(
             repair_first_sight_rows(&mut store, &marker).await,
             Repair::Done
         );
         assert_eq!(contact_row(&store, DAVE).await.name, "Dave");
+    }
+
+    /// A store whose repair waits for a storage sync.
+    async fn pending_repair(dir: &Path) -> (SqliteStore, PathBuf) {
+        let marker = repair_marker(&dir.join("store.sqlite"));
+        let mut store = open_store(dir).await;
+        save_contact(&mut store, contact(BOB, None, "Bob Builder", Some(K2))).await;
+        note_profile_key(&mut store, BOB, K2).await;
+        assert_eq!(
+            repair_first_sight_rows(&mut store, &marker).await,
+            Repair::SyncNeeded
+        );
+        (store, marker)
+    }
+
+    /// The session-start sync is bounded: a sync that never completes is
+    /// given up after the timeout, reports "not done" so the session goes
+    /// on with the directory it has, and leaves the repair pending for the
+    /// next session start.
+    #[tokio::test]
+    async fn a_hung_storage_sync_times_out_and_leaves_the_repair_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, marker) = pending_repair(dir.path()).await;
+        let start = std::time::Instant::now();
+        let done = run_storage_sync(
+            std::future::pending::<Result<(), String>>(),
+            &marker,
+            Duration::from_millis(50),
+        )
+        .await;
+        assert!(!done, "timed out");
+        assert!(start.elapsed() >= Duration::from_millis(50));
+        assert_eq!(
+            repair_first_sight_rows(&mut store, &marker).await,
+            Repair::SyncNeeded,
+            "still pending"
+        );
+    }
+
+    /// Within the timeout, the outcome decides as `note_storage_sync` does:
+    /// an error leaves the repair pending, success finishes it.
+    #[tokio::test]
+    async fn a_storage_sync_within_the_timeout_counts_by_its_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, marker) = pending_repair(dir.path()).await;
+        let long = Duration::from_secs(60);
+        assert!(!run_storage_sync(async { Err::<(), _>("offline") }, &marker, long).await);
+        assert_eq!(
+            repair_first_sight_rows(&mut store, &marker).await,
+            Repair::SyncNeeded
+        );
+        assert!(run_storage_sync(async { Ok::<(), String>(()) }, &marker, long).await);
+        assert_eq!(
+            repair_first_sight_rows(&mut store, &marker).await,
+            Repair::Done
+        );
+    }
+
+    /// Contacts come from the storage service since #777, so "done" means a
+    /// storage sync completed: a failed one leaves the repair pending (the
+    /// next session start syncs again), only a successful one finishes it.
+    #[tokio::test]
+    async fn only_a_completed_storage_sync_finishes_the_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = repair_marker(&dir.path().join("store.sqlite"));
+        let mut store = open_store(dir.path()).await;
+        save_contact(&mut store, contact(BOB, None, "Bob Builder", Some(K2))).await;
+        note_profile_key(&mut store, BOB, K2).await;
+        assert_eq!(
+            repair_first_sight_rows(&mut store, &marker).await,
+            Repair::SyncNeeded
+        );
+
+        assert!(!note_storage_sync(&marker, &Err::<(), _>("offline")));
+        assert_eq!(
+            repair_first_sight_rows(&mut store, &marker).await,
+            Repair::SyncNeeded,
+            "a failed sync leaves it pending"
+        );
+
+        assert!(note_storage_sync(&marker, &Ok::<(), String>(())));
+        assert_eq!(
+            repair_first_sight_rows(&mut store, &marker).await,
+            Repair::Done,
+            "a completed sync finishes it"
+        );
+        assert!(note_storage_sync(&marker, &Ok::<(), String>(())));
+        assert_eq!(
+            repair_first_sight_rows(&mut store, &marker).await,
+            Repair::Done,
+            "and later syncs keep it done"
+        );
     }
 
     #[tokio::test]

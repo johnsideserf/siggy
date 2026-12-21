@@ -11,17 +11,20 @@
 //! Every proto service-id read goes through [`service_id_from`], which
 //! prefers the `*_binary` field current clients send (#858).
 //!
-//! Deliberately unmapped for now (follow-up units): attachment downloads
-//! (pointers map to [`Attachment`] rows with no `local_path`; fetch is
-//! Phase 3 breadth), polls/pins (siggy extensions arriving as opaque
-//! DataMessage fields presage does not surface at the pinned rev), calls,
-//! stories, payment/gift chrome.
+//! Attachment pointers map to [`Attachment`] rows with no `local_path`;
+//! the supervisor downloads them afterwards (`attachments::hydrate`, U14).
+//!
+//! Deliberately unmapped for now (follow-up units): polls and pins (typed
+//! `DataMessage` fields - `pollCreate`/`pollVote`/`pollTerminate`,
+//! `pinMessage`/`unpinMessage` - in libsignal-service's proto; siggy just
+//! doesn't map them yet), calls, stories, payment/gift chrome.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::DateTime;
 use presage::libsignal_service::content::{Content, ContentBody};
 use presage::libsignal_service::proto;
+use presage::libsignal_service::proto::sync_message::Content as SyncContent;
 use presage::libsignal_service::protocol::ServiceId;
 use presage::libsignal_service::zkgroup::groups::{GroupMasterKey, GroupSecretParams};
 use presage::model::messages::Received;
@@ -84,11 +87,15 @@ pub fn map_received(
         // KTD-5: QueueEmpty IS the end-of-sync boundary; the native path
         // never runs the wall-clock heuristic.
         Received::QueueEmpty => vec![SignalEvent::SyncComplete],
-        // Contact payloads land in the presage store; the supervisor
-        // re-reads the store and emits ContactList itself (it needs store
-        // access this pure layer refuses to own).
-        Received::Contacts => vec![],
+        // Contacts come from the storage service (#777): presage syncs
+        // them into its store, and the supervisor re-reads the store and
+        // emits ContactList itself (it needs store access this pure layer
+        // refuses to own).
         Received::Content(content) => map_content(content, own_aci, resolver),
+        // New with the #777 bump: a peer's DecryptionErrorMessage, or a
+        // sealed-sender envelope presage could not decrypt (acked
+        // already). Nothing to show; presage logs it.
+        Received::DecryptionError(_) => vec![],
     }
 }
 
@@ -151,7 +158,7 @@ fn map_content(
     resolver: &impl IdentityResolver,
 ) -> Vec<SignalEvent> {
     let sender_aci = content.metadata.sender.service_id_string();
-    let fallback_ts = content.metadata.timestamp.timestamp_millis();
+    let fallback_ts = content.metadata.client_timestamp.timestamp_millis();
 
     match &content.body {
         ContentBody::DataMessage(dm) => {
@@ -314,7 +321,7 @@ fn map_sync_message(
     // Outgoing echo (another of our devices sent something), including Note
     // to Self - the same envelope shape signal-cli exposes as
     // syncMessage.sentMessage (#639 spike finding).
-    if let Some(sent) = &sm.sent {
+    if let Some(SyncContent::Sent(sent)) = &sm.content {
         // Current phones fill only destination_service_id_binary (#858).
         let destination = service_id_from(
             sent.destination_service_id_binary.as_deref(),
@@ -362,35 +369,30 @@ fn map_sync_message(
         }];
     }
 
-    if let Some(delete) = &sm.delete_for_me {
+    if let Some(SyncContent::DeleteForMe(delete)) = &sm.content {
         return map_delete_for_me(delete, resolver);
     }
 
     vec![]
 }
 
-/// The first field a sync message carries, for logs: never its content.
+/// What a sync message carries, for logs: never its content. The kinds
+/// are one oneof since the #777 proto bump; `read` and `viewed` stay
+/// repeated fields beside it.
 fn sync_kind(sm: &proto::SyncMessage) -> &'static str {
-    if sm.sent.is_some() {
-        "sent"
-    } else if !sm.read.is_empty() {
-        "read"
-    } else if !sm.viewed.is_empty() {
-        "viewed"
-    } else if sm.delete_for_me.is_some() {
-        "deleteForMe"
-    } else if sm.message_request_response.is_some() {
-        "messageRequestResponse"
-    } else if sm.blocked.is_some() {
-        "blocked"
-    } else if sm.contacts.is_some() {
-        "contacts"
-    } else if sm.request.is_some() {
-        "request"
-    } else if sm.keys.is_some() {
-        "keys"
-    } else {
-        "other"
+    match &sm.content {
+        Some(SyncContent::Sent(_)) => "sent",
+        Some(SyncContent::DeleteForMe(_)) => "deleteForMe",
+        Some(SyncContent::MessageRequestResponse(_)) => "messageRequestResponse",
+        Some(SyncContent::Blocked(_)) => "blocked",
+        Some(SyncContent::Contacts(_)) => "contacts",
+        Some(SyncContent::Request(_)) => "request",
+        Some(SyncContent::Keys(_)) => "keys",
+        Some(SyncContent::FetchLatest(_)) => "fetchLatest",
+        Some(_) => "other",
+        None if !sm.read.is_empty() => "read",
+        None if !sm.viewed.is_empty() => "viewed",
+        None => "other",
     }
 }
 
@@ -674,7 +676,8 @@ mod tests {
             sender,
             destination: Aci::from(OWN_ACI.parse::<uuid::Uuid>().unwrap()).into(),
             sender_device: 1u32.try_into().unwrap(),
-            timestamp: DateTime::from_timestamp_millis(1_700_000_000_000).unwrap(),
+            pni_verified: None,
+            client_timestamp: DateTime::from_timestamp_millis(1_700_000_000_000).unwrap(),
             server_timestamp: DateTime::from_timestamp_millis(1_700_000_000_500).unwrap(),
             needs_receipt: false,
             unidentified_sender: false,
@@ -703,9 +706,34 @@ mod tests {
         assert!(matches!(&events[..], [SignalEvent::SyncComplete]));
     }
 
+    /// Contacts arrive through the storage service (#777): the "fetch the
+    /// latest manifest" sync that announces a change maps to nothing here
+    /// (the supervisor reloads the store itself), and so does a
+    /// decryption error.
     #[test]
-    fn contacts_item_emits_nothing_here() {
-        assert!(map_received(&Received::Contacts, OWN_ACI, &FakeResolver::default()).is_empty());
+    fn storage_fetch_latest_and_decryption_errors_emit_nothing_here() {
+        use proto::sync_message::fetch_latest::Type;
+        let fetch = proto::SyncMessage::from(proto::sync_message::FetchLatest {
+            r#type: Some(Type::StorageManifest as i32),
+        });
+        let c = content(OWN_ACI, fetch);
+        assert!(
+            map_received(
+                &Received::Content(Box::new(c)),
+                OWN_ACI,
+                &FakeResolver::default()
+            )
+            .is_empty()
+        );
+        let alice: ServiceId = Aci::from(ALICE_ACI.parse::<uuid::Uuid>().unwrap()).into();
+        assert!(
+            map_received(
+                &Received::DecryptionError(alice),
+                OWN_ACI,
+                &FakeResolver::default()
+            )
+            .is_empty()
+        );
     }
 
     // --- KTD-6: identity selection rule ---
@@ -1162,15 +1190,12 @@ mod tests {
 
     #[test]
     fn sync_sent_maps_to_outgoing_with_destination() {
-        let sm = proto::SyncMessage {
-            sent: Some(proto::sync_message::Sent {
-                destination_service_id: Some(ALICE_ACI.to_string()),
-                timestamp: Some(1_700_000_005_000),
-                message: Some(text_data_message("from my phone", 1_700_000_005_000)),
-                ..Default::default()
-            }),
+        let sm = proto::SyncMessage::from(proto::sync_message::Sent {
+            destination_service_id: Some(ALICE_ACI.to_string()),
+            timestamp: Some(1_700_000_005_000),
+            message: Some(text_data_message("from my phone", 1_700_000_005_000)),
             ..Default::default()
-        };
+        });
         let c = content(OWN_ACI, sm);
         let events = map_received(
             &Received::Content(Box::new(c)),
@@ -1189,15 +1214,12 @@ mod tests {
     fn note_to_self_sync_keys_by_own_identity() {
         // Note to Self: destination == own account (spike finding: arrives
         // as SyncMessage{sent}, signal-cli's syncMessage.sentMessage shape).
-        let sm = proto::SyncMessage {
-            sent: Some(proto::sync_message::Sent {
-                destination_service_id: Some(OWN_ACI.to_string()),
-                timestamp: Some(1_700_000_006_000),
-                message: Some(text_data_message("note to self", 1_700_000_006_000)),
-                ..Default::default()
-            }),
+        let sm = proto::SyncMessage::from(proto::sync_message::Sent {
+            destination_service_id: Some(OWN_ACI.to_string()),
+            timestamp: Some(1_700_000_006_000),
+            message: Some(text_data_message("note to self", 1_700_000_006_000)),
             ..Default::default()
-        };
+        });
         let c = content(OWN_ACI, sm);
         let events = map_received(
             &Received::Content(Box::new(c)),
@@ -1221,14 +1243,11 @@ mod tests {
             master_key: Some(mk.to_vec()),
             ..Default::default()
         });
-        let sm = proto::SyncMessage {
-            sent: Some(proto::sync_message::Sent {
-                timestamp: Some(1_700_000_006_000),
-                message: Some(dm),
-                ..Default::default()
-            }),
+        let sm = proto::SyncMessage::from(proto::sync_message::Sent {
+            timestamp: Some(1_700_000_006_000),
+            message: Some(dm),
             ..Default::default()
-        };
+        });
         let c = content(OWN_ACI, sm);
         let events = map_received(
             &Received::Content(Box::new(c)),
@@ -1304,15 +1323,12 @@ mod tests {
     }
 
     fn binary_sync_sent(destination: Vec<u8>, dm: proto::DataMessage) -> proto::SyncMessage {
-        proto::SyncMessage {
-            sent: Some(proto::sync_message::Sent {
-                destination_service_id_binary: Some(destination),
-                timestamp: dm.timestamp,
-                message: Some(dm),
-                ..Default::default()
-            }),
+        proto::SyncMessage::from(proto::sync_message::Sent {
+            destination_service_id_binary: Some(destination),
+            timestamp: dm.timestamp,
+            message: Some(dm),
             ..Default::default()
-        }
+        })
     }
 
     #[test]
@@ -1398,18 +1414,15 @@ mod tests {
 
     #[test]
     fn binary_only_edit_sync_keys_by_destination() {
-        let sm = proto::SyncMessage {
-            sent: Some(proto::sync_message::Sent {
-                destination_service_id_binary: Some(aci_bytes(ALICE_ACI)),
-                timestamp: Some(1_700_000_007_000),
-                edit_message: Some(proto::EditMessage {
-                    target_sent_timestamp: Some(1_700_000_005_000),
-                    data_message: Some(text_data_message("edited", 1_700_000_007_000)),
-                }),
-                ..Default::default()
+        let sm = proto::SyncMessage::from(proto::sync_message::Sent {
+            destination_service_id_binary: Some(aci_bytes(ALICE_ACI)),
+            timestamp: Some(1_700_000_007_000),
+            edit_message: Some(proto::EditMessage {
+                target_sent_timestamp: Some(1_700_000_005_000),
+                data_message: Some(text_data_message("edited", 1_700_000_007_000)),
             }),
             ..Default::default()
-        };
+        });
         let c = content(OWN_ACI, sm);
         let events = map_received(
             &Received::Content(Box::new(c)),
@@ -1572,10 +1585,7 @@ mod tests {
     }
 
     fn map_delete_for_me(delete: DeleteForMe, resolver: &FakeResolver) -> Vec<SignalEvent> {
-        let sm = proto::SyncMessage {
-            delete_for_me: Some(delete),
-            ..Default::default()
-        };
+        let sm = proto::SyncMessage::from(delete);
         map_received(
             &Received::Content(Box::new(content(OWN_ACI, sm))),
             OWN_ACI,
@@ -1787,31 +1797,27 @@ mod tests {
     /// of which maps to at least one event when our own account sends it,
     /// except the message request response, which receive does not map yet.
     fn sync_messages_of_each_kind() -> Vec<(&'static str, proto::SyncMessage)> {
-        let sent = |dm: proto::DataMessage| proto::SyncMessage {
-            sent: Some(proto::sync_message::Sent {
+        let sent = |dm: proto::DataMessage| {
+            proto::SyncMessage::from(proto::sync_message::Sent {
                 destination_service_id_binary: Some(aci_bytes(ALICE_ACI)),
                 timestamp: dm.timestamp,
                 message: Some(dm),
                 ..Default::default()
-            }),
-            ..Default::default()
+            })
         };
         vec![
             ("sent", sent(text_data_message("hi", 1_700_000_000_020))),
             (
                 "sent edit",
-                proto::SyncMessage {
-                    sent: Some(proto::sync_message::Sent {
-                        destination_service_id_binary: Some(aci_bytes(ALICE_ACI)),
-                        timestamp: Some(1_700_000_000_022),
-                        edit_message: Some(proto::EditMessage {
-                            target_sent_timestamp: Some(1_700_000_000_020),
-                            data_message: Some(text_data_message("hi!", 1_700_000_000_022)),
-                        }),
-                        ..Default::default()
+                proto::SyncMessage::from(proto::sync_message::Sent {
+                    destination_service_id_binary: Some(aci_bytes(ALICE_ACI)),
+                    timestamp: Some(1_700_000_000_022),
+                    edit_message: Some(proto::EditMessage {
+                        target_sent_timestamp: Some(1_700_000_000_020),
+                        data_message: Some(text_data_message("hi!", 1_700_000_000_022)),
                     }),
                     ..Default::default()
-                },
+                }),
             ),
             (
                 "read",
@@ -1826,34 +1832,28 @@ mod tests {
             ),
             (
                 "deleteForMe",
-                proto::SyncMessage {
-                    delete_for_me: Some(DeleteForMe {
-                        message_deletes: vec![MessageDeletes {
-                            conversation: thread(Identifier::ThreadServiceIdBinary(aci_bytes(
-                                ALICE_ACI,
-                            ))),
-                            messages: vec![addressable(
-                                Some(Author::AuthorServiceIdBinary(aci_bytes(ALICE_ACI))),
-                                Some(1_700_000_000_021),
-                            )],
-                        }],
-                        ..Default::default()
-                    }),
+                proto::SyncMessage::from(DeleteForMe {
+                    message_deletes: vec![MessageDeletes {
+                        conversation: thread(Identifier::ThreadServiceIdBinary(aci_bytes(
+                            ALICE_ACI,
+                        ))),
+                        messages: vec![addressable(
+                            Some(Author::AuthorServiceIdBinary(aci_bytes(ALICE_ACI))),
+                            Some(1_700_000_000_021),
+                        )],
+                    }],
                     ..Default::default()
-                },
+                }),
             ),
             (
                 "messageRequestResponse",
-                proto::SyncMessage {
-                    message_request_response: Some(proto::sync_message::MessageRequestResponse {
-                        thread_aci_binary: Some(aci_bytes(ALICE_ACI)),
-                        r#type: Some(
-                            proto::sync_message::message_request_response::Type::Accept as i32,
-                        ),
-                        ..Default::default()
-                    }),
+                proto::SyncMessage::from(proto::sync_message::MessageRequestResponse {
+                    thread_aci_binary: Some(aci_bytes(ALICE_ACI)),
+                    r#type: Some(
+                        proto::sync_message::message_request_response::Type::Accept as i32,
+                    ),
                     ..Default::default()
-                },
+                }),
             ),
         ]
     }
