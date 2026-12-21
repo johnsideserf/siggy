@@ -834,6 +834,13 @@ impl Database {
                         .and_then(|j| serde_json::from_str(j).ok())
                         .unwrap_or_default();
                     let style_ranges = style_ranges_from_json(style_ranges_json.as_deref(), &body);
+                    // Not stored: recovered from the raw body so mention
+                    // highlights survive a restart (#867).
+                    let mention_ranges = crate::conversation_store::loaded_mention_ranges(
+                        &body,
+                        body_raw.as_deref(),
+                        &mentions,
+                    );
                     Some(DisplayMessage {
                         sender,
                         timestamp,
@@ -844,7 +851,7 @@ impl Database {
                         status: MessageStatus::from_i32(status_i32),
                         timestamp_ms,
                         reactions: Vec::new(),
-                        mention_ranges: Vec::new(),
+                        mention_ranges,
                         style_ranges,
                         body_raw,
                         mentions,
@@ -1325,7 +1332,10 @@ impl Database {
     /// and another sender's message in the same millisecond, keep theirs
     /// (#866). `style_ranges` (byte offsets into `body`) replace the stored
     /// ones; empty clears them, so old ranges are never applied to a new
-    /// body (#852).
+    /// body (#852). `raw` is the new body's raw text and mentions, as
+    /// [`Self::upsert_message_mentions`] stores them; `None` (an edit
+    /// without mentions) clears them, so a later mention rebuild re-resolves
+    /// the edit and never the text it replaced (#867).
     pub fn update_message_body(
         &self,
         conv_id: &str,
@@ -1333,14 +1343,24 @@ impl Database {
         author: &RowAuthor,
         body: &str,
         style_ranges: &[(usize, usize, StyleType)],
+        raw: Option<(&str, &[Mention])>,
     ) -> Result<()> {
+        let (body_raw, mentions_json) = match raw {
+            Some((body_raw, mentions)) => (Some(body_raw), Some(serde_json::to_string(mentions)?)),
+            None => (None, None),
+        };
         self.update_message_rows(
-            "body = ?3, is_edited = 1, style_ranges = ?4",
+            "body = ?3, is_edited = 1, style_ranges = ?4, body_raw = ?5, mentions_json = ?6",
             conv_id,
             timestamp_ms,
             author,
             true,
-            &[&body, &style_ranges_json(style_ranges)],
+            &[
+                &body,
+                &style_ranges_json(style_ranges),
+                &body_raw,
+                &mentions_json,
+            ],
         )
     }
 
@@ -3259,16 +3279,84 @@ mod tests {
         );
 
         let alice = RowAuthor::Ids(vec!["+1".to_string()]);
-        db.update_message_body("+1", 1000, &alice, "new text", &[(4, 8, StyleType::Italic)])
-            .unwrap();
+        db.update_message_body(
+            "+1",
+            1000,
+            &alice,
+            "new text",
+            &[(4, 8, StyleType::Italic)],
+            None,
+        )
+        .unwrap();
         assert_eq!(
             db.load_messages_page("+1", 10, 0).unwrap()[0].style_ranges,
             vec![(4, 8, StyleType::Italic)]
         );
 
-        db.update_message_body("+1", 1000, &alice, "plain", &[])
+        db.update_message_body("+1", 1000, &alice, "plain", &[], None)
             .unwrap();
         assert_eq!(stored_styles(&db, 1000), None, "unstyled edit clears");
+    }
+
+    #[rstest]
+    fn update_message_body_replaces_and_clears_raw_mentions(db: Database) {
+        // #867: an edit stores the new body's raw text + mentions, or
+        // clears the old ones, so a mention rebuild never restores the
+        // pre-edit text.
+        db.upsert_conversation("+1", "Alice", false).unwrap();
+        db.insert_message_full(
+            "+1",
+            "Alice",
+            "2025-01-01T00:00:00Z",
+            "@Bob old",
+            false,
+            None,
+            1000,
+            "+1",
+            None,
+            None,
+            None,
+            0,
+            0,
+            0,
+            &[],
+            false,
+        )
+        .unwrap();
+        let alice = RowAuthor::Ids(vec!["+1".to_string()]);
+        let bob = Mention {
+            start: 0,
+            length: 1,
+            uuid: "uuid-bob".to_string(),
+        };
+        db.upsert_message_mentions(
+            "+1",
+            1000,
+            &alice,
+            "\u{FFFC} old",
+            std::slice::from_ref(&bob),
+        )
+        .unwrap();
+
+        let moved = Mention { start: 4, ..bob };
+        db.update_message_body(
+            "+1",
+            1000,
+            &alice,
+            "new @Bob",
+            &[],
+            Some(("new \u{FFFC}", std::slice::from_ref(&moved))),
+        )
+        .unwrap();
+        let row = &db.load_messages_page("+1", 10, 0).unwrap()[0];
+        assert_eq!(row.body_raw.as_deref(), Some("new \u{FFFC}"));
+        assert_eq!(row.mentions, vec![moved]);
+
+        db.update_message_body("+1", 1000, &alice, "no mention", &[], None)
+            .unwrap();
+        let row = &db.load_messages_page("+1", 10, 0).unwrap()[0];
+        assert_eq!(row.body_raw, None);
+        assert!(row.mentions.is_empty());
     }
 
     // --- #866: attachment rows (v21) and row-scoped updates ---
@@ -3484,7 +3572,7 @@ mod tests {
                 .collect()
         };
 
-        db.update_message_body("g", 1000, &alice, "a edited", &[])
+        db.update_message_body("g", 1000, &alice, "a edited", &[], None)
             .unwrap();
         db.upsert_message_mentions("g", 1000, &bob, "\u{FFFC} raw", &[])
             .unwrap();

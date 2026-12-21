@@ -407,12 +407,16 @@ fn map_edit(
     };
     let sender = peer_id(sender_aci, resolver);
     let new_timestamp = dm.timestamp.map(|t| t as i64).unwrap_or(fallback_ts);
+    // The new body's ranges, read like a plain message's (#868).
+    let (mentions, text_styles) = map_body_ranges(&dm.body_ranges);
     vec![SignalEvent::EditReceived {
         conv_id: data_message_conv_id(dm, &sender, outgoing_destination, resolver),
         sender: sender.clone(),
         sender_name: resolver.name_for_aci(sender_aci),
         target_timestamp: em.target_sent_timestamp.unwrap_or(0) as i64,
         new_body: dm.body.clone().unwrap_or_default(),
+        mentions,
+        text_styles,
         new_timestamp,
         is_outgoing,
     }]
@@ -843,6 +847,79 @@ mod tests {
         assert_eq!(new_body, "fixed typo");
         assert_eq!(*new_timestamp, 1_700_000_003_000);
         assert!(!is_outgoing);
+    }
+
+    #[test]
+    fn edit_maps_mentions_and_styles_of_the_new_body() {
+        // #868: the edit's DataMessage body ranges ride along, mentions in
+        // either ACI form (string or binary) resolved via service_id_from.
+        let mut dm = text_data_message("*b* \u{fffc} \u{fffc}", 1_700_000_003_000);
+        dm.body_ranges = vec![
+            proto::BodyRange {
+                start: Some(0),
+                length: Some(3),
+                associated_value: Some(proto::body_range::AssociatedValue::Style(
+                    proto::body_range::Style::Bold as i32,
+                )),
+            },
+            proto::BodyRange {
+                start: Some(4),
+                length: Some(1),
+                associated_value: Some(proto::body_range::AssociatedValue::MentionAci(
+                    OWN_ACI.to_string(),
+                )),
+            },
+            proto::BodyRange {
+                start: Some(6),
+                length: Some(1),
+                associated_value: Some(proto::body_range::AssociatedValue::MentionAciBinary(
+                    aci_bytes(ALICE_ACI),
+                )),
+            },
+        ];
+        let em = proto::EditMessage {
+            target_sent_timestamp: Some(1_700_000_000_000),
+            data_message: Some(dm),
+        };
+        let c = content(ALICE_ACI, em);
+        let events = map_received(
+            &Received::Content(Box::new(c)),
+            OWN_ACI,
+            &FakeResolver::with_alice(),
+        );
+        let [
+            SignalEvent::EditReceived {
+                mentions,
+                text_styles,
+                ..
+            },
+        ] = &events[..]
+        else {
+            panic!("expected EditReceived, got {events:?}");
+        };
+        assert_eq!(
+            mentions,
+            &vec![
+                Mention {
+                    start: 4,
+                    length: 1,
+                    uuid: OWN_ACI.to_string(),
+                },
+                Mention {
+                    start: 6,
+                    length: 1,
+                    uuid: ALICE_ACI.to_string(),
+                },
+            ]
+        );
+        assert_eq!(
+            text_styles,
+            &vec![TextStyle {
+                start: 0,
+                length: 3,
+                style: StyleType::Bold,
+            }]
+        );
     }
 
     #[test]

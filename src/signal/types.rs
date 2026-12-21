@@ -248,6 +248,10 @@ pub enum SignalEvent {
         sender_name: Option<String>,
         target_timestamp: i64,
         new_body: String,
+        /// The edited body's mentions and text styles, UTF-16 offsets into
+        /// `new_body`, as `SignalMessage` carries them (#868).
+        mentions: Vec<Mention>,
+        text_styles: Vec<TextStyle>,
         #[allow(dead_code)]
         new_timestamp: i64,
         #[allow(dead_code)]
@@ -571,7 +575,7 @@ pub struct JsonRpcError {
 }
 
 /// A body range mention from signal-cli's bodyRanges array.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mention {
     pub start: usize,  // UTF-16 offset in body
     pub length: usize, // Always 1 (U+FFFC)
@@ -580,7 +584,7 @@ pub struct Mention {
 
 /// A text style range from signal-cli's textStyles/bodyRanges array.
 // Serde: journaled by the native receive path (#642 U11, KTD-2).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextStyle {
     pub start: usize,  // UTF-16 offset in body
     pub length: usize, // UTF-16 length

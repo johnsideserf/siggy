@@ -20,7 +20,7 @@ use crate::conversation_store::{
 use crate::db::{Database, RowAuthor};
 use crate::signal::types::{
     Contact, Group, IdentityInfo, LinkPreview, Mention, MessageStatus, PollData, PollVote,
-    Reaction, ReceiptKind, SignalEvent, SignalMessage, StyleType,
+    Reaction, ReceiptKind, SignalEvent, SignalMessage, StyleType, TextStyle,
 };
 
 /// Convert a local file path to a file:/// URI (forward slashes, for terminal Ctrl+Click).
@@ -161,12 +161,22 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
             sender_name,
             target_timestamp,
             new_body,
+            mentions,
+            text_styles,
             new_timestamp: _,
             is_outgoing: _,
         } => {
             app.store
                 .remember_contact_name(&sender, sender_name.as_deref());
-            handle_edit_received(app, &conv_id, &sender, target_timestamp, &new_body);
+            handle_edit_received(
+                app,
+                &conv_id,
+                &sender,
+                target_timestamp,
+                &new_body,
+                &mentions,
+                &text_styles,
+            );
         }
         SignalEvent::RemoteDeleteReceived {
             conv_id,
@@ -1260,6 +1270,8 @@ fn handle_edit_received(
     sender: &str,
     target_timestamp: i64,
     new_body: &str,
+    mentions: &[Mention],
+    text_styles: &[TextStyle],
 ) {
     if !sender_may_mutate(app, conv_id, target_timestamp, sender) {
         crate::debug_log::logf(format_args!(
@@ -1268,22 +1280,36 @@ fn handle_edit_received(
         ));
         return;
     }
+    // The new body's mentions and styles resolve exactly as a new
+    // message's do (#868). Its styles replace the old ones, which must not
+    // land on the new text (#852); its raw body + mentions replace the old
+    // ones, so a mention rebuild re-resolves the edit, not the text it
+    // replaced, and an edit without mentions clears them (#867).
+    let (body, mention_ranges) = app.store.resolve_mentions(new_body, mentions);
+    let style_ranges = app.store.resolve_text_styles(&body, text_styles, mentions);
+    let raw = (!mentions.is_empty()).then_some((new_body, mentions));
     // Only the text row of the sender's message changes: not its attachment
     // rows, nor another member's message in the same millisecond (#866).
-    // EditReceived carries no text styles (from either engine), so the new
-    // body is unstyled: the old byte ranges must not land on it (#852), where
-    // they could also split a multi-byte character the renderer slices at.
     let author = app.store.row_author(sender, &app.account);
     if let Some(conv) = app.store.conversations.get_mut(conv_id) {
         for m in conv.message_rows_mut(target_timestamp, &author, true) {
-            m.body = new_body.to_string();
-            m.style_ranges.clear();
+            m.body = body.clone();
+            m.mention_ranges = mention_ranges.clone();
+            m.style_ranges = style_ranges.clone();
+            m.body_raw = raw.map(|(b, _)| b.to_string());
+            m.mentions = raw.map(|(_, ms)| ms.to_vec()).unwrap_or_default();
             m.is_edited = true;
         }
     }
     app.db_warn_visible(
-        app.db
-            .update_message_body(conv_id, target_timestamp, &author, new_body, &[]),
+        app.db.update_message_body(
+            conv_id,
+            target_timestamp,
+            &author,
+            &body,
+            &style_ranges,
+            raw,
+        ),
         "update_message_body",
     );
 }
