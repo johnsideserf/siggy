@@ -2067,6 +2067,11 @@ async fn run_app<B: backend::Backend>(
                 .await;
         }
 
+        // Dispatch queued read syncs to our own devices (#861)
+        for req in app.pending.take_read_sync_batches() {
+            backend.dispatch(&mut app, req).await;
+        }
+
         // Dispatch auto-replies queued by message triggers (#615)
         for req in std::mem::take(&mut app.pending.trigger_sends) {
             backend.dispatch(&mut app, req).await;

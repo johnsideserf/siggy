@@ -263,6 +263,17 @@ pub enum SignalEvent {
         sender: String,
         target_timestamp: i64,
     },
+    /// "Delete for me" on another of our devices (SyncMessage.deleteForMe,
+    /// #860): delete `target_author`'s message at `target_timestamp` in
+    /// `conv_id` here too, as siggy's own local delete does. Keys use the
+    /// conversation formats (E.164 or ACI uuid; base64 group id); our own
+    /// messages carry our account as the author. Native only: signal-cli
+    /// 0.14.10 does not expose it.
+    DeleteForMeReceived {
+        conv_id: String,
+        target_author: String,
+        target_timestamp: i64,
+    },
     PinReceived {
         conv_id: String,
         sender: String,
@@ -396,6 +407,15 @@ impl SignalEvent {
             } => format!(
                 "RemoteDeleteReceived(conv={}, target_ts={target_timestamp})",
                 mask_phone(conv_id),
+            ),
+            Self::DeleteForMeReceived {
+                conv_id,
+                target_author,
+                target_timestamp,
+            } => format!(
+                "DeleteForMeReceived(conv={}, author={}, target_ts={target_timestamp})",
+                mask_phone(conv_id),
+                mask_phone(target_author),
             ),
             Self::PinReceived {
                 conv_id,

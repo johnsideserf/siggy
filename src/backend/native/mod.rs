@@ -442,6 +442,32 @@ impl Backend for NativeBackend {
                     debug_log::logf(format_args!("native read receipt: engine stopped"));
                 }
             }
+            SendRequest::ReadSync { messages } => {
+                // #861: one sync per batch to our own devices. Silent like
+                // receipts. Unlike signal-cli (whose sendReceipt carries
+                // the sync, so it only syncs when receipts are on), this
+                // also runs with send_read_receipts off.
+                let messages: Vec<(String, u64)> = messages
+                    .into_iter()
+                    .filter_map(|(author, ts)| Some((author, u64::try_from(ts).ok()?)))
+                    .collect();
+                if messages.is_empty() {
+                    return;
+                }
+                if self.engine.is_none() {
+                    debug_log::logf(format_args!("native read sync: not connected"));
+                    return;
+                }
+                let wire_ts = self.next_wire_ts();
+                let engine = self.engine.as_ref().expect("checked above");
+                let command = send::SendCommand::ReadSync {
+                    messages,
+                    timestamp_ms: wire_ts as u64,
+                };
+                if engine.commands.send(command).is_err() {
+                    debug_log::logf(format_args!("native read sync: engine stopped"));
+                }
+            }
             SendRequest::UpdateExpiration {
                 conv_id,
                 is_group,
@@ -1349,6 +1375,67 @@ mod tests {
                     timestamps: vec![1],
                 },
             )
+            .await;
+        assert_eq!(app.status_message, status_before);
+    }
+
+    /// #861: read syncs route to the engine as one command per batch, with
+    /// the (sender, timestamp) pairs as the app named them. Silent like
+    /// receipts: nothing reaches the status bar, with or without an engine.
+    #[tokio::test]
+    async fn dispatch_routes_read_syncs_to_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        let status_before = app.status_message.clone();
+        let sync = |messages: Vec<(&str, i64)>| SendRequest::ReadSync {
+            messages: messages
+                .into_iter()
+                .map(|(sender, ts)| (sender.to_string(), ts))
+                .collect(),
+        };
+
+        backend
+            .dispatch(
+                &mut app,
+                sync(vec![
+                    ("+15550001111", 1_700_000_000_005),
+                    ("Z", -1),
+                    ("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", 1_700_000_000_006),
+                ]),
+            )
+            .await;
+        let send::SendCommand::ReadSync { messages, .. } =
+            command_rx.try_recv().expect("read sync reaches the engine")
+        else {
+            panic!("expected ReadSync command");
+        };
+        assert_eq!(
+            messages,
+            vec![
+                ("+15550001111".to_string(), 1_700_000_000_005),
+                (
+                    "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".to_string(),
+                    1_700_000_000_006
+                ),
+            ],
+            "a negative timestamp names no message and is dropped"
+        );
+        assert!(command_rx.try_recv().is_err(), "one command per batch");
+
+        // Nothing addressable: no command at all.
+        backend.dispatch(&mut app, sync(vec![("Z", -1)])).await;
+        backend.dispatch(&mut app, sync(vec![])).await;
+        assert!(command_rx.try_recv().is_err());
+
+        // No engine / dead engine: dropped with a debug log only.
+        let mut no_engine = NativeBackend::new();
+        no_engine
+            .dispatch(&mut app, sync(vec![("+15550001111", 1)]))
+            .await;
+        drop(command_rx);
+        backend
+            .dispatch(&mut app, sync(vec![("+15550001111", 1)]))
             .await;
         assert_eq!(app.status_message, status_before);
     }

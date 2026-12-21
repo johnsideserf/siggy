@@ -2292,8 +2292,14 @@ pub fn handle_delete_confirm_key(app: &mut App, code: KeyCode) -> Option<SendReq
 
 /// Tombstone every row of the focused message (text + attachments) in
 /// memory and in the DB, the same rows on both sides: another sender's
-/// message in the same millisecond stays (#866).
-fn delete_message_locally(app: &mut App, conv_id: &str, target_timestamp: i64, author: &RowAuthor) {
+/// message in the same millisecond stays (#866). Also what a "delete for
+/// me" synced from the phone does (#860).
+pub(crate) fn delete_message_locally(
+    app: &mut App,
+    conv_id: &str,
+    target_timestamp: i64,
+    author: &RowAuthor,
+) {
     if let Some(conv) = app.store.conversations.get_mut(conv_id) {
         for m in conv.message_rows_mut(target_timestamp, author, false) {
             m.tombstone();

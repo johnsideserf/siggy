@@ -2842,44 +2842,62 @@ impl App {
         };
     }
 
-    /// Queue read receipts for unread incoming messages in a conversation.
-    /// Messages from `start_index` onward are considered unread.
-    /// Groups timestamps by sender and appends to `pending.read_receipts`.
+    /// Queue read receipts and read syncs for unread incoming messages in a
+    /// conversation. Messages from `start_index` onward are considered
+    /// unread. Every one is synced to our own devices
+    /// (`pending.read_syncs`, #861); receipts, grouped by sender into
+    /// `pending.read_receipts`, only go out when `send_read_receipts` is on
+    /// and the conversation is accepted and not blocked.
     fn queue_read_receipts_for_conv(&mut self, conv_id: &str, start_index: usize) {
-        if !self.send_read_receipts {
-            return;
-        }
         let conv = match self.store.conversations.get(conv_id) {
             Some(c) => c,
             None => return,
         };
-        if !conv.accepted {
+        // Only incoming messages: status is None, not system, has a real
+        // sender_id, and not from ourselves (shouldn't happen for incoming,
+        // but guard).
+        let read: Vec<(String, i64)> = conv
+            .messages
+            .iter()
+            .skip(start_index)
+            .filter(|msg| {
+                msg.status.is_none()
+                    && !msg.is_system
+                    && !msg.sender_id.is_empty()
+                    && msg.sender_id != self.account
+            })
+            .map(|msg| (msg.sender_id.clone(), msg.timestamp_ms))
+            .collect();
+        let send_receipts = self.send_read_receipts
+            && conv.accepted
+            && !self.blocked.conversations.contains(conv_id);
+        if send_receipts {
+            // Collect timestamps grouped by sender phone number
+            let mut by_sender: HashMap<String, Vec<i64>> = HashMap::new();
+            for (sender, ts) in &read {
+                by_sender.entry(sender.clone()).or_default().push(*ts);
+            }
+            for (recipient, timestamps) in by_sender {
+                if !timestamps.is_empty() {
+                    self.pending.read_receipts.push((recipient, timestamps));
+                }
+            }
+        }
+        self.pending.read_syncs.extend(read);
+    }
+
+    /// Queue a read sync to our own devices for one incoming message read
+    /// here (#861). Unlike a receipt it goes to us, so neither
+    /// `send_read_receipts` nor the conversation's accepted or blocked
+    /// state gates it. Same caller contract as
+    /// [`Self::queue_single_read_receipt`]: `sender_id` is the remote peer.
+    pub(crate) fn queue_single_read_sync(&mut self, sender_id: &str, timestamp_ms: i64) {
+        if sender_id.is_empty() || sender_id == self.account {
             return;
         }
-        if self.blocked.conversations.contains(conv_id) {
-            return;
-        }
-        // Collect timestamps grouped by sender phone number
-        let mut by_sender: HashMap<String, Vec<i64>> = HashMap::new();
-        for msg in conv.messages.iter().skip(start_index) {
-            // Only incoming messages: status is None, not system, has a real sender_id
-            if msg.status.is_some() || msg.is_system || msg.sender_id.is_empty() {
-                continue;
-            }
-            // Skip messages from ourselves (shouldn't happen for incoming, but guard)
-            if msg.sender_id == self.account {
-                continue;
-            }
-            by_sender
-                .entry(msg.sender_id.clone())
-                .or_default()
-                .push(msg.timestamp_ms);
-        }
-        for (recipient, timestamps) in by_sender {
-            if !timestamps.is_empty() {
-                self.pending.read_receipts.push((recipient, timestamps));
-            }
-        }
+        self.pending
+            .read_syncs
+            .push((sender_id.to_string(), timestamp_ms));
     }
 
     /// Queue a read receipt for a single incoming message.

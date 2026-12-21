@@ -185,6 +185,13 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
         } => {
             handle_remote_delete(app, &conv_id, &sender, target_timestamp);
         }
+        SignalEvent::DeleteForMeReceived {
+            conv_id,
+            target_author,
+            target_timestamp,
+        } => {
+            handle_delete_for_me(app, &conv_id, &target_author, target_timestamp);
+        }
         SignalEvent::PinReceived {
             conv_id,
             sender,
@@ -873,9 +880,10 @@ fn persist_message_extras(app: &mut App, r: &ResolvedMessage) {
     );
 }
 
-/// For a message in the currently-active conversation: queue a read receipt
-/// (skipped during sync, for outgoing messages, when the conv is unaccepted,
-/// or when the contact is blocked), advance the in-memory read marker, and
+/// For a message in the currently-active conversation: queue a read sync to
+/// our own devices (#861) and a read receipt (both skipped during sync and
+/// for outgoing messages; the receipt also when the conv is unaccepted or
+/// the contact is blocked), advance the in-memory read marker, and
 /// persist the on-disk read marker so reloads see the new position.
 fn update_active_read_state(app: &mut App, r: &ResolvedMessage, conv_accepted: bool) {
     // Everything here is gated on !sync.active, including the on-disk
@@ -883,8 +891,13 @@ fn update_active_read_state(app: &mut App, r: &ResolvedMessage, conv_accepted: b
     // read if the app dies before end_sync reconciles (#484). end_sync's
     // mark_read persists the marker once the burst completes.
     if !app.sync.active {
-        if !r.is_outgoing && conv_accepted && !app.blocked.conversations.contains(&r.conv_id) {
-            app.queue_single_read_receipt(&r.sender_id, r.msg_ts_ms);
+        if !r.is_outgoing {
+            // Our own devices learn of every read (#861); the contact only
+            // when the receipt gates allow it.
+            app.queue_single_read_sync(&r.sender_id, r.msg_ts_ms);
+            if conv_accepted && !app.blocked.conversations.contains(&r.conv_id) {
+                app.queue_single_read_receipt(&r.sender_id, r.msg_ts_ms);
+            }
         }
         if let Some(conv) = app.store.conversations.get(&r.conv_id) {
             app.store
@@ -1360,6 +1373,51 @@ fn handle_remote_delete(app: &mut App, conv_id: &str, sender: &str, target_times
         Ok(candidates) => app.remove_attachment_files(candidates),
         Err(e) => crate::debug_log::logf(format_args!("take_attachment_files: {e}")),
     }
+}
+
+/// "Delete for me" from another of our devices (#860): exactly siggy's own
+/// local delete (`keys::delete_message_locally`: every row of the message
+/// tombstoned in memory and in the DB), but only on an exact match. The
+/// sync is acked before it is applied (KTD-2), so it must never widen: no
+/// conversation is created, and nothing is deleted unless `target_author`
+/// has a message at `target_timestamp` in `conv_id`.
+fn handle_delete_for_me(app: &mut App, conv_id: &str, target_author: &str, target_timestamp: i64) {
+    let author = app.store.row_author(target_author, &app.account);
+    if !delete_for_me_matches_exactly(app, conv_id, target_timestamp, &author) {
+        crate::debug_log::logf(format_args!(
+            "delete-for-me: no exact match, nothing deleted: conv={} ts={target_timestamp}",
+            crate::debug_log::mask_phone(conv_id)
+        ));
+        return;
+    }
+    super::keys::delete_message_locally(app, conv_id, target_timestamp, &author);
+}
+
+/// Whether `author` has a message at `target_timestamp` in `conv_id`, and
+/// the delete would touch only that author's rows. Checked against the DB,
+/// which holds every row (the loaded page may not). A row with no stored
+/// sender id (pre-schema-v6) matches any author in `RowAuthor`'s update
+/// SQL, so one at that timestamp makes the target ambiguous: refuse.
+fn delete_for_me_matches_exactly(
+    app: &App,
+    conv_id: &str,
+    target_timestamp: i64,
+    author: &RowAuthor,
+) -> bool {
+    let rows = match app.db.message_authors(conv_id, target_timestamp) {
+        Ok(rows) => rows,
+        Err(e) => {
+            crate::debug_log::logf(format_args!("delete-for-me: message_authors: {e}"));
+            return false;
+        }
+    };
+    if rows.iter().any(|(_, sender_id, _)| sender_id.is_empty()) {
+        return false;
+    }
+    rows.iter().any(|(_, sender_id, outgoing)| match author {
+        RowAuthor::Me => *outgoing,
+        RowAuthor::Ids(ids) => !*outgoing && ids.contains(sender_id),
+    })
 }
 
 fn handle_pin_received(

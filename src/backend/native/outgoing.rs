@@ -391,6 +391,28 @@ pub fn message_request_response(
     }
 }
 
+/// A read sync for our own devices (#861): one `Read` per message read
+/// here, naming its author by ACI in both the legacy string and the
+/// 16-byte binary form (as [`message_request_response`] names a thread;
+/// libsignal-service's `Read::parse_sender_aci` reads either), plus
+/// `padding`. Sent to our own ACI, so the phone marks the same messages
+/// read. signal-cli builds the same message from each read receipt it
+/// sends (`SyncHelper.sendSyncReceiptMessage`).
+pub fn read_sync(reads: &[(Uuid, u64)], padding: Vec<u8>) -> proto::SyncMessage {
+    proto::SyncMessage {
+        read: reads
+            .iter()
+            .map(|(aci, ts)| proto::sync_message::Read {
+                sender_aci: Some(aci.to_string()),
+                timestamp: Some(*ts),
+                sender_aci_binary: Some(aci.as_bytes().to_vec()),
+            })
+            .collect(),
+        padding: Some(padding),
+        ..Default::default()
+    }
+}
+
 /// Random sync padding, 1..=512 bytes like `SyncMessage::with_padding`
 /// (whose rand version siggy does not depend on). Length-hiding only; the
 /// bytes come from v4 uuids, which use the OS CSPRNG.
@@ -1943,6 +1965,52 @@ mod tests {
             let len = sync_padding().len();
             assert!((1..=512).contains(&len), "padding length {len}");
         }
+    }
+
+    // --- #861: read sync to our own devices ---
+
+    /// One `Read` per message, naming its author by ACI in both the legacy
+    /// string and the 16-byte binary form (libsignal-service's own
+    /// `parse_sender_aci` reads either), plus padding and nothing else.
+    #[test]
+    fn read_sync_names_each_author_by_aci_string_and_binary() {
+        let alice = uuid(ALICE_ACI);
+        let bob = uuid(BOB_ACI);
+        let sync = read_sync(&[(alice, 11), (bob, 12), (alice, 13)], vec![4; 3]);
+        let read = |aci: Uuid, ts: u64| proto::sync_message::Read {
+            sender_aci: Some(aci.to_string()),
+            timestamp: Some(ts),
+            sender_aci_binary: Some(aci.as_bytes().to_vec()),
+        };
+        assert_eq!(
+            sync.read,
+            vec![read(alice, 11), read(bob, 12), read(alice, 13)]
+        );
+        assert_eq!(sync.read[0].parse_sender_aci(), Some(Aci::from(alice)));
+        assert_eq!(sync.padding, Some(vec![4; 3]));
+        assert_eq!(
+            proto::SyncMessage {
+                read: vec![],
+                padding: None,
+                ..sync
+            },
+            proto::SyncMessage::default(),
+            "nothing else rides the sync"
+        );
+    }
+
+    /// The phone's read sync maps back to the same (sender, timestamp)
+    /// pairs the app sent, so another siggy linked to the same account
+    /// applies it like any phone read.
+    #[test]
+    fn read_sync_maps_back_to_the_pairs_it_names() {
+        let sync = read_sync(&[(uuid(ALICE_ACI), ALICE_MSG_TS)], vec![1]);
+        let events = receive_from(OWN_ACI, ContentBody::SynchronizeMessage(sync), TS);
+        let [SignalEvent::ReadSyncReceived { read_messages }] = &events[..] else {
+            panic!("expected ReadSyncReceived, got {events:?}");
+        };
+        assert_eq!(read_messages.len(), 1);
+        assert_eq!(read_messages[0].1, ALICE_MSG_TS as i64);
     }
 
     /// The response reaches our other devices only (sent to our own ACI);

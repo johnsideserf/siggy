@@ -373,6 +373,18 @@ impl Backend for SignalCliBackend<'_> {
                     debug_log::logf(format_args!("read receipt error: {e}"));
                 }
             }
+            SendRequest::ReadSync { messages } => {
+                // signal-cli 0.14.10 has no RPC that sends only a read sync.
+                // Its sendReceipt already syncs every read it is asked to
+                // receipt to our devices (ManagerImpl.sendReceiptMessage),
+                // so with send_read_receipts on the phone already hears of
+                // these reads; with it off there is no way to tell it
+                // without also sending the receipt (#861).
+                debug_log::logf(format_args!(
+                    "read sync: {} message(s) not sent, signal-cli has no read-sync RPC",
+                    messages.len()
+                ));
+            }
             SendRequest::UpdateExpiration {
                 conv_id,
                 is_group,
@@ -917,6 +929,30 @@ mod tests {
         }
         assert_eq!(line_count(&mut wire), 0, "one RPC per request");
         assert_eq!(app.status_message, "blocked Alice", "no overwrite");
+    }
+
+    /// #861: signal-cli 0.14.10 has no RPC that sends a read sync on its
+    /// own; its `sendReceipt` already syncs the read to our devices along
+    /// with the receipt (ManagerImpl.sendReceiptMessage). So a ReadSync is
+    /// a no-op here: no RPC (which would also send a receipt), no status.
+    #[tokio::test]
+    async fn read_sync_sends_nothing_to_signal_cli() {
+        let mut app = test_app();
+        let (mut client, mut wire) = SignalClient::for_test("+10000000000");
+        let mut backend = SignalCliBackend::new(&mut client);
+        app.status_message = "connected".to_string();
+
+        backend
+            .dispatch(
+                &mut app,
+                SendRequest::ReadSync {
+                    messages: vec![("+15550001111".into(), 1_700_000_000_000)],
+                },
+            )
+            .await;
+
+        assert_eq!(line_count(&mut wire), 0, "no RPC for a read sync");
+        assert_eq!(app.status_message, "connected");
     }
 
     fn line_count(wire: &mut mpsc::Receiver<String>) -> usize {
