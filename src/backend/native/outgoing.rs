@@ -861,9 +861,11 @@ mod tests {
         assert_eq!(persisted(&native_live), persisted(&cli_live));
         assert_eq!(native_live.style_ranges.len(), 2, "styles rendered");
         assert_eq!(native_live.mention_ranges.len(), 1, "mention rendered");
-        // After a restart. Style ranges are not a DB column for either
-        // engine (pre-existing), so they reload empty on both sides.
+        // After a restart, styles come back exactly as they rendered live
+        // (#852), identically for both engines.
         assert_eq!(persisted(&native), persisted(&cli));
+        assert_eq!(native.style_ranges, native_live.style_ranges);
+        assert_eq!(cli.style_ranges, cli_live.style_ranges);
         assert!(native.quote.is_some(), "quote persisted");
         assert_eq!(native.mentions.len(), 1, "mention persisted");
         assert!(native.preview.is_some(), "preview persisted");

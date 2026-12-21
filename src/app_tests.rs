@@ -7315,6 +7315,7 @@ fn insert_db_only_862(app: &App, ts: i64, sender_id: &str) {
             0,
             0,
             0,
+            &[],
         )
         .unwrap();
 }
@@ -8145,6 +8146,417 @@ fn read_marker_and_unread_count_survive_reload() {
     fresh.load_from_db().unwrap();
     assert_eq!(fresh.store.conversations[conv_id].unread, 1);
     assert_eq!(fresh.store.conversations[conv_id].messages.len(), 2);
+}
+
+// --- #852: text styles survive a restart ---
+//
+// `style_ranges` are byte offsets into the stored (mention-resolved) body.
+// Each test compares the live row with what a fresh App loads from the same
+// file, through the production `load_from_db` path.
+
+/// A fresh App over the same DB file, loaded the way startup loads it.
+fn restart_852(db_path: &std::path::Path) -> App {
+    let config_path = db_path.parent().unwrap().join("config.toml");
+    let db = Database::open(db_path).expect("reopen file db");
+    let mut fresh = App::new("+10000000000".to_string(), db, &config_path);
+    fresh.load_from_db().unwrap();
+    fresh
+}
+
+/// The in-memory message at `ts` in `conv_id`.
+fn msg_852<'a>(app: &'a App, conv_id: &str, ts: i64) -> &'a DisplayMessage {
+    let conv = &app.store.conversations[conv_id];
+    &conv.messages[conv.find_msg_idx(ts).expect("message present")]
+}
+
+fn style(start: usize, length: usize, style: StyleType) -> TextStyle {
+    TextStyle {
+        start,
+        length,
+        style,
+    }
+}
+
+/// Receive a styled 1:1 message from +1 ("Alice") at `ts`.
+fn receive_styled_852(
+    app: &mut App,
+    ts: i64,
+    body: &str,
+    mentions: Vec<Mention>,
+    styles: Vec<TextStyle>,
+) {
+    let mut m = make_msg_with_ts("+1", Some(body), None, false, ts);
+    m.source_name = Some("Alice".to_string());
+    m.mentions = mentions;
+    m.text_styles = styles;
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+}
+
+#[test]
+fn styled_incoming_message_survives_reload() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    receive_styled_852(
+        &mut app,
+        ts,
+        "hello bold world",
+        vec![],
+        vec![
+            style(6, 4, StyleType::Bold),
+            style(11, 5, StyleType::Italic),
+        ],
+    );
+    let live = msg_852(&app, "+1", ts).style_ranges.clone();
+    assert_eq!(
+        live,
+        vec![(6, 10, StyleType::Bold), (11, 16, StyleType::Italic)]
+    );
+    drop(app);
+
+    let fresh = restart_852(&db_path);
+    assert_eq!(msg_852(&fresh, "+1", ts).style_ranges, live);
+}
+
+#[test]
+fn styled_incoming_with_mention_survives_reload() {
+    let (mut app, db_path) = app_with_file_db();
+    app.store
+        .uuid_to_name
+        .insert("uuid-bob".to_string(), "Bob".to_string());
+    let ts = 1_700_000_000_000;
+    // "\u{FFFC} is bold" resolves to "@Bob is bold"; the style sits after
+    // the mention, so its offset depends on the resolved name's length.
+    receive_styled_852(
+        &mut app,
+        ts,
+        "\u{FFFC} is bold",
+        vec![Mention {
+            start: 0,
+            length: 1,
+            uuid: "uuid-bob".to_string(),
+        }],
+        vec![style(5, 4, StyleType::Strikethrough)],
+    );
+    let live = msg_852(&app, "+1", ts).clone();
+    assert_eq!(live.body, "@Bob is bold");
+    assert_eq!(live.style_ranges, vec![(8, 12, StyleType::Strikethrough)]);
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    let reloaded = msg_852(&fresh, "+1", ts);
+    assert_eq!(reloaded.body, live.body);
+    assert_eq!(reloaded.style_ranges, live.style_ranges);
+
+    // The contact list arriving after startup resolves to the same name:
+    // body and styles stay as they were.
+    fresh.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some("+2".to_string()),
+        name: Some("Bob".to_string()),
+        uuid: Some("uuid-bob".to_string()),
+        username: None,
+    }]));
+    let after = msg_852(&fresh, "+1", ts);
+    assert_eq!(after.body, "@Bob is bold");
+    assert_eq!(after.style_ranges, live.style_ranges);
+}
+
+#[test]
+fn styled_incoming_after_emoji_and_accent_survives_reload() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    // "café 😀 bold": é is 2 bytes / 1 UTF-16 unit, 😀 is 4 bytes / 2 units.
+    // "bold" starts at UTF-16 offset 8, byte offset 11.
+    receive_styled_852(
+        &mut app,
+        ts,
+        "caf\u{e9} \u{1F600} bold",
+        vec![],
+        vec![style(8, 4, StyleType::Spoiler)],
+    );
+    let live = msg_852(&app, "+1", ts).style_ranges.clone();
+    assert_eq!(live, vec![(11, 15, StyleType::Spoiler)]);
+    drop(app);
+
+    let fresh = restart_852(&db_path);
+    assert_eq!(msg_852(&fresh, "+1", ts).style_ranges, live);
+}
+
+/// Send `text` from the composer in a fresh 1:1 with "+1"; returns the
+/// local echo's timestamp.
+fn compose_852(app: &mut App, text: &str) -> i64 {
+    if !app.store.conversations.contains_key("+1") {
+        app.store
+            .get_or_create_conversation("+1", "Alice", false, &app.db);
+    }
+    app.active_conversation = Some("+1".to_string());
+    app.input.buffer = text.to_string();
+    app.input.cursor = app.input.buffer.len();
+    assert!(app.handle_input().is_some(), "send request built");
+    app.store.conversations["+1"]
+        .messages
+        .last()
+        .unwrap()
+        .timestamp_ms
+}
+
+#[test]
+fn outgoing_composer_styles_survive_reload() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = compose_852(&mut app, "*bold* and _it_");
+    let live = msg_852(&app, "+1", ts).style_ranges.clone();
+    assert_eq!(
+        live,
+        vec![(0, 4, StyleType::Bold), (9, 11, StyleType::Italic)]
+    );
+    drop(app);
+
+    let fresh = restart_852(&db_path);
+    assert_eq!(msg_852(&fresh, "+1", ts).body, "bold and it");
+    assert_eq!(msg_852(&fresh, "+1", ts).style_ranges, live);
+}
+
+#[test]
+fn composer_edit_replaces_styles_and_unstyled_edit_clears_them() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = compose_852(&mut app, "*bold* text");
+
+    // An edit with different markup replaces the ranges.
+    app.editing_message = Some((ts, "+1".to_string()));
+    compose_852(&mut app, "plain _new_");
+    assert_eq!(
+        msg_852(&app, "+1", ts).style_ranges,
+        vec![(6, 9, StyleType::Italic)]
+    );
+    let fresh = restart_852(&db_path);
+    let reloaded = msg_852(&fresh, "+1", ts);
+    assert_eq!(reloaded.body, "plain new");
+    assert_eq!(reloaded.style_ranges, vec![(6, 9, StyleType::Italic)]);
+    drop(fresh);
+
+    // An edit without markup clears them.
+    app.editing_message = Some((ts, "+1".to_string()));
+    compose_852(&mut app, "no styles now");
+    assert!(msg_852(&app, "+1", ts).style_ranges.is_empty());
+    drop(app);
+    let fresh = restart_852(&db_path);
+    let reloaded = msg_852(&fresh, "+1", ts);
+    assert_eq!(reloaded.body, "no styles now");
+    assert!(reloaded.style_ranges.is_empty());
+}
+
+#[test]
+fn incoming_edit_clears_styles() {
+    // EditReceived carries no styles (either engine), so the new body is
+    // unstyled: the old ranges must not be applied to it.
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    receive_styled_852(
+        &mut app,
+        ts,
+        "hello bold world",
+        vec![],
+        vec![style(6, 4, StyleType::Bold)],
+    );
+    app.handle_signal_event(SignalEvent::EditReceived {
+        conv_id: "+1".to_string(),
+        sender: "+1".to_string(),
+        sender_name: Some("Alice".to_string()),
+        target_timestamp: ts,
+        new_body: "日本語".to_string(),
+        new_timestamp: ts + 1,
+        is_outgoing: false,
+    });
+    assert!(msg_852(&app, "+1", ts).style_ranges.is_empty());
+    drop(app);
+
+    let fresh = restart_852(&db_path);
+    let reloaded = msg_852(&fresh, "+1", ts);
+    assert_eq!(reloaded.body, "日本語");
+    assert!(reloaded.style_ranges.is_empty());
+}
+
+#[test]
+fn remote_delete_clears_styles() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    receive_styled_852(
+        &mut app,
+        ts,
+        "hello bold world",
+        vec![],
+        vec![style(6, 4, StyleType::Bold)],
+    );
+    app.handle_signal_event(SignalEvent::RemoteDeleteReceived {
+        conv_id: "+1".to_string(),
+        sender: "+1".to_string(),
+        target_timestamp: ts,
+    });
+    assert!(msg_852(&app, "+1", ts).style_ranges.is_empty());
+    drop(app);
+
+    let fresh = restart_852(&db_path);
+    let reloaded = msg_852(&fresh, "+1", ts);
+    assert_eq!(reloaded.body, "[deleted]");
+    assert!(reloaded.style_ranges.is_empty());
+    // The column itself is cleared (load-time validation alone would hide
+    // a stale range that happens to fit "[deleted]"): see
+    // db::tests::mark_message_deleted_clears_style_ranges.
+}
+
+#[test]
+fn scrollback_page_keeps_styles() {
+    let (mut app, db_path) = app_with_file_db();
+    let first_ts = 1_700_000_000_000;
+    // One page more than the initial load, so the oldest (styled) message
+    // only arrives through load_more_messages.
+    for i in 0..=App::PAGE_SIZE as i64 {
+        receive_styled_852(
+            &mut app,
+            first_ts + i,
+            "hello bold world",
+            vec![],
+            vec![style(6, 4, StyleType::Bold)],
+        );
+    }
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    assert!(
+        fresh.store.conversations["+1"]
+            .find_msg_idx(first_ts)
+            .is_none(),
+        "oldest message is beyond the first page"
+    );
+    fresh.active_conversation = Some("+1".to_string());
+    fresh.load_more_messages();
+    assert_eq!(
+        msg_852(&fresh, "+1", first_ts).style_ranges,
+        vec![(6, 10, StyleType::Bold)]
+    );
+}
+
+/// Receive "\u{FFFC} is bold" with the mention of `uuid` unresolved, so the
+/// body falls back to the truncated uuid; "bold" is struck through.
+fn receive_unresolved_mention_852(app: &mut App, ts: i64, uuid: &str) {
+    receive_styled_852(
+        app,
+        ts,
+        "\u{FFFC} is bold",
+        vec![Mention {
+            start: 0,
+            length: 1,
+            uuid: uuid.to_string(),
+        }],
+        vec![style(5, 4, StyleType::Strikethrough)],
+    );
+}
+
+fn resolve_bob_852(app: &mut App, uuid: &str) {
+    app.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some("+2".to_string()),
+        name: Some("Bob".to_string()),
+        uuid: Some(uuid.to_string()),
+        username: None,
+    }]));
+}
+
+const BOB_UUID_852: &str = "bbbbbbbb-1111-4222-8333-444444444444";
+
+#[rstest]
+fn mention_resolved_later_moves_styles_with_the_body(mut app: App) {
+    let ts = 1_700_000_000_000;
+    receive_unresolved_mention_852(&mut app, ts, BOB_UUID_852);
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, "@bbbbbbbb is bold");
+    assert_eq!(live.style_ranges, vec![(13, 17, StyleType::Strikethrough)]);
+
+    resolve_bob_852(&mut app, BOB_UUID_852);
+    let after = msg_852(&app, "+1", ts);
+    assert_eq!(after.body, "@Bob is bold");
+    assert_eq!(after.style_ranges, vec![(8, 12, StyleType::Strikethrough)]);
+}
+
+#[test]
+fn mention_resolved_after_reload_moves_styles_with_the_body() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    receive_unresolved_mention_852(&mut app, ts, BOB_UUID_852);
+    drop(app);
+
+    // After a restart the contact list fills the name in. The styles must
+    // follow the body exactly as they do live, and be stored that way.
+    let mut fresh = restart_852(&db_path);
+    resolve_bob_852(&mut fresh, BOB_UUID_852);
+    let after = msg_852(&fresh, "+1", ts);
+    assert_eq!(after.body, "@Bob is bold");
+    assert_eq!(after.style_ranges, vec![(8, 12, StyleType::Strikethrough)]);
+    drop(fresh);
+
+    let again = restart_852(&db_path);
+    let reloaded = msg_852(&again, "+1", ts);
+    assert_eq!(reloaded.body, "@Bob is bold");
+    assert_eq!(
+        reloaded.style_ranges,
+        vec![(8, 12, StyleType::Strikethrough)]
+    );
+}
+
+#[test]
+fn styles_between_two_resolved_mentions_follow_their_segments_after_reload() {
+    // Two adjacent full-name mentions: "<m1> and <m2> rock", with "and" bold
+    // and "rock" italic. Both mentions resolve to names containing spaces
+    // after a restart; each style must stay on its word.
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    let uuid_a = "aaaaaaaa-1111-4222-8333-444444444444";
+    receive_styled_852(
+        &mut app,
+        ts,
+        "\u{FFFC} and \u{FFFC} rock",
+        vec![
+            Mention {
+                start: 0,
+                length: 1,
+                uuid: uuid_a.to_string(),
+            },
+            Mention {
+                start: 6,
+                length: 1,
+                uuid: BOB_UUID_852.to_string(),
+            },
+        ],
+        vec![style(2, 3, StyleType::Bold), style(8, 4, StyleType::Italic)],
+    );
+    assert_eq!(msg_852(&app, "+1", ts).body, "@aaaaaaaa and @bbbbbbbb rock");
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    fresh.handle_signal_event(SignalEvent::ContactList(vec![
+        Contact {
+            number: Some("+3".to_string()),
+            name: Some("Ann and Al".to_string()),
+            uuid: Some(uuid_a.to_string()),
+            username: None,
+        },
+        Contact {
+            number: Some("+2".to_string()),
+            name: Some("Bob Jones".to_string()),
+            uuid: Some(BOB_UUID_852.to_string()),
+            username: None,
+        },
+    ]));
+    let after = msg_852(&fresh, "+1", ts);
+    assert_eq!(after.body, "@Ann and Al and @Bob Jones rock");
+    let words: Vec<&str> = after
+        .style_ranges
+        .iter()
+        .map(|&(s, e, _)| &after.body[s..e])
+        .collect();
+    assert_eq!(words, vec!["and", "rock"]);
+    assert_eq!(
+        after.style_ranges,
+        vec![(12, 15, StyleType::Bold), (27, 31, StyleType::Italic)]
+    );
 }
 
 // --- U6 (#640): incoming replay idempotency ---
@@ -8997,6 +9409,7 @@ mod attachment_cleanup_787 {
                 1,
                 1,
                 0,
+                &[],
             )
             .unwrap();
     }

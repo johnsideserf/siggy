@@ -2196,6 +2196,7 @@ pub fn handle_delete_confirm_key(app: &mut App, code: KeyCode) -> Option<SendReq
             let msg = conv.messages.get_mut(index)?;
             msg.is_deleted = true;
             msg.body = "[deleted]".to_string();
+            msg.style_ranges.clear();
             msg.reactions.clear();
             app.db_warn_visible(
                 app.db.mark_message_deleted(&conv_id, target_timestamp),
@@ -2228,6 +2229,7 @@ pub fn handle_delete_confirm_key(app: &mut App, code: KeyCode) -> Option<SendReq
             let msg = conv.messages.get_mut(index)?;
             msg.is_deleted = true;
             msg.body = "[deleted]".to_string();
+            msg.style_ranges.clear();
             msg.reactions.clear();
             app.db_warn_visible(
                 app.db.mark_message_deleted(&conv_id, target_timestamp),
