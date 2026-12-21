@@ -1086,13 +1086,15 @@ mod tests {
             native.snapshot(BOB_NUMBER, BOB_MSG_TS),
             cli.snapshot(BOB_NUMBER, BOB_MSG_TS)
         );
+        // Our own reaction is stored under the same sender key a reaction
+        // sent from this device uses (#854), not the account number.
         assert_eq!(
             native.db_rows(BOB_NUMBER),
             vec![(
                 BOB_MSG_TS as i64,
                 BOB_NUMBER.to_string(),
                 "❤️".to_string(),
-                ACCOUNT.to_string()
+                crate::conversation_store::OUTGOING_SENDER.to_string()
             )]
         );
         assert_eq!(native.reloaded(BOB_NUMBER, BOB_MSG_TS).len(), 1);

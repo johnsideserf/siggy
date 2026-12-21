@@ -430,6 +430,30 @@ impl ConversationStore {
         conv.name.clone()
     }
 
+    /// Wire id of `msg`'s author, as a reaction's `targetAuthor` and the
+    /// reactions table's `target_author` key need it: `account` for our own
+    /// messages, else the message's `sender_id` (#854). That is what the
+    /// receive path stores for reactions arriving from others, on both
+    /// engines.
+    ///
+    /// Rows written before the `sender_id` column (schema v6), and demo
+    /// data, have an empty `sender_id`. For those it falls back to the old
+    /// reverse lookup of the display name in `contact_names`, then the
+    /// display name itself, so they behave no worse than before.
+    pub fn message_author_id(&self, msg: &DisplayMessage, account: &str) -> String {
+        if msg.is_outgoing() {
+            return account.to_string();
+        }
+        if !msg.sender_id.is_empty() {
+            return msg.sender_id.clone();
+        }
+        self.contact_names
+            .iter()
+            .find(|(_, name)| name.as_str() == msg.sender)
+            .map(|(id, _)| id.clone())
+            .unwrap_or_else(|| msg.sender.clone())
+    }
+
     /// Remember a contact's display name if not already known.
     /// No-op when `name` is `None`. Used by signal-event handlers to learn
     /// names from envelopes (typing indicators, reactions, edits, pins, votes).

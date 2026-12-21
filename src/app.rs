@@ -1927,17 +1927,7 @@ impl App {
         let msg = conv.messages.get(index)?;
 
         let target_timestamp = msg.timestamp_ms;
-        let target_author = if msg.is_outgoing() {
-            self.account.clone()
-        } else {
-            // Reverse lookup: find the phone number for this display name
-            self.store
-                .contact_names
-                .iter()
-                .find(|(_, name)| name.as_str() == msg.sender)
-                .map(|(num, _)| num.clone())
-                .unwrap_or_else(|| msg.sender.clone())
-        };
+        let target_author = self.store.message_author_id(msg, &self.account);
 
         // Check if user already reacted with the same emoji (toggle → remove)
         let is_remove = msg
@@ -1979,6 +1969,14 @@ impl App {
                 "upsert_reaction",
             );
         }
+        // A reaction synced from our other device used to be stored under our
+        // account number (before #854); drop it so it can't reappear beside
+        // this one, or after this removal, on reload.
+        self.db_warn_visible(
+            self.db
+                .remove_reaction(&conv_id, target_timestamp, &target_author, &self.account),
+            "remove_reaction",
+        );
 
         Some(SendRequest::Reaction {
             conv_id,
