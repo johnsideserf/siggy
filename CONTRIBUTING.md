@@ -45,9 +45,9 @@ cargo build --no-default-features --features native-backend  # native engine (in
 The native engine has extra build prerequisites that the default build
 does not need:
 
-- **Rust 1.94 or newer.** Its dependencies (sqlx 0.9, libsignal) need it.
-  The `rust-version` in `Cargo.toml` (1.90) applies to the default build
-  only.
+- **A 1.94 or newer toolchain.** The native dependencies (sqlx 0.9,
+  libsignal) need it. The `rust-version` in `Cargo.toml` (1.90) applies
+  to the default build only.
 - **`protoc`** on your `PATH`.
 
 CI runs the native lane on stable Rust. It is informational until the
