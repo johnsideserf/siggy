@@ -36,7 +36,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use presage::libsignal_service::ProfileManagerError;
 use presage::libsignal_service::content::ContentBody;
@@ -500,6 +500,48 @@ pub(super) async fn run_storage_sync<E: std::fmt::Display>(
             false
         }
     }
+}
+
+/// Where linking records that presage just synced from the storage
+/// service (#895), beside the account store.
+pub(super) fn link_sync_marker(store_file: &Path) -> PathBuf {
+    store_file.with_file_name("storage-synced-at-link")
+}
+
+/// How long after a link its storage sync stands in for the first
+/// session-start one. Linking hands over to the receive engine within
+/// seconds; an older marker means siggy quit in between, and the store's
+/// block flags may have gone stale since.
+pub(super) const LINK_SYNC_FRESH: Duration = Duration::from_secs(10 * 60);
+
+/// Record that a link just completed: presage's `link_secondary_device`
+/// syncs from the storage service before it returns (it only logs a
+/// failure). Best-effort: without the marker the first session start
+/// merely syncs again.
+pub(super) fn note_link_sync(store_file: &Path, now: SystemTime) {
+    let secs = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    if let Err(e) = std::fs::write(link_sync_marker(store_file), secs.to_string()) {
+        debug_log::logf(format_args!("link sync marker write failed: {e}"));
+    }
+}
+
+/// Consume the link marker: whether a link wrote it within
+/// [`LINK_SYNC_FRESH`] of `now`. The marker is removed whatever it held,
+/// so it stands in for one session-start sync at most.
+pub(super) fn take_link_sync(store_file: &Path, now: SystemTime) -> bool {
+    let marker = link_sync_marker(store_file);
+    let Ok(state) = std::fs::read_to_string(&marker) else {
+        return false;
+    };
+    if let Err(e) = std::fs::remove_file(&marker) {
+        debug_log::logf(format_args!("link sync marker remove failed: {e}"));
+    }
+    let Ok(secs) = state.trim().parse::<u64>() else {
+        return false;
+    };
+    let linked = UNIX_EPOCH + Duration::from_secs(secs);
+    now.duration_since(linked)
+        .is_ok_and(|age| age <= LINK_SYNC_FRESH)
 }
 
 const MARKER_PENDING: &str = "pending";
@@ -1082,6 +1124,42 @@ mod tests {
             repair_first_sight_rows(&mut store, &marker).await,
             Repair::Done
         );
+    }
+
+    /// The link marker (#895) stands in for one session-start sync, and
+    /// only shortly after the link: it is consumed on first read, and a
+    /// stale or unreadable one doesn't count.
+    #[test]
+    fn a_link_sync_counts_once_and_only_while_fresh() {
+        use std::time::SystemTime;
+        let dir = tempfile::tempdir().unwrap();
+        let store_file = dir.path().join("store.sqlite");
+        let now = SystemTime::now();
+
+        assert!(!take_link_sync(&store_file, now), "no link, no marker");
+
+        note_link_sync(&store_file, now);
+        assert!(take_link_sync(&store_file, now + Duration::from_secs(5)));
+        assert!(!link_sync_marker(&store_file).exists(), "consumed");
+        assert!(!take_link_sync(&store_file, now), "one-time");
+
+        note_link_sync(&store_file, now);
+        assert!(
+            !take_link_sync(&store_file, now + LINK_SYNC_FRESH + Duration::from_secs(1)),
+            "a link long ago (siggy quit before receiving) doesn't count"
+        );
+        assert!(!link_sync_marker(&store_file).exists(), "stale one removed");
+
+        std::fs::write(link_sync_marker(&store_file), "garbage").unwrap();
+        assert!(!take_link_sync(&store_file, now));
+        assert!(!link_sync_marker(&store_file).exists());
+
+        // A clock that went backwards since the link: not fresh either way.
+        note_link_sync(&store_file, now);
+        assert!(!take_link_sync(
+            &store_file,
+            now - LINK_SYNC_FRESH - Duration::from_secs(1)
+        ));
     }
 
     /// Contacts come from the storage service since #777, so "done" means a
