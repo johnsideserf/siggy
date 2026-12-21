@@ -34,11 +34,10 @@ pub fn resolve_mentions_with(
     }
 
     let lookup = |uuid: &str| -> String {
-        uuid_to_name.get(uuid).cloned().unwrap_or_else(|| {
-            // Truncated UUID fallback
-            let short = if uuid.len() > 8 { &uuid[..8] } else { uuid };
-            short.to_string()
-        })
+        uuid_to_name
+            .get(uuid)
+            .cloned()
+            .unwrap_or_else(|| mention_fallback_name(uuid).to_string())
     };
 
     // Sort mentions by start descending so replacements don't shift earlier offsets
@@ -259,6 +258,45 @@ pub(crate) fn loaded_mention_ranges(
     }
 }
 
+/// The mentions shown in `body`, a resolution of `body_raw` + `mentions`:
+/// `(byte_start, byte_end, uuid)` of each `@Name`, in body order. Used to
+/// restore the composer's picks when an edit starts. The spans come from
+/// the live `mention_ranges` when they fit, else from the text (a row
+/// loaded from the DB has none), else from resolving with today's names.
+/// Empty when the body is no resolution of the raw body or its spans can't
+/// be told apart: nothing is guessed.
+pub(crate) fn shown_mentions<'a>(
+    body: &str,
+    body_raw: Option<&str>,
+    mentions: &'a [Mention],
+    mention_ranges: &[(usize, usize)],
+    uuid_to_name: &HashMap<String, String>,
+) -> Vec<(usize, usize, &'a str)> {
+    let Some(segments) = body_raw.and_then(|raw| raw_segments(raw, mentions)) else {
+        return Vec::new();
+    };
+    let sorted = sorted_mentions(mentions);
+    let spans = match stored_mention_spans(body, &segments, mention_ranges) {
+        SpanMatch::Unique(spans) => spans,
+        SpanMatch::NoMatch => return Vec::new(),
+        SpanMatch::Ambiguous => {
+            let names: Option<Vec<&str>> = sorted
+                .iter()
+                .map(|m| uuid_to_name.get(&m.uuid).map(String::as_str))
+                .collect();
+            match names.map(|names| assemble_mentions(&segments, &names)) {
+                Some((assembled, spans)) if assembled == body => spans,
+                _ => return Vec::new(),
+            }
+        }
+    };
+    sorted
+        .iter()
+        .zip(spans)
+        .map(|(m, (start, end))| (start, end, m.uuid.as_str()))
+        .collect()
+}
+
 /// What a mention rebuild would show for one row: see [`re_resolve`].
 #[derive(Debug, PartialEq)]
 struct Reresolved {
@@ -423,6 +461,16 @@ pub(crate) fn remap_styles_across_mentions(
             style_range_fits(new_body, start, end).then_some((start, end, style))
         })
         .collect()
+}
+
+/// The name shown for a mention whose uuid no contact names: its first 8
+/// chars (a UUID's first group). Counted in chars, not bytes: the id comes
+/// from the wire unvalidated, and a byte slice could split a char (#877).
+pub(crate) fn mention_fallback_name(uuid: &str) -> &str {
+    match uuid.char_indices().nth(8) {
+        Some((end, _)) => &uuid[..end],
+        None => uuid,
+    }
 }
 
 /// Shorten a phone number for display: +15551234567 -> +1***4567
@@ -989,14 +1037,11 @@ impl ConversationStore {
             sorted_mentions.sort_by_key(|m| m.start);
             let mut cumulative: i64 = 0;
             for m in &sorted_mentions {
-                let name = self.uuid_to_name.get(&m.uuid).cloned().unwrap_or_else(|| {
-                    let short = if m.uuid.len() > 8 {
-                        &m.uuid[..8]
-                    } else {
-                        &m.uuid
-                    };
-                    short.to_string()
-                });
+                let name = self
+                    .uuid_to_name
+                    .get(&m.uuid)
+                    .map(String::as_str)
+                    .unwrap_or_else(|| mention_fallback_name(&m.uuid));
                 let replacement_utf16_len = format!("@{name}").encode_utf16().count() as i64;
                 let original_len = m.length as i64;
                 cumulative += replacement_utf16_len - original_len;
@@ -1289,7 +1334,7 @@ mod tests {
                 .map(|m| {
                     map.get(&m.uuid)
                         .map(String::as_str)
-                        .unwrap_or_else(|| &m.uuid[..8])
+                        .unwrap_or_else(|| mention_fallback_name(&m.uuid))
                 })
                 .collect();
             assert_eq!(
@@ -1430,5 +1475,87 @@ mod tests {
         let msg = &s.conversations["+1"].messages[0];
         assert_eq!(msg.body, "[image: a.png] hey @Alice");
         assert_eq!(msg.style_ranges, vec![(15, 18, StyleType::Bold)]);
+    }
+
+    // --- #877: an unnamed mention id from the wire need not be ASCII ---
+
+    /// 9 chars of 3 bytes each: byte 8 falls inside the 3rd char.
+    const NON_ASCII_ID_877: &str =
+        "\u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac}";
+
+    #[test]
+    fn unnamed_non_ascii_mention_id_falls_back_to_its_first_8_chars() {
+        let (body, ranges) = resolve("hi \u{FFFC}!", &[mention(3, NON_ASCII_ID_877)], &[]);
+        let short = "\u{20ac}".repeat(8);
+        assert_eq!(body, format!("hi @{short}!"));
+        assert_eq!(ranges, vec![(3, 3 + 1 + short.len())]);
+    }
+
+    #[test]
+    fn unnamed_ascii_mention_id_still_falls_back_to_8_chars() {
+        let (body, _) = resolve(
+            "\u{FFFC}",
+            &[mention(0, "cccccccc-1111-4222-8333-444444444444")],
+            &[],
+        );
+        assert_eq!(body, "@cccccccc");
+        let (short, _) = resolve("\u{FFFC}", &[mention(0, "abc")], &[]);
+        assert_eq!(short, "@abc");
+    }
+
+    #[test]
+    fn text_styles_after_a_non_ascii_mention_id_do_not_panic() {
+        let s = ConversationStore::new();
+        let raw = "\u{FFFC} bold";
+        let mentions = [mention(0, NON_ASCII_ID_877)];
+        let (body, _) = resolve(raw, &mentions, &[]);
+        let styles = [TextStyle {
+            start: 2,
+            length: 4,
+            style: StyleType::Bold,
+        }];
+        let ranges = s.resolve_text_styles(&body, &styles, &mentions);
+        let texts: Vec<&str> = ranges.iter().map(|&(a, b, _)| &body[a..b]).collect();
+        assert_eq!(texts, vec!["bold"]);
+    }
+
+    // --- an edit restores the mentions a body shows ---
+
+    #[test]
+    fn shown_mentions_recovers_spans_or_gives_up() {
+        let raw = "\u{FFFC} x \u{FFFC}";
+        let mentions = [mention(4, "u2"), mention(0, "u1")];
+        let body = "@A x @B x @C";
+        let names = names_map(&[("u1", "A x @B"), ("u2", "C")]);
+        let texts = |found: Vec<(usize, usize, &str)>| -> Vec<(String, String)> {
+            found
+                .into_iter()
+                .map(|(s, e, u)| (body[s..e].to_string(), u.to_string()))
+                .collect()
+        };
+        let pair = |t: &str, u: &str| (t.to_string(), u.to_string());
+
+        // Live ranges that fit win.
+        let live = [(0, 7), (10, 12)];
+        assert_eq!(
+            texts(shown_mentions(
+                body,
+                Some(raw),
+                &mentions,
+                &live,
+                &HashMap::new()
+            )),
+            vec![pair("@A x @B", "u1"), pair("@C", "u2")]
+        );
+        // No ranges and an ambiguous text: today's names settle it...
+        assert_eq!(
+            texts(shown_mentions(body, Some(raw), &mentions, &[], &names)),
+            vec![pair("@A x @B", "u1"), pair("@C", "u2")]
+        );
+        // ...or nothing is guessed.
+        assert!(shown_mentions(body, Some(raw), &mentions, &[], &HashMap::new()).is_empty());
+        // A body that is no resolution of the raw body, or no raw body.
+        assert!(shown_mentions("other", Some(raw), &mentions, &[], &names).is_empty());
+        assert!(shown_mentions(body, None, &mentions, &live, &names).is_empty());
     }
 }

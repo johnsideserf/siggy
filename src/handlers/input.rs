@@ -394,20 +394,13 @@ fn prepare_wire_text(app: &App, text: &str) -> WireText {
 
 /// Byte ranges of the picked mentions' `@Name` in `display_body`, found at
 /// or after byte `from` (past an attachment prefix, whose file name could
-/// contain one), in body order.
+/// contain one), in body order. Matched as the wire body's are (#876).
 fn picked_mention_ranges(app: &App, display_body: &str, from: usize) -> Vec<(usize, usize)> {
-    let mut ranges: Vec<(usize, usize)> = app
-        .autocomplete
-        .pending_mentions
-        .iter()
-        .filter_map(|(name, _uuid)| {
-            let needle = format!("@{name}");
-            let pos = from + display_body.get(from..)?.find(&needle)?;
-            Some((pos, pos + needle.len()))
-        })
-        .collect();
-    ranges.sort_unstable();
-    ranges
+    app.autocomplete
+        .picked_mention_spans(display_body, from)
+        .into_iter()
+        .map(|(start, end, _)| (start, end))
+        .collect()
 }
 
 /// The stored raw body and mentions of a composed message: `wire`'s body
@@ -439,30 +432,46 @@ fn try_send_edit(
     // Our own message's text row (#866): a message sent from another device
     // is a text row plus attachment rows at one timestamp, and the quote
     // lives on the text row.
-    let original_quote = app
-        .store
-        .conversations
-        .get(&edit_conv_id)
-        .and_then(|conv| {
-            conv.messages.iter().find(|m| {
-                m.timestamp_ms == edit_ts && m.is_outgoing() && RowAuthor::Me.owns(m, true)
-            })
-        })
+    let text_row = app.store.conversations.get(&edit_conv_id).and_then(|conv| {
+        conv.messages
+            .iter()
+            .find(|m| m.timestamp_ms == edit_ts && m.is_outgoing() && RowAuthor::Me.owns(m, true))
+    });
+    let original_quote = text_row
         .and_then(|msg| msg.quote.as_ref())
         .map(|q| (q.timestamp_ms, q.author_id.clone(), q.body.clone()));
+    // An attachment sent from here shares this row with its caption, behind
+    // a `[image: f]` prefix. The edit replaces the caption only (#875).
+    let attachment_prefix = text_row.and_then(|msg| {
+        outgoing_attachment_prefix(&msg.body, msg.image_path.as_deref()).map(str::to_string)
+    });
 
     let display_markup = crate::compose::parse_markup(text);
-    let mention_ranges = picked_mention_ranges(app, &display_markup.body, 0);
+    let display_body = match &attachment_prefix {
+        Some(prefix) if display_markup.body.is_empty() => prefix.clone(),
+        Some(prefix) => format!("{prefix} {}", display_markup.body),
+        None => display_markup.body.clone(),
+    };
+    // As in send_text: the caption is a suffix of display_body, so its
+    // display ranges shift by the prefix length.
+    let prefix_len = display_body.len() - display_markup.body.len();
+    let style_ranges: Vec<(usize, usize, StyleType)> = display_markup
+        .byte_ranges
+        .iter()
+        .map(|&(s, e, st)| (s + prefix_len, e + prefix_len, st))
+        .collect();
+    let mention_ranges = picked_mention_ranges(app, &display_body, prefix_len);
     let wire = prepare_wire_text(app, text);
     app.autocomplete.pending_mentions.clear();
     // The edit's raw body + mentions replace the old ones (none clears
     // them), so a mention rebuild re-resolves the edit, not the text it
-    // replaced (#867).
-    let raw = (!wire.mentions.is_empty()).then(|| raw_with_prefix("", &wire));
+    // replaced (#867). The raw body keeps the prefix, as on send.
+    let raw =
+        (!wire.mentions.is_empty()).then(|| raw_with_prefix(&display_body[..prefix_len], &wire));
     let conv = app.store.conversations.get_mut(&edit_conv_id)?;
     for m in conv.message_rows_mut(edit_ts, &RowAuthor::Me, true) {
-        m.body = display_markup.body.clone();
-        m.style_ranges = display_markup.byte_ranges.clone();
+        m.body = display_body.clone();
+        m.style_ranges = style_ranges.clone();
         m.mention_ranges = mention_ranges.clone();
         m.body_raw = raw.as_ref().map(|(b, _)| b.clone());
         m.mentions = raw.as_ref().map(|(_, ms)| ms.clone()).unwrap_or_default();
@@ -474,8 +483,8 @@ fn try_send_edit(
             &edit_conv_id,
             edit_ts,
             &RowAuthor::Me,
-            &display_markup.body,
-            &display_markup.byte_ranges,
+            &display_body,
+            &style_ranges,
             raw.as_ref().map(|(b, ms)| (b.as_str(), ms.as_slice())),
         ),
         "update_message_body",
@@ -493,6 +502,46 @@ fn try_send_edit(
         quote_author: original_quote.as_ref().map(|(_, a, _)| a.clone()),
         quote_body: original_quote.map(|(_, _, b)| b),
     })
+}
+
+/// The `[image: f]` / `[attachment: f]` prefix that
+/// [`build_outgoing_attachment_body`] put in front of an outgoing message's
+/// caption, if `body` has one (#875). Only the body records it (the row
+/// keeps no attachment path across a restart), so it is read back from the
+/// body's shape: the bracket ends at the first `]` that ends the body or is
+/// followed by the space before the caption. A live image row's
+/// `image_path` names the file exactly, which settles a file name that
+/// itself holds `] `.
+pub(crate) fn outgoing_attachment_prefix<'a>(
+    body: &'a str,
+    image_path: Option<&str>,
+) -> Option<&'a str> {
+    let ends_prefix = |end: usize| body.len() == end || body[end..].starts_with(' ');
+    if let Some(fname) = image_path
+        .map(std::path::Path::new)
+        .and_then(std::path::Path::file_name)
+    {
+        let exact = format!("[image: {}]", fname.to_string_lossy());
+        if body.starts_with(&exact) && ends_prefix(exact.len()) {
+            return Some(&body[..exact.len()]);
+        }
+    }
+    if !body.starts_with("[image: ") && !body.starts_with("[attachment: ") {
+        return None;
+    }
+    body.match_indices(']')
+        .map(|(i, _)| i + 1)
+        .find(|&end| ends_prefix(end))
+        .map(|end| &body[..end])
+}
+
+/// The caption of an outgoing message's body: the body behind its
+/// attachment prefix (see [`outgoing_attachment_prefix`]), or all of it.
+pub(crate) fn outgoing_caption<'a>(body: &'a str, image_path: Option<&str>) -> &'a str {
+    match outgoing_attachment_prefix(body, image_path) {
+        Some(prefix) => body[prefix.len()..].strip_prefix(' ').unwrap_or(""),
+        None => body,
+    }
 }
 
 fn build_outgoing_attachment_body(
@@ -973,4 +1022,56 @@ fn create_poll(
         allow_multiple,
         local_ts_ms,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{outgoing_attachment_prefix, outgoing_caption};
+
+    #[test]
+    fn attachment_prefix_is_read_back_from_the_body() {
+        let cases: &[(&str, Option<&str>, Option<&str>, &str)] = &[
+            // (body, image_path, prefix, caption)
+            ("[image: a.png] hi", None, Some("[image: a.png]"), "hi"),
+            ("[image: a.png]", None, Some("[image: a.png]"), ""),
+            (
+                "[attachment: x.pdf] hi",
+                None,
+                Some("[attachment: x.pdf]"),
+                "hi",
+            ),
+            // A `]` inside the name, not before a space, is part of it.
+            ("[image: a]b.png] hi", None, Some("[image: a]b.png]"), "hi"),
+            // `] ` inside the name: only the image path tells.
+            (
+                "[image: a] b.png] hi",
+                None,
+                Some("[image: a]"),
+                "b.png] hi",
+            ),
+            (
+                "[image: a] b.png] hi",
+                Some("/tmp/a] b.png"),
+                Some("[image: a] b.png]"),
+                "hi",
+            ),
+            // Not a prefix: plain text, mid-text brackets, a received body.
+            ("hi [image: a.png] x", None, None, "hi [image: a.png] x"),
+            ("plain", Some("/tmp/a.png"), None, "plain"),
+            (
+                "[image: a.png](file:///dl/a.png)",
+                None,
+                None,
+                "[image: a.png](file:///dl/a.png)",
+            ),
+        ];
+        for &(body, image_path, prefix, caption) in cases {
+            assert_eq!(
+                outgoing_attachment_prefix(body, image_path),
+                prefix,
+                "{body}"
+            );
+            assert_eq!(outgoing_caption(body, image_path), caption, "{body}");
+        }
+    }
 }

@@ -11656,3 +11656,510 @@ fn mention_highlights_set_by_a_contact_list_that_changes_nothing() {
     assert_eq!(after.body, "@A x @B x @C");
     assert_eq!(mention_texts_867(after), vec!["@A x @B", "@C"]);
 }
+
+// --- #875: a composer edit keeps an outgoing attachment's body prefix ---
+
+/// Edit our message at `ts` in the 1:1 with "+1" to `text`, with `picks`
+/// as the composer's picked mentions; returns the wire edit.
+fn edit_875(app: &mut App, ts: i64, text: &str, picks: &[(&str, &str)]) -> SendRequest {
+    app.autocomplete.pending_mentions = picks
+        .iter()
+        .map(|(n, u)| (n.to_string(), Some(u.to_string())))
+        .collect();
+    app.editing_message = Some((ts, "+1".to_string()));
+    app.input.buffer = text.to_string();
+    app.input.cursor = app.input.buffer.len();
+    app.handle_input().expect("edit request built")
+}
+
+fn edit_body_875(req: &SendRequest) -> &str {
+    let SendRequest::Edit { body, .. } = req else {
+        panic!("expected SendRequest::Edit");
+    };
+    body
+}
+
+#[test]
+fn composer_edit_of_image_message_keeps_its_prefix() {
+    let (mut app, db_path) = app_with_file_db();
+    app.pending_attachment = Some(std::path::PathBuf::from("/tmp/photo.jpg"));
+    let ts = compose_852(&mut app, "hi");
+    assert_eq!(msg_852(&app, "+1", ts).body, "[image: photo.jpg] hi");
+
+    let req = edit_875(&mut app, ts, "*bye*", &[]);
+    assert_eq!(
+        edit_body_875(&req),
+        "bye",
+        "the wire edit is the caption only"
+    );
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, "[image: photo.jpg] bye");
+    assert!(live.is_edited);
+    assert_eq!(styled_texts_867(live), vec![("bye", StyleType::Bold)]);
+    drop(app);
+
+    let fresh = restart_852(&db_path);
+    let reloaded = msg_852(&fresh, "+1", ts);
+    assert_eq!(reloaded.body, "[image: photo.jpg] bye");
+    assert_eq!(styled_texts_867(reloaded), vec![("bye", StyleType::Bold)]);
+}
+
+#[test]
+fn composer_edit_of_file_message_keeps_its_prefix() {
+    let (mut app, db_path) = app_with_file_db();
+    app.pending_attachment = Some(std::path::PathBuf::from("/tmp/notes.pdf"));
+    let ts = compose_852(&mut app, "hi");
+    assert_eq!(msg_852(&app, "+1", ts).body, "[attachment: notes.pdf] hi");
+
+    edit_875(&mut app, ts, "bye", &[]);
+    assert_eq!(msg_852(&app, "+1", ts).body, "[attachment: notes.pdf] bye");
+    drop(app);
+
+    let fresh = restart_852(&db_path);
+    assert_eq!(
+        msg_852(&fresh, "+1", ts).body,
+        "[attachment: notes.pdf] bye"
+    );
+}
+
+#[test]
+fn composer_edit_of_attachment_message_resolves_its_mention() {
+    let (mut app, db_path) = app_with_file_db();
+    app.store
+        .uuid_to_name
+        .insert(ALICE_UUID_867.to_string(), "Alice".to_string());
+    app.pending_attachment = Some(std::path::PathBuf::from("/tmp/photo.jpg"));
+    let ts = compose_852(&mut app, "hi");
+
+    let req = edit_875(&mut app, ts, "*bye* @Alice", &[("Alice", ALICE_UUID_867)]);
+    let SendRequest::Edit { body, mentions, .. } = &req else {
+        panic!("expected SendRequest::Edit");
+    };
+    assert_eq!(body, "bye \u{FFFC}");
+    assert_eq!(mentions, &vec![(4, ALICE_UUID_867.to_string())]);
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, "[image: photo.jpg] bye @Alice");
+    assert_eq!(
+        live.body_raw.as_deref(),
+        Some("[image: photo.jpg] bye \u{FFFC}")
+    );
+    assert_eq!(mention_texts_867(live), vec!["@Alice"]);
+    assert_eq!(styled_texts_867(live), vec![("bye", StyleType::Bold)]);
+
+    contact_list_867(&mut app, "+1", ALICE_UUID_867, "Alicia");
+    let renamed = msg_852(&app, "+1", ts);
+    assert_eq!(renamed.body, "[image: photo.jpg] bye @Alicia");
+    assert_eq!(mention_texts_867(renamed), vec!["@Alicia"]);
+    assert_eq!(styled_texts_867(renamed), vec![("bye", StyleType::Bold)]);
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    let reloaded = msg_852(&fresh, "+1", ts);
+    assert_eq!(reloaded.body, "[image: photo.jpg] bye @Alicia");
+    assert_eq!(mention_texts_867(reloaded), vec!["@Alicia"]);
+    assert_eq!(styled_texts_867(reloaded), vec![("bye", StyleType::Bold)]);
+    contact_list_867(&mut fresh, "+1", ALICE_UUID_867, "Ali");
+    let again = msg_852(&fresh, "+1", ts);
+    assert_eq!(again.body, "[image: photo.jpg] bye @Ali");
+    assert_eq!(mention_texts_867(again), vec!["@Ali"]);
+}
+
+#[test]
+fn starting_an_edit_of_attachment_message_loads_only_its_caption() {
+    let (mut app, _db_path) = app_with_file_db();
+    app.pending_attachment = Some(std::path::PathBuf::from("/tmp/photo.jpg"));
+    let ts = compose_852(&mut app, "hi there");
+    crate::handlers::keys::execute_edit(&mut app);
+    assert_eq!(app.editing_message, Some((ts, "+1".to_string())));
+    assert_eq!(app.input.buffer, "hi there");
+
+    // Sending the loaded caption unchanged keeps the body as it was.
+    let req = app.handle_input().expect("edit request built");
+    assert_eq!(edit_body_875(&req), "hi there");
+    assert_eq!(msg_852(&app, "+1", ts).body, "[image: photo.jpg] hi there");
+}
+
+#[test]
+fn edit_adds_a_caption_to_a_captionless_attachment_message() {
+    let (mut app, db_path) = app_with_file_db();
+    app.pending_attachment = Some(std::path::PathBuf::from("/tmp/photo.jpg"));
+    let ts = compose_852(&mut app, "");
+    assert_eq!(msg_852(&app, "+1", ts).body, "[image: photo.jpg]");
+    crate::handlers::keys::execute_edit(&mut app);
+    assert_eq!(app.input.buffer, "");
+
+    let req = edit_875(&mut app, ts, "late caption", &[]);
+    assert_eq!(edit_body_875(&req), "late caption");
+    assert_eq!(
+        msg_852(&app, "+1", ts).body,
+        "[image: photo.jpg] late caption"
+    );
+    drop(app);
+    let fresh = restart_852(&db_path);
+    assert_eq!(
+        msg_852(&fresh, "+1", ts).body,
+        "[image: photo.jpg] late caption"
+    );
+}
+
+#[test]
+fn edit_of_plain_text_that_looks_bracketed_is_left_whole() {
+    // A bracket the user typed mid-text is not an attachment prefix: the
+    // edit replaces the body whole, as before.
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = compose_852(&mut app, "plain [image: x] text");
+    edit_875(&mut app, ts, "new", &[]);
+    assert_eq!(msg_852(&app, "+1", ts).body, "new");
+}
+
+// --- #876: picked mentions bind to their own @Name, never inside another ---
+
+const AL_UUID_876: &str = "a1a1a1a1-1111-4222-8333-444444444444";
+
+fn picks_876(picks: &[(&str, &str)]) -> Vec<(String, Option<String>)> {
+    picks
+        .iter()
+        .map(|(n, u)| (n.to_string(), Some(u.to_string())))
+        .collect()
+}
+
+/// Wire body and mentions of `text` composed with `picks`.
+fn wire_876(app: &mut App, text: &str, picks: &[(&str, &str)]) -> (String, Vec<(usize, String)>) {
+    app.autocomplete.pending_mentions = picks_876(picks);
+    app.prepare_outgoing_mentions(text)
+}
+
+/// Send `text` with `picks`; the local echo's highlighted mention texts.
+fn sent_mentions_876(app: &mut App, text: &str, picks: &[(&str, &str)]) -> Vec<String> {
+    app.autocomplete.pending_mentions = picks_876(picks);
+    let ts = compose_852(app, text);
+    mention_texts_867(msg_852(app, "+1", ts))
+        .into_iter()
+        .map(String::from)
+        .collect()
+}
+
+#[rstest]
+#[case::longer_first(&[("Al", AL_UUID_876), ("Alice", ALICE_UUID_867)])]
+#[case::shorter_first(&[("Alice", ALICE_UUID_867), ("Al", AL_UUID_876)])]
+fn overlapping_picked_names_bind_to_their_own_mention(
+    mut app: App,
+    #[case] picks: &[(&str, &str)],
+) {
+    let (wire, mentions) = wire_876(&mut app, "@Alice @Al", picks);
+    assert_eq!(wire, "\u{FFFC} \u{FFFC}");
+    assert_eq!(
+        mentions,
+        vec![
+            (0, ALICE_UUID_867.to_string()),
+            (2, AL_UUID_876.to_string())
+        ]
+    );
+    let (wire, mentions) = wire_876(&mut app, "@Al @Alice", picks);
+    assert_eq!(wire, "\u{FFFC} \u{FFFC}");
+    assert_eq!(
+        mentions,
+        vec![
+            (0, AL_UUID_876.to_string()),
+            (2, ALICE_UUID_867.to_string())
+        ]
+    );
+
+    assert_eq!(
+        sent_mentions_876(&mut app, "@Alice @Al", picks),
+        vec!["@Alice", "@Al"]
+    );
+    assert_eq!(
+        sent_mentions_876(&mut app, "@Al @Alice", picks),
+        vec!["@Al", "@Alice"]
+    );
+}
+
+#[rstest]
+fn a_name_that_prefixes_another_with_a_space_binds_longest_first(mut app: App) {
+    let picks = &[("Al", AL_UUID_876), ("Al Smith", ALICE_UUID_867)];
+    let (wire, mentions) = wire_876(&mut app, "@Al Smith @Al", picks);
+    assert_eq!(wire, "\u{FFFC} \u{FFFC}");
+    assert_eq!(
+        mentions,
+        vec![
+            (0, ALICE_UUID_867.to_string()),
+            (2, AL_UUID_876.to_string())
+        ]
+    );
+    assert_eq!(
+        sent_mentions_876(&mut app, "@Al Smith @Al", picks),
+        vec!["@Al Smith", "@Al"]
+    );
+}
+
+#[rstest]
+fn the_same_name_picked_twice_binds_both_mentions(mut app: App) {
+    let picks = &[("Al", AL_UUID_876), ("Al", AL_UUID_876)];
+    let (wire, mentions) = wire_876(&mut app, "@Al and @Al!", picks);
+    assert_eq!(wire, "\u{FFFC} and \u{FFFC}!");
+    assert_eq!(
+        mentions,
+        vec![(0, AL_UUID_876.to_string()), (6, AL_UUID_876.to_string())]
+    );
+    assert_eq!(
+        sent_mentions_876(&mut app, "@Al and @Al!", picks),
+        vec!["@Al", "@Al"]
+    );
+}
+
+#[rstest]
+fn a_typed_name_that_was_not_picked_stays_plain_text(mut app: App) {
+    // Only Alice was picked: the typed "@Al" is text.
+    let picks = &[("Alice", ALICE_UUID_867)];
+    let (wire, mentions) = wire_876(&mut app, "@Al @Alice", picks);
+    assert_eq!(wire, "@Al \u{FFFC}");
+    assert_eq!(mentions, vec![(4, ALICE_UUID_867.to_string())]);
+    assert_eq!(
+        sent_mentions_876(&mut app, "@Al @Alice", picks),
+        vec!["@Alice"]
+    );
+
+    // Only Al was picked: "@Alice" (typed) does not contain it.
+    let picks = &[("Al", AL_UUID_876)];
+    let (wire, mentions) = wire_876(&mut app, "@Alice hi @Al", picks);
+    assert_eq!(wire, "@Alice hi \u{FFFC}");
+    assert_eq!(mentions, vec![(10, AL_UUID_876.to_string())]);
+    assert_eq!(
+        sent_mentions_876(&mut app, "@Alice hi @Al", picks),
+        vec!["@Al"]
+    );
+
+    // Nor does an address that happens to contain it.
+    let (wire, mentions) = wire_876(&mut app, "mail x@Al.org", picks);
+    assert_eq!(wire, "mail x@Al.org");
+    assert!(mentions.is_empty());
+}
+
+#[rstest]
+fn a_picked_mention_inside_markup_still_binds(mut app: App) {
+    let picks = &[("Al", AL_UUID_876)];
+    let (wire, mentions) = wire_876(&mut app, "*@Al*", picks);
+    assert_eq!(wire, "*\u{FFFC}*");
+    assert_eq!(mentions, vec![(1, AL_UUID_876.to_string())]);
+}
+
+// --- starting an edit restores the message's picked mentions ---
+
+/// Route a key exactly like the main loop: global keybindings, then the
+/// active overlay, then the Normal/Insert handler.
+fn route_key_edit(app: &mut App, code: KeyCode) -> Option<SendRequest> {
+    if app.handle_global_key(KeyModifiers::NONE, code) {
+        return None;
+    }
+    let (handled, req) = app.handle_overlay_key(code);
+    if handled {
+        return req;
+    }
+    match app.mode {
+        InputMode::Normal => app.handle_normal_key(KeyModifiers::NONE, code),
+        InputMode::Insert => app.handle_insert_key(KeyModifiers::NONE, code),
+    }
+}
+
+/// Focus our message at `ts` in "+1" and press the edit key (Normal `e`).
+fn start_edit_by_key(app: &mut App, ts: i64) {
+    app.active_conversation = Some("+1".to_string());
+    app.autocomplete.pending_mentions.clear();
+    app.input.buffer.clear();
+    app.input.cursor = 0;
+    let idx = app.store.conversations["+1"].find_msg_idx(ts).unwrap();
+    app.scroll.focused_index = Some(idx);
+    app.mode = InputMode::Normal;
+    assert!(route_key_edit(app, KeyCode::Char('e')).is_none());
+    assert_eq!(app.editing_message, Some((ts, "+1".to_string())));
+    assert_eq!(app.mode, InputMode::Insert);
+}
+
+/// A key that edits the composer sends at most a typing indicator.
+fn assert_composer_key(req: Option<SendRequest>) {
+    assert!(
+        matches!(req, None | Some(SendRequest::Typing { .. })),
+        "a composer key sent something other than a typing indicator"
+    );
+}
+
+fn type_keys(app: &mut App, text: &str) {
+    for c in text.chars() {
+        assert_composer_key(route_key_edit(app, KeyCode::Char(c)));
+    }
+}
+
+fn backspace_keys(app: &mut App, n: usize) {
+    for _ in 0..n {
+        assert_composer_key(route_key_edit(app, KeyCode::Backspace));
+    }
+}
+
+/// Press Enter; returns the edit's wire body and mentions.
+fn send_edit_by_key(app: &mut App) -> (String, Vec<(usize, String)>) {
+    match route_key_edit(app, KeyCode::Enter) {
+        Some(SendRequest::Edit { body, mentions, .. }) => (body, mentions),
+        _ => panic!("expected SendRequest::Edit"),
+    }
+}
+
+/// Compose "hi @Alice and @Bob" in "+1" with both picked; Alice and Bob
+/// are named contacts.
+fn compose_two_mentions(app: &mut App) -> i64 {
+    app.store
+        .uuid_to_name
+        .insert(ALICE_UUID_867.to_string(), "Alice".to_string());
+    app.store
+        .uuid_to_name
+        .insert(BOB_UUID_852.to_string(), "Bob".to_string());
+    app.autocomplete.pending_mentions = vec![
+        ("Alice".to_string(), Some(ALICE_UUID_867.to_string())),
+        ("Bob".to_string(), Some(BOB_UUID_852.to_string())),
+    ];
+    let ts = compose_852(app, "hi @Alice and @Bob");
+    assert_eq!(
+        mention_texts_867(msg_852(app, "+1", ts)),
+        vec!["@Alice", "@Bob"]
+    );
+    ts
+}
+
+#[test]
+fn edit_by_key_keeps_the_messages_mentions() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = compose_two_mentions(&mut app);
+
+    start_edit_by_key(&mut app, ts);
+    assert_eq!(app.input.buffer, "hi @Alice and @Bob");
+    type_keys(&mut app, " ok");
+    let (wire, mentions) = send_edit_by_key(&mut app);
+    assert_eq!(wire, "hi \u{FFFC} and \u{FFFC} ok");
+    assert_eq!(
+        mentions,
+        vec![
+            (3, ALICE_UUID_867.to_string()),
+            (9, BOB_UUID_852.to_string())
+        ]
+    );
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, "hi @Alice and @Bob ok");
+    assert!(live.is_edited);
+    assert_eq!(mention_texts_867(live), vec!["@Alice", "@Bob"]);
+    assert_eq!(live.mentions.len(), 2);
+    drop(app);
+
+    // After a restart (the row reloads without live mention ranges), a
+    // second edit by key still keeps them, and a rename re-resolves them.
+    let mut fresh = restart_852(&db_path);
+    fresh
+        .store
+        .uuid_to_name
+        .insert(ALICE_UUID_867.to_string(), "Alice".to_string());
+    fresh
+        .store
+        .uuid_to_name
+        .insert(BOB_UUID_852.to_string(), "Bob".to_string());
+    start_edit_by_key(&mut fresh, ts);
+    assert_eq!(fresh.input.buffer, "hi @Alice and @Bob ok");
+    type_keys(&mut fresh, "!");
+    let (_, mentions) = send_edit_by_key(&mut fresh);
+    assert_eq!(mentions.len(), 2);
+    contact_list_867(&mut fresh, "+1", ALICE_UUID_867, "Alicia");
+    let renamed = msg_852(&fresh, "+1", ts);
+    assert_eq!(renamed.body, "hi @Alicia and @Bob ok!");
+    assert_eq!(mention_texts_867(renamed), vec!["@Alicia", "@Bob"]);
+}
+
+#[test]
+fn edit_by_key_that_deletes_a_mention_drops_only_that_one() {
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = compose_two_mentions(&mut app);
+
+    start_edit_by_key(&mut app, ts);
+    backspace_keys(&mut app, " and @Bob".len());
+    type_keys(&mut app, " bye");
+    let (wire, mentions) = send_edit_by_key(&mut app);
+    assert_eq!(wire, "hi \u{FFFC} bye");
+    assert_eq!(mentions, vec![(3, ALICE_UUID_867.to_string())]);
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, "hi @Alice bye");
+    assert_eq!(mention_texts_867(live), vec!["@Alice"]);
+    assert_eq!(live.mentions.len(), 1);
+}
+
+#[test]
+fn edit_by_key_that_breaks_a_mentions_name_drops_only_that_one() {
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = compose_two_mentions(&mut app);
+
+    start_edit_by_key(&mut app, ts);
+    backspace_keys(&mut app, 1);
+    type_keys(&mut app, "!");
+    let (wire, mentions) = send_edit_by_key(&mut app);
+    assert_eq!(wire, "hi \u{FFFC} and @Bo!");
+    assert_eq!(mentions, vec![(3, ALICE_UUID_867.to_string())]);
+    assert_eq!(mention_texts_867(msg_852(&app, "+1", ts)), vec!["@Alice"]);
+}
+
+#[test]
+fn edit_by_key_of_attachment_message_keeps_prefix_and_mention() {
+    let (mut app, db_path) = app_with_file_db();
+    app.store
+        .uuid_to_name
+        .insert(ALICE_UUID_867.to_string(), "Alice".to_string());
+    app.pending_attachment = Some(std::path::PathBuf::from("/tmp/photo.jpg"));
+    app.autocomplete.pending_mentions =
+        vec![("Alice".to_string(), Some(ALICE_UUID_867.to_string()))];
+    let ts = compose_852(&mut app, "hey @Alice");
+
+    start_edit_by_key(&mut app, ts);
+    assert_eq!(app.input.buffer, "hey @Alice");
+    type_keys(&mut app, " now");
+    let (wire, mentions) = send_edit_by_key(&mut app);
+    assert_eq!(wire, "hey \u{FFFC} now");
+    assert_eq!(mentions, vec![(4, ALICE_UUID_867.to_string())]);
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, "[image: photo.jpg] hey @Alice now");
+    assert_eq!(mention_texts_867(live), vec!["@Alice"]);
+    drop(app);
+
+    let fresh = restart_852(&db_path);
+    let reloaded = msg_852(&fresh, "+1", ts);
+    assert_eq!(reloaded.body, "[image: photo.jpg] hey @Alice now");
+    assert_eq!(mention_texts_867(reloaded), vec!["@Alice"]);
+}
+
+#[test]
+fn edit_by_key_keeps_a_mention_of_an_unnamed_uuid_as_shown() {
+    // Dave was picked from a member list; no contact names his uuid, so
+    // the message shows the picked name, and the edit must keep it bound.
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = compose_mention_867(&mut app, "hi @Dave", "Dave", DAVE_UUID_867);
+
+    start_edit_by_key(&mut app, ts);
+    type_keys(&mut app, "!");
+    let (wire, mentions) = send_edit_by_key(&mut app);
+    assert_eq!(wire, "hi \u{FFFC}!");
+    assert_eq!(mentions, vec![(3, DAVE_UUID_867.to_string())]);
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, "hi @Dave!");
+    assert_eq!(mention_texts_867(live), vec!["@Dave"]);
+}
+
+#[test]
+fn edit_by_key_drops_stale_picks_from_the_composer() {
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = compose_852(&mut app, "hi @Al");
+    // A pick left from a draft the edit replaces must not bind in it.
+    app.active_conversation = Some("+1".to_string());
+    let idx = app.store.conversations["+1"].find_msg_idx(ts).unwrap();
+    app.scroll.focused_index = Some(idx);
+    app.mode = InputMode::Normal;
+    app.autocomplete.pending_mentions = vec![("Al".to_string(), Some(AL_UUID_876.to_string()))];
+    route_key_edit(&mut app, KeyCode::Char('e'));
+    assert!(app.autocomplete.pending_mentions.is_empty());
+    let (wire, mentions) = send_edit_by_key(&mut app);
+    assert_eq!(wire, "hi @Al");
+    assert!(mentions.is_empty());
+}

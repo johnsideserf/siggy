@@ -72,4 +72,58 @@ impl AutocompleteState {
         self.join_candidates.clear();
         self.index = 0;
     }
+
+    /// Where each picked mention's `@Name` sits in `text`, at or after byte
+    /// `from`: `(byte_start, byte_end, index into pending_mentions)`, in
+    /// text order (#876).
+    ///
+    /// The composer records only which names were picked, not where (the
+    /// buffer is edited freely afterwards), so each pick claims the first
+    /// free `@Name` that stands as a whole word: the `@` not preceded by a
+    /// letter or digit, the name not followed by one (or `_`). Longer names
+    /// claim first and no span is claimed twice, so `@Al` never binds
+    /// inside `@Alice` or `@Al Smith`, a name picked twice binds two
+    /// mentions, and an `@Name` nobody picked stays text. When one name
+    /// was picked once but appears twice, the first appearance binds.
+    pub fn picked_mention_spans(&self, text: &str, from: usize) -> Vec<(usize, usize, usize)> {
+        let Some(tail) = text.get(from..) else {
+            return Vec::new();
+        };
+        let mut order: Vec<usize> = (0..self.pending_mentions.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(self.pending_mentions[i].0.len()));
+        let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+        for i in order {
+            let name = &self.pending_mentions[i].0;
+            if name.is_empty() {
+                continue;
+            }
+            let needle = format!("@{name}");
+            let free = tail
+                .match_indices(&needle)
+                .map(|(pos, _)| (from + pos, from + pos + needle.len()))
+                .find(|&(start, end)| {
+                    is_whole_mention(text, start, end)
+                        && !spans.iter().any(|&(s, e, _)| start < e && s < end)
+                });
+            if let Some((start, end)) = free {
+                spans.push((start, end, i));
+            }
+        }
+        spans.sort_unstable();
+        spans
+    }
+}
+
+/// Whether `text[start..end]` (an `@Name`) is a whole word: no letter or
+/// digit right before the `@`, and none (nor `_`) right after the name.
+fn is_whole_mention(text: &str, start: usize, end: usize) -> bool {
+    let before_ok = text[..start]
+        .chars()
+        .next_back()
+        .is_none_or(|c| !c.is_alphanumeric());
+    let after_ok = text[end..]
+        .chars()
+        .next()
+        .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+    before_ok && after_ok
 }
