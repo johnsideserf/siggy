@@ -8,7 +8,10 @@
 //! `EditMessage.data_message` ([`edit_message`]). Reactions and remote
 //! deletes build their own bodiless DataMessages ([`reaction_message`],
 //! [`delete_message`]); group sends of any kind add the group context with
-//! [`with_group_context`].
+//! [`with_group_context`]. U16 adds the non-DataMessage bodies: typing
+//! indicators ([`typing_message`]) and delivery/read receipts
+//! ([`receipt_message`]). presage persists outgoing receipts in its own
+//! thread store (siggy never reads it); typing it skips.
 //!
 //! Offset semantics match the signal-cli adapter exactly: the composer
 //! already substitutes U+FFFC for each mention and measures every range in
@@ -262,6 +265,56 @@ pub fn delete_message(target_sent_timestamp: u64, timestamp_ms: u64) -> DataMess
             target_sent_timestamp: Some(target_sent_timestamp),
         }),
         ..Default::default()
+    }
+}
+
+/// A typing indicator (U16): STARTED, or STOPPED with `stop`. 1:1 sends
+/// carry no `group_id`; group sends carry the 32-byte group IDENTIFIER
+/// ([`group_identifier`]), never the master key. It is a bare
+/// `TypingMessage`, not a DataMessage, so it takes no `group_v2` context
+/// and presage neither stamps a timer on it nor stores it.
+pub fn typing_message(
+    stop: bool,
+    timestamp_ms: u64,
+    group_id: Option<Vec<u8>>,
+) -> proto::TypingMessage {
+    use proto::typing_message::Action;
+    let action = if stop {
+        Action::Stopped
+    } else {
+        Action::Started
+    };
+    proto::TypingMessage {
+        timestamp: Some(timestamp_ms),
+        action: Some(action as i32),
+        group_id,
+    }
+}
+
+/// siggy's base64 group conversation id → the 32-byte group identifier
+/// typing messages carry (the reverse of `receive::derive_group_id`'s
+/// encoding step; the receive side's typing mapping reads it back the same
+/// way). `None` for anything that is not base64 of exactly 32 bytes.
+pub fn group_identifier(group_id: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(group_id)
+        .ok()?;
+    (bytes.len() == 32).then_some(bytes)
+}
+
+/// A delivery or read receipt (U16) for the messages a peer sent at
+/// `timestamps`. Receipts go 1:1 to the message's author, also for group
+/// messages. Note: presage's `send_message` persists outgoing
+/// `ReceiptMessage`s in its own thread store (`save_message`); siggy never
+/// reads that table, so the only cost is slow store growth.
+pub fn receipt_message(
+    kind: proto::receipt_message::Type,
+    timestamps: Vec<u64>,
+) -> proto::ReceiptMessage {
+    proto::ReceiptMessage {
+        r#type: Some(kind as i32),
+        timestamp: timestamps,
     }
 }
 
@@ -1383,5 +1436,112 @@ mod tests {
         assert!(snapshot.0.2, "live: tombstoned");
         assert!(snapshot.1.2, "reload: tombstoned");
         assert_ne!(snapshot.1.0, "fixd typo", "original body gone");
+    }
+
+    // --- U16: typing and receipts ---
+
+    #[test]
+    fn typing_message_1to1_start_and_stop() {
+        use proto::typing_message::Action;
+        let start = typing_message(false, TS, None);
+        assert_eq!(start.timestamp, Some(TS));
+        assert_eq!(start.action, Some(Action::Started as i32));
+        assert_eq!(start.group_id, None);
+
+        let stop = typing_message(true, TS + 1, None);
+        assert_eq!(stop.timestamp, Some(TS + 1));
+        assert_eq!(stop.action, Some(Action::Stopped as i32));
+        assert_eq!(stop.group_id, None);
+    }
+
+    /// A peer's view of our 1:1 typing: siggy's own receive mapping reads
+    /// START/STOP back as a typing indicator with no group.
+    #[test]
+    fn typing_message_round_trips_as_a_typing_indicator() {
+        for (stop, typing) in [(false, true), (true, false)] {
+            let event = only(receive_from(
+                ALICE_ACI,
+                typing_message(stop, TS, None).into(),
+                TS,
+            ));
+            let SignalEvent::TypingIndicator {
+                is_typing,
+                group_id,
+                ..
+            } = event
+            else {
+                panic!("expected TypingIndicator, got {event:?}");
+            };
+            assert_eq!(is_typing, typing);
+            assert_eq!(group_id, None);
+        }
+    }
+
+    /// Group typing carries the 32-byte group IDENTIFIER (what siggy's
+    /// base64 group id encodes), never the master key, and rides a bare
+    /// TypingMessage: no DataMessage, so no group_v2 context.
+    #[test]
+    fn group_typing_carries_the_group_identifier_and_no_group_context() {
+        let master_key: GroupMasterKeyBytes = [7u8; 32];
+        let conv_id = crate::backend::native::receive::derive_group_id(&master_key).unwrap();
+        let identifier = group_identifier(&conv_id).expect("base64 group id decodes");
+        assert_eq!(identifier.len(), 32);
+        assert_ne!(
+            identifier,
+            master_key.to_vec(),
+            "identifier, not master key"
+        );
+
+        let tm = typing_message(false, TS, Some(identifier.clone()));
+        assert_eq!(tm.group_id.as_deref(), Some(&identifier[..]));
+        let body: ContentBody = tm.into();
+        assert!(
+            matches!(body, ContentBody::TypingMessage(_)),
+            "typing must not be wrapped in a DataMessage: {body:?}"
+        );
+
+        // Members map it back to the same conversation.
+        let event = only(receive_from(ALICE_ACI, body, TS));
+        let SignalEvent::TypingIndicator { group_id, .. } = event else {
+            panic!("expected TypingIndicator, got {event:?}");
+        };
+        assert_eq!(group_id.as_deref(), Some(conv_id.as_str()));
+    }
+
+    #[test]
+    fn group_identifier_rejects_malformed_ids() {
+        assert_eq!(group_identifier("not base64!"), None);
+        // Valid base64, wrong length.
+        assert_eq!(group_identifier("Z3JvdXBpZA=="), None);
+    }
+
+    #[test]
+    fn receipt_message_carries_type_and_timestamps() {
+        use proto::receipt_message::Type;
+        let read = receipt_message(Type::Read, vec![TS, TS + 5]);
+        assert_eq!(read.r#type, Some(Type::Read as i32));
+        assert_eq!(read.timestamp, vec![TS, TS + 5]);
+
+        let delivery = receipt_message(Type::Delivery, vec![TS]);
+        assert_eq!(delivery.r#type, Some(Type::Delivery as i32));
+        assert_eq!(delivery.timestamp, vec![TS]);
+    }
+
+    /// A peer's view of our read receipt: the same ReceiptReceived the
+    /// status ladder consumes.
+    #[test]
+    fn read_receipt_round_trips_as_receipt_received() {
+        let rm = receipt_message(proto::receipt_message::Type::Read, vec![TS, TS + 5]);
+        let event = only(receive_from(ALICE_ACI, rm.into(), TS + 10));
+        let SignalEvent::ReceiptReceived {
+            receipt_type,
+            timestamps,
+            ..
+        } = event
+        else {
+            panic!("expected ReceiptReceived, got {event:?}");
+        };
+        assert_eq!(receipt_type, crate::signal::types::ReceiptKind::Read);
+        assert_eq!(timestamps, vec![TS as i64, TS as i64 + 5]);
     }
 }
