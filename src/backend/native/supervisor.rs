@@ -36,10 +36,11 @@ use presage_store_sqlite::SqliteStore;
 use tokio::sync::{mpsc, watch};
 
 use crate::debug_log;
-use crate::signal::types::{Contact, Group, SignalEvent};
+use crate::signal::types::{Contact, Group, ProfileNameEntry, SignalEvent};
 
 use super::attachments;
 use super::journal::{JournalEvent, JournalWriter};
+use super::profiles::{self, KeyBytes, ProfileBook, ProfileJob, ProfilePlanner, ProfileResult};
 use super::receive::{self, IdentityResolver};
 use super::runtime::EngineThread;
 use super::send::SendCommand;
@@ -378,13 +379,21 @@ async fn run_session(
 
     // A cloned store handle for directory reads after `receive_messages`
     // mutably borrows the manager.
-    let store_handle = manager.store().clone();
+    let mut store_handle = manager.store().clone();
+
+    // One-time repair of contact rows presage overwrote with profile names
+    // before the #878 fix (U16 PR D); it must run before the directory,
+    // or the damaged rows pass for contacts.
+    let repair_marker = profiles::repair_marker(store_file);
+    let repair = profiles::repair_first_sight_rows(&mut store_handle, &repair_marker).await;
     let mut resolver = load_resolver(&store_handle, &own_aci, &own_e164).await;
 
-    // Spike finding: contact sync is NOT automatic on a linked device. On
-    // a fresh store, ask the primary for it (best-effort; the payload
-    // arrives as Received::Contacts below).
-    if resolver.by_aci.is_empty()
+    // Spike finding: contact sync is NOT automatic on a linked device. Ask
+    // the primary for it (best-effort; the payload arrives as
+    // Received::Contacts below) on a store with no synced contacts, and
+    // while a repair waits for the real names and numbers. One sync
+    // message to our own devices; cheap, and harmless when unanswered.
+    if (repair == profiles::Repair::SyncNeeded || !resolver.has_synced_contacts(&own_aci))
         && let Err(e) = manager.request_contacts().await
     {
         debug_log::logf(format_args!("request_contacts failed: {e}"));
@@ -393,6 +402,20 @@ async fn run_session(
     // Directory snapshot so conversations render with names immediately
     // (native twin of the startup listContacts/listGroups round-trip).
     emit_directory(&store_handle, &resolver, &own_aci, &own_e164, event_tx).await;
+
+    // Profile fetches (U16 PR D) run beside the stream on their own
+    // Manager clone, one at a time; results come back to the loop below.
+    // Dropping `profile_jobs` at session end stops the worker.
+    let (profile_jobs, profile_job_rx) = mpsc::unbounded_channel();
+    let (profile_result_tx, mut profile_results) = mpsc::unbounded_channel();
+    tokio::task::spawn_local(profiles::run_profile_worker(
+        profiles::ManagerFetcher(manager.clone()),
+        profile_job_rx,
+        profile_result_tx,
+        profiles::PROFILE_FETCH_PACE,
+    ));
+    let mut planner = ProfilePlanner::default();
+    queue_profile_backfill(&mut planner, &mut resolver, &own_aci, &profile_jobs);
 
     let stream = match manager.receive_messages().await {
         Ok(stream) => stream,
@@ -410,28 +433,42 @@ async fn run_session(
     let mut receipts = DeliveryReceipts::default();
 
     loop {
-        // While delivery receipts are pending, also wake at their flush
-        // deadline. `biased`: a ready stream item always goes first, so a
-        // backlog burst keeps coalescing until QueueEmpty. `next()` is
-        // cancel-safe, so losing the race to the timer drops no item.
-        let next = match receipts.deadline() {
-            None => stream.next().await,
-            Some(deadline) => tokio::select! {
-                biased;
-                item = stream.next() => item,
-                _ = tokio::time::sleep_until(deadline) => {
-                    flush_delivery_receipts(receipts.take(), sinks.commands);
-                    continue;
+        // Also wake at the delivery-receipt flush deadline while receipts
+        // are pending, and for profile-fetch results. `biased`: a ready
+        // stream item always goes first, so a backlog burst keeps
+        // coalescing until QueueEmpty. `next()` and `recv()` are
+        // cancel-safe, so losing a race drops nothing.
+        let next = tokio::select! {
+            biased;
+            item = stream.next() => item,
+            () = deadline_or_never(receipts.deadline()) => {
+                flush_delivery_receipts(receipts.take(), sinks.commands);
+                continue;
+            }
+            Some(batch) = profile_results.recv() => {
+                let names = apply_profile_results(&mut resolver, batch, &own_aci);
+                if !names.is_empty()
+                    && event_tx
+                        .send(EngineEvent {
+                            journal_id: None,
+                            event: SignalEvent::ProfileNames(names),
+                        })
+                        .is_err()
+                {
+                    return SessionEnd::Terminal("event channel closed".into());
                 }
-            },
+                continue;
+            }
         };
         let Some(item) = next else { break };
         if matches!(item, Received::Contacts) {
             // Payload landed in the store; refresh the resolver and
             // re-emit the directory so late contact sync names existing
             // conversations (KTD-6; the uuid→E164 re-key is stage 3).
+            profiles::mark_repair_done(&repair_marker);
             resolver = load_resolver(&store_handle, &own_aci, &own_e164).await;
             emit_directory(&store_handle, &resolver, &own_aci, &own_e164, event_tx).await;
+            queue_profile_backfill(&mut planner, &mut resolver, &own_aci, &profile_jobs);
             continue;
         }
         let hydrate = async |events: &mut Vec<SignalEvent>| {
@@ -444,7 +481,7 @@ async fn run_session(
             )
             .await;
         };
-        if let Err(end) = process_item(
+        match process_item(
             &item,
             &own_aci,
             &resolver,
@@ -455,11 +492,59 @@ async fn run_session(
         )
         .await
         {
-            return end;
+            Err(end) => return end,
+            // Dropped (blocked): no profile fetch for them either.
+            Ok(false) => {}
+            Ok(true) => {
+                if let Some((aci, wire_key)) = profiles::profile_hint(&item, &own_aci) {
+                    let has_contact_name = resolver.name_for_aci(&aci).is_some();
+                    if let Some(job) = planner.plan(
+                        &aci,
+                        wire_key,
+                        &own_aci,
+                        has_contact_name,
+                        &mut resolver.profiles,
+                    ) {
+                        let _ = profile_jobs.send(job);
+                    }
+                }
+            }
         }
     }
     flush_delivery_receipts(receipts.take(), sinks.commands);
     SessionEnd::Retry("receive stream ended".into())
+}
+
+/// Resolves at `deadline`, or never when there is none.
+async fn deadline_or_never(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Queue a fetch for everyone the store knows a profile key for whose
+/// cached profile (if any) is for an older key or missing: the members of
+/// every group, strangers presage met, unnamed contacts. Already-cached
+/// profiles cost nothing; each (person, key) is tried once per session.
+fn queue_profile_backfill(
+    planner: &mut ProfilePlanner,
+    resolver: &mut StoreResolver,
+    own_aci: &str,
+    jobs: &mpsc::UnboundedSender<ProfileJob>,
+) {
+    for aci in resolver.profiles.acis() {
+        let has_contact_name = resolver.name_for_aci(&aci).is_some();
+        if let Some(job) = planner.plan(
+            &aci,
+            None,
+            own_aci,
+            has_contact_name,
+            &mut resolver.profiles,
+        ) {
+            let _ = jobs.send(job);
+        }
+    }
 }
 
 /// Where a stream item's results go: the KTD-2 journal, the app's event
@@ -474,7 +559,8 @@ pub(super) struct ItemSinks<'a> {
 /// One stream item, start to finish: drop it if it comes from a blocked
 /// conversation, else map it, fetch its attachments (`hydrate`), journal
 /// and emit each event, and only then note it for a delivery receipt.
-/// `Err` ends the session (the app's event channel is gone).
+/// `Ok(false)` = dropped as blocked, `Ok(true)` = delivered. `Err` ends the
+/// session (the app's event channel is gone).
 async fn process_item(
     item: &Received,
     own_aci: &str,
@@ -483,7 +569,7 @@ async fn process_item(
     receipts: &mut DeliveryReceipts,
     sinks: &ItemSinks<'_>,
     hydrate: impl AsyncFnOnce(&mut Vec<SignalEvent>),
-) -> Result<(), SessionEnd> {
+) -> Result<bool, SessionEnd> {
     // U16 PR C, signal-cli parity: traffic from a blocked contact or group
     // is ignored before it is mapped, so it is never journaled (no replay
     // can resurrect it) and never acked with a delivery receipt. Pulling
@@ -493,7 +579,7 @@ async fn process_item(
         debug_log::logf(format_args!(
             "native receive: ignoring an item from a blocked contact or group"
         ));
-        return Ok(());
+        return Ok(false);
     }
     let mut events = receive::map_received(item, own_aci, resolver);
     hydrate(&mut events).await;
@@ -524,7 +610,7 @@ async fn process_item(
     }
     // Ack only after the message is journaled and handed on (U16).
     flush_delivery_receipts(receipts.observe(item, own_aci), sinks.commands);
-    Ok(())
+    Ok(true)
 }
 
 /// Q4 default: auth/registration problems terminate with actionable copy;
@@ -543,10 +629,69 @@ fn classify_manager_error(e: presage::Error<presage_store_sqlite::SqliteStoreErr
     }
 }
 
-/// Store-backed KTD-6 identity data: ACI uuid → (E.164, display name).
+/// Store-backed KTD-6 identity data: ACI uuid → (E.164, display name) for
+/// synced contacts, plus profile names for everyone else (U16 PR D).
 #[derive(Default)]
 pub(super) struct StoreResolver {
     by_aci: HashMap<String, (Option<String>, Option<String>)>,
+    /// Profile names. Never consulted by `name_for_aci`: the per-message
+    /// sender name stays a contact name, which the app treats as "known
+    /// contact" (message requests); profile names reach the app only as
+    /// display-only `ProfileNames`.
+    pub(super) profiles: ProfileBook,
+}
+
+impl StoreResolver {
+    /// Whether the store holds any synced contact besides the own account
+    /// (which the resolver always seeds).
+    pub(super) fn has_synced_contacts(&self, own_aci: &str) -> bool {
+        self.by_aci.keys().any(|aci| aci != own_aci)
+    }
+
+    /// KTD-6 key for a person: E.164 when known, else the ACI.
+    fn peer_key(&self, aci: &str) -> String {
+        self.number_for_aci(aci).unwrap_or_else(|| aci.to_string())
+    }
+
+    /// Display-only names for everyone with a profile name and no contact
+    /// name: a contact name always wins.
+    pub(super) fn profile_name_entries(&self, own_aci: &str) -> Vec<ProfileNameEntry> {
+        self.profiles
+            .named()
+            .filter(|(aci, _)| *aci != own_aci && self.name_for_aci(aci).is_none())
+            .map(|(aci, name)| ProfileNameEntry {
+                id: self.peer_key(aci),
+                uuid: aci.to_string(),
+                name: name.to_string(),
+            })
+            .collect()
+    }
+}
+
+/// Fold a worker batch into the resolver and return what the app should
+/// learn: profile names for people who have no contact name.
+pub(super) fn apply_profile_results(
+    resolver: &mut StoreResolver,
+    batch: Vec<ProfileResult>,
+    own_aci: &str,
+) -> Vec<ProfileNameEntry> {
+    let mut entries = Vec::new();
+    for result in batch {
+        resolver
+            .profiles
+            .record(&result.aci, result.key, result.name.clone());
+        if let Some(name) = result.name
+            && result.aci != own_aci
+            && resolver.name_for_aci(&result.aci).is_none()
+        {
+            entries.push(ProfileNameEntry {
+                id: resolver.peer_key(&result.aci),
+                uuid: result.aci,
+                name,
+            });
+        }
+    }
+    entries
 }
 
 impl IdentityResolver for StoreResolver {
@@ -572,22 +717,51 @@ fn seed_own_identity(
     entry.0 = Some(own_e164.to_string());
 }
 
+/// Synced contacts into `by_aci`; everyone else the store knows a profile
+/// key for (presage's nameless first-sight rows, synced contacts without a
+/// name, group members) becomes a profile-name candidate (U16 PR D).
 async fn load_resolver(store: &SqliteStore, own_aci: &str, own_e164: &str) -> StoreResolver {
     let mut by_aci = HashMap::new();
+    let mut candidates: HashMap<String, Option<KeyBytes>> = HashMap::new();
     match store.contacts().await {
         Ok(contacts) => {
             for contact in contacts {
                 let Ok(contact) = contact else { continue };
-                by_aci.insert(
-                    contact.uuid.to_string(),
-                    (contact_e164(&contact), non_empty(&contact.name)),
-                );
+                let aci = contact.uuid.to_string();
+                let name = non_empty(&contact.name);
+                if name.is_none() {
+                    candidates.insert(aci.clone(), profiles::key_bytes(&contact.profile_key));
+                }
+                // A first-sight row (no number, no name) is not a contact
+                // (#878): it must not resolve, list or count as one.
+                if profiles::is_synced_contact(&contact) {
+                    by_aci.insert(aci, (contact_e164(&contact), name));
+                }
             }
         }
         Err(e) => debug_log::logf(format_args!("store contacts read failed: {e}")),
     }
+    match store.groups().await {
+        Ok(groups) => {
+            for (_, group) in groups.flatten() {
+                for member in &group.members {
+                    let aci = member.aci.service_id_string();
+                    if by_aci.get(&aci).is_some_and(|(_, name)| name.is_some()) {
+                        continue;
+                    }
+                    candidates
+                        .entry(aci)
+                        .or_default()
+                        .get_or_insert(member.profile_key.bytes);
+                }
+            }
+        }
+        Err(e) => debug_log::logf(format_args!("store groups read failed: {e}")),
+    }
+    candidates.remove(own_aci);
     seed_own_identity(&mut by_aci, own_aci, own_e164);
-    StoreResolver { by_aci }
+    let profiles = profiles::load_profile_book(store, candidates).await;
+    StoreResolver { by_aci, profiles }
 }
 
 /// KTD-6 format lock: numbers cross the boundary in E.164 exactly as
@@ -640,7 +814,10 @@ async fn emit_directory(
 ) {
     let mut contacts_out = Vec::new();
     if let Ok(contacts) = store.contacts().await {
-        for contact in contacts.flatten() {
+        // Synced contacts only: the app auto-accepts message requests from
+        // anyone named in a ContactList, and presage's nameless first-sight
+        // row for a stranger is not a contact (#878, #873).
+        for contact in contacts.flatten().filter(profiles::is_synced_contact) {
             contacts_out.push(Contact {
                 number: contact_e164(&contact),
                 name: non_empty(&contact.name),
@@ -696,6 +873,16 @@ async fn emit_directory(
             event: SignalEvent::GroupList(groups_out),
         });
     }
+
+    // Cached profile names last, so contact names are already in place to
+    // win over them (U16 PR D).
+    let names = resolver.profile_name_entries(own_aci);
+    if !names.is_empty() {
+        let _ = event_tx.send(EngineEvent {
+            journal_id: None,
+            event: SignalEvent::ProfileNames(names),
+        });
+    }
 }
 
 #[cfg(test)]
@@ -747,7 +934,10 @@ mod tests {
     fn own_identity_seeds_the_resolver_even_with_no_contacts() {
         let mut by_aci = HashMap::new();
         seed_own_identity(&mut by_aci, "self-aci", "+15551234567");
-        let resolver = StoreResolver { by_aci };
+        let resolver = StoreResolver {
+            by_aci,
+            ..Default::default()
+        };
         assert_eq!(
             resolver.number_for_aci("self-aci").as_deref(),
             Some("+15551234567")
@@ -760,7 +950,10 @@ mod tests {
         let mut by_aci = HashMap::new();
         by_aci.insert("self-aci".to_string(), (None, Some("Me".to_string())));
         seed_own_identity(&mut by_aci, "self-aci", "+15551234567");
-        let resolver = StoreResolver { by_aci };
+        let resolver = StoreResolver {
+            by_aci,
+            ..Default::default()
+        };
         assert_eq!(
             resolver.number_for_aci("self-aci").as_deref(),
             Some("+15551234567")
@@ -776,7 +969,10 @@ mod tests {
             (Some("+15550001111".to_string()), Some("Ada".to_string())),
         );
         by_aci.insert("bbbb".to_string(), (None, None));
-        let resolver = StoreResolver { by_aci };
+        let resolver = StoreResolver {
+            by_aci,
+            ..Default::default()
+        };
         assert_eq!(
             resolver.number_for_aci("aaaa").as_deref(),
             Some("+15550001111")
@@ -973,7 +1169,10 @@ mod tests {
                 blocked_tx,
                 blocked_rx,
                 receipts: DeliveryReceipts::default(),
-                resolver: StoreResolver { by_aci },
+                resolver: StoreResolver {
+                    by_aci,
+                    ..Default::default()
+                },
             }
         }
 
@@ -1199,5 +1398,262 @@ mod tests {
         );
         assert_eq!(rig.journal_rows(), 1);
         assert_eq!(rig.delivery_receipts().await, vec![(uuid(ALICE), vec![2])]);
+    }
+
+    // --- U16 PR D: profile names for non-contacts ---
+
+    use super::super::profiles::{self, KeyBytes, ProfileResult, Repair, fixtures as fx};
+    use crate::app::App;
+    use crate::db::Database;
+    use crate::signal::types::ProfileNameEntry;
+
+    const CAROL: &str = "cccccccc-0000-4000-8000-000000000003";
+    const ERIN: &str = "eeeeeeee-0000-4000-8000-000000000005";
+    const ERIN_NUMBER: &str = "+15550005555";
+    const OWN_NUMBER: &str = "+15550000000";
+    const K1: KeyBytes = [1u8; 32];
+    const K2: KeyBytes = [2u8; 32];
+    const K3: KeyBytes = [3u8; 32];
+
+    /// A session start's store: Alice is a synced contact (with a profile
+    /// too), Bob a stranger presage met on first sight (nameless row,
+    /// profile cached, #878), Carol a group member known only from the
+    /// roster, Erin a synced contact with a number but no name.
+    async fn profile_store(dir: &std::path::Path) -> SqliteStore {
+        let mut store = fx::open_store(dir).await;
+        fx::save_contact(
+            &mut store,
+            fx::contact(ALICE, Some(ALICE_NUMBER), "Alice", None),
+        )
+        .await;
+        fx::save_profile(&mut store, ALICE, K1, "Alice Profile", None).await;
+        fx::save_contact(&mut store, fx::contact(BOB, None, "", Some(K1))).await;
+        fx::save_profile(&mut store, BOB, K1, "Bob", None).await;
+        fx::save_profile(&mut store, CAROL, K2, "Carol", None).await;
+        fx::save_group(
+            &store,
+            MASTER_KEY,
+            "Crew",
+            &[(ALICE, K1), (CAROL, K2), (OWN, K3)],
+        )
+        .await;
+        fx::save_contact(&mut store, fx::contact(ERIN, Some(ERIN_NUMBER), "", None)).await;
+        fx::save_profile(&mut store, ERIN, K3, "Erin", None).await;
+        store
+    }
+
+    fn entry(id: &str, uuid: &str, name: &str) -> ProfileNameEntry {
+        ProfileNameEntry {
+            id: id.to_string(),
+            uuid: uuid.to_string(),
+            name: name.to_string(),
+        }
+    }
+
+    async fn directory_events(store: &SqliteStore, resolver: &StoreResolver) -> Vec<SignalEvent> {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        emit_directory(store, resolver, OWN, OWN_NUMBER, &tx).await;
+        let mut out = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            out.push(e.event);
+        }
+        out
+    }
+
+    fn app_on(dir: &std::path::Path) -> App {
+        let db = Database::open(&dir.join("siggy.db")).unwrap();
+        let mut app = App::new(OWN_NUMBER.to_string(), db, &dir.join("config.toml"));
+        app.load_from_db().unwrap();
+        app
+    }
+
+    fn deliver(app: &mut App, events: Vec<SignalEvent>) {
+        for event in events {
+            app.handle_signal_event(event);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_resolver_keeps_first_sight_rows_out_and_reads_profile_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = profile_store(dir.path()).await;
+        let resolver = load_resolver(&store, OWN, OWN_NUMBER).await;
+
+        assert_eq!(resolver.name_for_aci(ALICE).as_deref(), Some("Alice"));
+        assert_eq!(
+            resolver.name_for_aci(BOB),
+            None,
+            "a profile name never becomes a sender's contact name"
+        );
+        assert_eq!(resolver.number_for_aci(ERIN).as_deref(), Some(ERIN_NUMBER));
+        let mut names = resolver.profile_name_entries(OWN);
+        names.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(
+            names,
+            vec![
+                entry(BOB, BOB, "Bob"),
+                entry(CAROL, CAROL, "Carol"),
+                entry(ERIN_NUMBER, ERIN, "Erin"),
+            ],
+            "Alice's contact name wins over her profile; Erin keys by number"
+        );
+    }
+
+    /// The fresh-store contact-sync request was dead since the own-number
+    /// seed (#672) made the resolver never empty. Strangers' nameless rows
+    /// don't count as contacts either.
+    #[tokio::test]
+    async fn only_synced_contacts_other_than_self_count_as_contacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = fx::open_store(dir.path()).await;
+        fx::save_contact(&mut store, fx::contact(BOB, None, "", Some(K1))).await;
+        let resolver = load_resolver(&store, OWN, OWN_NUMBER).await;
+        assert!(!resolver.has_synced_contacts(OWN));
+
+        fx::save_contact(
+            &mut store,
+            fx::contact(ALICE, Some(ALICE_NUMBER), "Alice", None),
+        )
+        .await;
+        let resolver = load_resolver(&store, OWN, OWN_NUMBER).await;
+        assert!(resolver.has_synced_contacts(OWN));
+    }
+
+    #[tokio::test]
+    async fn the_directory_lists_synced_contacts_then_profile_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = profile_store(dir.path()).await;
+        let resolver = load_resolver(&store, OWN, OWN_NUMBER).await;
+        let events = directory_events(&store, &resolver).await;
+        let [
+            SignalEvent::ContactList(contacts),
+            SignalEvent::GroupList(groups),
+            SignalEvent::ProfileNames(names),
+        ] = &events[..]
+        else {
+            panic!("contacts, groups, profile names: {events:?}");
+        };
+        let mut uuids: Vec<&str> = contacts.iter().filter_map(|c| c.uuid.as_deref()).collect();
+        uuids.sort();
+        let mut expected = vec![ALICE, ERIN, OWN];
+        expected.sort();
+        assert_eq!(uuids, expected, "Bob's first-sight row is not a contact");
+        assert_eq!(groups[0].member_uuids.len(), 3);
+        assert_eq!(names.len(), 3);
+    }
+
+    /// #873's regression risk, end to end: a stranger's message request
+    /// must survive a restart, whose directory is what used to accept it.
+    #[tokio::test]
+    async fn a_strangers_request_stays_a_request_across_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = profile_store(dir.path()).await;
+        let resolver = load_resolver(&store, OWN, OWN_NUMBER).await;
+
+        let mut app = app_on(dir.path());
+        deliver(&mut app, directory_events(&store, &resolver).await);
+        let first = receive::map_received(&item(BOB, 1_000, text(1_000)), OWN, &resolver);
+        deliver(&mut app, first);
+        assert!(!app.store.conversations[BOB].accepted, "a request");
+        assert_eq!(app.store.conversations[BOB].name, "Bob");
+        assert_eq!(app.store.conversations[BOB].messages[0].sender, "Bob");
+        drop(app);
+
+        let mut restarted = app_on(dir.path());
+        deliver(&mut restarted, directory_events(&store, &resolver).await);
+        let conv = &restarted.store.conversations[BOB];
+        assert!(!conv.accepted, "the restart's directory must not accept it");
+        assert_eq!(conv.name, "Bob");
+    }
+
+    /// A store written before the #878 fix holds the stranger as a named,
+    /// numberless contact: that row alone would accept the request at the
+    /// next restart. The one-time repair runs before the directory.
+    #[tokio::test]
+    async fn a_pre_fix_store_is_repaired_before_the_directory_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = fx::open_store(dir.path()).await;
+        fx::save_contact(
+            &mut store,
+            fx::contact(ALICE, Some(ALICE_NUMBER), "Alice", None),
+        )
+        .await;
+        fx::save_contact(&mut store, fx::contact(BOB, None, "Bob Builder", Some(K1))).await;
+        fx::note_profile_key(&mut store, BOB, K1).await;
+
+        // The request, from before the upgrade (Bob was unknown then).
+        let mut app = app_on(dir.path());
+        let unknown = StoreResolver::default();
+        deliver(
+            &mut app,
+            receive::map_received(&item(BOB, 1_000, text(1_000)), OWN, &unknown),
+        );
+        assert!(!app.store.conversations[BOB].accepted);
+        drop(app);
+
+        // Unrepaired, the damaged row passes for a contact and the
+        // directory accepts the request: the bug this guards against.
+        let damaged = load_resolver(&store, OWN, OWN_NUMBER).await;
+        assert_eq!(damaged.name_for_aci(BOB).as_deref(), Some("Bob Builder"));
+        let scratch = tempfile::tempdir().unwrap();
+        std::fs::copy(dir.path().join("siggy.db"), scratch.path().join("siggy.db")).unwrap();
+        let mut unrepaired = app_on(scratch.path());
+        deliver(&mut unrepaired, directory_events(&store, &damaged).await);
+        assert!(unrepaired.store.conversations[BOB].accepted, "the bug");
+
+        let marker = profiles::repair_marker(&dir.path().join("store.sqlite"));
+        assert_eq!(
+            profiles::repair_first_sight_rows(&mut store, &marker).await,
+            Repair::SyncNeeded
+        );
+        let resolver = load_resolver(&store, OWN, OWN_NUMBER).await;
+        assert_eq!(resolver.name_for_aci(BOB), None);
+        let mut restarted = app_on(dir.path());
+        deliver(&mut restarted, directory_events(&store, &resolver).await);
+        assert!(
+            !restarted.store.conversations[BOB].accepted,
+            "still a request"
+        );
+    }
+
+    #[test]
+    fn fetched_names_reach_the_app_for_non_contacts_only() {
+        let mut by_aci = HashMap::new();
+        by_aci.insert(
+            ALICE.to_string(),
+            (Some(ALICE_NUMBER.to_string()), Some("Alice".to_string())),
+        );
+        by_aci.insert(ERIN.to_string(), (Some(ERIN_NUMBER.to_string()), None));
+        let mut resolver = StoreResolver {
+            by_aci,
+            ..Default::default()
+        };
+        let result = |aci: &str, name: Option<&str>| ProfileResult {
+            aci: aci.to_string(),
+            key: K1,
+            name: name.map(str::to_string),
+        };
+        let entries = apply_profile_results(
+            &mut resolver,
+            vec![
+                result(ALICE, Some("Alice Profile")),
+                result(ERIN, Some("Erin")),
+                result(BOB, Some("Bob")),
+                result(CAROL, None),
+                result(OWN, Some("Me")),
+            ],
+            OWN,
+        );
+        assert_eq!(
+            entries,
+            vec![entry(ERIN_NUMBER, ERIN, "Erin"), entry(BOB, BOB, "Bob")]
+        );
+        assert_eq!(resolver.profiles.name(BOB), Some("Bob"));
+        let mut planner = profiles::ProfilePlanner::default();
+        assert_eq!(
+            planner.plan(CAROL, Some(K1), OWN, false, &mut resolver.profiles),
+            None,
+            "a nameless profile is still fetched: no refetch for the same key"
+        );
     }
 }

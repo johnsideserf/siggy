@@ -20,7 +20,7 @@ use crate::conversation_store::{
 use crate::db::{Database, RowAuthor};
 use crate::signal::types::{
     Contact, Group, IdentityInfo, LinkPreview, Mention, MessageStatus, PollData, PollVote,
-    Reaction, ReceiptKind, SignalEvent, SignalMessage, StyleType, TextStyle,
+    ProfileNameEntry, Reaction, ReceiptKind, SignalEvent, SignalMessage, StyleType, TextStyle,
 };
 
 /// Convert a local file path to a file:/// URI (forward slashes, for terminal Ctrl+Click).
@@ -284,6 +284,7 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
             handle_read_sync(app, read_messages);
         }
         SignalEvent::ContactList(contacts) => handle_contact_list(app, contacts),
+        SignalEvent::ProfileNames(entries) => handle_profile_names(app, entries),
         SignalEvent::GroupList(groups) => handle_group_list(app, groups),
         SignalEvent::IdentityList(identities) => handle_identity_list(app, identities),
         SignalEvent::UserStatusList(statuses) => handle_user_status_list(app, statuses),
@@ -407,8 +408,9 @@ fn resolve_incoming(app: &App, msg: &SignalMessage) -> Option<ResolvedMessage> {
 
     let is_group = msg.group_id.is_some();
 
-    // Conversation name: prefer message metadata, then contact lookup, then raw ID.
-    // For groups, source_name is the sender (not the group), so skip it.
+    // Conversation name: prefer message metadata, then the contact (else
+    // profile, U16 PR D) name, then raw ID. For groups, source_name is the
+    // sender (not the group), so skip it.
     let conv_name = msg
         .group_name
         .as_deref()
@@ -417,21 +419,17 @@ fn resolve_incoming(app: &App, msg: &SignalMessage) -> Option<ResolvedMessage> {
         } else {
             msg.source_name.as_deref()
         })
-        .unwrap_or_else(|| {
-            app.store
-                .contact_names
-                .get(&conv_id)
-                .map(|s| s.as_str())
-                .unwrap_or(&conv_id)
-        })
+        .or_else(|| app.store.person_name(&conv_id))
+        .unwrap_or(&conv_id)
         .to_string();
 
     let sender_display = if msg.is_outgoing {
         "you".to_string()
     } else {
         msg.source_name
-            .clone()
-            .or_else(|| app.store.contact_names.get(&msg.source).cloned())
+            .as_deref()
+            .or_else(|| app.store.person_name(&msg.source))
+            .map(str::to_string)
             .unwrap_or_else(|| short_name(&msg.source))
     };
 
@@ -1703,6 +1701,76 @@ fn handle_contact_list(app: &mut App, contacts: Vec<Contact>) {
 
     // Re-resolve @mention display bodies: messages that arrived before the
     // contact list may have fallen back to truncated UUIDs. (#283)
+    app.store.rebuild_mention_display(&app.db);
+}
+
+/// Profile names for non-contacts (native backend, U16 PR D, #643).
+///
+/// Display-only by design: they name 1:1 conversations, sender rows and
+/// mentions, but never enter `contact_names`, so a message request from a
+/// stranger stays a request (`accept_or_create_conversation` and the
+/// `ContactList` auto-accept key off contact names only). A contact name
+/// always wins: nothing here replaces a name that did not come from a
+/// fallback or an earlier profile name.
+fn handle_profile_names(app: &mut App, entries: Vec<ProfileNameEntry>) {
+    let mut relabels: Vec<(String, Vec<String>, String)> = Vec::new();
+    for entry in entries {
+        let name = entry.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let name = name.to_string();
+        let previous = app
+            .store
+            .profile_names
+            .insert(entry.id.clone(), name.clone());
+        if previous.as_deref() == Some(name.as_str()) {
+            continue;
+        }
+        if app.store.contact_names.contains_key(&entry.id) {
+            // The contact name already labels everything; keep the
+            // profile name only as a fallback should that ever go away.
+            continue;
+        }
+        // Labels this name may replace: what a nameless person was shown
+        // as (raw id, uuid fragment) and the profile name it supersedes.
+        let mut stale = vec![entry.id.clone(), short_name(&entry.id)];
+        stale.extend(previous);
+
+        if app
+            .store
+            .uuid_to_name
+            .get(&entry.uuid)
+            .is_none_or(|current| stale.contains(current))
+        {
+            app.store
+                .uuid_to_name
+                .insert(entry.uuid.clone(), name.clone());
+        }
+        if let Some(conv) = app.store.conversations.get_mut(&entry.id)
+            && !conv.is_group
+            && (conv.name.is_empty() || stale.contains(&conv.name))
+        {
+            conv.name = name.clone();
+            db_warn(
+                app.db.upsert_conversation(&entry.id, &name, false),
+                "upsert_conversation",
+            );
+        }
+        for conv in app.store.conversations.values_mut() {
+            for msg in conv.messages.iter_mut() {
+                if !msg.is_system && msg.sender_id == entry.id && stale.contains(&msg.sender) {
+                    msg.sender = name.clone();
+                }
+            }
+        }
+        relabels.push((entry.id, stale, name));
+    }
+    if relabels.is_empty() {
+        return;
+    }
+    db_warn(app.db.relabel_senders(&relabels), "relabel_senders");
+    app.store.resolve_stored_names(&app.account);
     app.store.rebuild_mention_display(&app.db);
 }
 

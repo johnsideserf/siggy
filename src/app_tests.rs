@@ -12768,3 +12768,180 @@ fn a_new_message_still_converts_every_shortcode() {
         format!("I {} it", emoji_883(":heart:"))
     );
 }
+// --- U16 PR D (#643): profile names for non-contacts ---
+//
+// The native engine names group members and message-request senders who
+// are not synced contacts from their Signal profile. A profile name is
+// display-only: it must never make the sender a known contact, or a
+// message request silently stops being one (#873's regression risk).
+
+const STRANGER_D: &str = "0b0b0b0b-1111-2222-3333-444444444444";
+const GROUP_D: &str = "Z3JvdXAtZA==";
+
+fn profile_names_d(entries: &[(&str, &str)]) -> SignalEvent {
+    SignalEvent::ProfileNames(
+        entries
+            .iter()
+            .map(|(id, name)| crate::signal::types::ProfileNameEntry {
+                id: id.to_string(),
+                uuid: id.to_string(),
+                name: name.to_string(),
+            })
+            .collect(),
+    )
+}
+
+fn stranger_says_d(app: &mut App, ts_ms: i64) {
+    let m = make_msg_with_ts(STRANGER_D, Some("hi"), None, false, ts_ms);
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+}
+
+fn group_says_d(app: &mut App, sender: &str, ts_ms: i64) {
+    let m = make_msg_with_ts(sender, Some("hey"), Some(GROUP_D), false, ts_ms);
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+}
+
+#[rstest]
+fn profile_name_names_a_message_request_without_accepting_it(mut app: App) {
+    stranger_says_d(&mut app, 1_000);
+    assert!(!app.store.conversations[STRANGER_D].accepted, "a request");
+    assert_eq!(app.store.conversations[STRANGER_D].name, STRANGER_D);
+
+    app.handle_signal_event(profile_names_d(&[(STRANGER_D, "Bob")]));
+
+    let conv = &app.store.conversations[STRANGER_D];
+    assert_eq!(conv.name, "Bob", "the request shows the profile name");
+    assert_eq!(conv.messages[0].sender, "Bob", "and so does its row");
+    assert!(!conv.accepted, "a profile name is not a contact");
+    assert!(
+        !app.store.contact_names.contains_key(STRANGER_D),
+        "never a contact-name entry"
+    );
+    // A second message from the same stranger is still a request.
+    stranger_says_d(&mut app, 2_000);
+    assert!(!app.store.conversations[STRANGER_D].accepted);
+    assert_eq!(
+        app.store.conversations[STRANGER_D].messages[1].sender,
+        "Bob"
+    );
+}
+
+#[test]
+fn a_profile_named_request_stays_a_request_across_a_restart() {
+    let (mut app, db_path) = app_with_file_db();
+    stranger_says_d(&mut app, 1_000);
+    app.handle_signal_event(profile_names_d(&[(STRANGER_D, "Bob")]));
+    drop(app);
+
+    // Restart: the native directory sends synced contacts only (the
+    // nameless first-sight row is filtered engine-side), then the cached
+    // profile names.
+    let mut fresh = restart_852(&db_path);
+    fresh.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some("+15550001111".to_string()),
+        name: Some("Ada".to_string()),
+        uuid: Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_string()),
+        username: None,
+    }]));
+    fresh.handle_signal_event(profile_names_d(&[(STRANGER_D, "Bob")]));
+
+    let conv = &fresh.store.conversations[STRANGER_D];
+    assert!(!conv.accepted, "the restart must not accept the request");
+    assert_eq!(conv.name, "Bob");
+    assert_eq!(conv.messages[0].sender, "Bob", "the label was persisted");
+    assert!(!fresh.store.contact_names.contains_key(STRANGER_D));
+}
+
+#[test]
+fn profile_names_backfill_fallback_sender_labels_in_groups() {
+    let (mut app, db_path) = app_with_file_db();
+    group_says_d(&mut app, STRANGER_D, 1_000);
+    let mut named = make_msg_with_ts("+15550001111", Some("yo"), Some(GROUP_D), false, 2_000);
+    named.source_name = Some("Ada".to_string());
+    app.handle_signal_event(SignalEvent::MessageReceived(named));
+    let fragment = crate::conversation_store::short_name(STRANGER_D);
+    assert_eq!(
+        msg_852(&app, GROUP_D, 1_000).sender,
+        fragment,
+        "uuid fragment"
+    );
+
+    app.handle_signal_event(profile_names_d(&[(STRANGER_D, "Bob")]));
+
+    assert_eq!(msg_852(&app, GROUP_D, 1_000).sender, "Bob");
+    assert_eq!(msg_852(&app, GROUP_D, 2_000).sender, "Ada", "untouched");
+    assert_eq!(
+        app.store.conversations[GROUP_D].name, GROUP_D,
+        "a group is never renamed after a member"
+    );
+    let reloaded = reload_messages(&db_path, GROUP_D);
+    let senders: Vec<&str> = reloaded.iter().map(|m| m.sender.as_str()).collect();
+    assert_eq!(senders, vec!["Bob", "Ada"], "persisted");
+    assert_eq!(
+        app.store.uuid_to_name.get(STRANGER_D).map(String::as_str),
+        Some("Bob"),
+        "mentions of the member resolve too"
+    );
+}
+
+#[rstest]
+fn a_profile_name_labels_later_messages_from_a_non_contact(mut app: App) {
+    app.handle_signal_event(profile_names_d(&[(STRANGER_D, "Bob")]));
+    group_says_d(&mut app, STRANGER_D, 1_000);
+    assert_eq!(msg_852(&app, GROUP_D, 1_000).sender, "Bob");
+
+    stranger_says_d(&mut app, 2_000);
+    let conv = &app.store.conversations[STRANGER_D];
+    assert_eq!(conv.name, "Bob");
+    assert!(!conv.accepted, "known by profile only: still a request");
+}
+
+#[rstest]
+#[case::contact_list_first(true)]
+#[case::profile_names_first(false)]
+fn a_contact_name_beats_a_profile_name(mut app: App, #[case] contacts_first: bool) {
+    stranger_says_d(&mut app, 1_000);
+    let contacts = SignalEvent::ContactList(vec![Contact {
+        number: None,
+        name: Some("Robert".to_string()),
+        uuid: Some(STRANGER_D.to_string()),
+        username: None,
+    }]);
+    if contacts_first {
+        app.handle_signal_event(contacts);
+        app.handle_signal_event(profile_names_d(&[(STRANGER_D, "Bob")]));
+    } else {
+        app.handle_signal_event(profile_names_d(&[(STRANGER_D, "Bob")]));
+        app.handle_signal_event(contacts);
+    }
+    assert_eq!(app.store.conversations[STRANGER_D].name, "Robert");
+    assert_eq!(
+        app.store.uuid_to_name.get(STRANGER_D).map(String::as_str),
+        Some("Robert")
+    );
+    // New rows take the contact name.
+    group_says_d(&mut app, STRANGER_D, 3_000);
+    assert_eq!(msg_852(&app, GROUP_D, 3_000).sender, "Robert");
+}
+
+#[rstest]
+fn a_new_profile_name_relabels_rows_the_old_one_named(mut app: App) {
+    group_says_d(&mut app, STRANGER_D, 1_000);
+    app.handle_signal_event(profile_names_d(&[(STRANGER_D, "Bob")]));
+    stranger_says_d(&mut app, 2_000);
+    app.handle_signal_event(profile_names_d(&[(STRANGER_D, "Bobby")]));
+    assert_eq!(msg_852(&app, GROUP_D, 1_000).sender, "Bobby");
+    assert_eq!(app.store.conversations[STRANGER_D].name, "Bobby");
+    assert_eq!(
+        app.store.conversations[STRANGER_D].messages[0].sender,
+        "Bobby"
+    );
+}
+
+#[rstest]
+fn a_blank_profile_name_changes_nothing(mut app: App) {
+    stranger_says_d(&mut app, 1_000);
+    app.handle_signal_event(profile_names_d(&[(STRANGER_D, "  ")]));
+    assert_eq!(app.store.conversations[STRANGER_D].name, STRANGER_D);
+    assert!(!app.store.uuid_to_name.contains_key(STRANGER_D));
+}
