@@ -717,8 +717,13 @@ impl Database {
             for (target_ts, target_author, emoji, sender) in reactions {
                 let idx = ts_to_idx.get(&target_ts).and_then(|idxs| {
                     idxs.iter()
-                        .find(|&&i| {
-                            messages[i].sender == target_author || messages[i].is_outgoing()
+                        // The author's wire id first (#854); the display
+                        // name and outgoing checks cover rows without one.
+                        .find(|&&i| messages[i].sender_id == target_author)
+                        .or_else(|| {
+                            idxs.iter().find(|&&i| {
+                                messages[i].sender == target_author || messages[i].is_outgoing()
+                            })
                         })
                         .or_else(|| idxs.first())
                         .copied()

@@ -2471,6 +2471,261 @@ fn handle_reaction_unknown_message_persists_to_db(mut app: App) {
     assert_eq!(db_reactions.len(), 1);
 }
 
+// --- Reaction target author (#854) ---
+//
+// A reaction's targetAuthor must be the wire id of the message's author,
+// never a reverse lookup of its display name.
+
+const GROUP_854: &str = "group854";
+
+/// Focus the message at `ts_ms` in `conv_id` and react to it with `emoji`,
+/// returning the reaction's target author.
+fn react_to(app: &mut App, conv_id: &str, ts_ms: i64, emoji: &str) -> String {
+    app.active_conversation = Some(conv_id.to_string());
+    let idx = app.store.conversations[conv_id]
+        .find_msg_idx(ts_ms)
+        .expect("message in memory");
+    app.scroll.focused_index = Some(idx);
+    match app.prepare_reaction_send_emoji(emoji) {
+        Some(SendRequest::Reaction { target_author, .. }) => target_author,
+        _ => panic!("expected a reaction send"),
+    }
+}
+
+/// Receive an incoming group message from `source` (with an optional
+/// profile name) at `ts_ms`.
+fn receive_group_msg(app: &mut App, source: &str, name: Option<&str>, ts_ms: i64) {
+    let mut m = make_msg_with_ts(source, Some("hi"), Some(GROUP_854), false, ts_ms);
+    m.source_name = name.map(str::to_string);
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+}
+
+#[rstest]
+fn reaction_targets_sender_id_when_two_contacts_share_a_name(mut app: App) {
+    app.handle_signal_event(SignalEvent::ContactList(vec![
+        Contact {
+            number: Some("+15550000001".to_string()),
+            name: Some("Alice".to_string()),
+            uuid: None,
+            username: None,
+        },
+        Contact {
+            number: Some("+15550000002".to_string()),
+            name: Some("Alice".to_string()),
+            uuid: None,
+            username: None,
+        },
+    ]));
+    receive_group_msg(&mut app, "+15550000001", Some("Alice"), 1_000);
+    receive_group_msg(&mut app, "+15550000002", Some("Alice"), 2_000);
+
+    // Both directions: whichever Alice a name lookup lands on, one of these
+    // would target the wrong author.
+    assert_eq!(react_to(&mut app, GROUP_854, 1_000, "👍"), "+15550000001");
+    assert_eq!(react_to(&mut app, GROUP_854, 2_000, "👍"), "+15550000002");
+}
+
+#[rstest]
+fn reaction_targets_sender_id_for_group_member_without_contact(mut app: App) {
+    // No contact entry and no profile name: the display name is the masked
+    // short form of the number, which is not a valid recipient.
+    receive_group_msg(&mut app, "+15557654321", None, 1_000);
+    assert!(!app.store.contact_names.contains_key("+15557654321"));
+
+    assert_eq!(react_to(&mut app, GROUP_854, 1_000, "👍"), "+15557654321");
+
+    // Same for a uuid-only member (username contact, #612).
+    let uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    receive_group_msg(&mut app, uuid, None, 2_000);
+    assert_eq!(react_to(&mut app, GROUP_854, 2_000, "👍"), uuid);
+}
+
+#[rstest]
+fn reaction_to_outgoing_message_targets_own_account(mut app: App) {
+    let mut m = make_msg_with_ts("+10000000000", Some("mine"), Some(GROUP_854), true, 1_000);
+    m.destination = None;
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+    assert!(app.store.conversations[GROUP_854].messages[0].is_outgoing());
+
+    assert_eq!(react_to(&mut app, GROUP_854, 1_000, "👍"), "+10000000000");
+}
+
+#[rstest]
+fn reaction_to_legacy_row_without_sender_id_falls_back_to_contact_lookup(mut app: App) {
+    // Rows written before the sender_id column (schema v6) load with an
+    // empty sender_id: the display-name lookup is all there is to go on.
+    app.store
+        .contact_names
+        .insert("+15550000002".to_string(), "Bob".to_string());
+    receive_group_msg(&mut app, "+15550000002", Some("Bob"), 1_000);
+    app.store.conversations.get_mut(GROUP_854).unwrap().messages[0]
+        .sender_id
+        .clear();
+
+    assert_eq!(react_to(&mut app, GROUP_854, 1_000, "👍"), "+15550000002");
+}
+
+#[rstest]
+fn local_reaction_shares_db_key_with_received_reactions(mut app: App) {
+    let author = "+15557654321";
+    receive_group_msg(&mut app, author, None, 1_000);
+
+    // React locally, then our other device changes it (sync echo, sender is
+    // our own account), then another member reacts to the same message.
+    assert_eq!(react_to(&mut app, GROUP_854, 1_000, "👍"), author);
+    app.handle_signal_event(SignalEvent::ReactionReceived {
+        conv_id: GROUP_854.to_string(),
+        emoji: "❤️".to_string(),
+        sender: "+10000000000".to_string(),
+        sender_name: None,
+        target_author: author.to_string(),
+        target_timestamp: 1_000,
+        is_remove: false,
+    });
+    app.handle_signal_event(SignalEvent::ReactionReceived {
+        conv_id: GROUP_854.to_string(),
+        emoji: "😂".to_string(),
+        sender: "+15550000003".to_string(),
+        sender_name: Some("Carol".to_string()),
+        target_author: author.to_string(),
+        target_timestamp: 1_000,
+        is_remove: false,
+    });
+
+    // One row per reactor, all keyed on the author's wire id.
+    let mut rows = app.db.load_reactions(GROUP_854).unwrap();
+    rows.sort();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                1_000,
+                author.to_string(),
+                "❤️".to_string(),
+                "you".to_string()
+            ),
+            (
+                1_000,
+                author.to_string(),
+                "😂".to_string(),
+                "+15550000003".to_string()
+            ),
+        ]
+    );
+
+    // The live message shows both, with ours updated in place.
+    let reactions = &app.store.conversations[GROUP_854].messages[0].reactions;
+    assert_eq!(reactions.len(), 2, "{reactions:?}");
+    assert!(reactions.iter().any(|r| r.is_from_me() && r.emoji == "❤️"));
+    assert!(
+        reactions
+            .iter()
+            .any(|r| r.sender == "Carol" && r.emoji == "😂")
+    );
+
+    // Toggling ours off locally removes the synced row too: no orphan.
+    assert_eq!(react_to(&mut app, GROUP_854, 1_000, "❤️"), author);
+    let rows = app.db.load_reactions(GROUP_854).unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].3, "+15550000003");
+}
+
+#[rstest]
+fn synced_own_reaction_replaces_legacy_account_keyed_row(mut app: App) {
+    // Before #854 a reaction synced from our other device was stored under
+    // our account number; the next one must not leave that row behind.
+    let author = "+15557654321";
+    receive_group_msg(&mut app, author, None, 1_000);
+    app.db
+        .upsert_reaction(GROUP_854, 1_000, author, "+10000000000", "👍")
+        .unwrap();
+
+    app.handle_signal_event(SignalEvent::ReactionReceived {
+        conv_id: GROUP_854.to_string(),
+        emoji: "❤️".to_string(),
+        sender: "+10000000000".to_string(),
+        sender_name: None,
+        target_author: author.to_string(),
+        target_timestamp: 1_000,
+        is_remove: false,
+    });
+
+    assert_eq!(
+        app.db.load_reactions(GROUP_854).unwrap(),
+        vec![(
+            1_000,
+            author.to_string(),
+            "❤️".to_string(),
+            "you".to_string()
+        )]
+    );
+}
+
+#[rstest]
+fn local_reaction_replaces_legacy_account_keyed_row(mut app: App) {
+    let author = "+15557654321";
+    receive_group_msg(&mut app, author, None, 1_000);
+    app.db
+        .upsert_reaction(GROUP_854, 1_000, author, "+10000000000", "👍")
+        .unwrap();
+
+    react_to(&mut app, GROUP_854, 1_000, "❤️");
+
+    assert_eq!(
+        app.db.load_reactions(GROUP_854).unwrap(),
+        vec![(
+            1_000,
+            author.to_string(),
+            "❤️".to_string(),
+            "you".to_string()
+        )]
+    );
+}
+
+#[test]
+fn reaction_to_db_loaded_message_targets_sender_id() {
+    let (mut app, db_path) = app_with_file_db();
+    let author = "+15557654321";
+    receive_group_msg(&mut app, author, None, 1_000);
+    let config_path = db_path.parent().unwrap().join("config.toml");
+    drop(app);
+
+    let db = Database::open(&db_path).expect("reopen file db");
+    let mut fresh = App::new("+10000000000".to_string(), db, &config_path);
+    fresh.load_from_db().unwrap();
+    assert_eq!(
+        fresh.store.conversations[GROUP_854].messages[0].sender_id,
+        author
+    );
+
+    assert_eq!(react_to(&mut fresh, GROUP_854, 1_000, "👍"), author);
+}
+
+#[test]
+fn reloaded_reaction_attaches_to_its_author_on_shared_timestamp() {
+    // Two members' messages can share a millisecond; a stored reaction
+    // must come back on the message whose author it targets.
+    let (mut app, db_path) = app_with_file_db();
+    receive_group_msg(&mut app, "+15550000001", Some("Alice"), 1_000);
+    receive_group_msg(&mut app, "+15550000002", Some("Bob"), 1_000);
+    app.handle_signal_event(SignalEvent::ReactionReceived {
+        conv_id: GROUP_854.to_string(),
+        emoji: "👍".to_string(),
+        sender: "+15550000003".to_string(),
+        sender_name: None,
+        target_author: "+15550000002".to_string(),
+        target_timestamp: 1_000,
+        is_remove: false,
+    });
+    drop(app);
+
+    let msgs = reload_messages(&db_path, GROUP_854);
+    let bob = msgs.iter().find(|m| m.sender_id == "+15550000002").unwrap();
+    let alice = msgs.iter().find(|m| m.sender_id == "+15550000001").unwrap();
+    assert_eq!(bob.reactions.len(), 1);
+    assert!(alice.reactions.is_empty());
+}
+
 #[rstest]
 fn contact_list_resolves_reactions_and_quotes(mut app: App) {
     app.store

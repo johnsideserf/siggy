@@ -14,7 +14,9 @@ use chrono::{DateTime, Utc};
 use crate::app::{
     App, OverlayKind, PASTE_CLEANUP_DELAY_SECS, WireQuote, show_desktop_notification,
 };
-use crate::conversation_store::{Conversation, DisplayMessage, Quote, db_warn, short_name};
+use crate::conversation_store::{
+    Conversation, DisplayMessage, OUTGOING_SENDER, Quote, db_warn, short_name,
+};
 use crate::db::Database;
 use crate::signal::types::{
     Contact, Group, IdentityInfo, LinkPreview, Mention, MessageStatus, PollData, PollVote,
@@ -1138,7 +1140,9 @@ fn handle_reaction(
             let matches = if m.is_outgoing() {
                 target_author == account.as_str()
             } else {
-                m.sender == target_author || target_display.as_deref() == Some(m.sender.as_str())
+                m.sender_id == target_author
+                    || m.sender == target_author
+                    || target_display.as_deref() == Some(m.sender.as_str())
             };
             if matches { Some(idx) } else { None }
         });
@@ -1164,18 +1168,31 @@ fn handle_reaction(
         }
     }
 
-    // Persist to DB regardless of whether message is in memory
+    // Persist to DB regardless of whether message is in memory. Our own
+    // reactions (synced from another device) use the same sender key as a
+    // reaction sent from here (`prepare_reaction_send_emoji`), so one
+    // reaction per user holds across devices (#854).
+    let db_sender = if is_self { OUTGOING_SENDER } else { sender };
     if is_remove {
         app.db_warn_visible(
             app.db
-                .remove_reaction(conv_id, target_timestamp, target_author, sender),
+                .remove_reaction(conv_id, target_timestamp, target_author, db_sender),
             "remove_reaction",
         );
     } else {
         app.db_warn_visible(
             app.db
-                .upsert_reaction(conv_id, target_timestamp, target_author, sender, emoji),
+                .upsert_reaction(conv_id, target_timestamp, target_author, db_sender, emoji),
             "upsert_reaction",
+        );
+    }
+    if is_self {
+        // Drop a row stored under our account number before #854, so it
+        // can't come back beside the one above on reload.
+        app.db_warn_visible(
+            app.db
+                .remove_reaction(conv_id, target_timestamp, target_author, sender),
+            "remove_reaction",
         );
     }
 }
