@@ -454,6 +454,19 @@ impl ConversationStore {
             .unwrap_or_else(|| msg.sender.clone())
     }
 
+    /// Whether wire ids `a` and `b` name the same account: equal, or a
+    /// phone number and the ACI uuid that the contact or group lists pair
+    /// it with. Both engines key a peer by E.164 once the number is known,
+    /// else by uuid, so one person's id can change between a stored
+    /// message and a later event (a message that arrived before contact
+    /// sync keeps its uuid `sender_id` through the re-key). Never compares
+    /// display names (#862).
+    pub fn same_account(&self, a: &str, b: &str) -> bool {
+        a == b
+            || self.number_to_uuid.get(a).is_some_and(|uuid| uuid == b)
+            || self.number_to_uuid.get(b).is_some_and(|uuid| uuid == a)
+    }
+
     /// Remember a contact's display name if not already known.
     /// No-op when `name` is `None`. Used by signal-event handlers to learn
     /// names from envelopes (typing indicators, reactions, edits, pins, votes).
