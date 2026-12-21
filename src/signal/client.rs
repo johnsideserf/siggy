@@ -889,6 +889,35 @@ async fn send_rpc_impl(
     Ok(id)
 }
 
+#[cfg(all(test, feature = "signal-cli-backend"))]
+impl SignalClient {
+    /// Test seam: a client whose JSON-RPC lines land on the returned
+    /// receiver instead of a signal-cli stdin, so adapter tests can assert
+    /// what goes on the wire. The child is a copy of the test binary that
+    /// runs no tests and exits (portable; no signal-cli needed).
+    pub(crate) fn for_test(account: &str) -> (Self, mpsc::Receiver<String>) {
+        let (stdin_tx, stdin_rx) = mpsc::channel(64);
+        let (_event_tx, event_rx) = mpsc::channel(1);
+        let child = Command::new(std::env::current_exe().expect("test binary path"))
+            .args(["--exact", "__siggy_no_such_test__"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn placeholder child");
+        let client = Self {
+            child,
+            stdin_tx,
+            event_rx,
+            account: account.to_string(),
+            pending_requests: Arc::new(Mutex::new(HashMap::new())),
+            stderr_buffer: Arc::new(Mutex::new(String::new())),
+        };
+        (client, stdin_rx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

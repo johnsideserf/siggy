@@ -20,9 +20,9 @@ pub use crate::conversation_store::{Conversation, DisplayMessage, Quote};
 use crate::conversation_store::{ConversationStore, db_warn};
 use crate::db::Database;
 use crate::domain::{
-    ActionMenuState, ContactsOverlayState, EmojiPickerState, FilePickerState, ForwardOverlayState,
-    GroupMenuOverlayState, ImageState, InputState, KeybindingsOverlayState, LockState, MediaState,
-    MouseState, NotificationState, PaletteItem, PaletteState, PendingState,
+    ActionMenuState, BlockState, ContactsOverlayState, EmojiPickerState, FilePickerState,
+    ForwardOverlayState, GroupMenuOverlayState, ImageState, InputState, KeybindingsOverlayState,
+    LockState, MediaState, MouseState, NotificationState, PaletteItem, PaletteState, PendingState,
     PinDurationOverlayState, PollVoteOverlayState, ProfileOverlayState, ReactionState, ScrollState,
     SearchAction, SearchState, SettingsOverlayState, SettingsProfileOverlayState,
     SidebarFilterState, ThemePickerState, TypingState, VerifyOverlayState,
@@ -608,8 +608,9 @@ pub struct App {
     pub notifications: NotificationState,
     /// Conversations muted from notifications, keyed by conversation id.
     pub muted_conversations: HashMap<String, MuteState>,
-    /// Conversations blocked via signal-cli
-    pub blocked_conversations: HashSet<String>,
+    /// Conversations blocked on this device, plus whether the backend can
+    /// sync blocks to the user's other devices (#643 U16).
+    pub blocked: BlockState,
     /// Autocomplete popup state: candidates, selection, pending mentions.
     pub autocomplete: AutocompleteState,
     /// Settings overlay state (cursor, customize sub-menu cursor, mouse snapshot)
@@ -2414,7 +2415,7 @@ impl App {
             connection_error: None,
             notifications: NotificationState::new(),
             muted_conversations: HashMap::new(),
-            blocked_conversations: HashSet::new(),
+            blocked: BlockState::default(),
             autocomplete: AutocompleteState::new(),
             settings_overlay: SettingsOverlayState {
                 mouse_snapshot: true,
@@ -2542,7 +2543,7 @@ impl App {
 
         self.store.conversation_order = order;
         self.muted_conversations = self.db.load_mutes()?;
-        self.blocked_conversations = self.db.load_blocked()?;
+        self.blocked.conversations = self.db.load_blocked()?;
 
         // Fix 1:1 conversations still named as phone numbers: scan message senders
         // for a real display name (from source_name in previous sessions).
@@ -2844,7 +2845,7 @@ impl App {
         if !conv.accepted {
             return;
         }
-        if self.blocked_conversations.contains(conv_id) {
+        if self.blocked.conversations.contains(conv_id) {
             return;
         }
         // Collect timestamps grouped by sender phone number
@@ -3395,7 +3396,7 @@ impl App {
         self.store.groups.remove(&conv_id);
         self.scroll.positions.remove(&conv_id);
         self.muted_conversations.remove(&conv_id);
-        self.blocked_conversations.remove(&conv_id);
+        self.blocked.conversations.remove(&conv_id);
         self.db_warn_visible(self.db.delete_conversation(&conv_id), "delete_conversation");
 
         self.active_conversation = None;
@@ -3868,7 +3869,7 @@ impl App {
             && self
                 .active_conversation
                 .as_ref()
-                .is_some_and(|id| !self.blocked_conversations.contains(id))
+                .is_some_and(|id| !self.blocked.conversations.contains(id))
         {
             self.typing.sent = true;
             return self.build_typing_request(false);

@@ -6,6 +6,7 @@
 //! since each was ~10-30 lines of pure-data struct and the per-file
 //! split added navigation cost without payoff.
 
+mod block;
 mod emoji_picker;
 mod file_picker;
 mod image;
@@ -22,6 +23,7 @@ mod search;
 mod send;
 mod typing;
 
+pub use block::BlockState;
 pub use emoji_picker::{CATEGORIES, EmojiPickerAction, EmojiPickerSource, EmojiPickerState};
 pub use file_picker::{FilePickerOutcome, FilePickerState};
 pub use image::{

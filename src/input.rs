@@ -555,6 +555,16 @@ pub fn disappearing_status(seconds: i64) -> String {
     }
 }
 
+/// Status-bar copy once a message-request response has gone to the backend
+/// (shared by every adapter so the wording cannot drift).
+pub fn message_request_status(response_type: &str) -> String {
+    match response_type {
+        "accept" => "Message request accepted".to_string(),
+        "delete" => "Message request deleted".to_string(),
+        _ => String::new(),
+    }
+}
+
 /// Parse a human-readable duration string into seconds.
 /// Returns Ok(seconds) or Err(message) for invalid input.
 pub fn parse_duration_to_seconds(s: &str) -> Result<i64, String> {
@@ -756,6 +766,16 @@ mod tests {
     #[case(604_800, "Disappearing messages set to 1w")]
     fn disappearing_status_copy(#[case] seconds: i64, #[case] expected: &str) {
         assert_eq!(disappearing_status(seconds), expected);
+    }
+
+    /// The copy both adapters show once a message-request response is
+    /// queued (U16 PR C moved signal-cli's inline match here).
+    #[rstest]
+    #[case("accept", "Message request accepted")]
+    #[case("delete", "Message request deleted")]
+    #[case("block", "")]
+    fn message_request_status_copy(#[case] response_type: &str, #[case] expected: &str) {
+        assert_eq!(message_request_status(response_type), expected);
     }
 
     // --- Commands that require an argument but didn't get one ---

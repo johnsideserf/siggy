@@ -7,7 +7,9 @@
 //! journal ([`journal`], KTD-2), and the stream supervisor
 //! ([`supervisor`]). U12 adds the send path ([`send`]), U13/U14 extend it
 //! to groups and attachments, and U15 builds rich outgoing bodies in the
-//! pure [`outgoing`] layer.
+//! pure [`outgoing`] layer. U16 adds typing, receipts, timers, message
+//! requests, and engine-side dropping of blocked traffic (blocks
+//! themselves stay on this device: [`Backend::supports_block_sync`]).
 
 pub mod attachments;
 pub mod journal;
@@ -59,6 +61,23 @@ impl NativeBackend {
         let ts = now.max(self.last_wire_ts + 1);
         self.last_wire_ts = ts;
         ts
+    }
+
+    /// Publish the app's blocked set to the engine's receive filter (U16
+    /// PR C) if it changed. Called on Block/Unblock and on every drain, so
+    /// changes that bypass those requests (deleting a blocked conversation
+    /// clears its block) reach the engine within a tick too. Equal sets
+    /// publish nothing, so the engine is not woken every frame.
+    fn mirror_blocked(&self, app: &App) {
+        let Some(engine) = &self.engine else { return };
+        engine.blocked.send_if_modified(|mirror| {
+            if *mirror == app.blocked.conversations {
+                false
+            } else {
+                mirror.clone_from(&app.blocked.conversations);
+                true
+            }
+        });
     }
 
     /// Instance-free link-state probe, same signature as
@@ -145,6 +164,15 @@ impl Backend for NativeBackend {
         false
     }
 
+    /// No safe block sync at the pinned rev (U16 PR C, OPTION 1): presage
+    /// stores no blocked list, the storage service is read-only, and
+    /// `SyncMessage.Blocked` replaces the whole list - which would unblock
+    /// everything blocked on the phone. Blocks stay on this device; the
+    /// engine drops blocked traffic itself (see [`supervisor`]).
+    fn supports_block_sync(&self) -> bool {
+        false
+    }
+
     /// U12: 1:1 messages and username resolution route over the engine
     /// thread's command channel; U13: groups now route as well; U14:
     /// attachments ride the same commands; U15: rich bodies (mentions,
@@ -153,11 +181,12 @@ impl Backend for NativeBackend {
     /// matching what the signal-cli adapter does for each. U16: typing and
     /// read receipts route as silent fire-and-forget commands (debug log
     /// only), 1:1 disappearing timers as a reported fire-and-forget one
-    /// (group timers are gated app-side). Everything else (the rest of the
-    /// U16+ tail: message requests, blocking, pins, polls, identities,
-    /// profile, group admin)
-    /// states its unit honestly instead of silently dropping the request
-    /// (KTD-10 spirit).
+    /// (group timers are gated app-side), message-request responses as a
+    /// reported fire-and-forget sync to our own devices. Block and unblock
+    /// send nothing (they stay on this device, app copy says so) and only
+    /// update the engine's receive filter. Everything else (pins, polls,
+    /// identities, profile, group admin) states its unit honestly instead
+    /// of silently dropping the request (KTD-10 spirit).
     async fn dispatch(&mut self, app: &mut App, req: SendRequest) {
         match req {
             SendRequest::Message {
@@ -453,6 +482,53 @@ impl Backend for NativeBackend {
                     crate::input::disappearing_status(seconds)
                 };
             }
+            SendRequest::MessageRequestResponse {
+                recipient,
+                is_group,
+                response_type,
+            } => {
+                // Mirrors signal-cli's sendMessageRequestResponse: the app
+                // already accepted or deleted the conversation locally;
+                // fire-and-forget with the optimistic status once queued,
+                // failures reach the status bar. No rollback.
+                let what = send::MESSAGE_REQUEST_RESPONSE;
+                let Some(response) = send::RequestResponse::parse(&response_type) else {
+                    app.status_message =
+                        format!("{what} not sent: unsupported response '{response_type}'");
+                    return;
+                };
+                if self.engine.is_none() {
+                    app.status_message = format!("{what} not sent: not connected");
+                    return;
+                }
+                let wire_ts = self.next_wire_ts();
+                let engine = self.engine.as_ref().expect("checked above");
+                debug_log::logf(format_args!(
+                    "native request response: {response_type} for {} group={is_group} wire_ts={wire_ts}",
+                    debug_log::mask_phone(&recipient)
+                ));
+                let command =
+                    send::SendCommand::MessageRequestResponse(send::OutgoingRequestResponse {
+                        recipient,
+                        is_group,
+                        response,
+                        timestamp_ms: wire_ts as u64,
+                    });
+                app.status_message = if engine.commands.send(command).is_err() {
+                    format!("{what} not sent: native engine stopped")
+                } else {
+                    crate::input::message_request_status(&response_type)
+                };
+            }
+            SendRequest::Block { .. } | SendRequest::Unblock { .. } => {
+                // OPTION 1 (#643 decisions): no wire call at all - never
+                // SyncMessage.Blocked (a full-list replace would unblock
+                // everything blocked on the phone), no MRR BLOCK. The app
+                // already applied the change locally and set the
+                // this-device-only copy; all that is left is the engine's
+                // receive filter.
+                self.mirror_blocked(app);
+            }
             SendRequest::ResolveUsername { username } => match &self.engine {
                 Some(engine) => {
                     if engine
@@ -514,6 +590,7 @@ impl Backend for NativeBackend {
             store::store_file(&app.account),
             journal_db,
             app.media.download_dir.clone(),
+            app.blocked.conversations.clone(),
         ) {
             Ok(engine) => {
                 self.engine = Some(engine);
@@ -527,6 +604,7 @@ impl Backend for NativeBackend {
     }
 
     fn drain_events(&mut self, app: &mut App) -> bool {
+        self.mirror_blocked(app);
         let Some(engine) = self.engine.as_mut() else {
             return false;
         };
@@ -1509,6 +1587,210 @@ mod tests {
         };
         assert_eq!((timer.recipient.as_str(), timer.seconds), (conv, 3600));
         assert_eq!(app.status_message, "Disappearing messages set to 1h");
+    }
+
+    // --- U16 PR C: message requests and blocking ---
+
+    fn request_req(recipient: &str, is_group: bool, response_type: &str) -> SendRequest {
+        SendRequest::MessageRequestResponse {
+            recipient: recipient.into(),
+            is_group,
+            response_type: response_type.into(),
+        }
+    }
+
+    fn next_request_response(
+        command_rx: &mut mpsc::UnboundedReceiver<send::SendCommand>,
+    ) -> send::OutgoingRequestResponse {
+        match command_rx.try_recv().expect("command reaches the engine") {
+            send::SendCommand::MessageRequestResponse(r) => r,
+            _ => panic!("expected MessageRequestResponse command"),
+        }
+    }
+
+    /// Accept and delete route to the engine untracked, on the KTD-4
+    /// clock, with signal-cli's optimistic copy once queued. The group
+    /// branch routes too (unreachable from the app today).
+    #[tokio::test]
+    async fn dispatch_routes_message_request_responses_to_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+
+        backend
+            .dispatch(&mut app, request_req("+15550001111", false, "accept"))
+            .await;
+        let accept = next_request_response(&mut command_rx);
+        assert_eq!(
+            accept,
+            send::OutgoingRequestResponse {
+                recipient: "+15550001111".into(),
+                is_group: false,
+                response: send::RequestResponse::Accept,
+                timestamp_ms: accept.timestamp_ms,
+            }
+        );
+        assert_eq!(app.status_message, "Message request accepted");
+
+        backend
+            .dispatch(&mut app, request_req(BOB_ACI, false, "delete"))
+            .await;
+        let delete = next_request_response(&mut command_rx);
+        assert_eq!(delete.recipient, BOB_ACI);
+        assert_eq!(delete.response, send::RequestResponse::Delete);
+        assert!(delete.timestamp_ms > accept.timestamp_ms, "KTD-4 clock");
+        assert_eq!(app.status_message, "Message request deleted");
+
+        backend
+            .dispatch(&mut app, request_req("Z3JvdXBpZA==", true, "accept"))
+            .await;
+        let group = next_request_response(&mut command_rx);
+        assert!(group.is_group);
+        assert_eq!(group.recipient, "Z3JvdXBpZA==");
+        assert!(app.pending.sends.is_empty(), "no send token");
+    }
+
+    /// Every way a response can fail to go out says so in the status bar,
+    /// never with the success copy.
+    #[tokio::test]
+    async fn message_request_response_failures_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+
+        let mut no_engine = NativeBackend::new();
+        no_engine
+            .dispatch(&mut app, request_req("+15550001111", false, "accept"))
+            .await;
+        assert_eq!(
+            app.status_message,
+            "Message request response not sent: not connected"
+        );
+
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        backend
+            .dispatch(&mut app, request_req("+15550001111", false, "block"))
+            .await;
+        assert!(command_rx.try_recv().is_err(), "nothing reaches the engine");
+        assert_eq!(
+            app.status_message,
+            "Message request response not sent: unsupported response 'block'"
+        );
+
+        drop(command_rx); // engine thread died
+        backend
+            .dispatch(&mut app, request_req("+15550001111", false, "delete"))
+            .await;
+        assert_eq!(
+            app.status_message,
+            "Message request response not sent: native engine stopped"
+        );
+    }
+
+    /// The engine's copy of the blocked set.
+    fn mirrored(backend: &NativeBackend) -> std::collections::HashSet<String> {
+        backend.engine.as_ref().unwrap().blocked.borrow().clone()
+    }
+
+    /// OPTION 1 (#643 decisions): block and unblock never touch the wire
+    /// (no SyncMessage.Blocked, no MRR BLOCK) and leave the app's
+    /// this-device-only copy alone; they only republish the blocked set to
+    /// the engine's receive filter.
+    #[tokio::test]
+    async fn block_and_unblock_send_nothing_and_mirror_the_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        let block = || SendRequest::Block {
+            recipient: "+15550001111".into(),
+            is_group: false,
+        };
+
+        // handle_input already applied the block and set the copy.
+        app.blocked.conversations.insert("+15550001111".into());
+        app.status_message = "blocked Ada on this device only".into();
+        backend.dispatch(&mut app, block()).await;
+        assert!(command_rx.try_recv().is_err(), "no wire call");
+        assert_eq!(app.status_message, "blocked Ada on this device only");
+        assert_eq!(mirrored(&backend), app.blocked.conversations);
+
+        app.blocked.conversations.clear();
+        backend
+            .dispatch(
+                &mut app,
+                SendRequest::Unblock {
+                    recipient: "+15550001111".into(),
+                    is_group: false,
+                },
+            )
+            .await;
+        assert!(command_rx.try_recv().is_err(), "no wire call");
+        assert!(mirrored(&backend).is_empty(), "unblock reaches the filter");
+
+        // Not connected: still no copy overwrite, nothing to mirror into.
+        let mut no_engine = NativeBackend::new();
+        app.status_message = "unblocked Ada on this device only".into();
+        no_engine.dispatch(&mut app, block()).await;
+        assert_eq!(app.status_message, "unblocked Ada on this device only");
+    }
+
+    /// Composer → engine: `/block` on native blocks locally with the
+    /// honest copy, sends nothing, and reaches the receive filter.
+    #[tokio::test]
+    async fn composer_block_on_native_is_local_with_honest_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        assert!(!backend.supports_block_sync());
+        app.blocked.sync_gated = !backend.supports_block_sync();
+        let conv = "+15550001111";
+        app.store
+            .get_or_create_conversation(conv, "Ada", false, &app.db);
+        app.active_conversation = Some(conv.to_string());
+        app.input.buffer = "/block".to_string();
+        app.input.cursor = app.input.buffer.len();
+
+        let req = app.handle_input().expect("block request");
+        backend.dispatch(&mut app, req).await;
+        assert!(command_rx.try_recv().is_err(), "no wire call");
+        assert_eq!(
+            app.status_message,
+            "blocked Ada on this device only - the native engine can't sync blocks to your phone yet (#643)"
+        );
+        assert!(app.blocked.conversations.contains(conv));
+        assert!(mirrored(&backend).contains(conv));
+    }
+
+    /// The set loaded from the DB reaches the engine (spawn takes it; the
+    /// drain reconciles it too), and so does any later change that bypasses
+    /// Block/Unblock - deleting a blocked conversation drops it from the
+    /// app's set without a request.
+    #[tokio::test]
+    async fn drain_mirrors_the_blocked_set_from_startup_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        for (id, is_group) in [("+15550001111", false), ("Z3JvdXBpZA==", true)] {
+            app.db.upsert_conversation(id, id, is_group).unwrap();
+            app.db.set_blocked(id, true).unwrap();
+        }
+        app.load_from_db().unwrap();
+        assert_eq!(app.blocked.conversations.len(), 2, "loaded from the DB");
+        let (_event_tx, _status_tx, _command_rx, mut backend) = engine_backend();
+
+        backend.drain_events(&mut app);
+        assert_eq!(mirrored(&backend), app.blocked.conversations);
+
+        // An unchanged set does not wake the engine.
+        let watcher = backend.engine.as_ref().unwrap().blocked.subscribe();
+        backend.drain_events(&mut app);
+        assert!(!watcher.has_changed().unwrap(), "no republish when equal");
+
+        app.blocked.conversations.remove("Z3JvdXBpZA==");
+        backend.drain_events(&mut app);
+        assert!(watcher.has_changed().unwrap());
+        assert_eq!(
+            mirrored(&backend),
+            ["+15550001111".to_string()].into_iter().collect()
+        );
     }
 
     // --- U15 PR 2: reactions ---

@@ -7,7 +7,10 @@
 //! [`SignalEvent::SyncComplete`] (KTD-5); the wall-clock sync heuristic
 //! never runs natively. Each peer message is also acked with a delivery
 //! receipt (U16, signal-cli's default), coalesced per sender and released
-//! on `QueueEmpty` or after a short delay ([`DeliveryReceipts`]).
+//! on `QueueEmpty` or after a short delay ([`DeliveryReceipts`]). Items
+//! from blocked contacts and groups are dropped first, before any of that
+//! (U16 PR C, against the set the adapter mirrors into
+//! [`ReceiveEngine::blocked`]).
 //!
 //! Reconnect policy (plan flow question Q4 default): network-class errors
 //! retry indefinitely with capped exponential backoff - a laptop that
@@ -19,7 +22,7 @@
 //! because the store futures are partially `!Send` (KTD-8); the main
 //! thread sees only the mpsc event stream and the watch status.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -72,6 +75,11 @@ pub struct ReceiveEngine {
     /// Adapter → engine send path (#642 U12). A closed receiver means the
     /// engine thread is gone; `dispatch` fails the send honestly.
     pub commands: mpsc::UnboundedSender<super::send::SendCommand>,
+    /// Adapter → engine mirror of the app's blocked conversations (U16
+    /// PR C). The receive loop drops traffic from these before mapping,
+    /// journaling or acking it, like signal-cli does for blocked contacts
+    /// and groups. The adapter republishes whenever the app's set changes.
+    pub blocked: watch::Sender<HashSet<String>>,
     /// `None` only in tests that fake the channels; production always
     /// carries the thread handle so the supervisor outlives frames.
     #[allow(dead_code)]
@@ -79,7 +87,8 @@ pub struct ReceiveEngine {
 }
 
 impl ReceiveEngine {
-    /// Test seam: a ReceiveEngine around hand-fed channels, no thread.
+    /// Test seam: a ReceiveEngine around hand-fed channels, no thread. The
+    /// blocked-set mirror starts empty; tests read it back via `blocked`.
     #[cfg(test)]
     pub fn for_test(
         events: mpsc::UnboundedReceiver<EngineEvent>,
@@ -90,6 +99,7 @@ impl ReceiveEngine {
             events,
             status,
             commands,
+            blocked: watch::Sender::new(HashSet::new()),
             thread: None,
         }
     }
@@ -97,11 +107,14 @@ impl ReceiveEngine {
 
 /// Spawn the supervisor on its engine thread. `journal_db` is siggy.db's
 /// path (None disables journaling - in-memory test DBs only; production
-/// callers always pass it, this is not a soft-degrade switch).
+/// callers always pass it, this is not a soft-degrade switch). `blocked` is
+/// the app's blocked set at startup: the mirror holds it before the engine
+/// thread exists, so the first backlog item is already filtered.
 pub fn spawn(
     store_file: PathBuf,
     journal_db: Option<PathBuf>,
     download_dir: PathBuf,
+    blocked: HashSet<String>,
 ) -> Result<ReceiveEngine> {
     // Single-instance guard (#685), taken before the engine thread exists
     // so a second siggy fails fast with the actionable copy instead of
@@ -110,6 +123,7 @@ pub fn spawn(
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let (status_tx, status_rx) = watch::channel(EngineStatus::Connecting);
     let (command_tx, command_rx) = mpsc::unbounded_channel();
+    let (blocked_tx, blocked_rx) = watch::channel(blocked);
     let receipt_tx = command_tx.clone();
     let thread = EngineThread::spawn("siggy-native-receive", move || async move {
         // The send loop shares the LocalSet with the receive supervisor
@@ -129,6 +143,7 @@ pub fn spawn(
             event_tx,
             status_tx,
             receipt_tx,
+            blocked_rx,
         )
         .await;
     })?;
@@ -136,6 +151,7 @@ pub fn spawn(
         events: event_rx,
         status: status_rx,
         commands: command_tx,
+        blocked: blocked_tx,
         thread: Some(thread),
     })
 }
@@ -263,6 +279,7 @@ async fn run_supervisor(
     event_tx: mpsc::UnboundedSender<EngineEvent>,
     status_tx: watch::Sender<EngineStatus>,
     commands: mpsc::UnboundedSender<SendCommand>,
+    blocked: watch::Receiver<HashSet<String>>,
 ) {
     let journal = match &journal_db {
         Some(path) => match JournalWriter::open(path) {
@@ -279,15 +296,19 @@ async fn run_supervisor(
         None => None,
     };
 
+    let sinks = ItemSinks {
+        journal: journal.as_ref(),
+        events: &event_tx,
+        commands: &commands,
+    };
     let mut attempt: u32 = 0;
     loop {
         let end = run_session(
             &store_file,
-            journal.as_ref(),
             &download_dir,
-            &event_tx,
+            &sinks,
             &status_tx,
-            &commands,
+            &blocked,
             &mut attempt,
         )
         .await;
@@ -319,13 +340,13 @@ async fn run_supervisor(
 /// between backoff and termination.
 async fn run_session(
     store_file: &std::path::Path,
-    journal: Option<&JournalWriter>,
     download_dir: &std::path::Path,
-    event_tx: &mpsc::UnboundedSender<EngineEvent>,
+    sinks: &ItemSinks<'_>,
     status_tx: &watch::Sender<EngineStatus>,
-    commands: &mpsc::UnboundedSender<SendCommand>,
+    blocked: &watch::Receiver<HashSet<String>>,
     attempt: &mut u32,
 ) -> SessionEnd {
+    let event_tx = sinks.events;
     let Some(path) = store_file.to_str() else {
         return SessionEnd::Terminal("native store path is not valid UTF-8".into());
     };
@@ -399,7 +420,7 @@ async fn run_session(
                 biased;
                 item = stream.next() => item,
                 _ = tokio::time::sleep_until(deadline) => {
-                    flush_delivery_receipts(receipts.take(), commands);
+                    flush_delivery_receipts(receipts.take(), sinks.commands);
                     continue;
                 }
             },
@@ -413,41 +434,97 @@ async fn run_session(
             emit_directory(&store_handle, &resolver, &own_aci, &own_e164, event_tx).await;
             continue;
         }
-        let mut events = receive::map_received(&item, &own_aci, &resolver);
-        attachments::hydrate(
-            &mut events,
+        let hydrate = async |events: &mut Vec<SignalEvent>| {
+            attachments::hydrate(
+                events,
+                &item,
+                &mut attachments_manager,
+                store_file,
+                download_dir,
+            )
+            .await;
+        };
+        if let Err(end) = process_item(
             &item,
-            &mut attachments_manager,
-            store_file,
-            download_dir,
+            &own_aci,
+            &resolver,
+            blocked,
+            &mut receipts,
+            sinks,
+            hydrate,
         )
-        .await;
-        for event in events {
-            // KTD-2 ordering: the journal append commits before this
-            // iteration ends, i.e. before the next stream pull can ack
-            // anything further.
-            let journal_id = match (journal, JournalEvent::from_signal(&event)) {
-                (Some(writer), Some(journaled)) => match writer.append(&journaled) {
-                    Ok(id) => Some(id),
-                    Err(e) => {
-                        // A failed append re-opens the ack window for this
-                        // one event; log loudly and still deliver rather
-                        // than dropping it on the floor.
-                        debug_log::logf(format_args!("journal append failed: {e}"));
-                        None
-                    }
-                },
-                _ => None,
-            };
-            if event_tx.send(EngineEvent { journal_id, event }).is_err() {
-                return SessionEnd::Terminal("event channel closed".into());
-            }
+        .await
+        {
+            return end;
         }
-        // Ack only after the message is journaled and handed on (U16).
-        flush_delivery_receipts(receipts.observe(&item, &own_aci), commands);
     }
-    flush_delivery_receipts(receipts.take(), commands);
+    flush_delivery_receipts(receipts.take(), sinks.commands);
     SessionEnd::Retry("receive stream ended".into())
+}
+
+/// Where a stream item's results go: the KTD-2 journal, the app's event
+/// queue, and the send loop (delivery receipts).
+pub(super) struct ItemSinks<'a> {
+    /// `None` when journaling is unavailable (in-memory DB in tests).
+    pub journal: Option<&'a JournalWriter>,
+    pub events: &'a mpsc::UnboundedSender<EngineEvent>,
+    pub commands: &'a mpsc::UnboundedSender<SendCommand>,
+}
+
+/// One stream item, start to finish: drop it if it comes from a blocked
+/// conversation, else map it, fetch its attachments (`hydrate`), journal
+/// and emit each event, and only then note it for a delivery receipt.
+/// `Err` ends the session (the app's event channel is gone).
+async fn process_item(
+    item: &Received,
+    own_aci: &str,
+    resolver: &impl IdentityResolver,
+    blocked: &watch::Receiver<HashSet<String>>,
+    receipts: &mut DeliveryReceipts,
+    sinks: &ItemSinks<'_>,
+    hydrate: impl AsyncFnOnce(&mut Vec<SignalEvent>),
+) -> Result<(), SessionEnd> {
+    // U16 PR C, signal-cli parity: traffic from a blocked contact or group
+    // is ignored before it is mapped, so it is never journaled (no replay
+    // can resurrect it) and never acked with a delivery receipt. Pulling
+    // the next item acks this envelope to the server, so it is gone for
+    // good - as on signal-cli. The watch guard drops before any await.
+    if receive::is_blocked(item, own_aci, resolver, &blocked.borrow()) {
+        debug_log::logf(format_args!(
+            "native receive: ignoring an item from a blocked contact or group"
+        ));
+        return Ok(());
+    }
+    let mut events = receive::map_received(item, own_aci, resolver);
+    hydrate(&mut events).await;
+    for event in events {
+        // KTD-2 ordering: the journal append commits before this
+        // iteration ends, i.e. before the next stream pull can ack
+        // anything further.
+        let journal_id = match (sinks.journal, JournalEvent::from_signal(&event)) {
+            (Some(writer), Some(journaled)) => match writer.append(&journaled) {
+                Ok(id) => Some(id),
+                Err(e) => {
+                    // A failed append re-opens the ack window for this
+                    // one event; log loudly and still deliver rather
+                    // than dropping it on the floor.
+                    debug_log::logf(format_args!("journal append failed: {e}"));
+                    None
+                }
+            },
+            _ => None,
+        };
+        if sinks
+            .events
+            .send(EngineEvent { journal_id, event })
+            .is_err()
+        {
+            return Err(SessionEnd::Terminal("event channel closed".into()));
+        }
+    }
+    // Ack only after the message is journaled and handed on (U16).
+    flush_delivery_receipts(receipts.observe(item, own_aci), sinks.commands);
+    Ok(())
 }
 
 /// Q4 default: auth/registration problems terminate with actionable copy;
@@ -847,5 +924,280 @@ mod tests {
         );
         assert_eq!(receipts.take(), vec![(uuid(ALICE), vec![1, 2])]);
         assert!(receipts.deadline().is_none());
+    }
+
+    // --- U16 PR C: traffic from blocked conversations is dropped ---
+
+    const ALICE_NUMBER: &str = "+15550001111";
+
+    /// The per-item pipeline around a real journal (siggy.db schema on a
+    /// temp file), with hand-held event and command channels.
+    struct Rig {
+        _dir: tempfile::TempDir,
+        db: crate::db::Database,
+        journal: JournalWriter,
+        event_tx: mpsc::UnboundedSender<EngineEvent>,
+        event_rx: mpsc::UnboundedReceiver<EngineEvent>,
+        command_tx: mpsc::UnboundedSender<SendCommand>,
+        command_rx: mpsc::UnboundedReceiver<SendCommand>,
+        blocked_tx: watch::Sender<HashSet<String>>,
+        blocked_rx: watch::Receiver<HashSet<String>>,
+        receipts: DeliveryReceipts,
+        /// Alice's number is known; Bob is uuid-only.
+        resolver: StoreResolver,
+    }
+
+    impl Rig {
+        fn new(blocked: &[&str]) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("siggy-test.db");
+            let db = crate::db::Database::open(&file).unwrap();
+            let journal = JournalWriter::open(&file).unwrap();
+            let (event_tx, event_rx) = mpsc::unbounded_channel();
+            let (command_tx, command_rx) = mpsc::unbounded_channel();
+            let (blocked_tx, blocked_rx) =
+                watch::channel(blocked.iter().map(|s| s.to_string()).collect());
+            let mut by_aci = HashMap::new();
+            by_aci.insert(
+                ALICE.to_string(),
+                (Some(ALICE_NUMBER.to_string()), Some("Alice".to_string())),
+            );
+            Self {
+                _dir: dir,
+                db,
+                journal,
+                event_tx,
+                event_rx,
+                command_tx,
+                command_rx,
+                blocked_tx,
+                blocked_rx,
+                receipts: DeliveryReceipts::default(),
+                resolver: StoreResolver { by_aci },
+            }
+        }
+
+        async fn feed(&mut self, item: Received) {
+            let sinks = ItemSinks {
+                journal: Some(&self.journal),
+                events: &self.event_tx,
+                commands: &self.command_tx,
+            };
+            let outcome = process_item(
+                &item,
+                OWN,
+                &self.resolver,
+                &self.blocked_rx,
+                &mut self.receipts,
+                &sinks,
+                async |_: &mut Vec<SignalEvent>| {},
+            )
+            .await;
+            assert!(outcome.is_ok(), "event channel open");
+        }
+
+        /// Events handed to the app so far (sync boundaries left out).
+        fn events(&mut self) -> Vec<SignalEvent> {
+            let mut out = Vec::new();
+            while let Ok(e) = self.event_rx.try_recv() {
+                if !matches!(e.event, SignalEvent::SyncComplete) {
+                    out.push(e.event);
+                }
+            }
+            out
+        }
+
+        fn journal_rows(&self) -> usize {
+            self.db.journal_pending().unwrap().len()
+        }
+
+        /// End the backlog and collect the delivery receipts it releases.
+        async fn delivery_receipts(&mut self) -> Vec<(Uuid, Vec<u64>)> {
+            self.feed(Received::QueueEmpty).await;
+            let mut out = Vec::new();
+            while let Ok(command) = self.command_rx.try_recv() {
+                if let SendCommand::DeliveryReceipt { sender, timestamps } = command {
+                    out.push((sender, timestamps));
+                }
+            }
+            out
+        }
+    }
+
+    const MASTER_KEY: [u8; 32] = [7u8; 32];
+
+    fn group_id() -> String {
+        receive::derive_group_id(&MASTER_KEY).unwrap()
+    }
+
+    fn in_group(mut dm: proto::DataMessage) -> proto::DataMessage {
+        dm.group_v2 = Some(proto::GroupContextV2 {
+            master_key: Some(MASTER_KEY.to_vec()),
+            revision: Some(1),
+            ..Default::default()
+        });
+        dm
+    }
+
+    fn reaction(ts: u64) -> proto::DataMessage {
+        proto::DataMessage {
+            reaction: Some(proto::data_message::Reaction {
+                emoji: Some("👍".into()),
+                remove: Some(false),
+                target_author_aci: Some(OWN.into()),
+                target_sent_timestamp: Some(1),
+                ..Default::default()
+            }),
+            timestamp: Some(ts),
+            ..Default::default()
+        }
+    }
+
+    fn remote_delete(ts: u64) -> proto::DataMessage {
+        proto::DataMessage {
+            delete: Some(proto::data_message::Delete {
+                target_sent_timestamp: Some(1),
+            }),
+            timestamp: Some(ts),
+            ..Default::default()
+        }
+    }
+
+    fn typing(group: Option<Vec<u8>>) -> proto::TypingMessage {
+        proto::TypingMessage {
+            timestamp: Some(1),
+            action: Some(proto::typing_message::Action::Started as i32),
+            group_id: group,
+        }
+    }
+
+    fn group_identifier() -> Vec<u8> {
+        super::super::outgoing::group_identifier(&group_id()).unwrap()
+    }
+
+    fn receipt() -> proto::ReceiptMessage {
+        proto::ReceiptMessage {
+            r#type: Some(proto::receipt_message::Type::Read as i32),
+            timestamp: vec![1],
+        }
+    }
+
+    /// Our own device's sent transcript of a message to `destination`.
+    fn own_transcript(destination: &str, dm: proto::DataMessage) -> proto::SyncMessage {
+        proto::SyncMessage {
+            sent: Some(proto::sync_message::Sent {
+                destination_service_id: Some(destination.into()),
+                timestamp: dm.timestamp,
+                message: Some(dm),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// signal-cli parity (`isMessageBlocked`): everything a blocked contact
+    /// sends is ignored - messages, reactions, typing, edits, deletes,
+    /// receipts, and their posts in groups nobody blocked - before it is
+    /// mapped, so nothing reaches the app, nothing is journaled (no replay
+    /// later), and no delivery receipt acks it. The conversation is keyed by
+    /// the number the store knows (KTD-6).
+    #[tokio::test]
+    async fn blocked_contact_traffic_is_dropped_before_journal_and_ack() {
+        let mut rig = Rig::new(&[ALICE_NUMBER]);
+        rig.feed(item(ALICE, 1, text(1))).await;
+        rig.feed(item(ALICE, 2, reaction(2))).await;
+        rig.feed(item(ALICE, 3, typing(None))).await;
+        rig.feed(item(ALICE, 4, edit(4))).await;
+        rig.feed(item(ALICE, 5, remote_delete(5))).await;
+        rig.feed(item(ALICE, 6, receipt())).await;
+        rig.feed(item(ALICE, 7, in_group(text(7)))).await;
+        rig.feed(item(ALICE, 8, typing(Some(group_identifier()))))
+            .await;
+
+        assert!(rig.events().is_empty(), "nothing reaches the app");
+        assert_eq!(rig.journal_rows(), 0, "nothing journaled, nothing replays");
+        assert_eq!(rig.delivery_receipts().await, vec![], "nothing acked");
+    }
+
+    /// A contact with no known number is blocked by its uuid key.
+    #[tokio::test]
+    async fn blocked_uuid_keyed_contact_is_dropped() {
+        let mut rig = Rig::new(&[BOB]);
+        rig.feed(item(BOB, 1, text(1))).await;
+        rig.feed(item(BOB, 2, edit(2))).await;
+        assert!(rig.events().is_empty());
+        assert_eq!(rig.journal_rows(), 0);
+        assert_eq!(rig.delivery_receipts().await, vec![]);
+    }
+
+    /// Anything in a blocked group is dropped whoever sends it, while the
+    /// same (unblocked) sender's 1:1 traffic still comes through.
+    #[tokio::test]
+    async fn anything_in_a_blocked_group_is_dropped() {
+        let mut rig = Rig::new(&[&group_id()]);
+        rig.feed(item(BOB, 1, in_group(text(1)))).await;
+        rig.feed(item(BOB, 2, in_group(reaction(2)))).await;
+        rig.feed(item(BOB, 3, typing(Some(group_identifier()))))
+            .await;
+        let mut group_edit = edit(4);
+        group_edit.data_message = group_edit.data_message.map(in_group);
+        rig.feed(item(BOB, 4, group_edit)).await;
+        rig.feed(item(BOB, 5, in_group(remote_delete(5)))).await;
+        assert!(rig.events().is_empty(), "group traffic dropped");
+        assert_eq!(rig.journal_rows(), 0);
+
+        rig.feed(item(BOB, 6, text(6))).await;
+        let events = rig.events();
+        assert!(
+            matches!(&events[..], [SignalEvent::MessageReceived(m)] if m.source == BOB),
+            "Bob's 1:1 message still arrives: {events:?}"
+        );
+        assert_eq!(rig.journal_rows(), 1);
+        assert_eq!(
+            rig.delivery_receipts().await,
+            vec![(uuid(BOB), vec![6])],
+            "only the 1:1 message is acked"
+        );
+    }
+
+    /// Our own devices are never filtered: a transcript of what we sent to
+    /// a blocked contact or group is still ours.
+    #[tokio::test]
+    async fn own_transcripts_to_blocked_conversations_still_arrive() {
+        let mut rig = Rig::new(&[ALICE_NUMBER, &group_id()]);
+        rig.feed(item(OWN, 1, own_transcript(ALICE, text(1)))).await;
+        rig.feed(item(OWN, 2, own_transcript(ALICE, in_group(text(2)))))
+            .await;
+        let events = rig.events();
+        let [
+            SignalEvent::MessageReceived(to_alice),
+            SignalEvent::MessageReceived(to_group),
+        ] = &events[..]
+        else {
+            panic!("both transcripts arrive: {events:?}");
+        };
+        assert!(to_alice.is_outgoing && to_group.is_outgoing);
+        assert_eq!(to_alice.destination.as_deref(), Some(ALICE_NUMBER));
+        assert_eq!(to_group.group_id.as_deref(), Some(group_id().as_str()));
+        assert_eq!(rig.journal_rows(), 2, "journaled like any other message");
+    }
+
+    /// The engine reads the mirrored set per item: unblocking restores
+    /// delivery, journaling and the delivery receipt at once.
+    #[tokio::test]
+    async fn unblock_restores_delivery() {
+        let mut rig = Rig::new(&[ALICE_NUMBER]);
+        rig.feed(item(ALICE, 1, text(1))).await;
+        assert!(rig.events().is_empty());
+
+        rig.blocked_tx.send_replace(HashSet::new());
+        rig.feed(item(ALICE, 2, text(2))).await;
+        let events = rig.events();
+        assert!(
+            matches!(&events[..], [SignalEvent::MessageReceived(m)] if m.source == ALICE_NUMBER),
+            "delivered after unblock: {events:?}"
+        );
+        assert_eq!(rig.journal_rows(), 1);
+        assert_eq!(rig.delivery_receipts().await, vec![(uuid(ALICE), vec![2])]);
     }
 }

@@ -875,7 +875,7 @@ fn update_active_read_state(app: &mut App, r: &ResolvedMessage, conv_accepted: b
     // read if the app dies before end_sync reconciles (#484). end_sync's
     // mark_read persists the marker once the burst completes.
     if !app.sync.active {
-        if !r.is_outgoing && conv_accepted && !app.blocked_conversations.contains(&r.conv_id) {
+        if !r.is_outgoing && conv_accepted && !app.blocked.conversations.contains(&r.conv_id) {
             app.queue_single_read_receipt(&r.sender_id, r.msg_ts_ms);
         }
         if let Some(conv) = app.store.conversations.get(&r.conv_id) {
@@ -912,7 +912,7 @@ fn apply_notification_policy(
     }
     let is_muted = app.is_muted_at(&r.conv_id, Utc::now());
     let not_muted_or_blocked =
-        conv_accepted && !is_muted && !app.blocked_conversations.contains(&r.conv_id);
+        conv_accepted && !is_muted && !app.blocked.conversations.contains(&r.conv_id);
     let type_enabled = if r.is_group {
         app.notifications.notify_group
     } else {

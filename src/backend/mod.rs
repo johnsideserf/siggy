@@ -120,7 +120,8 @@ impl ReconnectPolicy {
 /// Methods are grouped:
 ///
 /// - identity and capabilities: [`display_name`](Backend::display_name),
-///   [`supports_group_admin`](Backend::supports_group_admin)
+///   [`supports_group_admin`](Backend::supports_group_admin),
+///   [`supports_block_sync`](Backend::supports_block_sync)
 /// - send path: [`dispatch`](Backend::dispatch)
 /// - main-loop plumbing carried over from the retired `MessagingBackend`
 ///   enum: [`startup`](Backend::startup), [`drain_events`](Backend::drain_events),
@@ -148,6 +149,15 @@ pub trait Backend {
     /// answers false until presage grows the API; UI gating lands with it.
     #[allow(dead_code)]
     fn supports_group_admin(&self) -> bool {
+        true
+    }
+
+    /// Capability flag (plan KTD-10, #643 U16): whether a block or unblock
+    /// reaches the user's other devices. The native engine answers false:
+    /// it has no safe way to sync one yet (`SyncMessage.Blocked` replaces
+    /// the whole list, which would undo blocks made on the phone), so a
+    /// block there stays on this device and the status copy says so.
+    fn supports_block_sync(&self) -> bool {
         true
     }
 
@@ -672,6 +682,13 @@ mod tests {
     fn group_admin_capability_defaults_to_supported() {
         assert!(DemoBackend.supports_group_admin());
         assert!(MockBackend::default().supports_group_admin());
+    }
+
+    /// #643 U16: only the native engine opts out of block sync.
+    #[test]
+    fn block_sync_capability_defaults_to_supported() {
+        assert!(DemoBackend.supports_block_sync());
+        assert!(MockBackend::default().supports_block_sync());
     }
 
     // --- Reconnect policy (plan U5, flow gap G2) ---

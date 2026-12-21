@@ -117,12 +117,32 @@ mod native_impl {
         let journal_db = db_path.exists().then_some(db_path);
         // Same download dir as the TUI, so attachments a oneshot pulls (and
         // the journaled paths replayed later) land where the TUI looks.
+        let blocked = tui_blocked_set(journal_db.as_deref());
         let engine = supervisor::spawn(
             store::store_file(&config.account),
             journal_db,
             config.download_dir.clone(),
+            blocked,
         )?;
         Ok(NativeHeadless::new(engine))
+    }
+
+    /// The TUI's blocked conversations (U16 PR C), so a oneshot drops the
+    /// same traffic the TUI's engine would - and journals none of it into
+    /// siggy.db for the TUI to replay later. No DB means the TUI never ran
+    /// and nothing is blocked; an unreadable one is logged and treated as
+    /// empty (the oneshot still runs, as it did before blocking existed).
+    fn tui_blocked_set(db_path: Option<&std::path::Path>) -> std::collections::HashSet<String> {
+        let Some(path) = db_path else {
+            return Default::default();
+        };
+        match crate::db::Database::open(path).and_then(|db| db.load_blocked()) {
+            Ok(blocked) => blocked,
+            Err(e) => {
+                crate::debug_log::logf(format_args!("headless: blocked list unreadable: {e}"));
+                Default::default()
+            }
+        }
     }
 
     impl NativeHeadless {
@@ -333,6 +353,34 @@ mod native_impl {
                 second.to_string().parse::<i64>().unwrap()
                     > first.to_string().parse::<i64>().unwrap()
             );
+        }
+
+        /// #643 U16 PR C: a oneshot `--receive` filters what the TUI
+        /// blocked, so it neither prints that traffic nor journals it into
+        /// siggy.db for the TUI to replay. No DB (never ran the TUI) means
+        /// nothing is blocked.
+        #[test]
+        fn oneshots_load_the_tui_blocked_set() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("siggy.db");
+            let db = crate::db::Database::open(&path).unwrap();
+            for (id, is_group) in [("+15550001111", false), ("Z3JvdXBpZA==", true)] {
+                db.upsert_conversation(id, id, is_group).unwrap();
+                db.set_blocked(id, true).unwrap();
+            }
+            db.upsert_conversation("+15550002222", "Bob", false)
+                .unwrap();
+            drop(db);
+
+            let blocked = tui_blocked_set(Some(&path));
+            assert_eq!(
+                blocked,
+                ["+15550001111", "Z3JvdXBpZA=="]
+                    .into_iter()
+                    .map(String::from)
+                    .collect()
+            );
+            assert!(tui_blocked_set(None).is_empty());
         }
 
         #[tokio::test]

@@ -92,6 +92,59 @@ pub fn map_received(
     }
 }
 
+/// Whether a stream item comes from a conversation the user blocked (U16
+/// PR C), keyed like the app keys conversations (KTD-6). Matches
+/// signal-cli's `isMessageBlocked`, which ignores such items outright:
+/// anything a blocked contact sends (in 1:1 or in any group, receipts and
+/// typing included), plus anything posted in a blocked group. Our own
+/// devices' traffic is never blocked: a transcript of what we sent to a
+/// blocked contact or group is still ours.
+pub fn is_blocked(
+    item: &Received,
+    own_aci: &str,
+    resolver: &impl IdentityResolver,
+    blocked: &std::collections::HashSet<String>,
+) -> bool {
+    if blocked.is_empty() {
+        return false;
+    }
+    let Received::Content(content) = item else {
+        return false;
+    };
+    let sender = content.metadata.sender.service_id_string();
+    if sender == own_aci {
+        return false;
+    }
+    // The conversation key is the number when the store knows it, else
+    // the uuid; an older row may use either, so check both.
+    if blocked.contains(&sender)
+        || resolver
+            .number_for_aci(&sender)
+            .is_some_and(|number| blocked.contains(&number))
+    {
+        return true;
+    }
+    content_group_id(&content.body).is_some_and(|group_id| blocked.contains(&group_id))
+}
+
+/// The group conversation a peer's content belongs to, if any: the v2
+/// context of a DataMessage (also inside an edit), or a typing message's
+/// group identifier.
+fn content_group_id(body: &ContentBody) -> Option<String> {
+    let from_context = |dm: &proto::DataMessage| {
+        dm.group_v2
+            .as_ref()
+            .and_then(|g| g.master_key.as_deref())
+            .and_then(derive_group_id)
+    };
+    match body {
+        ContentBody::DataMessage(dm) => from_context(dm),
+        ContentBody::EditMessage(em) => em.data_message.as_ref().and_then(from_context),
+        ContentBody::TypingMessage(tm) => tm.group_id.as_deref().map(|g| BASE64.encode(g)),
+        _ => None,
+    }
+}
+
 fn map_content(
     content: &Content,
     own_aci: &str,

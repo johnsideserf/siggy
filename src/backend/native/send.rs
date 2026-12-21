@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use presage::libsignal_service::content::DataMessage;
+use presage::libsignal_service::content::{ContentBody, DataMessage};
 use presage::libsignal_service::prelude::{Uuid, phonenumber};
 use presage::libsignal_service::proto;
 use presage::libsignal_service::protocol::{Aci, ServiceId};
@@ -110,6 +110,51 @@ pub enum SendCommand {
     /// 1:1 disappearing-message timer change (U16). Group timers need a
     /// GroupChange (group admin) and are gated app-side before this.
     ExpirationTimer(OutgoingTimer),
+    /// Accept or delete a message request (U16 PR C): a sync message to our
+    /// own devices so the phone mirrors the choice.
+    MessageRequestResponse(OutgoingRequestResponse),
+}
+
+/// The responses siggy offers to a message request: the two signal-cli's
+/// `sendMessageRequestResponse --type` takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestResponse {
+    Accept,
+    Delete,
+}
+
+impl RequestResponse {
+    /// The app's `response_type` string (`"accept"` / `"delete"`).
+    pub fn parse(response_type: &str) -> Option<Self> {
+        match response_type {
+            "accept" => Some(Self::Accept),
+            "delete" => Some(Self::Delete),
+            _ => None,
+        }
+    }
+
+    fn wire(self) -> proto::sync_message::message_request_response::Type {
+        use proto::sync_message::message_request_response::Type;
+        match self {
+            Self::Accept => Type::Accept,
+            Self::Delete => Type::Delete,
+        }
+    }
+}
+
+/// One outgoing message-request response (U16 PR C). Fire-and-forget like
+/// signal-cli's `sendMessageRequestResponse`: the app already accepted or
+/// deleted the conversation locally, nothing is rolled back, and a failure
+/// only reaches the status bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingRequestResponse {
+    /// The requesting peer's conversation key (E.164 or ACI uuid), or with
+    /// `is_group` the base64 group id.
+    pub recipient: String,
+    pub is_group: bool,
+    pub response: RequestResponse,
+    /// Wire timestamp, already uniqueness-adjusted by the adapter.
+    pub timestamp_ms: u64,
 }
 
 /// One outgoing 1:1 timer change (U16). Fire-and-forget like signal-cli's
@@ -323,6 +368,11 @@ pub(super) async fn run_send_loop(
                 let event_tx = event_tx.clone();
                 tokio::task::spawn_local(send_expiration_timer(manager, timer, event_tx));
             }
+            SendCommand::MessageRequestResponse(response) => {
+                let manager = manager.clone();
+                let event_tx = event_tx.clone();
+                tokio::task::spawn_local(send_request_response(manager, response, event_tx));
+            }
         }
     }
 }
@@ -503,6 +553,9 @@ async fn ensure_manager<'a>(
                             event_tx,
                             SignalEvent::Error(format!("{EXPIRATION_TIMER} not sent: {e}")),
                         );
+                    }
+                    SendCommand::MessageRequestResponse(_) => {
+                        not_sent(event_tx, MESSAGE_REQUEST_RESPONSE, &e.to_string());
                     }
                     // Silent sends stay silent: the debug line above is
                     // their only trace.
@@ -872,6 +925,7 @@ async fn send_reaction(
 const REACTION: &str = "Reaction";
 const DELETE: &str = "Delete";
 const EXPIRATION_TIMER: &str = "Disappearing timer";
+pub(super) const MESSAGE_REQUEST_RESPONSE: &str = "Message request response";
 
 /// Report a fire-and-forget operation that did not go out.
 fn not_sent(event_tx: &mpsc::UnboundedSender<EngineEvent>, what: &str, why: &str) {
@@ -1079,6 +1133,64 @@ async fn send_expiration_timer(
     drive_fire_and_forget(
         manager.send_message(recipient, message, ts),
         EXPIRATION_TIMER,
+        &event_tx,
+    )
+    .await;
+}
+
+/// One message-request response, one task (U16 PR C). Mirrors signal-cli's
+/// fire-and-forget `sendMessageRequestResponse`: the app already accepted
+/// or deleted the conversation and showed the optimistic status, nothing
+/// is rolled back, and a failure surfaces only as an `Error` event.
+///
+/// libsignal-service's own `send_message_request_response` is out of reach
+/// (presage keeps its MessageSender private), so the sync is built by hand
+/// and sent to our own ACI. libsignal-service delivers it to our other
+/// devices twice (as the message, then as its multi-device sync); the
+/// response is idempotent, so that is harmless. No explicit profile-key
+/// update on accept: presage puts our profile key on every outgoing
+/// DataMessage, so the peer gets it with our first reply.
+async fn send_request_response(
+    mut manager: Manager<SqliteStore, Registered>,
+    response: OutgoingRequestResponse,
+    event_tx: mpsc::UnboundedSender<EngineEvent>,
+) {
+    let thread = if response.is_group {
+        let Some(identifier) = outgoing::group_identifier(&response.recipient) else {
+            debug_log::logf(format_args!("native request response: malformed group id"));
+            not_sent(&event_tx, MESSAGE_REQUEST_RESPONSE, "invalid group id");
+            return;
+        };
+        outgoing::RequestThread::Group(identifier)
+    } else {
+        let Some(aci) = resolve_aci(&manager, &response.recipient).await else {
+            debug_log::logf(format_args!(
+                "native request response: no wire identity for {}",
+                debug_log::mask_phone(&response.recipient)
+            ));
+            not_sent(
+                &event_tx,
+                MESSAGE_REQUEST_RESPONSE,
+                "no Signal identity for this conversation",
+            );
+            return;
+        };
+        outgoing::RequestThread::Aci(aci)
+    };
+    let own_aci = manager.registration_data().service_ids.aci;
+    let ts = response.timestamp_ms;
+    let sync = outgoing::message_request_response(
+        &thread,
+        response.response.wire(),
+        outgoing::sync_padding(),
+    );
+    drive_fire_and_forget(
+        manager.send_message(
+            Aci::from(own_aci),
+            ContentBody::SynchronizeMessage(sync),
+            ts,
+        ),
+        MESSAGE_REQUEST_RESPONSE,
         &event_tx,
     )
     .await;
@@ -1407,6 +1519,53 @@ mod tests {
         assert_eq!(dm.quote, rich.quote);
         assert_eq!(dm.preview, rich.preview);
         assert!(dm.group_v2.is_some());
+    }
+
+    // --- U16 PR C: message-request responses ---
+
+    /// The app's two response strings map to the two wire types; anything
+    /// else is refused rather than guessed.
+    #[test]
+    fn request_responses_parse_from_the_app_strings() {
+        use proto::sync_message::message_request_response::Type;
+        assert_eq!(
+            RequestResponse::parse("accept"),
+            Some(RequestResponse::Accept)
+        );
+        assert_eq!(
+            RequestResponse::parse("delete"),
+            Some(RequestResponse::Delete)
+        );
+        assert_eq!(RequestResponse::parse("block"), None);
+        assert_eq!(RequestResponse::Accept.wire(), Type::Accept);
+        assert_eq!(RequestResponse::Delete.wire(), Type::Delete);
+    }
+
+    /// A response that fails reports honestly with the agreed copy, never
+    /// as a SendFailed; a delivered one is silent (the optimistic status
+    /// was already shown on enqueue).
+    #[tokio::test]
+    async fn request_response_outcomes_report_like_signal_cli() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        drive_fire_and_forget(
+            async { Ok::<(), String>(()) },
+            MESSAGE_REQUEST_RESPONSE,
+            &tx,
+        )
+        .await;
+        assert!(rx.try_recv().is_err(), "success is silent");
+
+        drive_fire_and_forget(
+            async { Err::<(), String>("offline".into()) },
+            MESSAGE_REQUEST_RESPONSE,
+            &tx,
+        )
+        .await;
+        let event = rx.try_recv().expect("failure reported").event;
+        assert!(
+            matches!(&event, SignalEvent::Error(msg) if msg == "Message request response not sent: offline"),
+            "got {event:?}"
+        );
     }
 
     // --- U16: typing queue ---

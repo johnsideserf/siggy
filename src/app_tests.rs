@@ -5116,7 +5116,7 @@ fn delete_key_removes_conversation(mut app: App) {
     app.store.has_more_messages.insert("+1".to_string());
     app.muted_conversations
         .insert("+1".to_string(), MuteState::Permanent);
-    app.blocked_conversations.insert("+1".to_string());
+    app.blocked.conversations.insert("+1".to_string());
     app.open_overlay(OverlayKind::MessageRequest);
 
     let req = app.handle_message_request_key(KeyCode::Char('d'));
@@ -5126,7 +5126,7 @@ fn delete_key_removes_conversation(mut app: App) {
     assert!(!app.store.last_read_index.contains_key("+1"));
     assert!(!app.store.has_more_messages.contains("+1"));
     assert!(!app.muted_conversations.contains_key("+1"));
-    assert!(!app.blocked_conversations.contains("+1"));
+    assert!(!app.blocked.conversations.contains("+1"));
     assert!(app.active_conversation.is_none());
     assert!(!app.is_overlay(OverlayKind::MessageRequest));
     assert!(matches!(
@@ -5328,7 +5328,7 @@ fn bell_skipped_for_blocked_conversation(mut app: App) {
     if let Some(conv) = app.store.conversations.get_mut("+1") {
         conv.accepted = true;
     }
-    app.blocked_conversations.insert("+1".to_string());
+    app.blocked.conversations.insert("+1".to_string());
     app.handle_signal_event(SignalEvent::MessageReceived(msg_from("+1")));
     assert!(!app.notifications.pending_bell);
 }
@@ -5349,7 +5349,7 @@ fn read_receipts_not_sent_for_blocked(mut app: App) {
     if let Some(conv) = app.store.conversations.get_mut("+1") {
         conv.accepted = true;
     }
-    app.blocked_conversations.insert("+1".to_string());
+    app.blocked.conversations.insert("+1".to_string());
     app.handle_signal_event(SignalEvent::MessageReceived(msg_from("+1")));
     app.queue_read_receipts_for_conv("+1", 0);
     assert!(app.pending.read_receipts.is_empty());
@@ -5364,7 +5364,7 @@ fn block_adds_to_set_and_returns_send_request(mut app: App) {
     app.active_conversation = Some("+1".to_string());
     app.input.buffer = "/block".to_string();
     let req = app.handle_input();
-    assert!(app.blocked_conversations.contains("+1"));
+    assert!(app.blocked.conversations.contains("+1"));
     assert!(
         matches!(req, Some(SendRequest::Block { ref recipient, is_group }) if recipient == "+1" && !is_group)
     );
@@ -5376,14 +5376,92 @@ fn unblock_removes_from_set_and_returns_send_request(mut app: App) {
     app.store
         .get_or_create_conversation("+1", "Alice", false, &app.db);
     app.active_conversation = Some("+1".to_string());
-    app.blocked_conversations.insert("+1".to_string());
+    app.blocked.conversations.insert("+1".to_string());
     app.input.buffer = "/unblock".to_string();
     let req = app.handle_input();
-    assert!(!app.blocked_conversations.contains("+1"));
+    assert!(!app.blocked.conversations.contains("+1"));
     assert!(
         matches!(req, Some(SendRequest::Unblock { ref recipient, is_group }) if recipient == "+1" && !is_group)
     );
     assert!(app.status_message.contains("unblocked"));
+}
+
+/// Whether the DB has the conversation blocked (what a restart loads).
+fn db_blocked(app: &App, conv_id: &str) -> bool {
+    app.db.load_blocked().unwrap().contains(conv_id)
+}
+
+/// #643 U16: on a backend that cannot sync blocks (native), `/block` still
+/// blocks locally (set + DB) and still hands the request on, but the copy
+/// says the block stays on this device.
+#[rstest]
+fn block_without_block_sync_says_this_device_only(mut app: App) {
+    app.store
+        .get_or_create_conversation("+1", "Alice", false, &app.db);
+    app.active_conversation = Some("+1".to_string());
+    app.blocked.sync_gated = true;
+
+    app.input.buffer = "/block".to_string();
+    let req = app.handle_input();
+
+    assert!(
+        app.blocked.conversations.contains("+1"),
+        "local block applies"
+    );
+    assert!(db_blocked(&app, "+1"), "and persists");
+    assert!(
+        matches!(req, Some(SendRequest::Block { ref recipient, is_group: false }) if recipient == "+1")
+    );
+    assert_eq!(
+        app.status_message,
+        "blocked Alice on this device only - the native engine can't sync blocks to your phone yet (#643)"
+    );
+}
+
+#[rstest]
+fn unblock_without_block_sync_says_this_device_only(mut app: App) {
+    app.store
+        .get_or_create_conversation("+1", "Alice", false, &app.db);
+    app.active_conversation = Some("+1".to_string());
+    app.blocked.conversations.insert("+1".to_string());
+    app.db.set_blocked("+1", true).unwrap();
+    app.blocked.sync_gated = true;
+
+    app.input.buffer = "/unblock".to_string();
+    let req = app.handle_input();
+
+    assert!(!app.blocked.conversations.contains("+1"));
+    assert!(!db_blocked(&app, "+1"));
+    assert!(
+        matches!(req, Some(SendRequest::Unblock { ref recipient, is_group: false }) if recipient == "+1")
+    );
+    assert_eq!(
+        app.status_message,
+        "unblocked Alice on this device only - the native engine can't sync blocks to your phone yet (#643)"
+    );
+}
+
+/// signal-cli (block sync supported): the copy is unchanged.
+#[rstest]
+#[case("/block", false, "blocked Alice")]
+#[case("/unblock", true, "unblocked Alice")]
+fn block_with_block_sync_keeps_the_plain_copy(
+    mut app: App,
+    #[case] cmd: &str,
+    #[case] pre_blocked: bool,
+    #[case] expected: &str,
+) {
+    app.store
+        .get_or_create_conversation("+1", "Alice", false, &app.db);
+    app.active_conversation = Some("+1".to_string());
+    if pre_blocked {
+        app.blocked.conversations.insert("+1".to_string());
+    }
+    assert!(!app.blocked.sync_gated, "supported by default");
+
+    app.input.buffer = cmd.to_string();
+    assert!(app.handle_input().is_some());
+    assert_eq!(app.status_message, expected);
 }
 
 #[rstest]
@@ -5399,7 +5477,7 @@ fn block_unblock_already_in_state(
         .get_or_create_conversation("+1", "Alice", false, &app.db);
     app.active_conversation = Some("+1".to_string());
     if pre_blocked {
-        app.blocked_conversations.insert("+1".to_string());
+        app.blocked.conversations.insert("+1".to_string());
     }
     app.input.buffer = cmd.to_string();
     let req = app.handle_input();
