@@ -39,12 +39,19 @@ Build incantations:
 
 ```sh
 cargo build                                                  # default engine (signal-cli)
-cargo build --no-default-features --features native-backend  # native engine (not implemented yet)
+cargo build --no-default-features --features native-backend  # native engine (in progress)
 ```
 
-The native lane also runs in CI (allowed to fail until the epic's Phase 3).
-Once the native engine lands it needs `protoc` installed to build; the
-default build does not.
+The native engine has extra build prerequisites that the default build
+does not need:
+
+- **A 1.94 or newer toolchain.** The native dependencies (sqlx 0.9,
+  libsignal) need it. The `rust-version` in `Cargo.toml` (1.90) applies
+  to the default build only.
+- **`protoc`** on your `PATH`.
+
+CI runs the native lane on stable Rust. It is informational until the
+epic's Phase 3.
 
 ## Making changes
 
