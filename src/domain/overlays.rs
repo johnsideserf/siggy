@@ -214,7 +214,8 @@ pub struct GroupMenuOverlayState {
     /// KTD-10 capability gate (#643 U13): true when the active backend
     /// cannot perform group admin operations (the native engine, until
     /// presage grows admin APIs). Mutating menu entries answer with
-    /// capability copy instead of transitioning.
+    /// capability copy instead of transitioning. `/disappearing` reads it
+    /// too: a group's timer is a group-admin change on the wire (U16).
     pub admin_gated: bool,
 }
 

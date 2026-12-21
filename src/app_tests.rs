@@ -7635,6 +7635,93 @@ fn expiration_timer_changed_updates_conv_and_inserts_system_message(mut app: App
     assert!(last.body.contains("5 minutes"));
 }
 
+/// The conversation's timer as the DB has it (what a restart would load).
+fn db_expiration_timer(app: &App, conv_id: &str) -> Option<i64> {
+    app.db
+        .load_conversations(0)
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == conv_id)
+        .map(|c| c.expiration_timer)
+}
+
+/// A group with a 5-minute timer already running, active in the composer.
+fn group_with_timer(app: &mut App) {
+    app.store
+        .get_or_create_conversation("g1", "Family", true, &app.db);
+    app.store
+        .conversations
+        .get_mut("g1")
+        .unwrap()
+        .expiration_timer = 300;
+    app.db.update_expiration_timer("g1", 300).unwrap();
+    app.active_conversation = Some("g1".to_string());
+}
+
+/// #643 U16: a group's timer needs a GroupChange (group admin), which the
+/// native engine cannot send. The gate answers BEFORE the local write, so
+/// the timer never claims something that did not happen.
+#[rstest]
+fn group_disappearing_timer_is_gated_without_group_admin(mut app: App) {
+    group_with_timer(&mut app);
+    app.group_menu.admin_gated = true;
+
+    app.input.buffer = "/disappearing 1h".to_string();
+    let req = app.handle_input();
+
+    assert!(req.is_none(), "no wire request");
+    assert_eq!(
+        app.status_message,
+        "group disappearing timer: not supported by the native engine yet (#643)"
+    );
+    assert_eq!(app.store.conversations["g1"].expiration_timer, 300);
+    assert_eq!(db_expiration_timer(&app, "g1"), Some(300), "DB untouched");
+}
+
+/// signal-cli (group admin supported): unchanged behaviour - local timer
+/// and DB first, then the request.
+#[rstest]
+fn group_disappearing_timer_with_group_admin_behaves_as_before(mut app: App) {
+    group_with_timer(&mut app);
+    app.group_menu.admin_gated = false;
+
+    app.input.buffer = "/disappearing 1h".to_string();
+    let req = app.handle_input();
+
+    assert!(
+        matches!(
+            req,
+            Some(SendRequest::UpdateExpiration { ref conv_id, is_group: true, seconds: 3600 })
+                if conv_id == "g1"
+        ),
+        "group timer request goes out as before"
+    );
+    assert_eq!(app.store.conversations["g1"].expiration_timer, 3600);
+    assert_eq!(db_expiration_timer(&app, "g1"), Some(3600));
+}
+
+/// The gate is group-only: a 1:1 timer on the native engine still goes out.
+#[rstest]
+fn one_to_one_disappearing_timer_is_not_gated(mut app: App) {
+    app.store
+        .get_or_create_conversation("+1", "Alice", false, &app.db);
+    app.active_conversation = Some("+1".to_string());
+    app.group_menu.admin_gated = true;
+
+    app.input.buffer = "/disappearing off".to_string();
+    let req = app.handle_input();
+
+    assert!(
+        matches!(
+            req,
+            Some(SendRequest::UpdateExpiration { ref conv_id, is_group: false, seconds: 0 })
+                if conv_id == "+1"
+        ),
+        "1:1 timer request goes out"
+    );
+    assert_eq!(db_expiration_timer(&app, "+1"), Some(0));
+}
+
 #[rstest]
 fn receipt_viewed_upgrades_outgoing_status(mut app: App) {
     let ts = 1_700_000_030_000;

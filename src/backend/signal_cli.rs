@@ -387,16 +387,10 @@ impl Backend for SignalCliBackend<'_> {
                         .send_update_contact_expiration(&conv_id, seconds)
                         .await
                 };
-                if let Err(e) = result {
-                    app.status_message = format!("expiration error: {e}");
-                } else if seconds == 0 {
-                    app.status_message = "Disappearing messages disabled".to_string();
-                } else {
-                    app.status_message = format!(
-                        "Disappearing messages set to {}",
-                        input::format_compact_duration(seconds),
-                    );
-                }
+                app.status_message = match result {
+                    Err(e) => format!("expiration error: {e}"),
+                    Ok(_) => input::disappearing_status(seconds),
+                };
             }
             SendRequest::CreateGroup { name } => match self.client.create_group(&name, &[]).await {
                 Err(e) => {
