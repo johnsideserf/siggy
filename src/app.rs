@@ -1961,7 +1961,7 @@ impl App {
         let msg = conv.messages.get(index)?;
 
         let target_timestamp = msg.timestamp_ms;
-        let target_author = self.store.message_author_id(msg, &self.account);
+        let target_author = self.store.message_author_id(&conv_id, msg, &self.account)?;
 
         // Check if user already reacted with the same emoji (toggle → remove)
         let is_remove = msg
@@ -2140,6 +2140,7 @@ impl App {
                 if let Some(msg) = self.selected_message()
                     && let Some(ref poll) = msg.poll_data
                     && !poll.closed
+                    && let Some(poll_author) = keys::focused_author(self)
                 {
                     let conv_id = self.active_conversation.clone().unwrap_or_default();
                     let is_group = self
@@ -2148,7 +2149,6 @@ impl App {
                         .get(&conv_id)
                         .map(|c| c.is_group)
                         .unwrap_or(false);
-                    let poll_author = msg.route_author(&self.account).to_string();
                     let options = poll.options.clone();
                     let allow_multiple = poll.allow_multiple;
                     let poll_timestamp = msg.timestamp_ms;

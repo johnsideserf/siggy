@@ -498,6 +498,19 @@ pub const OUTGOING_SENDER: &str = "you";
 /// conversation, a contact or a cached name.
 pub const UNKNOWN_SENDER: &str = "Unknown sender";
 
+/// The `sender_id` the signal-cli parser made up for an envelope that
+/// named nobody, before #904. Rows stored then still carry it. It is no
+/// one's wire id (those are E.164 numbers or uuids).
+pub const PRE_904_UNKNOWN_SENDER_ID: &str = "unknown";
+
+/// Whether an incoming row stored with `sender` / `sender_id` is from a
+/// sender the envelope left out: #904's [`UNKNOWN_SENDER`] placeholder
+/// over an empty id, or a pre-#904 row under [`PRE_904_UNKNOWN_SENDER_ID`].
+/// Nothing can be addressed to its author, and no one may mutate it.
+pub fn is_unknown_sender(sender: &str, sender_id: &str) -> bool {
+    (sender_id.is_empty() && sender == UNKNOWN_SENDER) || sender_id == PRE_904_UNKNOWN_SENDER_ID
+}
+
 /// Quoted reply context attached to a message.
 #[derive(Debug, Clone)]
 pub struct Quote {
@@ -590,31 +603,19 @@ impl DisplayMessage {
     }
 
     /// A group message whose envelope named no sender (#896 follow-up): an
-    /// empty `sender_id` under the [`UNKNOWN_SENDER`] placeholder. Nothing
-    /// can be addressed to its author, so reply, react, pin and vote refuse
-    /// it ([`Self::route_author`] would name our own account instead).
+    /// empty `sender_id` under the [`UNKNOWN_SENDER`] placeholder, or a row
+    /// stored before #904 under [`PRE_904_UNKNOWN_SENDER_ID`]
+    /// ([`is_unknown_sender`]). Nothing can be addressed to its author, so
+    /// reply, react, pin and vote refuse it
+    /// ([`ConversationStore::message_author_id`] names nobody for it).
     pub fn has_unknown_sender(&self) -> bool {
-        !self.is_outgoing() && self.sender_id.is_empty() && self.sender == UNKNOWN_SENDER
+        !self.is_outgoing() && is_unknown_sender(&self.sender, &self.sender_id)
     }
 
     /// Status line for refusing `action` on a message whose sender is
     /// unknown ([`Self::has_unknown_sender`]).
     pub fn unknown_sender_refusal(action: &str) -> String {
         format!("can't {action}: this message's sender is unknown")
-    }
-
-    /// Wire identifier suitable for routing replies / reactions / pin queries
-    /// back to the original author. Resolves to `my_account` for outgoing
-    /// messages or legacy rows with no `sender_id`; otherwise returns the
-    /// sender's phone / UUID. The empty-sender_id fallback is defensive: a
-    /// legacy row with neither signal is rarer than the alternative (an
-    /// invalid empty recipient string sent to signal-cli).
-    pub fn route_author<'a>(&'a self, my_account: &'a str) -> &'a str {
-        if self.is_outgoing() || self.sender_id.is_empty() {
-            my_account
-        } else {
-            &self.sender_id
-        }
     }
 
     /// Turn this row into a deletion tombstone, matching what
@@ -864,28 +865,74 @@ impl ConversationStore {
         conv.name.clone()
     }
 
-    /// Wire id of `msg`'s author, as a reaction's `targetAuthor` and the
-    /// reactions table's `target_author` key need it: `account` for our own
-    /// messages, else the message's `sender_id` (#854). That is what the
-    /// receive path stores for reactions arriving from others, on both
-    /// engines.
+    /// Wire id of the author of `msg` in conversation `conv_id`, for
+    /// anything addressed to that author: a reply's quote, a reaction's
+    /// `targetAuthor` (and the reactions table's `target_author` key), a
+    /// pin's target, a poll vote. `account` for our own messages, else the
+    /// message's `sender_id` (#854), which is what the receive path stores
+    /// for reactions arriving from others, on both engines.
     ///
-    /// Rows written before the `sender_id` column (schema v6), and demo
-    /// data, have an empty `sender_id`. For those it falls back to the old
-    /// reverse lookup of the display name in `contact_names`, then the
-    /// display name itself, so they behave no worse than before.
-    pub fn message_author_id(&self, msg: &DisplayMessage, account: &str) -> String {
+    /// An incoming row with an empty `sender_id` (written before the
+    /// column, schema v6, i.e. by v0.1.0-v0.5.0; or demo data) never names
+    /// our own account (#904 follow-up). In a 1:1 it is the peer's, so the
+    /// conversation id. In a group its stored display name names a person
+    /// only when exactly one does ([`Self::person_id_by_name`]).
+    ///
+    /// `None` when the author can't be named: a sender the envelope left
+    /// out ([`DisplayMessage::has_unknown_sender`]), or a legacy group row
+    /// whose name matches nobody or several people. Callers refuse then
+    /// (`keys::refuse_unknown_sender`).
+    pub fn message_author_id(
+        &self,
+        conv_id: &str,
+        msg: &DisplayMessage,
+        account: &str,
+    ) -> Option<String> {
         if msg.is_outgoing() {
-            return account.to_string();
+            return Some(account.to_string());
+        }
+        if msg.has_unknown_sender() {
+            return None;
         }
         if !msg.sender_id.is_empty() {
-            return msg.sender_id.clone();
+            return Some(msg.sender_id.clone());
         }
-        self.contact_names
-            .iter()
-            .find(|(_, name)| name.as_str() == msg.sender)
-            .map(|(id, _)| id.clone())
-            .unwrap_or_else(|| msg.sender.clone())
+        match self.conversations.get(conv_id) {
+            Some(conv) if !conv.is_group => Some(conv_id.to_string()),
+            Some(_) => self.person_id_by_name(&msg.sender),
+            None => None,
+        }
+    }
+
+    /// The one person whose contact or profile name is `name`, by their
+    /// wire id; `None` when nobody's is, or more than one person's.
+    /// Group ids (which share `contact_names`) are not people. Exact,
+    /// case-sensitive match, as the name was stored. One
+    /// person's number and uuid ([`Self::same_account`]) count once, by
+    /// the contact entry's key if there is one.
+    pub fn person_id_by_name(&self, name: &str) -> Option<String> {
+        let is_group = |id: &str| {
+            self.groups.contains_key(id) || self.conversations.get(id).is_some_and(|c| c.is_group)
+        };
+        let named = |map: &HashMap<String, String>| {
+            map.iter()
+                .filter(|(id, n)| n.as_str() == name && !is_group(id))
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut found: Vec<String> = Vec::new();
+        for id in named(&self.contact_names)
+            .into_iter()
+            .chain(named(&self.profile_names))
+        {
+            if !found.iter().any(|f| self.same_account(f, &id)) {
+                found.push(id);
+            }
+        }
+        match found.as_slice() {
+            [one] => Some(one.clone()),
+            _ => None,
+        }
     }
 
     /// Whether wire ids `a` and `b` name the same account: equal, or a
@@ -1208,6 +1255,38 @@ mod tests {
         // Display-only (#887): never a contact entry.
         assert!(!s.contact_names.contains_key("+1"));
         assert_eq!(s.person_name("+1"), Some("Alice"));
+    }
+
+    // --- #904 follow-up: a legacy row's author by display name ---
+
+    #[test]
+    fn person_id_by_name_counts_one_account_once() {
+        const UUID: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let mut s = ConversationStore::new();
+        s.contact_names.insert("+1".into(), "Alice".into());
+        // The same person's envelope name, keyed by uuid.
+        s.profile_names.insert(UUID.into(), "Alice".into());
+        s.number_to_uuid.insert("+1".into(), UUID.into());
+        assert_eq!(s.person_id_by_name("Alice").as_deref(), Some("+1"));
+        // Unpaired, the uuid could be someone else.
+        s.number_to_uuid.clear();
+        assert_eq!(s.person_id_by_name("Alice"), None);
+    }
+
+    #[test]
+    fn person_id_by_name_is_none_for_a_clash_or_no_match() {
+        let mut s = ConversationStore::new();
+        s.contact_names.insert("+1".into(), "Alice".into());
+        s.profile_names.insert("+2".into(), "Alice".into());
+        assert_eq!(s.person_id_by_name("Alice"), None, "contact vs stranger");
+        assert_eq!(s.person_id_by_name("alice"), None, "exact match only");
+        assert_eq!(s.person_id_by_name("+1***4321"), None);
+        // A group conversation sharing the name is not a person.
+        s.profile_names.clear();
+        s.contact_names.insert("g1".into(), "Alice".into());
+        let db = crate::db::Database::open_in_memory().unwrap();
+        s.get_or_create_conversation("g1", "Alice", true, &db);
+        assert_eq!(s.person_id_by_name("Alice").as_deref(), Some("+1"));
     }
 
     // --- #866: the rows an edit or delete from a wire sender may touch ---
