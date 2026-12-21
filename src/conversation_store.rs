@@ -694,9 +694,11 @@ pub struct ConversationStore {
     pub conversation_order: Vec<String>,
     /// Contact/group name lookup (number/id → display name).
     pub contact_names: HashMap<String, String>,
-    /// Signal profile names of non-contacts (id → name; native only, U16
-    /// PR D). A display fallback after `contact_names`, never a contact:
-    /// message-request classification and auto-accept ignore it.
+    /// Signal profile names of non-contacts (id → name; U16 PR D): the
+    /// native `ProfileNames` event, and on both engines the sender names
+    /// envelopes carry (#887). A display fallback after `contact_names`,
+    /// never a contact: message-request classification and auto-accept
+    /// ignore it.
     pub profile_names: HashMap<String, String>,
     /// UUID → display name mapping (built from contact list).
     pub uuid_to_name: HashMap<String, String>,
@@ -907,12 +909,18 @@ impl ConversationStore {
         }
     }
 
-    /// Remember a contact's display name if not already known.
-    /// No-op when `name` is `None`. Used by signal-event handlers to learn
-    /// names from envelopes (typing indicators, reactions, edits, pins, votes).
-    pub fn remember_contact_name(&mut self, id: &str, name: Option<&str>) {
-        if let Some(name) = name {
-            self.contact_names
+    /// Remember the name an envelope gave a sender (messages, typing
+    /// indicators, reactions, edits, pins, votes), if none is known yet.
+    /// No-op when `name` is `None` or empty.
+    ///
+    /// Display-only (#887): the name lands in `profile_names`, never in
+    /// `contact_names`. signal-cli's `sourceName` is the nickname, else the
+    /// contact name, else the profile name, with nothing saying which, so a
+    /// stranger's first message names them without making them a contact.
+    /// Contacts come from the contact list alone, whose name wins anyway.
+    pub fn remember_envelope_name(&mut self, id: &str, name: Option<&str>) {
+        if let Some(name) = name.filter(|n| !n.is_empty()) {
+            self.profile_names
                 .entry(id.to_string())
                 .or_insert_with(|| name.to_string());
         }
@@ -1168,14 +1176,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn remember_contact_name_respects_existing_entry() {
+    fn remember_envelope_name_respects_existing_entry() {
         let mut s = ConversationStore::new();
-        s.remember_contact_name("+1", None);
+        s.remember_envelope_name("+1", None);
+        s.remember_envelope_name("+1", Some(""));
+        assert!(!s.profile_names.contains_key("+1"));
+        s.remember_envelope_name("+1", Some("Alice"));
+        assert_eq!(s.profile_names["+1"], "Alice");
+        s.remember_envelope_name("+1", Some("Overwrite?"));
+        assert_eq!(s.profile_names["+1"], "Alice");
+        // Display-only (#887): never a contact entry.
         assert!(!s.contact_names.contains_key("+1"));
-        s.remember_contact_name("+1", Some("Alice"));
-        assert_eq!(s.contact_names["+1"], "Alice");
-        s.remember_contact_name("+1", Some("Overwrite?"));
-        assert_eq!(s.contact_names["+1"], "Alice");
+        assert_eq!(s.person_name("+1"), Some("Alice"));
     }
 
     // --- #866: the rows an edit or delete from a wire sender may touch ---

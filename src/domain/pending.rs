@@ -55,6 +55,13 @@ pub struct PendingState {
     /// Auto-replies queued by message triggers (#615), drained by the main
     /// loop into `Backend::dispatch` like any composer send.
     pub trigger_sends: Vec<SendRequest>,
+    /// A new message request was created since the backend last took this
+    /// (#887): the contact list may be stale (a contact added mid-session,
+    /// or a first message that beat the startup list). The main loop hands
+    /// it to `Backend::refresh_contacts_if_wanted`, which re-reads the
+    /// list (signal-cli, debounced) or drops it; `handle_contact_list`
+    /// then accepts any request whose sender turned out to be a contact.
+    pub contacts_refresh: bool,
     /// Username awaiting getUserStatus resolution from `/join @handle`
     /// (lowercased, no `@`). Cleared when the `UserStatusList` response
     /// arrives (#612).

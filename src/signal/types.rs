@@ -640,12 +640,17 @@ impl StyleType {
     }
 }
 
-/// Contact info from signal-cli
+/// A contact from the contact list. Every entry makes its person a known
+/// contact (their 1:1 is never a message request), so backends emit only
+/// real contacts here (#887).
 #[derive(Debug, Clone)]
 pub struct Contact {
     /// E.164 phone number. `None` for username-only contacts
     /// (phone-number-privacy users) — those carry a uuid instead (#612).
     pub number: Option<String>,
+    /// Display name: the contact-assigned name (nickname, else contact
+    /// name), else, on signal-cli, the profile name of a contact the user
+    /// shares their profile with.
     pub name: Option<String>,
     pub uuid: Option<String>,
     /// Signal username with discriminator (e.g. `alice.42`), without `@` (#612).
@@ -664,8 +669,9 @@ impl Contact {
 /// D, #643): group members and message-request senders. Display-only: it
 /// names the conversation and the sender's rows, but unlike a contact
 /// name it never makes the person a known contact, so a request stays a
-/// request. Only the native backend produces these (signal-cli names such
-/// people itself in `sourceName`).
+/// request. Only the native backend produces these. signal-cli names such
+/// people in `sourceName`, which lands in the same display-only
+/// `profile_names` map (#887).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileNameEntry {
     /// Conversation/map key in KTD-6 form: E.164 when known, else the ACI.

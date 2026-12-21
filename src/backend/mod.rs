@@ -205,6 +205,17 @@ pub trait Backend {
 
     /// Best-effort re-run of the startup sync after a successful reconnect.
     async fn resync_after_reconnect(&mut self);
+
+    /// Act on `app.pending.contacts_refresh` (#887), called every main-loop
+    /// pass: a new message request may mean the contact list is stale.
+    ///
+    /// The default drops the want. Engines that learn contacts some other
+    /// way (native: contact sync events) need nothing more. signal-cli
+    /// overrides it to re-run `listContacts`, debounced, so a request from
+    /// someone who is a contact after all gets accepted.
+    async fn refresh_contacts_if_wanted(&mut self, app: &mut App) {
+        app.pending.contacts_refresh = false;
+    }
 }
 
 #[cfg(test)]
@@ -575,6 +586,25 @@ mod tests {
                 SendRequest::PollTerminate { .. },
             ]
         ));
+    }
+
+    /// #887: only signal-cli re-reads its contact list on a new request.
+    /// Every other engine drops the want, so it is not retried each frame.
+    #[tokio::test]
+    async fn engines_without_a_contact_refresh_drop_the_want() {
+        async fn refresh<B: Backend>(backend: &mut B, app: &mut App) {
+            backend.refresh_contacts_if_wanted(app).await;
+        }
+        let mut app = test_app();
+        app.pending.contacts_refresh = true;
+        let mut mock = MockBackend::default();
+        refresh(&mut mock, &mut app).await;
+        assert!(!app.pending.contacts_refresh);
+        assert!(mock.dispatched.is_empty());
+
+        app.pending.contacts_refresh = true;
+        refresh(&mut DemoBackend, &mut app).await;
+        assert!(!app.pending.contacts_refresh);
     }
 
     #[tokio::test]

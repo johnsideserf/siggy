@@ -294,10 +294,19 @@ impl App {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    // Test seam: the `(title, body)` of every desktop notification shown
+    // on this thread, in order.
+    pub(crate) static DESKTOP_NOTIFICATIONS_SHOWN: std::cell::RefCell<Vec<(String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Fire an OS-level desktop notification.
 ///
 /// Runs on `tokio::task::spawn_blocking` so it never stalls the event loop, but it
 /// also does NOT deduplicate or rate-limit: each call produces one OS notification.
+/// Test builds record `(title, body)` in `DESKTOP_NOTIFICATIONS_SHOWN` instead.
 ///
 /// **Caller contract:** gate this behind the sync-burst check (`!app.sync.active`)
 /// or its equivalent. Firing it from inside an initial-sync replay produces a flood
@@ -331,6 +340,12 @@ pub(crate) fn show_desktop_notification(
     let title = crate::debug_log::strip_control_chars(&title, false);
     let preview = crate::debug_log::strip_control_chars(&preview, false);
 
+    // Tests record what would be shown instead of reaching the OS.
+    #[cfg(test)]
+    {
+        DESKTOP_NOTIFICATIONS_SHOWN.with(|n| n.borrow_mut().push((title, preview)));
+    }
+    #[cfg(not(test))]
     tokio::task::spawn_blocking(move || {
         let _ = notify_rust::Notification::new()
             .summary(&title)
@@ -1825,9 +1840,8 @@ impl App {
             .map(|phone| {
                 let name = self
                     .store
-                    .contact_names
-                    .get(&phone)
-                    .cloned()
+                    .person_name(&phone)
+                    .map(str::to_string)
                     .unwrap_or_else(|| phone.clone());
                 (phone, name)
             })
@@ -1865,9 +1879,8 @@ impl App {
                             .map(|phone| {
                                 let name = self
                                     .store
-                                    .contact_names
-                                    .get(phone)
-                                    .cloned()
+                                    .person_name(phone)
+                                    .map(str::to_string)
                                     .unwrap_or_else(|| phone.clone());
                                 (phone.clone(), name)
                             })
@@ -2849,17 +2862,43 @@ impl App {
     /// `pending.read_receipts`, only go out when `send_read_receipts` is on
     /// and the conversation is accepted and not blocked.
     fn queue_read_receipts_for_conv(&mut self, conv_id: &str, start_index: usize) {
-        let conv = match self.store.conversations.get(conv_id) {
-            Some(c) => c,
-            None => return,
+        let Some(len) = self
+            .store
+            .conversations
+            .get(conv_id)
+            .map(|c| c.messages.len())
+        else {
+            return;
         };
-        // Only incoming messages: status is None, not system, has a real
-        // sender_id, and not from ourselves (shouldn't happen for incoming,
-        // but guard).
-        let read: Vec<(String, i64)> = conv
-            .messages
+        let read = self.incoming_read_targets(conv_id, start_index..len);
+        self.queue_receipts_for(conv_id, &read);
+        self.pending.read_syncs.extend(read);
+    }
+
+    /// The read receipts a request withheld, now that the contact list has
+    /// accepted it (#887): incoming messages before `end_index` (those
+    /// already marked read). Receipts only: their read syncs went out when
+    /// they were read, since syncs never depend on `accepted`.
+    pub(crate) fn queue_withheld_read_receipts(&mut self, conv_id: &str, end_index: usize) {
+        let read = self.incoming_read_targets(conv_id, 0..end_index);
+        self.queue_receipts_for(conv_id, &read);
+    }
+
+    /// `(sender, timestamp)` of the incoming messages at `range` (clamped)
+    /// in a conversation: status is None, not system, a real sender_id,
+    /// and not from ourselves (shouldn't happen for incoming, but guard).
+    fn incoming_read_targets(
+        &self,
+        conv_id: &str,
+        range: std::ops::Range<usize>,
+    ) -> Vec<(String, i64)> {
+        let Some(conv) = self.store.conversations.get(conv_id) else {
+            return Vec::new();
+        };
+        let end = range.end.min(conv.messages.len());
+        let start = range.start.min(end);
+        conv.messages[start..end]
             .iter()
-            .skip(start_index)
             .filter(|msg| {
                 msg.status.is_none()
                     && !msg.is_system
@@ -2867,23 +2906,31 @@ impl App {
                     && msg.sender_id != self.account
             })
             .map(|msg| (msg.sender_id.clone(), msg.timestamp_ms))
-            .collect();
-        let send_receipts = self.send_read_receipts
-            && conv.accepted
-            && !self.blocked.conversations.contains(conv_id);
-        if send_receipts {
-            // Collect timestamps grouped by sender phone number
-            let mut by_sender: HashMap<String, Vec<i64>> = HashMap::new();
-            for (sender, ts) in &read {
-                by_sender.entry(sender.clone()).or_default().push(*ts);
-            }
-            for (recipient, timestamps) in by_sender {
-                if !timestamps.is_empty() {
-                    self.pending.read_receipts.push((recipient, timestamps));
-                }
+            .collect()
+    }
+
+    /// Queue read receipts for `read`, grouped by sender, when
+    /// `send_read_receipts` is on and the conversation is accepted and not
+    /// blocked.
+    fn queue_receipts_for(&mut self, conv_id: &str, read: &[(String, i64)]) {
+        let accepted = self
+            .store
+            .conversations
+            .get(conv_id)
+            .is_some_and(|c| c.accepted);
+        if !(self.send_read_receipts && accepted && !self.blocked.conversations.contains(conv_id)) {
+            return;
+        }
+        // Collect timestamps grouped by sender phone number
+        let mut by_sender: HashMap<String, Vec<i64>> = HashMap::new();
+        for (sender, ts) in read {
+            by_sender.entry(sender.clone()).or_default().push(*ts);
+        }
+        for (recipient, timestamps) in by_sender {
+            if !timestamps.is_empty() {
+                self.pending.read_receipts.push((recipient, timestamps));
             }
         }
-        self.pending.read_syncs.extend(read);
     }
 
     /// Queue a read sync to our own devices for one incoming message read
@@ -3596,9 +3643,8 @@ impl App {
                     for member_phone in &group.members {
                         let name = self
                             .store
-                            .contact_names
-                            .get(member_phone)
-                            .cloned()
+                            .person_name(member_phone)
+                            .map(str::to_string)
                             .unwrap_or_else(|| member_phone.clone());
                         let uuid = self.store.number_to_uuid.get(member_phone).cloned();
                         if filter_lower.is_empty()
@@ -3613,9 +3659,8 @@ impl App {
                 // 1:1 chat: offer the contact as a mention candidate
                 let name = self
                     .store
-                    .contact_names
-                    .get(conv_id)
-                    .cloned()
+                    .person_name(conv_id)
+                    .map(str::to_string)
                     .unwrap_or_else(|| conv_id.clone());
                 let uuid = self.store.number_to_uuid.get(conv_id).cloned();
                 if filter_lower.is_empty()

@@ -118,7 +118,7 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
             group_id,
         } => {
             app.store
-                .remember_contact_name(&sender, sender_name.as_deref());
+                .remember_envelope_name(&sender, sender_name.as_deref());
             // Key by group ID for group messages, sender phone for 1:1
             let conv_key = group_id.as_ref().unwrap_or(&sender).clone();
             if is_typing {
@@ -144,7 +144,7 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
             is_remove,
         } => {
             app.store
-                .remember_contact_name(&sender, sender_name.as_deref());
+                .remember_envelope_name(&sender, sender_name.as_deref());
             handle_reaction(
                 app,
                 &conv_id,
@@ -167,7 +167,7 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
             is_outgoing: _,
         } => {
             app.store
-                .remember_contact_name(&sender, sender_name.as_deref());
+                .remember_envelope_name(&sender, sender_name.as_deref());
             handle_edit_received(
                 app,
                 &conv_id,
@@ -200,7 +200,7 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
             target_timestamp,
         } => {
             app.store
-                .remember_contact_name(&sender, sender_name.as_deref());
+                .remember_envelope_name(&sender, sender_name.as_deref());
             handle_pin_received(app, &conv_id, &sender, target_timestamp, true);
         }
         SignalEvent::UnpinReceived {
@@ -211,7 +211,7 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
             target_timestamp,
         } => {
             app.store
-                .remember_contact_name(&sender, sender_name.as_deref());
+                .remember_envelope_name(&sender, sender_name.as_deref());
             handle_pin_received(app, &conv_id, &sender, target_timestamp, false);
         }
         SignalEvent::PollCreated {
@@ -230,7 +230,7 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
             vote_count,
         } => {
             app.store
-                .remember_contact_name(&voter, voter_name.as_deref());
+                .remember_envelope_name(&voter, voter_name.as_deref());
             handle_poll_vote(
                 app,
                 &conv_id,
@@ -271,9 +271,8 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
                 .unwrap_or(false);
             let conv_name = app
                 .store
-                .contact_names
-                .get(&conv_id)
-                .cloned()
+                .person_name(&conv_id)
+                .map(str::to_string)
                 .unwrap_or_else(|| conv_id.to_string());
             app.store
                 .get_or_create_conversation(&conv_id, &conv_name, is_group, &app.db);
@@ -396,7 +395,7 @@ struct ResolvedMessage {
     /// Original message body used as the desktop-notification preview string.
     /// Read only by [`apply_notification_policy`] when the OS notification fires.
     notification_preview_body: Option<String>,
-    /// Source identity to fold into contact_names / uuid_to_name after the
+    /// Source identity to fold into profile_names / uuid_to_name after the
     /// conversation is created. Only set for incoming messages.
     source_to_remember: Option<ContactIdentity>,
 }
@@ -483,9 +482,8 @@ fn resolve_incoming(app: &App, msg: &SignalMessage) -> Option<ResolvedMessage> {
     let msg_quote = msg.quote.as_ref().map(|(ts, author_phone, body)| {
         let author_display = app
             .store
-            .contact_names
-            .get(author_phone)
-            .cloned()
+            .person_name(author_phone)
+            .map(str::to_string)
             .unwrap_or_else(|| {
                 if *author_phone == app.account {
                     "you".to_string()
@@ -703,14 +701,19 @@ fn track_sync_progress(app: &mut App, r: &ResolvedMessage) {
 
 /// Cache the sender's display name (and UUID -> name mapping when present) so
 /// later events from the same sender resolve correctly even before the contact
-/// list fills in. Must run BEFORE `accept_or_create_conversation` so a
-/// previously-unknown sender does not get misclassified as a message-request.
+/// list fills in.
+///
+/// Display-only (#887): the envelope name goes to `profile_names`, so it
+/// cannot decide `accept_or_create_conversation`'s message-request check.
+/// signal-cli's `sourceName` is a stranger's profile name as readily as a
+/// contact's name. A contact whose first message beats the contact list at
+/// startup is a request until `handle_contact_list` accepts it.
 fn remember_sender_identity(app: &mut App, r: &ResolvedMessage) {
     let Some(identity) = &r.source_to_remember else {
         return;
     };
     app.store
-        .remember_contact_name(&identity.source, identity.source_name.as_deref());
+        .remember_envelope_name(&identity.source, identity.source_name.as_deref());
     if let (Some(uuid), Some(name)) = (&identity.source_uuid, &identity.source_name)
         && !name.is_empty()
     {
@@ -722,8 +725,10 @@ fn remember_sender_identity(app: &mut App, r: &ResolvedMessage) {
 }
 
 /// Ensure a conversation row exists for this message; mark it unaccepted if
-/// it is a new 1:1 from a sender we have no contact record for (which the UI
-/// renders as a message-request prompt). Also keep the conversation's
+/// it is a new 1:1 from a sender who is not in the contact list (which the
+/// UI renders as a message-request prompt). Only a new conversation is
+/// classified: an existing one keeps its stored `accepted`. Also keep the
+/// conversation's
 /// disappearing-message timer in sync with the incoming message's timer.
 ///
 /// Returns the post-mutation `accepted` value -- this is the canonical
@@ -735,6 +740,8 @@ fn accept_or_create_conversation(app: &mut App, r: &ResolvedMessage) -> bool {
     app.store
         .get_or_create_conversation(&r.conv_id, &r.conv_name, r.is_group, &app.db);
 
+    // `contact_names` holds the contact list (plus group names) only;
+    // envelope and profile names live in `profile_names` (#887).
     let is_unaccepted_request = is_new
         && !r.is_outgoing
         && !r.is_group
@@ -744,6 +751,9 @@ fn accept_or_create_conversation(app: &mut App, r: &ResolvedMessage) -> bool {
             conv.accepted = false;
         }
         app.db_warn_visible(app.db.update_accepted(&r.conv_id, false), "update_accepted");
+        // The contact list may be stale: ask the backend to re-read it, so
+        // a sender who is a contact after all gets accepted (#887).
+        app.pending.contacts_refresh = true;
     }
 
     if let Some(conv) = app.store.conversations.get_mut(&r.conv_id)
@@ -931,10 +941,39 @@ fn apply_notification_policy(
     if let Some(c) = app.store.conversations.get_mut(&r.conv_id) {
         c.unread += 1;
     }
-    let is_muted = app.is_muted_at(&r.conv_id, Utc::now());
+    notify_new_messages(
+        app,
+        &NewMessages {
+            conv_id: &r.conv_id,
+            is_group: r.is_group,
+            sender_display: &r.sender_display,
+            preview_body: r.notification_preview_body.as_deref().unwrap_or(""),
+            count: 1,
+        },
+        conv_accepted,
+    );
+}
+
+/// What one new-message notification is about: `count` incoming messages
+/// in one conversation, the newest from `sender_display`.
+struct NewMessages<'a> {
+    conv_id: &'a str,
+    is_group: bool,
+    sender_display: &'a str,
+    preview_body: &'a str,
+    count: usize,
+}
+
+/// The new-message notification rules, shared by a regular incoming
+/// message and a request the contact list promotes (#887): nothing for a
+/// request, a muted or a blocked conversation; during the sync burst the
+/// messages count toward the post-sync digest; otherwise the bell (if
+/// that conversation type notifies) and one desktop notification.
+fn notify_new_messages(app: &mut App, m: &NewMessages, conv_accepted: bool) {
+    let is_muted = app.is_muted_at(m.conv_id, Utc::now());
     let not_muted_or_blocked =
-        conv_accepted && !is_muted && !app.blocked.conversations.contains(&r.conv_id);
-    let type_enabled = if r.is_group {
+        conv_accepted && !is_muted && !app.blocked.conversations.contains(m.conv_id);
+    let type_enabled = if m.is_group {
         app.notifications.notify_group
     } else {
         app.notifications.notify_direct
@@ -944,8 +983,8 @@ fn apply_notification_policy(
         if type_enabled && not_muted_or_blocked {
             *app.sync
                 .suppressed_notifications
-                .entry(r.conv_id.clone())
-                .or_insert(0) += 1;
+                .entry(m.conv_id.to_string())
+                .or_insert(0) += m.count;
         }
         return;
     }
@@ -955,19 +994,18 @@ fn apply_notification_policy(
     }
     if app.notifications.desktop_notifications && not_muted_or_blocked && !app.lock.hides_activity()
     {
-        let notif_body = r.notification_preview_body.as_deref().unwrap_or("");
-        let notif_group = if r.is_group {
+        let notif_group = if m.is_group {
             app.store
                 .conversations
-                .get(&r.conv_id)
+                .get(m.conv_id)
                 .map(|c| c.name.clone())
         } else {
             None
         };
         show_desktop_notification(
-            &r.sender_display,
-            notif_body,
-            r.is_group,
+            m.sender_display,
+            m.preview_body,
+            m.is_group,
             notif_group.as_deref(),
             app.notifications.notification_preview,
         );
@@ -1104,9 +1142,8 @@ pub(super) fn handle_system_message(
         .unwrap_or(false);
     let conv_name = app
         .store
-        .contact_names
-        .get(conv_id)
-        .cloned()
+        .person_name(conv_id)
+        .map(str::to_string)
         .unwrap_or_else(|| conv_id.to_string());
     app.store
         .get_or_create_conversation(conv_id, &conv_name, is_group, &app.db);
@@ -1155,16 +1192,15 @@ fn handle_reaction(
     // Find the message in memory and update reactions.
     // Pre-resolve names to avoid borrow conflict with app.store.conversations.
     let account = &app.account;
-    let target_display = app.store.contact_names.get(target_author).cloned();
+    let target_display = app.store.person_name(target_author).map(str::to_string);
     // Resolve sender phone number to display name for rendering
     let is_self = sender == app.account;
     let sender_display = if is_self {
         "you".to_string()
     } else {
         app.store
-            .contact_names
-            .get(sender)
-            .cloned()
+            .person_name(sender)
+            .map(str::to_string)
             .unwrap_or_else(|| sender.to_string())
     };
     if let Some(conv) = app.store.conversations.get_mut(conv_id) {
@@ -1256,8 +1292,7 @@ fn sender_may_mutate(app: &App, conv_id: &str, target_timestamp: i64, sender: &s
         // Rows from before the sender_id column (schema v6), and demo data,
         // carry only the display name: keep the old name match for those,
         // as message_author_id does for reaction targets.
-        msg_sender == sender
-            || app.store.contact_names.get(sender).map(String::as_str) == Some(msg_sender)
+        msg_sender == sender || app.store.person_name(sender) == Some(msg_sender)
     };
     let in_memory = app.store.conversations.get(conv_id).is_some_and(|conv| {
         conv.messages.iter().any(|m| {
@@ -1427,9 +1462,13 @@ fn handle_pin_received(
     target_timestamp: i64,
     pinned: bool,
 ) {
-    if let Some(conv) = app.store.conversations.get_mut(conv_id)
-        && let Some(idx) = conv.find_msg_idx(target_timestamp)
-    {
+    // A pin targets a message, so without a conversation there is nothing
+    // to pin. Don't let the system message below create one: it would be
+    // an accepted 1:1 with a stranger, skipping the request gate (#887).
+    let Some(conv) = app.store.conversations.get_mut(conv_id) else {
+        return;
+    };
+    if let Some(idx) = conv.find_msg_idx(target_timestamp) {
         conv.messages[idx].is_pinned = pinned;
     }
     app.db_warn_visible(
@@ -1441,9 +1480,8 @@ fn handle_pin_received(
         "you".to_string()
     } else {
         app.store
-            .contact_names
-            .get(sender)
-            .cloned()
+            .person_name(sender)
+            .map(str::to_string)
             .unwrap_or_else(|| sender.to_string())
     };
     let action = if pinned { "pinned" } else { "unpinned" };
@@ -1652,6 +1690,61 @@ fn handle_user_status_list(app: &mut App, statuses: Vec<crate::signal::types::Us
     app.join_conversation(&format!("@{handle}"));
 }
 
+/// A 1:1 request the contact list just accepted (#887) gets what its
+/// messages were denied while it was a request. A request is one from its
+/// creation, so that is every incoming message in it.
+///
+/// - Open: the user saw them, so no notification; the read receipts that
+///   were withheld go out now (same gates as any receipt). Messages that
+///   arrived during the sync burst are left to `end_sync`, as for any
+///   open conversation; only those already marked read are sent here.
+/// - Not open, with unread messages: one new-message notification for
+///   them all, through the regular rules, naming the newest. During the
+///   sync burst they join the post-sync digest instead, as a contact's
+///   backlog messages do.
+fn catch_up_promoted_request(app: &mut App, conv_id: &str) {
+    if app.active_conversation.as_deref() == Some(conv_id) {
+        let read_to = app.store.last_read_index.get(conv_id).copied().unwrap_or(0);
+        app.queue_withheld_read_receipts(conv_id, read_to);
+        return;
+    }
+    let Some(conv) = app.store.conversations.get(conv_id) else {
+        return;
+    };
+    if conv.unread == 0 {
+        return;
+    }
+    // The newest incoming message, by its body row: a message with
+    // attachments is a body row plus one row per attachment, and the
+    // regular notification previews the body (empty when there is none).
+    let incoming = |m: &&DisplayMessage| !m.is_outgoing() && !m.is_system && !m.is_deleted;
+    let Some(newest) = conv.messages.iter().rev().find(incoming) else {
+        return;
+    };
+    let preview = conv
+        .messages
+        .iter()
+        .rev()
+        .filter(incoming)
+        .take_while(|m| m.timestamp_ms == newest.timestamp_ms && m.sender_id == newest.sender_id)
+        .find(|m| !m.is_attachment)
+        .map(|m| m.body.clone())
+        .unwrap_or_default();
+    let sender = newest.sender.clone();
+    let count = conv.unread;
+    notify_new_messages(
+        app,
+        &NewMessages {
+            conv_id,
+            is_group: false,
+            sender_display: &sender,
+            preview_body: &preview,
+            count,
+        },
+        true,
+    );
+}
+
 fn handle_contact_list(app: &mut App, contacts: Vec<Contact>) {
     app.loading = false;
     app.startup_status.clear();
@@ -1750,6 +1843,7 @@ fn handle_contact_list(app: &mut App, contacts: Vec<Contact>) {
         if let Some(conv) = app.store.conversations.get_mut(&id) {
             conv.accepted = true;
             db_warn(app.db.update_accepted(&id, true), "update_accepted");
+            catch_up_promoted_request(app, &id);
         }
     }
 
@@ -1849,13 +1943,10 @@ fn handle_group_list(app: &mut App, groups: Vec<Group>) {
         }
         // Populate UUID->name from group members (phone->uuid + phone->name)
         for (phone, uuid) in &group.member_uuids {
-            if let Some(name) = app.store.contact_names.get(phone)
+            if let Some(name) = app.store.person_name(phone).map(str::to_string)
                 && !name.is_empty()
             {
-                app.store
-                    .uuid_to_name
-                    .entry(uuid.clone())
-                    .or_insert_with(|| name.clone());
+                app.store.uuid_to_name.entry(uuid.clone()).or_insert(name);
             }
         }
         // Store group for @mention member lookup

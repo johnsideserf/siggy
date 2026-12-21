@@ -4,6 +4,44 @@
 
 use crate::signal::types::*;
 
+/// `given family`, either alone, or `None` when both are blank: how
+/// signal-cli joins contact, nickname and profile name parts.
+fn join_name_parts(given: Option<&str>, family: Option<&str>) -> Option<String> {
+    let given = given.map(str::trim).filter(|s| !s.is_empty());
+    let family = family.map(str::trim).filter(|s| !s.is_empty());
+    match (given, family) {
+        (Some(g), Some(f)) => Some(format!("{g} {f}")),
+        (Some(one), None) | (None, Some(one)) => Some(one.to_string()),
+        (None, None) => None,
+    }
+}
+
+fn str_field<'a>(obj: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    obj.get(key).and_then(|v| v.as_str())
+}
+
+/// The name the user gave a listContacts entry (signal-cli 0.14.10
+/// `JsonContact`): the nickname (`nickGivenName`/`nickFamilyName`), else
+/// the contact name (`name`, signal-cli's given + family join). A legacy
+/// top-level `contactName` is read last. `None` when the user named them
+/// nothing.
+fn contact_assigned_name(obj: &serde_json::Value) -> Option<String> {
+    join_name_parts(
+        str_field(obj, "nickGivenName"),
+        str_field(obj, "nickFamilyName"),
+    )
+    .or_else(|| join_name_parts(str_field(obj, "name"), None))
+    .or_else(|| join_name_parts(str_field(obj, "contactName"), None))
+}
+
+/// The person's own Signal profile name: the nested `profile` object's
+/// given + family name, else a legacy top-level `profileName`.
+fn profile_display_name(obj: &serde_json::Value) -> Option<String> {
+    obj.get("profile")
+        .and_then(|p| join_name_parts(str_field(p, "givenName"), str_field(p, "familyName")))
+        .or_else(|| join_name_parts(str_field(obj, "profileName"), None))
+}
+
 pub fn parse_rpc_result(
     method: &str,
     result: &serde_json::Value,
@@ -28,17 +66,27 @@ pub fn parse_rpc_result(
             let contacts: Vec<Contact> = arr
                 .iter()
                 .filter_map(|obj| {
+                    // signal-cli lists every recipient its contact filter
+                    // passes, which a stranger who sent one timed message
+                    // also passes (RecipientStore.SQL_IS_CONTACT). Keep only
+                    // contacts: a contact-assigned name, or profile sharing
+                    // (an accepted chat, here or on another device), or a
+                    // request becomes accepted at the next sync (#887).
+                    let contact_name = contact_assigned_name(obj);
+                    let profile_sharing = obj
+                        .get("profileSharing")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if contact_name.is_none() && !profile_sharing {
+                        return None;
+                    }
                     let number = obj
                         .get("number")
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string());
-                    let name = obj
-                        .get("profileName")
-                        .and_then(|v| v.as_str())
-                        .or_else(|| obj.get("contactName").and_then(|v| v.as_str()))
-                        .or_else(|| obj.get("name").and_then(|v| v.as_str()))
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_string());
+                    // Contact name first, profile name as the fallback: the
+                    // order signal-cli's own `sourceName` uses (#887).
+                    let name = contact_name.or_else(|| profile_display_name(obj));
                     let uuid = obj
                         .get("uuid")
                         .and_then(|v| v.as_str())
