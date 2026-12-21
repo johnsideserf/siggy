@@ -120,6 +120,10 @@ a lot of progress.
 - **A group saved as a 1:1 chat is corrected** when the group list arrives,
   so messages to it go to the group again
   ([#897](https://github.com/johnsideserf/siggy/issues/897)).
+- **Request chats keep their name after a restart.** A chat that held only a
+  missed call or a timer change lost its name on restart and showed as a
+  bare `?` in the sidebar. Names already lost this way are restored
+  ([#911](https://github.com/johnsideserf/siggy/pull/911)).
 
 ### Upgrading and downgrading
 
