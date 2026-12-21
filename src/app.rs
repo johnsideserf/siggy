@@ -2579,25 +2579,28 @@ impl App {
 
         // Fix 1:1 conversations still named as phone numbers: scan message senders
         // for a real display name (from source_name in previous sessions).
+        // Also repair a 1:1 an earlier version renamed to '' from a system
+        // row's empty sender: the history's name if any, else the id, which
+        // the contact sync and this pass can still improve later.
         for conv in self.store.conversations.values_mut() {
-            if !conv.is_group && conv.name == conv.id && conv.name.starts_with('+') {
-                // Find the most recent non-"you" sender with a real name
-                if let Some(name) = conv
-                    .messages
-                    .iter()
-                    .rev()
-                    .find(|m| {
-                        m.sender != "you" && m.sender != conv.id && !m.sender.starts_with('+')
-                    })
-                    .map(|m| m.sender.clone())
-                {
-                    db_warn(
-                        self.db.upsert_conversation(&conv.id, &name, false),
-                        "upsert_conversation",
-                    );
-                    conv.name = name;
-                }
+            if conv.is_group {
+                continue;
             }
+            let blank = conv.name.is_empty();
+            let number_named = conv.name == conv.id && conv.name.starts_with('+');
+            if !blank && !number_named {
+                continue;
+            }
+            let name = match conv.sender_name_from_history() {
+                Some(name) => name.to_string(),
+                None if blank => conv.id.clone(),
+                None => continue,
+            };
+            db_warn(
+                self.db.upsert_conversation(&conv.id, &name, false),
+                "upsert_conversation",
+            );
+            conv.name = name;
         }
 
         Ok(())
