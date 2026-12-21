@@ -694,6 +694,10 @@ pub struct ConversationStore {
     pub conversation_order: Vec<String>,
     /// Contact/group name lookup (number/id → display name).
     pub contact_names: HashMap<String, String>,
+    /// Signal profile names of non-contacts (id → name; native only, U16
+    /// PR D). A display fallback after `contact_names`, never a contact:
+    /// message-request classification and auto-accept ignore it.
+    pub profile_names: HashMap<String, String>,
     /// UUID → display name mapping (built from contact list).
     pub uuid_to_name: HashMap<String, String>,
     /// Phone number → UUID mapping (for sending mentions).
@@ -721,6 +725,7 @@ impl ConversationStore {
             conversations: HashMap::new(),
             conversation_order: Vec::new(),
             contact_names: HashMap::new(),
+            profile_names: HashMap::new(),
             uuid_to_name: HashMap::new(),
             number_to_uuid: HashMap::new(),
             usernames: HashMap::new(),
@@ -911,6 +916,15 @@ impl ConversationStore {
                 .entry(id.to_string())
                 .or_insert_with(|| name.to_string());
         }
+    }
+
+    /// Display name for a person: their contact name, else their profile
+    /// name (U16 PR D). Callers add their own last-resort fallback.
+    pub fn person_name(&self, id: &str) -> Option<&str> {
+        self.contact_names
+            .get(id)
+            .or_else(|| self.profile_names.get(id))
+            .map(String::as_str)
     }
 
     /// Move a conversation to the top of the sidebar order.
@@ -1113,7 +1127,11 @@ impl ConversationStore {
             }
         }
 
-        // Merge contact_names on top (takes priority)
+        // Then profile names (U16 PR D), then contact_names on top: a
+        // contact name beats a profile name.
+        for (id, name) in &self.profile_names {
+            phone_to_name.insert(id.clone(), name.clone());
+        }
         for (phone, name) in &self.contact_names {
             phone_to_name.insert(phone.clone(), name.clone());
         }

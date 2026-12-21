@@ -528,6 +528,7 @@ mod tests {
                 group_id: None,
             },
             SignalEvent::ContactList(vec![]),
+            SignalEvent::ProfileNames(vec![]),
             SignalEvent::GroupList(vec![]),
         ] {
             assert!(

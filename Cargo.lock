@@ -3155,7 +3155,7 @@ dependencies = [
 [[package]]
 name = "presage"
 version = "0.8.0-dev"
-source = "git+https://github.com/whisperfish/presage?rev=63482efd0cbdc0780baf0650517c7d55f1cac05d#63482efd0cbdc0780baf0650517c7d55f1cac05d"
+source = "git+https://github.com/johnsideserf/presage?rev=b8ce61b4fc589419b9df3e442310d5566aa99e75#b8ce61b4fc589419b9df3e442310d5566aa99e75"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3177,7 +3177,7 @@ dependencies = [
 [[package]]
 name = "presage-store-sqlite"
 version = "0.8.0-dev"
-source = "git+https://github.com/whisperfish/presage?rev=63482efd0cbdc0780baf0650517c7d55f1cac05d#63482efd0cbdc0780baf0650517c7d55f1cac05d"
+source = "git+https://github.com/johnsideserf/presage?rev=b8ce61b4fc589419b9df3e442310d5566aa99e75#b8ce61b4fc589419b9df3e442310d5566aa99e75"
 dependencies = [
  "async-trait",
  "bytes",

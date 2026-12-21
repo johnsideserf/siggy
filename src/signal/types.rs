@@ -313,6 +313,9 @@ pub enum SignalEvent {
         read_messages: Vec<(String, i64)>,
     },
     ContactList(Vec<Contact>),
+    /// Profile names for non-contacts (native only, U16 PR D). Never
+    /// journaled: re-emitted from the store at every session start.
+    ProfileNames(Vec<ProfileNameEntry>),
     GroupList(Vec<Group>),
     IdentityList(Vec<IdentityInfo>),
     /// getUserStatus response: registration status per queried recipient,
@@ -445,6 +448,7 @@ impl SignalEvent {
                 format!("ReadSyncReceived(count={})", read_messages.len(),)
             }
             Self::ContactList(contacts) => format!("ContactList(count={})", contacts.len()),
+            Self::ProfileNames(names) => format!("ProfileNames(count={})", names.len()),
             Self::GroupList(groups) => format!("GroupList(count={})", groups.len()),
             Self::IdentityList(ids) => format!("IdentityList(count={})", ids.len()),
             Self::UserStatusList(statuses) => {
@@ -634,6 +638,21 @@ impl Contact {
     pub fn key(&self) -> Option<&str> {
         self.number.as_deref().or(self.uuid.as_deref())
     }
+}
+
+/// A Signal profile name for someone who is not a synced contact (U16 PR
+/// D, #643): group members and message-request senders. Display-only: it
+/// names the conversation and the sender's rows, but unlike a contact
+/// name it never makes the person a known contact, so a request stays a
+/// request. Only the native backend produces these (signal-cli names such
+/// people itself in `sourceName`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileNameEntry {
+    /// Conversation/map key in KTD-6 form: E.164 when known, else the ACI.
+    pub id: String,
+    /// The ACI uuid, for mention resolution.
+    pub uuid: String,
+    pub name: String,
 }
 
 /// One entry of a getUserStatus response (#612). `recipient` echoes the

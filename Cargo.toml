@@ -83,17 +83,19 @@ ureq = "3.3.0"
 # Native engine deps (#642 U9), active only under `native-backend`. Pinned to
 # the spike-validated rev (#639 findings): main HEAD of 2026-07-07 (63482efd),
 # the first rev with the merged linking fix (upstream presage PR #421,
-# required against Signal mobile 8.17+). default-features = false keeps CDSI
+# required against Signal mobile 8.17+). Now John's fork (branch
+# siggy-pin): 63482efd + widened libsqlite3-sys (#776) + no contact
+# overwrite on first sight (#878). default-features = false keeps CDSI
 # (and its boring/cmake tree) out. Build prereq: protoc on PATH.
 [dependencies.presage]
-git = "https://github.com/whisperfish/presage"
-rev = "63482efd0cbdc0780baf0650517c7d55f1cac05d"
+git = "https://github.com/johnsideserf/presage"
+rev = "b8ce61b4fc589419b9df3e442310d5566aa99e75"
 default-features = false
 optional = true
 
 [dependencies.presage-store-sqlite]
-git = "https://github.com/whisperfish/presage"
-rev = "63482efd0cbdc0780baf0650517c7d55f1cac05d"
+git = "https://github.com/johnsideserf/presage"
+rev = "b8ce61b4fc589419b9df3e442310d5566aa99e75"
 default-features = false
 optional = true
 

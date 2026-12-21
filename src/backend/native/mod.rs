@@ -15,6 +15,7 @@ pub mod attachments;
 pub mod journal;
 pub mod linking;
 pub mod outgoing;
+pub mod profiles;
 pub mod receive;
 pub mod runtime;
 pub mod send;

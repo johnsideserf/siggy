@@ -758,8 +758,8 @@ fn draw_messages(frame: &mut Frame, app: &mut App, area: Rect) {
                 senders
                     .keys()
                     .map(|sender| {
-                        if let Some(name) = app.store.contact_names.get(sender) {
-                            name.clone()
+                        if let Some(name) = app.store.person_name(sender) {
+                            name.to_string()
                         } else if let Some(conv) = app.store.conversations.get(sender) {
                             conv.name.clone()
                         } else {

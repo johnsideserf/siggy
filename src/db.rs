@@ -701,6 +701,40 @@ impl Database {
         Ok(())
     }
 
+    /// Rename senders' message rows (U16 PR D). Each `(sender_id, stale,
+    /// name)`: rows from `sender_id` whose stored label is one of `stale`
+    /// (the uuid fragment a nameless sender got, or an earlier profile
+    /// name) take `name`; labels from any other source are left alone.
+    /// One statement for the whole batch, so a session start naming a big
+    /// group roster scans `messages` once, not once per member. Returns
+    /// the rows changed.
+    pub fn relabel_senders(&self, relabels: &[(String, Vec<String>, String)]) -> Result<usize> {
+        let rows: Vec<[&str; 3]> = relabels
+            .iter()
+            .flat_map(|(sender_id, stale, name)| {
+                stale
+                    .iter()
+                    .map(move |old| [sender_id.as_str(), old.as_str(), name.as_str()])
+            })
+            .collect();
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let json = serde_json::to_string(&rows)?;
+        let changed = self.conn.execute(
+            "UPDATE messages SET sender = r.new
+             FROM (SELECT json_extract(value, '$[0]') AS sid,
+                          json_extract(value, '$[1]') AS old,
+                          json_extract(value, '$[2]') AS new
+                   FROM json_each(?1)) AS r
+             WHERE messages.sender_id = r.sid
+               AND messages.sender = r.old
+               AND messages.is_system = 0",
+            params![json],
+        )?;
+        Ok(changed)
+    }
+
     pub fn update_accepted(&self, id: &str, accepted: bool) -> Result<()> {
         self.conn.execute(
             "UPDATE conversations SET accepted = ?2 WHERE id = ?1",
