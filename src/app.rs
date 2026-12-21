@@ -3450,32 +3450,6 @@ impl App {
         crate::handlers::keys::handle_poll_vote_key(self, code)
     }
 
-    /// Prepare outgoing mentions: replace @Name with U+FFFC and compute UTF-16 offsets.
-    /// Returns (wire_body, mentions_for_rpc).
-    pub(crate) fn prepare_outgoing_mentions(&self, text: &str) -> (String, Vec<(usize, String)>) {
-        if self.autocomplete.pending_mentions.is_empty() {
-            return (text.to_string(), Vec::new());
-        }
-
-        // Each pick's own `@Name`, in text order (#876); a pick without a
-        // uuid has nothing to mention and stays text on the wire.
-        let mut wire = String::with_capacity(text.len());
-        let mut mentions: Vec<(usize, String)> = Vec::new();
-        let mut copied = 0;
-        for (start, end, pick) in self.autocomplete.picked_mention_spans(text, 0) {
-            let Some(uuid) = &self.autocomplete.pending_mentions[pick].1 else {
-                continue;
-            };
-            wire.push_str(&text[copied..start]);
-            mentions.push((wire.encode_utf16().count(), uuid.clone()));
-            wire.push('\u{FFFC}');
-            copied = end;
-        }
-        wire.push_str(&text[copied..]);
-
-        (wire, mentions)
-    }
-
     /// Handle a line of user input; returns Some((conv_id, body, is_group, local_ts_ms)) if we need to send a message
     pub fn handle_input(&mut self) -> Option<SendRequest> {
         crate::handlers::input::handle_input(self)
