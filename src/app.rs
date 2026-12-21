@@ -181,6 +181,7 @@ impl App {
         let expires_in_seconds = msg.expires_in_seconds;
         let expiration_start_ms = msg.expiration_start_ms;
         let style_ranges = msg.style_ranges.clone();
+        let is_attachment = msg.is_attachment;
 
         if !self.store.conversations.contains_key(conv_id) {
             return None;
@@ -228,6 +229,7 @@ impl App {
                 expiration_start_ms,
                 entry_seq,
                 &style_ranges,
+                is_attachment,
             )
         };
         let was_duplicate = matches!(db_result, Ok(None));

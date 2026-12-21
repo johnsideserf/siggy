@@ -19,6 +19,7 @@ use crate::app::{
     is_in_rect,
 };
 use crate::autocomplete::AutocompleteMode;
+use crate::db::RowAuthor;
 use crate::domain::{EmojiPickerAction, EmojiPickerSource, PaletteItem};
 use crate::input::{next_char_pos, prev_char_pos};
 use crate::keybindings::{self, BindingMode, KeyAction};
@@ -2190,18 +2191,10 @@ pub fn handle_delete_confirm_key(app: &mut App, code: KeyCode) -> Option<SendReq
             let msg = conv.messages.get(index)?;
             let is_outgoing = msg.is_outgoing();
             let target_timestamp = msg.timestamp_ms;
+            let author = RowAuthor::of_row(msg);
 
             // Apply local delete
-            let conv = app.store.conversations.get_mut(&conv_id)?;
-            let msg = conv.messages.get_mut(index)?;
-            msg.is_deleted = true;
-            msg.body = "[deleted]".to_string();
-            msg.style_ranges.clear();
-            msg.reactions.clear();
-            app.db_warn_visible(
-                app.db.mark_message_deleted(&conv_id, target_timestamp),
-                "mark_message_deleted",
-            );
+            delete_message_locally(app, &conv_id, target_timestamp, &author);
 
             // Send remote delete only for outgoing messages
             if is_outgoing {
@@ -2224,17 +2217,9 @@ pub fn handle_delete_confirm_key(app: &mut App, code: KeyCode) -> Option<SendReq
                 .unwrap_or_else(|| conv.messages.len().saturating_sub(1));
             let msg = conv.messages.get(index)?;
             let target_timestamp = msg.timestamp_ms;
+            let author = RowAuthor::of_row(msg);
 
-            let conv = app.store.conversations.get_mut(&conv_id)?;
-            let msg = conv.messages.get_mut(index)?;
-            msg.is_deleted = true;
-            msg.body = "[deleted]".to_string();
-            msg.style_ranges.clear();
-            msg.reactions.clear();
-            app.db_warn_visible(
-                app.db.mark_message_deleted(&conv_id, target_timestamp),
-                "mark_message_deleted",
-            );
+            delete_message_locally(app, &conv_id, target_timestamp, &author);
             None
         }
         KeyCode::Char('n') | KeyCode::Esc => {
@@ -2243,6 +2228,22 @@ pub fn handle_delete_confirm_key(app: &mut App, code: KeyCode) -> Option<SendReq
         }
         _ => None,
     }
+}
+
+/// Tombstone every row of the focused message (text + attachments) in
+/// memory and in the DB, the same rows on both sides: another sender's
+/// message in the same millisecond stays (#866).
+fn delete_message_locally(app: &mut App, conv_id: &str, target_timestamp: i64, author: &RowAuthor) {
+    if let Some(conv) = app.store.conversations.get_mut(conv_id) {
+        for m in conv.message_rows_mut(target_timestamp, author, false) {
+            m.tombstone();
+        }
+    }
+    app.db_warn_visible(
+        app.db
+            .mark_message_deleted(conv_id, target_timestamp, author),
+        "mark_message_deleted",
+    );
 }
 
 /// Handle a key press in the delete-conversation confirmation overlay.
