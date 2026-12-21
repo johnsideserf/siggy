@@ -971,6 +971,137 @@ fn load_from_db_demotes_stale_sending_to_failed(mut app: App) {
     );
 }
 
+// --- Load-time 1:1 naming from message history ---
+
+/// Store one incoming row in `conv_id`, as the receive path writes it.
+fn insert_named_row(
+    app: &App,
+    conv_id: &str,
+    sender: &str,
+    sender_id: &str,
+    is_system: bool,
+    ts: i64,
+) {
+    app.db
+        .insert_message_full(
+            conv_id,
+            sender,
+            "2026-03-01T00:00:00Z",
+            "body",
+            is_system,
+            None,
+            ts,
+            sender_id,
+            None,
+            None,
+            None,
+            0,
+            0,
+            0,
+            &[],
+            false,
+        )
+        .unwrap();
+}
+
+/// A stranger's missed call opens a request whose only row is a system
+/// row, stored with an empty sender. A restart must not rename the chat
+/// to that empty sender (it showed as a blank sidebar entry).
+#[test]
+fn system_row_only_request_keeps_its_name_across_restart() {
+    let (mut app, db_path) = app_with_file_db();
+    let config_path = db_path.parent().unwrap().join("config.toml");
+    app.handle_signal_event(SignalEvent::SystemMessage {
+        conv_id: "+15554440004".to_string(),
+        is_group: false,
+        body: "Missed voice call".to_string(),
+        timestamp: chrono::DateTime::from_timestamp_millis(1_700_000_000_000).unwrap(),
+        timestamp_ms: 1_700_000_000_000,
+    });
+    assert!(
+        !app.store.conversations["+15554440004"].accepted,
+        "a request"
+    );
+    drop(app);
+
+    let db = Database::open(&db_path).expect("reopen file db");
+    let mut app = App::new("+10000000000".to_string(), db, &config_path);
+    app.load_from_db().unwrap();
+    assert_eq!(app.store.conversations["+15554440004"].name, "+15554440004");
+    assert_eq!(db_conversation(&app, "+15554440004").name, "+15554440004");
+}
+
+/// Rows that name no one never become a 1:1's name: system rows (empty
+/// sender), #904's unknown-sender placeholder and pre-#904 "unknown" rows.
+#[rstest]
+#[case::system_row("", "", true)]
+#[case::unknown_sender_placeholder(crate::conversation_store::UNKNOWN_SENDER, "", false)]
+#[case::pre_904_unknown("unknown", crate::conversation_store::PRE_904_UNKNOWN_SENDER_ID, false)]
+fn number_named_conversation_ignores_nameless_rows(
+    mut app: App,
+    #[case] sender: &str,
+    #[case] sender_id: &str,
+    #[case] is_system: bool,
+) {
+    app.db
+        .upsert_conversation("+15550001111", "+15550001111", false)
+        .unwrap();
+    insert_named_row(&app, "+15550001111", sender, sender_id, is_system, 1000);
+    app.load_from_db().unwrap();
+    assert_eq!(app.store.conversations["+15550001111"].name, "+15550001111");
+    assert_eq!(db_conversation(&app, "+15550001111").name, "+15550001111");
+}
+
+/// The rename still works: a chat named by its number takes the newest
+/// real sender name, even when a system row is newer.
+#[rstest]
+fn number_named_conversation_takes_newest_sender_name(mut app: App) {
+    app.db
+        .upsert_conversation("+15550001111", "+15550001111", false)
+        .unwrap();
+    insert_named_row(
+        &app,
+        "+15550001111",
+        "Old Name",
+        "+15550001111",
+        false,
+        1000,
+    );
+    insert_named_row(&app, "+15550001111", "Sam", "+15550001111", false, 2000);
+    insert_named_row(&app, "+15550001111", "", "", true, 3000);
+    app.load_from_db().unwrap();
+    assert_eq!(app.store.conversations["+15550001111"].name, "Sam");
+    assert_eq!(db_conversation(&app, "+15550001111").name, "Sam");
+}
+
+/// Existing users: a 1:1 an earlier version already blanked (stored name
+/// '') is repaired on load, to the newest real sender name, else its id
+/// (which the contact sync and this pass can improve later). Uuid-keyed
+/// chats (#612) are repaired too.
+#[rstest]
+#[case::system_rows_only("+15554440003", None, "+15554440003")]
+#[case::with_named_message("+15554440001", Some("Stranger One"), "Stranger One")]
+#[case::uuid_keyed(
+    "44444444-0001-4000-8000-000000000001",
+    None,
+    "44444444-0001-4000-8000-000000000001"
+)]
+fn blanked_one_to_one_name_is_repaired(
+    mut app: App,
+    #[case] conv_id: &str,
+    #[case] sender_name: Option<&str>,
+    #[case] expected: &str,
+) {
+    app.db.upsert_conversation(conv_id, "", false).unwrap();
+    if let Some(name) = sender_name {
+        insert_named_row(&app, conv_id, name, conv_id, false, 1000);
+    }
+    insert_named_row(&app, conv_id, "", "", true, 2000);
+    app.load_from_db().unwrap();
+    assert_eq!(app.store.conversations[conv_id].name, expected);
+    assert_eq!(db_conversation(&app, conv_id).name, expected);
+}
+
 // Reproduces #486: when backend dispatch fails locally (stdin channel closed),
 // no SendFailed event will ever arrive, so the dispatcher calls
 // mark_send_failed directly. It must update memory and the DB.

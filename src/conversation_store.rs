@@ -683,6 +683,28 @@ impl Conversation {
         }
     }
 
+    /// The newest display name an incoming row of this 1:1 carries, for
+    /// naming a chat still labelled by its number. Only a row that names
+    /// a person counts: never a system row (stored with an empty sender),
+    /// our own rows, #904's [`UNKNOWN_SENDER`] placeholder or a pre-#904
+    /// "unknown" row ([`is_unknown_sender`]), and never the raw id or a
+    /// phone number.
+    pub fn sender_name_from_history(&self) -> Option<&str> {
+        self.messages
+            .iter()
+            .rev()
+            .find(|m| {
+                !m.is_system
+                    && !m.is_outgoing()
+                    && !m.sender.is_empty()
+                    && m.sender != self.id
+                    && !m.sender.starts_with('+')
+                    && m.sender != UNKNOWN_SENDER
+                    && !is_unknown_sender(&m.sender, &m.sender_id)
+            })
+            .map(|m| m.sender.as_str())
+    }
+
     /// Binary-search for a message by timestamp (messages are sorted by `timestamp_ms`).
     pub fn find_msg_idx(&self, ts: i64) -> Option<usize> {
         let end = self.messages.partition_point(|m| m.timestamp_ms <= ts);
