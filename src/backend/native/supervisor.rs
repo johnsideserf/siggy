@@ -1400,6 +1400,103 @@ mod tests {
         assert_eq!(rig.delivery_receipts().await, vec![(uuid(ALICE), vec![2])]);
     }
 
+    // --- sync messages are only valid from our own account ---
+
+    /// The same item, addressed to our PNI instead of our ACI.
+    fn to_our_pni(item: Received) -> Received {
+        use presage::libsignal_service::protocol::Pni;
+        let Received::Content(mut content) = item else {
+            unreachable!("content items only");
+        };
+        content.metadata.destination = Pni::from(uuid(BOB)).into();
+        Received::Content(content)
+    }
+
+    /// A transcript, read sync, delete-for-me and request response, as our
+    /// own devices send them.
+    fn sync_items(sender: &str) -> Vec<Received> {
+        use proto::sync_message::delete_for_me::MessageDeletes;
+        let delete_for_me = proto::SyncMessage {
+            delete_for_me: Some(proto::sync_message::DeleteForMe {
+                message_deletes: vec![MessageDeletes {
+                    conversation: Some(proto::ConversationIdentifier {
+                        identifier: Some(
+                            proto::conversation_identifier::Identifier::ThreadServiceId(
+                                ALICE.into(),
+                            ),
+                        ),
+                    }),
+                    messages: vec![proto::AddressableMessage {
+                        author: Some(proto::addressable_message::Author::AuthorServiceId(
+                            ALICE.into(),
+                        )),
+                        sent_timestamp: Some(1),
+                    }],
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let read = proto::SyncMessage {
+            read: vec![proto::sync_message::Read {
+                sender_aci: Some(ALICE.into()),
+                timestamp: Some(1),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let request_response = proto::SyncMessage {
+            message_request_response: Some(proto::sync_message::MessageRequestResponse {
+                thread_aci: Some(ALICE.into()),
+                r#type: Some(proto::sync_message::message_request_response::Type::Accept as i32),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        vec![
+            item(sender, 10, own_transcript(ALICE, text(10))),
+            item(sender, 11, read),
+            item(sender, 12, delete_for_me),
+            item(sender, 13, request_response),
+        ]
+    }
+
+    /// Sync messages from another account, here addressed to our PNI, never
+    /// reach the app or the journal, and are never acked.
+    #[tokio::test]
+    async fn sync_messages_from_another_account_are_dropped_before_journal() {
+        let mut rig = Rig::new(&[]);
+        for item in sync_items(ALICE) {
+            rig.feed(to_our_pni(item)).await;
+        }
+        assert!(rig.events().is_empty(), "nothing reaches the app");
+        assert_eq!(rig.journal_rows(), 0, "nothing journaled, nothing replays");
+        assert_eq!(rig.delivery_receipts().await, vec![], "nothing acked");
+    }
+
+    /// The same sync messages from our own account still arrive and are
+    /// journaled (the request response is not mapped on receive yet).
+    #[tokio::test]
+    async fn sync_messages_from_our_own_account_still_arrive() {
+        let mut rig = Rig::new(&[]);
+        for item in sync_items(OWN) {
+            rig.feed(item).await;
+        }
+        let events = rig.events();
+        assert!(
+            matches!(
+                &events[..],
+                [
+                    SignalEvent::MessageReceived(m),
+                    SignalEvent::ReadSyncReceived { .. },
+                    SignalEvent::DeleteForMeReceived { .. },
+                ] if m.is_outgoing
+            ),
+            "got {events:?}"
+        );
+        assert_eq!(rig.journal_rows(), 3);
+    }
+
     // --- U16 PR D: profile names for non-contacts ---
 
     use super::super::profiles::{self, KeyBytes, ProfileResult, Repair, fixtures as fx};
