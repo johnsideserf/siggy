@@ -165,11 +165,14 @@ impl Backend for NativeBackend {
         false
     }
 
-    /// No safe block sync at the pinned rev (U16 PR C, OPTION 1): presage
-    /// stores no blocked list, the storage service is read-only, and
-    /// `SyncMessage.Blocked` replaces the whole list - which would unblock
-    /// everything blocked on the phone. Blocks stay on this device; the
-    /// engine drops blocked traffic itself (see [`supervisor`]).
+    /// No safe block sync (U16 PR C, OPTION 1): the storage service is
+    /// read-only to presage, and `SyncMessage.Blocked` replaces the whole
+    /// list - which would unblock everything blocked on the phone. Blocks
+    /// stay on this device; the engine drops blocked traffic itself (see
+    /// [`supervisor`]). Since #777 presage also keeps the phone's blocked
+    /// flags from the storage service and silently drops traffic from
+    /// those contacts and groups before siggy sees it; siggy's own block
+    /// list is not written there (follow-up, not handled yet).
     fn supports_block_sync(&self) -> bool {
         false
     }

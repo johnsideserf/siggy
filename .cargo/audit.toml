@@ -6,10 +6,4 @@
 # without one.
 
 [advisories]
-ignore = [
-    # libcrux-sha3 / libcrux-secrets, native backend only (not in release
-    # builds). Fixed by bumping the pinned presage rev. Tracked in #777.
-    "RUSTSEC-2026-0207",
-    "RUSTSEC-2026-0208",
-    "RUSTSEC-2026-0212",
-]
+ignore = []

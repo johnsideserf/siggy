@@ -15,9 +15,10 @@
 //! Failed → Sent through the dedicated status route (the #486 lesson).
 //!
 //! U16 adds the silent sends: typing indicators (serialized through one
-//! queue so a STOP never overtakes its START), read receipts and the
-//! receive supervisor's automatic delivery receipts. None is tracked; the
-//! outcome only reaches the debug log (`drive_silent`). U16 PR B adds the
+//! queue so a STOP never overtakes its START) and read receipts. None is
+//! tracked; the outcome only reaches the debug log (`drive_silent`).
+//! Delivery receipts are not sent from here: presage sends them itself
+//! from its receive loop (#777). U16 PR B adds the
 //! 1:1 disappearing-timer change (fire-and-forget like reactions, failures
 //! reported) and stamps edits with the thread's stored timer, which
 //! presage leaves off EditMessages.
@@ -110,13 +111,6 @@ pub enum SendCommand {
         messages: Vec<(String, u64)>,
         /// Wire timestamp of the sync itself, uniqueness-adjusted.
         timestamp_ms: u64,
-    },
-    /// Automatic delivery receipt (U16), raised by the receive supervisor
-    /// for a peer's messages, coalesced per sender. signal-cli sends these
-    /// by default; they are not gated by `send_read_receipts`.
-    DeliveryReceipt {
-        sender: Uuid,
-        timestamps: Vec<u64>,
     },
     /// 1:1 disappearing-message timer change (U16). Group timers need a
     /// GroupChange (group admin) and are gated app-side before this.
@@ -377,10 +371,6 @@ pub(super) async fn run_send_loop(
                 let manager = manager.clone();
                 tokio::task::spawn_local(send_read_sync(manager, messages, timestamp_ms));
             }
-            SendCommand::DeliveryReceipt { sender, timestamps } => {
-                let manager = manager.clone();
-                tokio::task::spawn_local(send_delivery_receipt(manager, sender, timestamps));
-            }
             SendCommand::ExpirationTimer(timer) => {
                 let manager = manager.clone();
                 let event_tx = event_tx.clone();
@@ -477,7 +467,7 @@ async fn send_read_receipt(
         ));
         return;
     };
-    let message = outgoing::receipt_message(proto::receipt_message::Type::Read, timestamps);
+    let message = outgoing::read_receipt(timestamps);
     drive_silent(
         manager.send_message(recipient, message, timestamp_ms),
         "read receipt",
@@ -532,35 +522,18 @@ async fn send_read_sync(
     .await;
 }
 
-/// One automatic delivery receipt. Engine-originated, so its envelope
-/// timestamp comes from the engine clock rather than the adapter's KTD-4
-/// sequence: receipts are not messages, nothing correlates on it.
-async fn send_delivery_receipt(
-    mut manager: Manager<SqliteStore, Registered>,
-    sender: Uuid,
-    timestamps: Vec<u64>,
-) {
-    let ts = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default();
-    let message = outgoing::receipt_message(proto::receipt_message::Type::Delivery, timestamps);
-    drive_silent(
-        manager.send_message(Aci::from(sender), message, ts),
-        "delivery receipt",
-        SEND_TIMEOUT,
-    )
-    .await;
-}
-
 /// Drive a silent send (typing, receipts): the outcome only reaches the
 /// debug log, and a send hung past `timeout` is dropped - a stale typing
 /// indicator or receipt is worth nothing, and the typing queue must not
-/// wedge behind it.
-async fn drive_silent<F, E>(send: F, what: &str, timeout: Duration)
+/// wedge behind it. The success value (presage returns the sent Content)
+/// is not needed.
+async fn drive_silent<F, T, E>(send: F, what: &str, timeout: Duration)
 where
-    F: std::future::Future<Output = Result<(), E>>,
+    F: std::future::Future<Output = Result<T, E>>,
     E: std::fmt::Display,
 {
     match tokio::time::timeout(timeout, send).await {
-        Ok(Ok(())) => debug_log::logf(format_args!("native {what} sent")),
+        Ok(Ok(_)) => debug_log::logf(format_args!("native {what} sent")),
         Ok(Err(e)) => debug_log::logf(format_args!("native {what} failed: {e}")),
         Err(_) => debug_log::logf(format_args!(
             "native {what} timed out after {}s",
@@ -625,8 +598,7 @@ async fn ensure_manager<'a>(
                     // their only trace.
                     SendCommand::Typing(_)
                     | SendCommand::ReadReceipt { .. }
-                    | SendCommand::ReadSync { .. }
-                    | SendCommand::DeliveryReceipt { .. } => {}
+                    | SendCommand::ReadSync { .. } => {}
                 }
                 return None;
             }
@@ -784,13 +756,13 @@ async fn send_one(
 /// `Err` or 30s timeout -> `SendFailed` - and a timed-out future keeps
 /// driving so a late `Ok` still upgrades Failed -> Sent exactly once via
 /// the dedicated status route (#486).
-async fn drive_send<F, E>(
+async fn drive_send<F, T, E>(
     send: F,
     token: SendToken,
     timestamp_ms: u64,
     event_tx: mpsc::UnboundedSender<EngineEvent>,
 ) where
-    F: std::future::Future<Output = Result<(), E>>,
+    F: std::future::Future<Output = Result<T, E>>,
     E: std::fmt::Display,
 {
     tokio::pin!(send);
@@ -798,8 +770,9 @@ async fn drive_send<F, E>(
         result = &mut send => match result {
             // Spike finding (#639 question 2): Ok means server-accepted;
             // the local timestamp IS the wire timestamp, so the #480
-            // rewrite dance no-ops.
-            Ok(()) => emit(&event_tx, SignalEvent::SendTimestamp {
+            // rewrite dance no-ops. (The sent Content presage returns
+            // since #481 is not needed.)
+            Ok(_) => emit(&event_tx, SignalEvent::SendTimestamp {
                 token,
                 server_ts: timestamp_ms as i64,
             }),
@@ -814,7 +787,7 @@ async fn drive_send<F, E>(
             // dedicated status route (#486).
             emit(&event_tx, SignalEvent::SendFailed { token: token.clone() });
             match send.await {
-                Ok(()) => emit(&event_tx, SignalEvent::SendTimestamp {
+                Ok(_) => emit(&event_tx, SignalEvent::SendTimestamp {
                     token,
                     server_ts: timestamp_ms as i64,
                 }),
@@ -1004,18 +977,18 @@ fn not_sent(event_tx: &mpsc::UnboundedSender<EngineEvent>, what: &str, why: &str
 /// timeout. Success is silent (no token to confirm); `Err` reports in the
 /// status bar; a timeout reports that delivery is unconfirmed and keeps
 /// driving, logging the late result.
-async fn drive_fire_and_forget<F, E>(
+async fn drive_fire_and_forget<F, T, E>(
     send: F,
     what: &str,
     event_tx: &mpsc::UnboundedSender<EngineEvent>,
 ) where
-    F: std::future::Future<Output = Result<(), E>>,
+    F: std::future::Future<Output = Result<T, E>>,
     E: std::fmt::Display,
 {
     tokio::pin!(send);
     tokio::select! {
         result = &mut send => match result {
-            Ok(()) => debug_log::logf(format_args!("native {what} sent")),
+            Ok(_) => debug_log::logf(format_args!("native {what} sent")),
             Err(e) => {
                 debug_log::logf(format_args!("native {what} failed: {e}"));
                 not_sent(event_tx, what, &e.to_string());
@@ -1029,7 +1002,7 @@ async fn drive_fire_and_forget<F, E>(
                 )),
             );
             match send.await {
-                Ok(()) => debug_log::logf(format_args!("native {what} sent after timeout")),
+                Ok(_) => debug_log::logf(format_args!("native {what} sent after timeout")),
                 Err(e) => debug_log::logf(format_args!(
                     "native {what} failed after timeout: {e}"
                 )),
@@ -1262,9 +1235,9 @@ async fn send_request_response(
 }
 
 /// Conversation key → wire ServiceId (reverse KTD-6): uuid keys convert
-/// directly; E.164 keys resolve through the store's contact sync. An
-/// unresolvable number means contact sync has not supplied it yet - the
-/// send fails rather than guessing.
+/// directly; E.164 keys resolve through the store's contacts (from the
+/// storage service since #777). An unresolvable number means no sync has
+/// supplied it yet - the send fails rather than guessing.
 /// Note to Self (Tier-3 finding, #642): the account's own number never
 /// appears in the synced contact list, so it must resolve from the
 /// registration data before the contacts walk gets a chance to fail it.
@@ -1528,6 +1501,28 @@ mod tests {
             rx.try_recv().unwrap().event,
             SignalEvent::SendFailed { token: t } if t == token
         ));
+    }
+
+    /// presage's sends return the sent Content since #481 (#777): any
+    /// success value confirms the token, and is otherwise ignored.
+    #[tokio::test]
+    async fn a_send_returning_the_sent_content_still_confirms() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let token = SendToken::new("1700000060000".to_string());
+        drive_send(
+            async { Ok::<_, String>("the sent content") },
+            token.clone(),
+            1_700_000_060_000,
+            tx.clone(),
+        )
+        .await;
+        assert!(matches!(
+            rx.try_recv().unwrap().event,
+            SignalEvent::SendTimestamp { token: t, .. } if t == token
+        ));
+        drive_fire_and_forget(async { Ok::<_, String>(42u8) }, REACTION, &tx).await;
+        drive_silent(async { Ok::<_, String>(42u8) }, "typing", SEND_TIMEOUT).await;
+        assert!(rx.try_recv().is_err(), "silent successes emit nothing");
     }
 
     /// A failed reaction reports in the status bar (signal-cli's RPC-error

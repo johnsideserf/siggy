@@ -1758,8 +1758,8 @@ fn handle_contact_list(app: &mut App, contacts: Vec<Contact>) {
         // before this sync created a uuid-keyed conversation; the number
         // is now known, so fold it into the canonical E.164 key before
         // the name update below, or history splits across two sidebar
-        // entries. Both backends benefit; the native engine hits this on
-        // every freshly linked device (contact sync is not automatic).
+        // entries. Both backends benefit; the native engine hits this
+        // whenever a message beats the storage-service contact sync.
         if let Some(ref uuid) = contact.uuid
             && contact.number.is_some()
             && uuid != &key

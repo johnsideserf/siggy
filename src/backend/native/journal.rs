@@ -1,8 +1,16 @@
 //! Durable receive journal (#642 U11, plan KTD-2).
 //!
-//! libsignal-service acks each envelope on the websocket *before* yielding
-//! it to the stream, so anything the process has pulled but not persisted
-//! is gone if it crashes. The contract: the engine thread appends each
+//! presage acks each envelope to the server *before* yielding it to the
+//! stream, so anything the process has pulled but not persisted is gone if
+//! it crashes. Since the #777 bump the ack comes later than it used to:
+//! presage acks after it has decrypted and stored the envelope, just
+//! before yielding the item (an envelope dropped unacked inside presage is
+//! delivered again on the next connection). Before, libsignal-service
+//! acked each envelope as it was read off the websocket. The window this
+//! journal covers - item yielded and acked, events not yet persisted by
+//! siggy - is the same either way.
+//!
+//! The contract: the engine thread appends each
 //! mapped event here, on its own connection, before pulling the next
 //! stream item; the main thread deletes the row after committing the
 //! event's effects; startup replays leftovers, and the v16 entry_seq dedup

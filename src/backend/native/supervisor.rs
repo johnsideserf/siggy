@@ -5,12 +5,24 @@
 //! consumes `receive_messages()` item by item - map, journal (KTD-2),
 //! emit, and only then pull the next item. `QueueEmpty` maps to
 //! [`SignalEvent::SyncComplete`] (KTD-5); the wall-clock sync heuristic
-//! never runs natively. Each peer message is also acked with a delivery
-//! receipt (U16, signal-cli's default), coalesced per sender and released
-//! on `QueueEmpty` or after a short delay ([`DeliveryReceipts`]). Items
-//! from blocked contacts and groups are dropped first, before any of that
-//! (U16 PR C, against the set the adapter mirrors into
-//! [`ReceiveEngine::blocked`]).
+//! never runs natively. Items from blocked contacts and groups are dropped
+//! first, before any of that (U16 PR C, against the set the adapter
+//! mirrors into [`ReceiveEngine::blocked`]).
+//!
+//! Since the #777 presage bump:
+//! - presage acks each envelope to the server only after it has decrypted
+//!   and stored it, just before yielding the item here (an envelope
+//!   dropped unacked is delivered again on the next connection). The
+//!   journal still matters: the window between that ack and the journal
+//!   append below is unchanged (see `journal.rs`).
+//! - presage sends delivery receipts itself, for sealed-sender
+//!   DataMessages and EditMessages (Signal-Android's rule), batched until
+//!   the queue drains. siggy sends none of its own.
+//! - Contacts come from the storage service. presage syncs at link time
+//!   and when another device announces a change (a FetchLatest sync for
+//!   the storage manifest, after which this loop reloads the directory);
+//!   siggy syncs once more at session start when the store has no
+//!   contacts or a #878 repair waits for one.
 //!
 //! Reconnect policy (plan flow question Q4 default): network-class errors
 //! retry indefinitely with capped exponential backoff - a laptop that
@@ -43,7 +55,6 @@ use super::journal::{JournalEvent, JournalWriter};
 use super::profiles::{self, KeyBytes, ProfileBook, ProfileJob, ProfilePlanner, ProfileResult};
 use super::receive::{self, IdentityResolver};
 use super::runtime::EngineThread;
-use super::send::SendCommand;
 
 /// Connection lifecycle as the main loop sees it, published over a watch
 /// channel so `drain_events` reflects the latest state without queueing.
@@ -125,25 +136,21 @@ pub fn spawn(
     let (status_tx, status_rx) = watch::channel(EngineStatus::Connecting);
     let (command_tx, command_rx) = mpsc::unbounded_channel();
     let (blocked_tx, blocked_rx) = watch::channel(blocked);
-    let receipt_tx = command_tx.clone();
     let thread = EngineThread::spawn("siggy-native-receive", move || async move {
         // The send loop shares the LocalSet with the receive supervisor
         // (one engine thread, one Manager model each - plan KTD-8); it
-        // exits on its own once both command senders are gone: the
-        // adapter's, and the supervisor's delivery-receipt clone (U16).
+        // exits on its own once the adapter's command sender is gone.
         tokio::task::spawn_local(super::send::run_send_loop(
             store_file.clone(),
             command_rx,
             event_tx.clone(),
         ));
-        // The supervisor feeds the same loop its delivery receipts (U16).
         run_supervisor(
             store_file,
             journal_db,
             download_dir,
             event_tx,
             status_tx,
-            receipt_tx,
             blocked_rx,
         )
         .await;
@@ -155,108 +162,6 @@ pub fn spawn(
         blocked: blocked_tx,
         thread: Some(thread),
     })
-}
-
-/// How long a pending delivery receipt waits for company before it goes
-/// out on its own. The initial backlog flushes on `QueueEmpty` instead;
-/// this bounds live traffic, which never sees another QueueEmpty.
-const DELIVERY_RECEIPT_FLUSH: Duration = Duration::from_secs(1);
-
-/// Outgoing delivery receipts (U16), coalesced per sender. signal-cli acks
-/// every incoming message by default; native does the same here, batching
-/// so a backlog burst sends one receipt per sender instead of one per
-/// message. Journal replay never passes through here; a redelivered
-/// envelope may ack twice, which receivers ignore.
-#[derive(Default)]
-pub(super) struct DeliveryReceipts {
-    /// Senders in arrival order with their message timestamps.
-    pending: Vec<(presage::libsignal_service::prelude::Uuid, Vec<u64>)>,
-    /// Flush deadline, armed by the first pending receipt.
-    deadline: Option<tokio::time::Instant>,
-}
-
-impl DeliveryReceipts {
-    /// Note one stream item. Returns the batch to send when the item is
-    /// `QueueEmpty` (end of the backlog), else nothing.
-    pub(super) fn observe(
-        &mut self,
-        item: &Received,
-        own_aci: &str,
-    ) -> Vec<(presage::libsignal_service::prelude::Uuid, Vec<u64>)> {
-        if matches!(item, Received::QueueEmpty) {
-            return self.take();
-        }
-        if let Some((sender, ts)) = delivery_receipt_target(item, own_aci) {
-            match self.pending.iter_mut().find(|(s, _)| *s == sender) {
-                Some((_, timestamps)) => {
-                    if !timestamps.contains(&ts) {
-                        timestamps.push(ts);
-                    }
-                }
-                None => self.pending.push((sender, vec![ts])),
-            }
-            self.deadline
-                .get_or_insert_with(|| tokio::time::Instant::now() + DELIVERY_RECEIPT_FLUSH);
-        }
-        Vec::new()
-    }
-
-    /// When the pending batch must go out, if there is one.
-    pub(super) fn deadline(&self) -> Option<tokio::time::Instant> {
-        self.deadline
-    }
-
-    /// Release and clear the pending batch.
-    pub(super) fn take(&mut self) -> Vec<(presage::libsignal_service::prelude::Uuid, Vec<u64>)> {
-        self.deadline = None;
-        std::mem::take(&mut self.pending)
-    }
-}
-
-/// The (sender, message timestamp) a delivery receipt acks, for a peer's
-/// own DataMessage or EditMessage only: never sync transcripts or our own
-/// devices' traffic, never typing or receipts (acking a receipt would
-/// ping-pong), never PNI-addressed senders.
-fn delivery_receipt_target(
-    item: &Received,
-    own_aci: &str,
-) -> Option<(presage::libsignal_service::prelude::Uuid, u64)> {
-    use presage::libsignal_service::content::ContentBody;
-    use presage::libsignal_service::protocol::ServiceId;
-    let Received::Content(content) = item else {
-        return None;
-    };
-    if !matches!(
-        content.body,
-        ContentBody::DataMessage(_) | ContentBody::EditMessage(_)
-    ) {
-        return None;
-    }
-    let ServiceId::Aci(aci) = content.metadata.sender else {
-        return None;
-    };
-    let sender: presage::libsignal_service::prelude::Uuid = aci.into();
-    if sender.to_string() == own_aci {
-        return None;
-    }
-    let ts = u64::try_from(content.metadata.timestamp.timestamp_millis()).ok()?;
-    Some((sender, ts))
-}
-
-/// Hand a released batch to the send loop.
-fn flush_delivery_receipts(
-    batch: Vec<(presage::libsignal_service::prelude::Uuid, Vec<u64>)>,
-    commands: &mpsc::UnboundedSender<SendCommand>,
-) {
-    for (sender, timestamps) in batch {
-        if commands
-            .send(SendCommand::DeliveryReceipt { sender, timestamps })
-            .is_err()
-        {
-            debug_log::logf(format_args!("delivery receipts: send loop gone"));
-            return;
-        }
-    }
 }
 
 /// Same schedule as `ReconnectPolicy::backoff` (2s, 4s, ... capped 30s)
@@ -279,7 +184,6 @@ async fn run_supervisor(
     download_dir: PathBuf,
     event_tx: mpsc::UnboundedSender<EngineEvent>,
     status_tx: watch::Sender<EngineStatus>,
-    commands: mpsc::UnboundedSender<SendCommand>,
     blocked: watch::Receiver<HashSet<String>>,
 ) {
     let journal = match &journal_db {
@@ -300,7 +204,6 @@ async fn run_supervisor(
     let sinks = ItemSinks {
         journal: journal.as_ref(),
         events: &event_tx,
-        commands: &commands,
     };
     let mut attempt: u32 = 0;
     loop {
@@ -386,22 +289,28 @@ async fn run_session(
     // or the damaged rows pass for contacts.
     let repair_marker = profiles::repair_marker(store_file);
     let repair = profiles::repair_first_sight_rows(&mut store_handle, &repair_marker).await;
-    let mut resolver = load_resolver(&store_handle, &own_aci, &own_e164).await;
-
-    // Spike finding: contact sync is NOT automatic on a linked device. Ask
-    // the primary for it (best-effort; the payload arrives as
-    // Received::Contacts below) on a store with no synced contacts, and
-    // while a repair waits for the real names and numbers. One sync
-    // message to our own devices; cheap, and harmless when unanswered.
-    if (repair == profiles::Repair::SyncNeeded || !resolver.has_synced_contacts(&own_aci))
-        && let Err(e) = manager.request_contacts().await
-    {
-        debug_log::logf(format_args!("request_contacts failed: {e}"));
-    }
 
     // Directory snapshot so conversations render with names immediately
     // (native twin of the startup listContacts/listGroups round-trip).
-    emit_directory(&store_handle, &resolver, &own_aci, &own_e164, event_tx).await;
+    let mut resolver = reload_directory(&store_handle, &own_aci, &own_e164, event_tx).await;
+
+    // Contacts come from the storage service (#777). presage syncs at link
+    // time and whenever another device announces a change; sync here too
+    // on a store with no contacts, and while a repair waits for the real
+    // names and numbers. Best-effort and bounded: an error or a timeout is
+    // logged, the session goes on with the directory above, and the next
+    // session start (or a FetchLatest) tries again. Only a completed sync
+    // re-sends the directory.
+    if (repair == profiles::Repair::SyncNeeded || !resolver.has_synced_contacts(&own_aci))
+        && profiles::run_storage_sync(
+            manager.sync_from_storage_service(),
+            &repair_marker,
+            profiles::STORAGE_SYNC_TIMEOUT,
+        )
+        .await
+    {
+        resolver = reload_directory(&store_handle, &own_aci, &own_e164, event_tx).await;
+    }
 
     // Profile fetches (U16 PR D) run beside the stream on their own
     // Manager clone, one at a time; results come back to the loop below.
@@ -430,47 +339,42 @@ async fn run_session(
     // receive-only session that never sees an attachment pointer never
     // pays for it.
     let mut attachments_manager: Option<Manager<SqliteStore, Registered>> = None;
-    let mut receipts = DeliveryReceipts::default();
 
     loop {
-        // Also wake at the delivery-receipt flush deadline while receipts
-        // are pending, and for profile-fetch results. `biased`: a ready
-        // stream item always goes first, so a backlog burst keeps
-        // coalescing until QueueEmpty. `next()` and `recv()` are
-        // cancel-safe, so losing a race drops nothing.
+        // Also wake for profile-fetch results. `biased`: a ready stream
+        // item always goes first. `next()` and `recv()` are cancel-safe,
+        // so losing a race drops nothing: presage's in-flight envelope
+        // (and its unsent ack) lives in the stream, not in `next()`.
         let next = tokio::select! {
             biased;
             item = stream.next() => item,
-            () = deadline_or_never(receipts.deadline()) => {
-                flush_delivery_receipts(receipts.take(), sinks.commands);
-                continue;
-            }
             Some(batch) = profile_results.recv() => {
-                let names = apply_profile_results(&mut resolver, batch, &own_aci);
-                if !names.is_empty()
-                    && event_tx
+                let updates = apply_profile_results(&mut resolver, batch, &own_aci);
+                // Contacts first: a renamed fallback name is a contact
+                // update, the rest are display-only profile names.
+                for event in [
+                    (!updates.contacts.is_empty())
+                        .then_some(SignalEvent::ContactList(updates.contacts)),
+                    (!updates.names.is_empty())
+                        .then_some(SignalEvent::ProfileNames(updates.names)),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if event_tx
                         .send(EngineEvent {
                             journal_id: None,
-                            event: SignalEvent::ProfileNames(names),
+                            event,
                         })
                         .is_err()
-                {
-                    return SessionEnd::Terminal("event channel closed".into());
+                    {
+                        return SessionEnd::Terminal("event channel closed".into());
+                    }
                 }
                 continue;
             }
         };
         let Some(item) = next else { break };
-        if matches!(item, Received::Contacts) {
-            // Payload landed in the store; refresh the resolver and
-            // re-emit the directory so late contact sync names existing
-            // conversations (KTD-6; the uuid→E164 re-key is stage 3).
-            profiles::mark_repair_done(&repair_marker);
-            resolver = load_resolver(&store_handle, &own_aci, &own_e164).await;
-            emit_directory(&store_handle, &resolver, &own_aci, &own_e164, event_tx).await;
-            queue_profile_backfill(&mut planner, &mut resolver, &own_aci, &profile_jobs);
-            continue;
-        }
         let hydrate = async |events: &mut Vec<SignalEvent>| {
             attachments::hydrate(
                 events,
@@ -481,23 +385,21 @@ async fn run_session(
             )
             .await;
         };
-        match process_item(
-            &item,
-            &own_aci,
-            &resolver,
-            blocked,
-            &mut receipts,
-            sinks,
-            hydrate,
-        )
-        .await
-        {
+        match process_item(&item, &own_aci, &resolver, blocked, sinks, hydrate).await {
             Err(end) => return end,
             // Dropped (blocked): no profile fetch for them either.
             Ok(false) => {}
             Ok(true) => {
+                if is_storage_manifest_fetch(&item, &own_aci) {
+                    // presage synced from the storage service before it
+                    // yielded this item: re-read the contacts it wrote.
+                    // Whether that sync worked, presage only logs, so a
+                    // pending #878 repair stays pending.
+                    resolver = reload_directory(&store_handle, &own_aci, &own_e164, event_tx).await;
+                    queue_profile_backfill(&mut planner, &mut resolver, &own_aci, &profile_jobs);
+                }
                 if let Some((aci, wire_key)) = profiles::profile_hint(&item, &own_aci) {
-                    let has_contact_name = resolver.name_for_aci(&aci).is_some();
+                    let has_contact_name = resolver.has_contact_name(&aci);
                     if let Some(job) = planner.plan(
                         &aci,
                         wire_key,
@@ -511,16 +413,41 @@ async fn run_session(
             }
         }
     }
-    flush_delivery_receipts(receipts.take(), sinks.commands);
     SessionEnd::Retry("receive stream ended".into())
 }
 
-/// Resolves at `deadline`, or never when there is none.
-async fn deadline_or_never(deadline: Option<tokio::time::Instant>) {
-    match deadline {
-        Some(deadline) => tokio::time::sleep_until(deadline).await,
-        None => std::future::pending().await,
-    }
+/// Whether a stream item is our own device's "fetch the latest storage
+/// manifest" sync. presage has already synced from the storage service
+/// when it yields one (#777), so the store holds the new contacts.
+fn is_storage_manifest_fetch(item: &Received, own_aci: &str) -> bool {
+    use presage::libsignal_service::content::ContentBody;
+    use presage::libsignal_service::proto::sync_message::{Content, fetch_latest};
+    let Received::Content(content) = item else {
+        return false;
+    };
+    let ContentBody::SynchronizeMessage(sync) = &content.body else {
+        return false;
+    };
+    content.metadata.sender.service_id_string() == own_aci
+        && matches!(
+            &sync.content,
+            Some(Content::FetchLatest(fetch))
+                if fetch.r#type() == fetch_latest::Type::StorageManifest
+        )
+}
+
+/// Re-read contacts, groups and cached profiles from the store and send
+/// the app the directory. Runs at session start and after every storage
+/// sync, which rewrites contacts in the store.
+async fn reload_directory(
+    store: &SqliteStore,
+    own_aci: &str,
+    own_e164: &str,
+    event_tx: &mpsc::UnboundedSender<EngineEvent>,
+) -> StoreResolver {
+    let resolver = load_resolver(store, own_aci, own_e164).await;
+    emit_directory(store, &resolver, own_aci, own_e164, event_tx).await;
+    resolver
 }
 
 /// Queue a fetch for everyone the store knows a profile key for whose
@@ -534,7 +461,7 @@ fn queue_profile_backfill(
     jobs: &mpsc::UnboundedSender<ProfileJob>,
 ) {
     for aci in resolver.profiles.acis() {
-        let has_contact_name = resolver.name_for_aci(&aci).is_some();
+        let has_contact_name = resolver.has_contact_name(&aci);
         if let Some(job) = planner.plan(
             &aci,
             None,
@@ -547,34 +474,33 @@ fn queue_profile_backfill(
     }
 }
 
-/// Where a stream item's results go: the KTD-2 journal, the app's event
-/// queue, and the send loop (delivery receipts).
+/// Where a stream item's results go: the KTD-2 journal and the app's
+/// event queue.
 pub(super) struct ItemSinks<'a> {
     /// `None` when journaling is unavailable (in-memory DB in tests).
     pub journal: Option<&'a JournalWriter>,
     pub events: &'a mpsc::UnboundedSender<EngineEvent>,
-    pub commands: &'a mpsc::UnboundedSender<SendCommand>,
 }
 
 /// One stream item, start to finish: drop it if it comes from a blocked
 /// conversation, else map it, fetch its attachments (`hydrate`), journal
-/// and emit each event, and only then note it for a delivery receipt.
-/// `Ok(false)` = dropped as blocked, `Ok(true)` = delivered. `Err` ends the
-/// session (the app's event channel is gone).
+/// and emit each event. `Ok(false)` = dropped as blocked, `Ok(true)` =
+/// delivered. `Err` ends the session (the app's event channel is gone).
 async fn process_item(
     item: &Received,
     own_aci: &str,
     resolver: &impl IdentityResolver,
     blocked: &watch::Receiver<HashSet<String>>,
-    receipts: &mut DeliveryReceipts,
     sinks: &ItemSinks<'_>,
     hydrate: impl AsyncFnOnce(&mut Vec<SignalEvent>),
 ) -> Result<bool, SessionEnd> {
     // U16 PR C, signal-cli parity: traffic from a blocked contact or group
     // is ignored before it is mapped, so it is never journaled (no replay
-    // can resurrect it) and never acked with a delivery receipt. Pulling
-    // the next item acks this envelope to the server, so it is gone for
-    // good - as on signal-cli. The watch guard drops before any await.
+    // can resurrect it). presage acked the envelope to the server before
+    // yielding it, so it is gone for good - as on signal-cli. (Unlike
+    // signal-cli, presage has already queued a delivery receipt for a
+    // sealed-sender message: siggy's blocked set is not presage's, #777.)
+    // The watch guard drops before any await.
     if receive::is_blocked(item, own_aci, resolver, &blocked.borrow()) {
         debug_log::logf(format_args!(
             "native receive: ignoring an item from a blocked contact or group"
@@ -586,7 +512,8 @@ async fn process_item(
     for event in events {
         // KTD-2 ordering: the journal append commits before this
         // iteration ends, i.e. before the next stream pull can ack
-        // anything further.
+        // anything further. (This item's own envelope was acked just
+        // before presage yielded it: the window `journal.rs` covers.)
         let journal_id = match (sinks.journal, JournalEvent::from_signal(&event)) {
             (Some(writer), Some(journaled)) => match writer.append(&journaled) {
                 Ok(id) => Some(id),
@@ -608,8 +535,6 @@ async fn process_item(
             return Err(SessionEnd::Terminal("event channel closed".into()));
         }
     }
-    // Ack only after the message is journaled and handed on (U16).
-    flush_delivery_receipts(receipts.observe(item, own_aci), sinks.commands);
     Ok(true)
 }
 
@@ -629,19 +554,48 @@ fn classify_manager_error(e: presage::Error<presage_store_sqlite::SqliteStoreErr
     }
 }
 
+/// What a batch of fetched profiles changes in the app.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct ProfileUpdates {
+    /// Display-only names for people who are not contacts.
+    pub names: Vec<ProfileNameEntry>,
+    /// Contacts whose storage name was only a fallback (their profile
+    /// name or their number) and who now have a fresher profile name. A
+    /// contact update, not a profile name: the app never lets a profile
+    /// name replace a contact's name.
+    pub contacts: Vec<Contact>,
+}
+
 /// Store-backed KTD-6 identity data: ACI uuid → (E.164, display name) for
 /// synced contacts, plus profile names for everyone else (U16 PR D).
 #[derive(Default)]
 pub(super) struct StoreResolver {
     by_aci: HashMap<String, (Option<String>, Option<String>)>,
-    /// Profile names. Never consulted by `name_for_aci`: the per-message
-    /// sender name stays a contact name, which the app treats as "known
-    /// contact" (message requests); profile names reach the app only as
-    /// display-only `ProfileNames`.
+    /// Profile names. For people who are not contacts these never reach
+    /// `name_for_aci`: the per-message sender name stays a contact name,
+    /// which the app treats as "known contact" (message requests); their
+    /// profile names reach the app only as display-only `ProfileNames`.
     pub(super) profiles: ProfileBook,
+    /// Contacts whose storage-service name is only a fallback (#777):
+    /// their bare number, or a copy of their profile name. Still contacts
+    /// (they name in `by_aci`, so the app accepts them), but their name
+    /// ranks like a profile name: the latest fetched profile name wins.
+    fallback_named: HashSet<String>,
 }
 
 impl StoreResolver {
+    /// Whether the person has a contact name of their own (a nickname or
+    /// a system name from the phone): profiles never override it and need
+    /// no fetch for it.
+    pub(super) fn has_contact_name(&self, aci: &str) -> bool {
+        !self.fallback_named.contains(aci) && self.stored_name(aci).is_some()
+    }
+
+    /// The name the store gave a synced contact, fallback or not.
+    fn stored_name(&self, aci: &str) -> Option<String> {
+        self.by_aci.get(aci).and_then(|(_, name)| name.clone())
+    }
+
     /// Whether the store holds any synced contact besides the own account
     /// (which the resolver always seeds).
     pub(super) fn has_synced_contacts(&self, own_aci: &str) -> bool {
@@ -674,24 +628,35 @@ pub(super) fn apply_profile_results(
     resolver: &mut StoreResolver,
     batch: Vec<ProfileResult>,
     own_aci: &str,
-) -> Vec<ProfileNameEntry> {
-    let mut entries = Vec::new();
+) -> ProfileUpdates {
+    let mut updates = ProfileUpdates::default();
     for result in batch {
+        let before = resolver.name_for_aci(&result.aci);
         resolver
             .profiles
             .record(&result.aci, result.key, result.name.clone());
-        if let Some(name) = result.name
-            && result.aci != own_aci
-            && resolver.name_for_aci(&result.aci).is_none()
-        {
-            entries.push(ProfileNameEntry {
+        let Some(name) = result.name else { continue };
+        if result.aci == own_aci {
+            continue;
+        }
+        if resolver.fallback_named.contains(&result.aci) {
+            if before.as_deref() != Some(name.as_str()) {
+                updates.contacts.push(Contact {
+                    number: resolver.number_for_aci(&result.aci),
+                    name: Some(name),
+                    uuid: Some(result.aci),
+                    username: None,
+                });
+            }
+        } else if before.is_none() {
+            updates.names.push(ProfileNameEntry {
                 id: resolver.peer_key(&result.aci),
                 uuid: result.aci,
                 name,
             });
         }
     }
-    entries
+    updates
 }
 
 impl IdentityResolver for StoreResolver {
@@ -699,9 +664,29 @@ impl IdentityResolver for StoreResolver {
         self.by_aci.get(aci).and_then(|(number, _)| number.clone())
     }
 
+    /// A synced contact's name. For a storage fallback name, their latest
+    /// profile name when one is known (it is what the fallback copied, or
+    /// better than a bare number), else the fallback itself.
     fn name_for_aci(&self, aci: &str) -> Option<String> {
-        self.by_aci.get(aci).and_then(|(_, name)| name.clone())
+        let stored = self.stored_name(aci)?;
+        if self.fallback_named.contains(aci)
+            && let Some(profile) = self.profiles.name(aci)
+        {
+            return Some(profile.to_string());
+        }
+        Some(stored)
     }
+}
+
+/// Whether a synced contact's stored name is only a storage-service
+/// fallback (#777), not a nickname or system name from the phone: their
+/// own number, or the very name their cached profile has. presage keeps
+/// only the merged name (`Contact::from_contact_record`), so a system name
+/// that happens to equal the profile name counts as a fallback too; that
+/// only matters if the profile is renamed later.
+fn is_fallback_name(name: &str, number: Option<&str>, profile_name: Option<&str>) -> bool {
+    let name = name.trim();
+    Some(name) == number || Some(name) == profile_name
 }
 
 /// Tier-3 finding (#642): the primary syncs the own account as a contact
@@ -717,9 +702,11 @@ fn seed_own_identity(
     entry.0 = Some(own_e164.to_string());
 }
 
-/// Synced contacts into `by_aci`; everyone else the store knows a profile
-/// key for (presage's nameless first-sight rows, synced contacts without a
-/// name, group members) becomes a profile-name candidate (U16 PR D).
+/// Synced contacts into `by_aci`; everyone the store knows a profile key
+/// for (presage's nameless first-sight rows, synced contacts, group
+/// members) becomes a profile-name candidate (U16 PR D). Contacts are read
+/// too, to tell a storage-service fallback name from a real contact name
+/// (#777); a real contact name always wins over the profile.
 async fn load_resolver(store: &SqliteStore, own_aci: &str, own_e164: &str) -> StoreResolver {
     let mut by_aci = HashMap::new();
     let mut candidates: HashMap<String, Option<KeyBytes>> = HashMap::new();
@@ -728,14 +715,11 @@ async fn load_resolver(store: &SqliteStore, own_aci: &str, own_e164: &str) -> St
             for contact in contacts {
                 let Ok(contact) = contact else { continue };
                 let aci = contact.uuid.to_string();
-                let name = non_empty(&contact.name);
-                if name.is_none() {
-                    candidates.insert(aci.clone(), profiles::key_bytes(&contact.profile_key));
-                }
+                candidates.insert(aci.clone(), profiles::key_bytes(&contact.profile_key));
                 // A first-sight row (no number, no name) is not a contact
                 // (#878): it must not resolve, list or count as one.
                 if profiles::is_synced_contact(&contact) {
-                    by_aci.insert(aci, (contact_e164(&contact), name));
+                    by_aci.insert(aci, (contact_e164(&contact), non_empty(&contact.name)));
                 }
             }
         }
@@ -746,9 +730,6 @@ async fn load_resolver(store: &SqliteStore, own_aci: &str, own_e164: &str) -> St
             for (_, group) in groups.flatten() {
                 for member in &group.members {
                     let aci = member.aci.service_id_string();
-                    if by_aci.get(&aci).is_some_and(|(_, name)| name.is_some()) {
-                        continue;
-                    }
                     candidates
                         .entry(aci)
                         .or_default()
@@ -761,7 +742,21 @@ async fn load_resolver(store: &SqliteStore, own_aci: &str, own_e164: &str) -> St
     candidates.remove(own_aci);
     seed_own_identity(&mut by_aci, own_aci, own_e164);
     let profiles = profiles::load_profile_book(store, candidates).await;
-    StoreResolver { by_aci, profiles }
+    let fallback_named = by_aci
+        .iter()
+        .filter(|(aci, (number, name))| {
+            *aci != own_aci
+                && name.as_deref().is_some_and(|name| {
+                    is_fallback_name(name, number.as_deref(), profiles.name(aci))
+                })
+        })
+        .map(|(aci, _)| aci.clone())
+        .collect();
+    StoreResolver {
+        by_aci,
+        profiles,
+        fallback_named,
+    }
 }
 
 /// KTD-6 format lock: numbers cross the boundary in E.164 exactly as
@@ -782,9 +777,6 @@ fn non_empty(s: &str) -> Option<String> {
     }
 }
 
-/// Emit ContactList + GroupList from the store so `App` names
-/// conversations and populates mention maps. Not journaled: re-emitted at
-/// every session start and on every Contacts sync.
 /// Directory self entry (Tier-3 finding, #642): the app-level ContactList
 /// handler needs the (own aci, own number) pair to fold a uuid-keyed Note
 /// to Self conversation into the canonical E.164 key. The primary syncs
@@ -805,6 +797,10 @@ fn ensure_self_entry(contacts_out: &mut Vec<Contact>, own_aci: &str, own_e164: &
     }
 }
 
+/// Emit ContactList + GroupList (then cached profile names) from the
+/// store so `App` names conversations and populates mention maps. Not
+/// journaled: re-emitted at every session start and after every
+/// storage-service sync.
 async fn emit_directory(
     store: &SqliteStore,
     resolver: &StoreResolver,
@@ -818,13 +814,18 @@ async fn emit_directory(
         // anyone named in a ContactList, and presage's nameless first-sight
         // row for a stranger is not a contact (#878, #873).
         for contact in contacts.flatten().filter(profiles::is_synced_contact) {
+            let uuid = contact.uuid.to_string();
             contacts_out.push(Contact {
                 number: contact_e164(&contact),
-                name: non_empty(&contact.name),
-                uuid: Some(contact.uuid.to_string()),
-                // presage's contact model has no username field at the
-                // pinned rev; username resolution stays a U12 send-path
-                // concern (#612 lookup_username).
+                // The resolver's name: a storage fallback name gives way
+                // to a fresher profile name (#777).
+                name: resolver.name_for_aci(&uuid),
+                uuid: Some(uuid),
+                // presage's contact model still has no username field
+                // (checked at the #777 rev; a storage record's username
+                // survives only as the last name fallback). Username
+                // resolution stays a U12 send-path concern (#612
+                // lookup_username).
                 username: None,
             });
         }
@@ -997,7 +998,7 @@ mod tests {
         assert!(matches!(end, SessionEnd::Retry(_)));
     }
 
-    // --- U16: outgoing delivery receipts ---
+    // --- stream items ---
 
     use presage::libsignal_service::content::{Content, ContentBody, Metadata};
     use presage::libsignal_service::prelude::Uuid;
@@ -1014,7 +1015,8 @@ mod tests {
             sender: aci(sender),
             destination: aci(OWN),
             sender_device: 1u32.try_into().unwrap(),
-            timestamp: chrono::DateTime::from_timestamp_millis(ts as i64).unwrap(),
+            pni_verified: None,
+            client_timestamp: chrono::DateTime::from_timestamp_millis(ts as i64).unwrap(),
             server_timestamp: chrono::DateTime::from_timestamp_millis(ts as i64).unwrap(),
             needs_receipt: false,
             unidentified_sender: false,
@@ -1043,83 +1045,34 @@ mod tests {
         s.parse().unwrap()
     }
 
-    /// A backlog burst acks with ONE receipt per sender listing every
-    /// message timestamp (edits included), released when the queue
-    /// drains - not one envelope per message.
-    #[test]
-    fn burst_coalesces_to_one_receipt_per_sender_on_queue_empty() {
-        let mut receipts = DeliveryReceipts::default();
-        assert!(receipts.observe(&item(ALICE, 1, text(1)), OWN).is_empty());
-        assert!(receipts.observe(&item(BOB, 2, text(2)), OWN).is_empty());
-        assert!(receipts.observe(&item(ALICE, 3, edit(3)), OWN).is_empty());
-        // A redelivered duplicate acks once.
-        assert!(receipts.observe(&item(ALICE, 1, text(1)), OWN).is_empty());
-
-        let flushed = receipts.observe(&Received::QueueEmpty, OWN);
-        assert_eq!(
-            flushed,
-            vec![(uuid(ALICE), vec![1, 3]), (uuid(BOB), vec![2])],
-            "one coalesced receipt per sender, in arrival order"
-        );
-        assert!(receipts.deadline().is_none(), "flushed batch is cleared");
-        assert!(receipts.observe(&Received::QueueEmpty, OWN).is_empty());
+    /// The same item as a sealed-sender envelope, which is what presage
+    /// answers with a delivery receipt (Signal-Android's rule).
+    fn sealed(item: Received) -> Received {
+        let Received::Content(mut content) = item else {
+            unreachable!("content items only");
+        };
+        content.metadata.needs_receipt = true;
+        content.metadata.unidentified_sender = true;
+        Received::Content(content)
     }
 
-    /// Only a peer's own messages are acked: never our sync transcripts or
-    /// our own devices' messages, never typing or receipts (acking a
-    /// receipt would ping-pong forever), never contact syncs.
-    #[test]
-    fn sync_self_typing_and_receipt_items_are_not_acked() {
-        let mut receipts = DeliveryReceipts::default();
-        let sync = proto::SyncMessage {
-            sent: Some(proto::sync_message::Sent {
-                message: Some(text(10)),
-                timestamp: Some(10),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let typing = proto::TypingMessage {
-            timestamp: Some(12),
-            action: Some(proto::typing_message::Action::Started as i32),
-            group_id: None,
-        };
-        let receipt = proto::ReceiptMessage {
-            r#type: Some(proto::receipt_message::Type::Delivery as i32),
-            timestamp: vec![1],
-        };
-        for received in [
-            item(OWN, 10, sync),
-            item(OWN, 11, text(11)),
-            item(ALICE, 12, typing),
-            item(ALICE, 13, receipt),
-            Received::Contacts,
-        ] {
-            assert!(receipts.observe(&received, OWN).is_empty());
-        }
-        assert!(receipts.deadline().is_none(), "nothing pending");
-        assert!(receipts.observe(&Received::QueueEmpty, OWN).is_empty());
-    }
-
-    /// Live traffic after the backlog never sees another QueueEmpty: the
-    /// first pending receipt arms a short flush deadline, and `take`
-    /// releases the batch when it fires.
-    #[test]
-    fn pending_receipts_arm_a_flush_deadline() {
-        let mut receipts = DeliveryReceipts::default();
-        assert!(receipts.deadline().is_none());
-        let before = tokio::time::Instant::now();
-        receipts.observe(&item(ALICE, 1, text(1)), OWN);
-        let deadline = receipts.deadline().expect("armed by the first receipt");
-        assert!(deadline >= before + DELIVERY_RECEIPT_FLUSH);
-        receipts.observe(&item(ALICE, 2, text(2)), OWN);
-        assert_eq!(
-            receipts.deadline(),
-            Some(deadline),
-            "later receipts join the batch without pushing the deadline"
-        );
-        assert_eq!(receipts.take(), vec![(uuid(ALICE), vec![1, 2])]);
-        assert!(receipts.deadline().is_none());
+    /// presage sends delivery receipts itself since #777 (sealed-sender
+    /// DataMessage and EditMessage, batched until the queue drains): siggy
+    /// must not send its own as well, or every receipt goes out twice. The
+    /// per-item pipeline has no way to the send loop any more (`ItemSinks`
+    /// carries no command sender; before #777 this test saw siggy queue
+    /// receipts for [1, 3] and [2]), and the send loop can only build read
+    /// receipts (`outgoing::read_receipt`). Messages still arrive in full.
+    #[tokio::test]
+    async fn siggy_sends_no_delivery_receipts_of_its_own() {
+        let mut rig = Rig::new(&[]);
+        rig.feed(sealed(item(ALICE, 1, text(1)))).await;
+        rig.feed(sealed(item(BOB, 2, edit(2)))).await;
+        rig.feed(item(ALICE, 3, text(3))).await;
+        rig.feed(Received::QueueEmpty).await;
+        let events = rig.events();
+        assert_eq!(events.len(), 3, "all delivered: {events:?}");
+        assert_eq!(rig.journal_rows(), 3, "and journaled");
     }
 
     // --- U16 PR C: traffic from blocked conversations is dropped ---
@@ -1127,18 +1080,15 @@ mod tests {
     const ALICE_NUMBER: &str = "+15550001111";
 
     /// The per-item pipeline around a real journal (siggy.db schema on a
-    /// temp file), with hand-held event and command channels.
+    /// temp file), with a hand-held event channel.
     struct Rig {
         _dir: tempfile::TempDir,
         db: crate::db::Database,
         journal: JournalWriter,
         event_tx: mpsc::UnboundedSender<EngineEvent>,
         event_rx: mpsc::UnboundedReceiver<EngineEvent>,
-        command_tx: mpsc::UnboundedSender<SendCommand>,
-        command_rx: mpsc::UnboundedReceiver<SendCommand>,
         blocked_tx: watch::Sender<HashSet<String>>,
         blocked_rx: watch::Receiver<HashSet<String>>,
-        receipts: DeliveryReceipts,
         /// Alice's number is known; Bob is uuid-only.
         resolver: StoreResolver,
     }
@@ -1150,7 +1100,6 @@ mod tests {
             let db = crate::db::Database::open(&file).unwrap();
             let journal = JournalWriter::open(&file).unwrap();
             let (event_tx, event_rx) = mpsc::unbounded_channel();
-            let (command_tx, command_rx) = mpsc::unbounded_channel();
             let (blocked_tx, blocked_rx) =
                 watch::channel(blocked.iter().map(|s| s.to_string()).collect());
             let mut by_aci = HashMap::new();
@@ -1164,11 +1113,8 @@ mod tests {
                 journal,
                 event_tx,
                 event_rx,
-                command_tx,
-                command_rx,
                 blocked_tx,
                 blocked_rx,
-                receipts: DeliveryReceipts::default(),
                 resolver: StoreResolver {
                     by_aci,
                     ..Default::default()
@@ -1180,14 +1126,12 @@ mod tests {
             let sinks = ItemSinks {
                 journal: Some(&self.journal),
                 events: &self.event_tx,
-                commands: &self.command_tx,
             };
             let outcome = process_item(
                 &item,
                 OWN,
                 &self.resolver,
                 &self.blocked_rx,
-                &mut self.receipts,
                 &sinks,
                 async |_: &mut Vec<SignalEvent>| {},
             )
@@ -1208,18 +1152,6 @@ mod tests {
 
         fn journal_rows(&self) -> usize {
             self.db.journal_pending().unwrap().len()
-        }
-
-        /// End the backlog and collect the delivery receipts it releases.
-        async fn delivery_receipts(&mut self) -> Vec<(Uuid, Vec<u64>)> {
-            self.feed(Received::QueueEmpty).await;
-            let mut out = Vec::new();
-            while let Ok(command) = self.command_rx.try_recv() {
-                if let SendCommand::DeliveryReceipt { sender, timestamps } = command {
-                    out.push((sender, timestamps));
-                }
-            }
-            out
         }
     }
 
@@ -1283,25 +1215,23 @@ mod tests {
 
     /// Our own device's sent transcript of a message to `destination`.
     fn own_transcript(destination: &str, dm: proto::DataMessage) -> proto::SyncMessage {
-        proto::SyncMessage {
-            sent: Some(proto::sync_message::Sent {
-                destination_service_id: Some(destination.into()),
-                timestamp: dm.timestamp,
-                message: Some(dm),
-                ..Default::default()
-            }),
+        proto::SyncMessage::from(proto::sync_message::Sent {
+            destination_service_id: Some(destination.into()),
+            timestamp: dm.timestamp,
+            message: Some(dm),
             ..Default::default()
-        }
+        })
     }
 
     /// signal-cli parity (`isMessageBlocked`): everything a blocked contact
     /// sends is ignored - messages, reactions, typing, edits, deletes,
     /// receipts, and their posts in groups nobody blocked - before it is
-    /// mapped, so nothing reaches the app, nothing is journaled (no replay
-    /// later), and no delivery receipt acks it. The conversation is keyed by
-    /// the number the store knows (KTD-6).
+    /// mapped, so nothing reaches the app and nothing is journaled (no
+    /// replay later). The conversation is keyed by the number the store
+    /// knows (KTD-6). (The delivery receipt is presage's since #777, and
+    /// presage doesn't know siggy's blocked set: see the module docs.)
     #[tokio::test]
-    async fn blocked_contact_traffic_is_dropped_before_journal_and_ack() {
+    async fn blocked_contact_traffic_is_dropped_before_journal() {
         let mut rig = Rig::new(&[ALICE_NUMBER]);
         rig.feed(item(ALICE, 1, text(1))).await;
         rig.feed(item(ALICE, 2, reaction(2))).await;
@@ -1315,7 +1245,6 @@ mod tests {
 
         assert!(rig.events().is_empty(), "nothing reaches the app");
         assert_eq!(rig.journal_rows(), 0, "nothing journaled, nothing replays");
-        assert_eq!(rig.delivery_receipts().await, vec![], "nothing acked");
     }
 
     /// A contact with no known number is blocked by its uuid key.
@@ -1326,7 +1255,6 @@ mod tests {
         rig.feed(item(BOB, 2, edit(2))).await;
         assert!(rig.events().is_empty());
         assert_eq!(rig.journal_rows(), 0);
-        assert_eq!(rig.delivery_receipts().await, vec![]);
     }
 
     /// Anything in a blocked group is dropped whoever sends it, while the
@@ -1352,11 +1280,6 @@ mod tests {
             "Bob's 1:1 message still arrives: {events:?}"
         );
         assert_eq!(rig.journal_rows(), 1);
-        assert_eq!(
-            rig.delivery_receipts().await,
-            vec![(uuid(BOB), vec![6])],
-            "only the 1:1 message is acked"
-        );
     }
 
     /// Our own devices are never filtered: a transcript of what we sent to
@@ -1382,7 +1305,7 @@ mod tests {
     }
 
     /// The engine reads the mirrored set per item: unblocking restores
-    /// delivery, journaling and the delivery receipt at once.
+    /// delivery and journaling at once.
     #[tokio::test]
     async fn unblock_restores_delivery() {
         let mut rig = Rig::new(&[ALICE_NUMBER]);
@@ -1397,7 +1320,6 @@ mod tests {
             "delivered after unblock: {events:?}"
         );
         assert_eq!(rig.journal_rows(), 1);
-        assert_eq!(rig.delivery_receipts().await, vec![(uuid(ALICE), vec![2])]);
     }
 
     // --- sync messages are only valid from our own account ---
@@ -1416,27 +1338,22 @@ mod tests {
     /// own devices send them.
     fn sync_items(sender: &str) -> Vec<Received> {
         use proto::sync_message::delete_for_me::MessageDeletes;
-        let delete_for_me = proto::SyncMessage {
-            delete_for_me: Some(proto::sync_message::DeleteForMe {
-                message_deletes: vec![MessageDeletes {
-                    conversation: Some(proto::ConversationIdentifier {
-                        identifier: Some(
-                            proto::conversation_identifier::Identifier::ThreadServiceId(
-                                ALICE.into(),
-                            ),
-                        ),
-                    }),
-                    messages: vec![proto::AddressableMessage {
-                        author: Some(proto::addressable_message::Author::AuthorServiceId(
-                            ALICE.into(),
-                        )),
-                        sent_timestamp: Some(1),
-                    }],
+        let delete_for_me = proto::SyncMessage::from(proto::sync_message::DeleteForMe {
+            message_deletes: vec![MessageDeletes {
+                conversation: Some(proto::ConversationIdentifier {
+                    identifier: Some(proto::conversation_identifier::Identifier::ThreadServiceId(
+                        ALICE.into(),
+                    )),
+                }),
+                messages: vec![proto::AddressableMessage {
+                    author: Some(proto::addressable_message::Author::AuthorServiceId(
+                        ALICE.into(),
+                    )),
+                    sent_timestamp: Some(1),
                 }],
-                ..Default::default()
-            }),
+            }],
             ..Default::default()
-        };
+        });
         let read = proto::SyncMessage {
             read: vec![proto::sync_message::Read {
                 sender_aci: Some(ALICE.into()),
@@ -1445,14 +1362,12 @@ mod tests {
             }],
             ..Default::default()
         };
-        let request_response = proto::SyncMessage {
-            message_request_response: Some(proto::sync_message::MessageRequestResponse {
+        let request_response =
+            proto::SyncMessage::from(proto::sync_message::MessageRequestResponse {
                 thread_aci: Some(ALICE.into()),
                 r#type: Some(proto::sync_message::message_request_response::Type::Accept as i32),
                 ..Default::default()
-            }),
-            ..Default::default()
-        };
+            });
         vec![
             item(sender, 10, own_transcript(ALICE, text(10))),
             item(sender, 11, read),
@@ -1462,7 +1377,9 @@ mod tests {
     }
 
     /// Sync messages from another account, here addressed to our PNI, never
-    /// reach the app or the journal, and are never acked.
+    /// reach the app or the journal. (presage drops them before yielding
+    /// since #777 too: libsignal-service on the PNI path and fork commit 4.
+    /// This is siggy's own check behind those.)
     #[tokio::test]
     async fn sync_messages_from_another_account_are_dropped_before_journal() {
         let mut rig = Rig::new(&[]);
@@ -1471,7 +1388,6 @@ mod tests {
         }
         assert!(rig.events().is_empty(), "nothing reaches the app");
         assert_eq!(rig.journal_rows(), 0, "nothing journaled, nothing replays");
-        assert_eq!(rig.delivery_receipts().await, vec![], "nothing acked");
     }
 
     /// The same sync messages from our own account still arrive and are
@@ -1730,7 +1646,7 @@ mod tests {
             key: K1,
             name: name.map(str::to_string),
         };
-        let entries = apply_profile_results(
+        let updates = apply_profile_results(
             &mut resolver,
             vec![
                 result(ALICE, Some("Alice Profile")),
@@ -1742,9 +1658,10 @@ mod tests {
             OWN,
         );
         assert_eq!(
-            entries,
+            updates.names,
             vec![entry(ERIN_NUMBER, ERIN, "Erin"), entry(BOB, BOB, "Bob")]
         );
+        assert_eq!(updates.contacts, vec![], "no storage fallback names here");
         assert_eq!(resolver.profiles.name(BOB), Some("Bob"));
         let mut planner = profiles::ProfilePlanner::default();
         assert_eq!(
@@ -1752,5 +1669,190 @@ mod tests {
             None,
             "a nameless profile is still fetched: no refetch for the same key"
         );
+    }
+
+    // --- #777: contacts from the storage service ---
+
+    const BOB_NUMBER: &str = "+15550002222";
+    const CAROL_NUMBER: &str = "+15550003333";
+
+    fn drain(rx: &mut mpsc::UnboundedReceiver<EngineEvent>) -> Vec<SignalEvent> {
+        let mut out = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            out.push(e.event);
+        }
+        out
+    }
+
+    fn fetch_latest(kind: proto::sync_message::fetch_latest::Type) -> proto::SyncMessage {
+        proto::SyncMessage::from(proto::sync_message::FetchLatest {
+            r#type: Some(kind as i32),
+        })
+    }
+
+    /// presage syncs from the storage service before it yields our own
+    /// device's "fetch the latest storage manifest" sync: that item, and
+    /// only that one, makes the supervisor reload the directory.
+    #[test]
+    fn only_our_own_storage_manifest_fetch_triggers_a_reload() {
+        use proto::sync_message::fetch_latest::Type;
+        assert!(is_storage_manifest_fetch(
+            &item(OWN, 1, fetch_latest(Type::StorageManifest)),
+            OWN
+        ));
+        assert!(!is_storage_manifest_fetch(
+            &item(OWN, 1, fetch_latest(Type::LocalProfile)),
+            OWN
+        ));
+        assert!(
+            !is_storage_manifest_fetch(&item(ALICE, 1, fetch_latest(Type::StorageManifest)), OWN),
+            "sync messages are only valid from our own account"
+        );
+        assert!(!is_storage_manifest_fetch(&item(OWN, 1, text(1)), OWN));
+        assert!(!is_storage_manifest_fetch(&Received::QueueEmpty, OWN));
+    }
+
+    /// A storage sync (ours at session start, or presage's on FetchLatest)
+    /// writes contacts into the store; the reload re-emits the directory,
+    /// so a stranger the phone has since added gets their name and number
+    /// and their message request is accepted.
+    #[tokio::test]
+    async fn a_reload_after_a_storage_sync_names_and_accepts_new_contacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = fx::open_store(dir.path()).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut app = app_on(dir.path());
+
+        let resolver = reload_directory(&store, OWN, OWN_NUMBER, &tx).await;
+        deliver(&mut app, drain(&mut rx));
+        deliver(
+            &mut app,
+            receive::map_received(&item(BOB, 1_000, text(1_000)), OWN, &resolver),
+        );
+        assert!(!app.store.conversations[BOB].accepted, "a request");
+
+        // The phone adds Bob; the storage sync writes his record.
+        fx::save_contact(
+            &mut store,
+            fx::contact(BOB, Some(BOB_NUMBER), "Bob Builder", Some(K1)),
+        )
+        .await;
+        let resolver = reload_directory(&store, OWN, OWN_NUMBER, &tx).await;
+        assert_eq!(resolver.name_for_aci(BOB).as_deref(), Some("Bob Builder"));
+        assert_eq!(resolver.number_for_aci(BOB).as_deref(), Some(BOB_NUMBER));
+        deliver(&mut app, drain(&mut rx));
+        let conv = &app.store.conversations[BOB_NUMBER];
+        assert!(conv.accepted, "a contact now");
+        assert_eq!(conv.name, "Bob Builder");
+    }
+
+    /// Storage-service names fall back nickname → system name → profile
+    /// name → number (presage's `Contact::from_contact_record`). Everyone
+    /// in storage is a contact (accepted), but only a nickname or system
+    /// name is a contact name: a bare-number fallback, or a copy of their
+    /// cached profile name, is treated like a profile name, so a fetched
+    /// profile keeps it current.
+    #[tokio::test]
+    async fn storage_fallback_names_are_accepted_but_rank_as_profile_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = fx::open_store(dir.path()).await;
+        // Alice: a system name, different from her profile.
+        fx::save_contact(
+            &mut store,
+            fx::contact(ALICE, Some(ALICE_NUMBER), "Alice", Some(K1)),
+        )
+        .await;
+        fx::save_profile(&mut store, ALICE, K1, "Alice Profile", None).await;
+        // Carol: no nickname or system name; storage gave her profile name.
+        fx::save_contact(
+            &mut store,
+            fx::contact(CAROL, Some(CAROL_NUMBER), "Carol Jones", Some(K2)),
+        )
+        .await;
+        fx::save_profile(&mut store, CAROL, K2, "Carol", Some("Jones")).await;
+        // Erin: no name at all in storage, so presage fell back to her number.
+        fx::save_contact(
+            &mut store,
+            fx::contact(ERIN, Some(ERIN_NUMBER), ERIN_NUMBER, Some(K3)),
+        )
+        .await;
+        fx::note_profile_key(&mut store, ERIN, K3).await;
+
+        let mut resolver = load_resolver(&store, OWN, OWN_NUMBER).await;
+        assert!(resolver.has_contact_name(ALICE));
+        assert!(!resolver.has_contact_name(CAROL), "a profile-name fallback");
+        assert!(!resolver.has_contact_name(ERIN), "a number fallback");
+        assert_eq!(resolver.name_for_aci(ALICE).as_deref(), Some("Alice"));
+        assert_eq!(resolver.name_for_aci(CAROL).as_deref(), Some("Carol Jones"));
+        assert_eq!(resolver.name_for_aci(ERIN).as_deref(), Some(ERIN_NUMBER));
+
+        // Erin's profile is worth a fetch; Alice's contact name needs none,
+        // Carol's cached profile is current.
+        let mut planner = ProfilePlanner::default();
+        let mut plan = |aci: &str, resolver: &mut StoreResolver| {
+            let named = resolver.has_contact_name(aci);
+            planner.plan(aci, None, OWN, named, &mut resolver.profiles)
+        };
+        assert_eq!(plan(ALICE, &mut resolver), None);
+        assert_eq!(plan(CAROL, &mut resolver), None);
+        assert_eq!(
+            plan(ERIN, &mut resolver),
+            Some(ProfileJob {
+                aci: ERIN.to_string(),
+                key: K3
+            })
+        );
+
+        // Everyone in storage is accepted, under the name storage gave.
+        let mut app = app_on(dir.path());
+        deliver(&mut app, directory_events(&store, &resolver).await);
+        for (aci, number) in [
+            (ALICE, ALICE_NUMBER),
+            (CAROL, CAROL_NUMBER),
+            (ERIN, ERIN_NUMBER),
+        ] {
+            deliver(
+                &mut app,
+                receive::map_received(&item(aci, 1_000, text(1_000)), OWN, &resolver),
+            );
+            assert!(app.store.conversations[number].accepted, "{number}");
+        }
+        assert_eq!(app.store.conversations[CAROL_NUMBER].name, "Carol Jones");
+
+        // Erin's fetched profile name replaces the number as a contact
+        // update (the app ignores ProfileNames for contacts), and she
+        // stays accepted. Alice's contact name never yields.
+        let updates = apply_profile_results(
+            &mut resolver,
+            vec![
+                ProfileResult {
+                    aci: ERIN.to_string(),
+                    key: K3,
+                    name: Some("Erin".to_string()),
+                },
+                ProfileResult {
+                    aci: ALICE.to_string(),
+                    key: K1,
+                    name: Some("Alice Profile".to_string()),
+                },
+            ],
+            OWN,
+        );
+        assert_eq!(updates.names, vec![]);
+        assert_eq!(
+            updates.contacts,
+            vec![Contact {
+                number: Some(ERIN_NUMBER.to_string()),
+                name: Some("Erin".to_string()),
+                uuid: Some(ERIN.to_string()),
+                username: None,
+            }]
+        );
+        assert_eq!(resolver.name_for_aci(ERIN).as_deref(), Some("Erin"));
+        deliver(&mut app, vec![SignalEvent::ContactList(updates.contacts)]);
+        let erin = &app.store.conversations[ERIN_NUMBER];
+        assert_eq!(erin.name, "Erin");
+        assert!(erin.accepted);
+        assert_eq!(app.store.conversations[ALICE_NUMBER].name, "Alice");
     }
 }
