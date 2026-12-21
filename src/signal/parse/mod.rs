@@ -724,8 +724,14 @@ mod tests {
         }));
         let event = parse_signal_event(&resp, std::path::Path::new("/tmp")).unwrap();
         match event {
-            SignalEvent::SystemMessage { conv_id, body, .. } => {
+            SignalEvent::SystemMessage {
+                conv_id,
+                is_group,
+                body,
+                ..
+            } => {
                 assert_eq!(conv_id, "+15551234567");
+                assert!(!is_group, "a call offer is 1:1 (#892)");
                 assert_eq!(body, expected_body);
             }
             _ => panic!("Expected SystemMessage, got {:?}", event),
@@ -777,8 +783,14 @@ mod tests {
         };
         let event = parse_signal_event(&resp, std::path::Path::new("/tmp")).unwrap();
         match event {
-            SignalEvent::SystemMessage { conv_id, body, .. } => {
+            SignalEvent::SystemMessage {
+                conv_id,
+                is_group,
+                body,
+                ..
+            } => {
                 assert_eq!(conv_id, "+15551234567");
+                assert!(!is_group, "a safety number is a person's (#892)");
                 assert!(body.contains("Safety number changed"));
             }
             _ => panic!("Expected SystemMessage, got {:?}", event),
@@ -809,8 +821,14 @@ mod tests {
         };
         let event = parse_signal_event(&resp, std::path::Path::new("/tmp")).unwrap();
         match event {
-            SignalEvent::SystemMessage { conv_id, body, .. } => {
+            SignalEvent::SystemMessage {
+                conv_id,
+                is_group,
+                body,
+                ..
+            } => {
                 assert_eq!(conv_id, "group123");
+                assert!(is_group);
                 assert_eq!(body, "Group updated");
             }
             _ => panic!("Expected SystemMessage, got {:?}", event),
@@ -836,11 +854,15 @@ mod tests {
         match event {
             SignalEvent::ExpirationTimerChanged {
                 conv_id,
+                is_group,
+                is_outgoing,
                 seconds,
                 body,
                 ..
             } => {
                 assert_eq!(conv_id, "+15551234567");
+                assert!(!is_group);
+                assert!(!is_outgoing, "a peer's update is incoming (#892)");
                 assert_eq!(seconds, expire_seconds);
                 assert_eq!(body, expected_body);
             }

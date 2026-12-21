@@ -251,6 +251,8 @@ fn map_data_message(
         let seconds = dm.expire_timer.unwrap_or(0) as i64;
         return vec![SignalEvent::ExpirationTimerChanged {
             conv_id,
+            is_group: group_id.is_some(),
+            is_outgoing,
             seconds,
             body: format_expiration(seconds),
             timestamp: DateTime::from_timestamp_millis(ts_ms).unwrap_or_default(),
@@ -1117,6 +1119,105 @@ mod tests {
         assert_eq!(*seconds, 3600);
         assert_eq!(body, &format_expiration(3600), "same copy as signal-cli");
         assert_eq!(*timestamp_ms, 1_700_000_004_000);
+    }
+
+    fn timer_update(seconds: u32, ts: u64) -> proto::DataMessage {
+        proto::DataMessage {
+            timestamp: Some(ts),
+            flags: Some(proto::data_message::Flags::ExpirationTimerUpdate as u32),
+            expire_timer: Some(seconds),
+            ..Default::default()
+        }
+    }
+
+    /// (conv_id, is_group, is_outgoing) of the one timer event mapped.
+    fn timer_direction(events: &[SignalEvent]) -> (String, bool, bool) {
+        let [
+            SignalEvent::ExpirationTimerChanged {
+                conv_id,
+                is_group,
+                is_outgoing,
+                ..
+            },
+        ] = events
+        else {
+            panic!("expected one ExpirationTimerChanged, got {events:?}");
+        };
+        (conv_id.clone(), *is_group, *is_outgoing)
+    }
+
+    /// #892: the handler's request gate needs to know whose timer change
+    /// it is. A peer's is incoming, a contact's or a stranger's alike
+    /// (the resolver knows no number for a stranger: keyed by ACI).
+    #[test]
+    fn a_peers_timer_update_is_incoming() {
+        let ts = 1_700_000_004_500;
+        let c = content(ALICE_ACI, timer_update(3600, ts));
+        let events = map_received(
+            &Received::Content(Box::new(c)),
+            OWN_ACI,
+            &FakeResolver::with_alice(),
+        );
+        assert_eq!(
+            timer_direction(&events),
+            (ALICE_E164.to_string(), false, false)
+        );
+
+        let c = content(ALICE_ACI, timer_update(3600, ts));
+        let events = map_received(
+            &Received::Content(Box::new(c)),
+            OWN_ACI,
+            &FakeResolver::default(),
+        );
+        assert_eq!(
+            timer_direction(&events),
+            (ALICE_ACI.to_string(), false, false),
+            "a nameless stranger"
+        );
+    }
+
+    /// #892: our own timer change from another device is outgoing, keyed
+    /// by the destination.
+    #[test]
+    fn our_own_timer_sync_is_outgoing() {
+        let ts = 1_700_000_004_600;
+        let sm = proto::SyncMessage::from(proto::sync_message::Sent {
+            destination_service_id: Some(ALICE_ACI.to_string()),
+            timestamp: Some(ts),
+            message: Some(timer_update(604_800, ts)),
+            ..Default::default()
+        });
+        let c = content(OWN_ACI, sm);
+        let events = map_received(
+            &Received::Content(Box::new(c)),
+            OWN_ACI,
+            &FakeResolver::with_alice(),
+        );
+        assert_eq!(
+            timer_direction(&events),
+            (ALICE_E164.to_string(), false, true)
+        );
+    }
+
+    /// #892: a timer update in a group context says it is a group.
+    #[test]
+    fn a_group_timer_update_is_a_group_event() {
+        let mk = [9u8; 32];
+        let mut dm = timer_update(3600, 1_700_000_004_700);
+        dm.group_v2 = Some(proto::GroupContextV2 {
+            master_key: Some(mk.to_vec()),
+            ..Default::default()
+        });
+        let c = content(ALICE_ACI, dm);
+        let events = map_received(
+            &Received::Content(Box::new(c)),
+            OWN_ACI,
+            &FakeResolver::with_alice(),
+        );
+        assert_eq!(
+            timer_direction(&events),
+            (derive_group_id(&mk).unwrap(), true, false)
+        );
     }
 
     // --- receipts / typing / read sync ---

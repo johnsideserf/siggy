@@ -4060,6 +4060,7 @@ fn system_message_inserted_with_is_system_true(mut app: App) {
     let ts_ms = ts.timestamp_millis();
     app.handle_signal_event(SignalEvent::SystemMessage {
         conv_id: "+15551234567".to_string(),
+        is_group: false,
         body: "Missed voice call".to_string(),
         timestamp: ts,
         timestamp_ms: ts_ms,
@@ -7724,6 +7725,8 @@ fn expiration_timer_changed_updates_conv_and_inserts_system_message(mut app: App
     let later = chrono::DateTime::from_timestamp_millis(ts + 1000).unwrap();
     app.handle_signal_event(SignalEvent::ExpirationTimerChanged {
         conv_id: conv_id.clone(),
+        is_group: false,
+        is_outgoing: false,
         seconds: 300,
         body: "Alice set the timer to 5 minutes".to_string(),
         timestamp: later,
@@ -13294,6 +13297,7 @@ fn own_and_system_rows_are_not_synced_as_read(mut app: App) {
     app.handle_signal_event(SignalEvent::MessageReceived(mine));
     app.handle_signal_event(SignalEvent::SystemMessage {
         conv_id: ALICE_861.to_string(),
+        is_group: false,
         body: "system".to_string(),
         timestamp: chrono::DateTime::from_timestamp_millis(1_700_000_000_031).unwrap(),
         timestamp_ms: 1_700_000_000_031,
@@ -14095,4 +14099,215 @@ fn a_muted_request_promoted_during_the_sync_burst_stays_out_of_the_digest() {
     alice_says_887(&mut app, "first", 1_000);
     alice_is_a_contact_887(&mut app);
     assert!(app.sync.suppressed_notifications.is_empty());
+}
+
+// --- #892: a stranger's timer update or system message is a request ---
+//
+// #887's rule for a conversation an event creates: a missing 1:1 is a
+// request unless the peer is in the contact list or the event is our
+// own (sync transcript). Timer updates and system rows (missed call,
+// safety number) used to create it accepted, skipping the gate. An
+// existing conversation keeps its `accepted` whatever arrives.
+
+const STRANGER_892: &str = "+15550008920";
+const GROUP_892: &str = "Z3JvdXAtODky";
+
+fn timer_892(
+    conv_id: &str,
+    is_group: bool,
+    is_outgoing: bool,
+    seconds: i64,
+    ts_ms: i64,
+) -> SignalEvent {
+    SignalEvent::ExpirationTimerChanged {
+        conv_id: conv_id.to_string(),
+        is_group,
+        is_outgoing,
+        seconds,
+        body: crate::signal::parse::helpers::format_expiration(seconds),
+        timestamp: chrono::DateTime::from_timestamp_millis(ts_ms).unwrap(),
+        timestamp_ms: ts_ms,
+    }
+}
+
+fn system_892(conv_id: &str, is_group: bool, body: &str, ts_ms: i64) -> SignalEvent {
+    SignalEvent::SystemMessage {
+        conv_id: conv_id.to_string(),
+        is_group,
+        body: body.to_string(),
+        timestamp: chrono::DateTime::from_timestamp_millis(ts_ms).unwrap(),
+        timestamp_ms: ts_ms,
+    }
+}
+
+fn system_rows_892(app: &App, conv_id: &str) -> Vec<String> {
+    app.store.conversations[conv_id]
+        .messages
+        .iter()
+        .filter(|m| m.is_system)
+        .map(|m| m.body.clone())
+        .collect()
+}
+
+/// (accepted, is_group, timer) as the DB has them.
+fn db_conv_892(app: &App, conv_id: &str) -> Option<(bool, bool, i64)> {
+    app.db
+        .load_conversations(0)
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == conv_id)
+        .map(|c| (c.accepted, c.is_group, c.expiration_timer))
+}
+
+fn stranger_is_a_contact_892(app: &mut App) {
+    app.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some(STRANGER_892.to_string()),
+        name: Some("Mal (work)".to_string()),
+        uuid: None,
+        username: None,
+    }]));
+}
+
+/// The issue's repro: the first envelope from an unknown number is a
+/// pure timer update with no body.
+#[rstest]
+fn a_nameless_strangers_timer_update_opens_a_request(mut app: App) {
+    app.handle_signal_event(timer_892(STRANGER_892, false, false, 3600, 1_000));
+
+    let conv = &app.store.conversations[STRANGER_892];
+    assert!(!conv.accepted, "a request, not an accepted chat");
+    assert!(!conv.is_group);
+    assert_eq!(conv.name, STRANGER_892);
+    assert_eq!(conv.expiration_timer, 3600, "a request honours the timer");
+    assert_eq!(
+        system_rows_892(&app, STRANGER_892),
+        vec!["Disappearing messages set to 1 hour"]
+    );
+    assert_eq!(db_conv_892(&app, STRANGER_892), Some((false, false, 3600)));
+    assert!(
+        app.pending.contacts_refresh,
+        "the contact list may be stale: re-read it (#887)"
+    );
+}
+
+/// Their later messages land in the request, not in an accepted chat.
+#[rstest]
+fn a_named_strangers_timer_update_opens_a_request_their_messages_join(mut app: App) {
+    // Their profile name is known from a group they share with us.
+    in_group_887(&mut app, STRANGER_892, "Mallory", 500);
+    app.handle_signal_event(timer_892(STRANGER_892, false, false, 604_800, 1_000));
+
+    let conv = &app.store.conversations[STRANGER_892];
+    assert!(!conv.accepted);
+    assert_eq!(conv.name, "Mallory");
+    assert_eq!(conv.expiration_timer, 604_800);
+
+    let mut m = make_msg_with_ts(STRANGER_892, Some("hi"), None, false, 2_000);
+    m.source_name = Some("Mallory".to_string());
+    m.expires_in_seconds = 604_800;
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+    let conv = &app.store.conversations[STRANGER_892];
+    assert!(!conv.accepted, "still a request");
+    assert_eq!(conv.messages.len(), 2);
+}
+
+/// Our own timer change (a sync transcript from another device) to a
+/// chat siggy has not seen yet: ours, so accepted, as before.
+#[rstest]
+fn our_own_timer_sync_to_a_new_chat_is_accepted(mut app: App) {
+    app.handle_signal_event(timer_892(STRANGER_892, false, true, 3600, 1_000));
+
+    let conv = &app.store.conversations[STRANGER_892];
+    assert!(conv.accepted);
+    assert_eq!(conv.expiration_timer, 3600);
+    assert_eq!(db_conv_892(&app, STRANGER_892), Some((true, false, 3600)));
+    assert!(!app.pending.contacts_refresh);
+}
+
+#[rstest]
+fn a_contacts_timer_update_opens_an_accepted_chat(mut app: App) {
+    stranger_is_a_contact_892(&mut app);
+    app.handle_signal_event(timer_892(STRANGER_892, false, false, 3600, 1_000));
+
+    let conv = &app.store.conversations[STRANGER_892];
+    assert!(conv.accepted);
+    assert_eq!(conv.name, "Mal (work)");
+    assert_eq!(conv.expiration_timer, 3600);
+}
+
+/// signal-cli's other 1:1 system rows: a missed call, a safety-number
+/// change. Both come from the peer.
+#[rstest]
+#[case::missed_call("Missed voice call")]
+#[case::safety_number("\u{26A0} Safety number changed")]
+fn a_strangers_system_message_opens_a_request(mut app: App, #[case] body: &str) {
+    app.handle_signal_event(system_892(STRANGER_892, false, body, 1_000));
+
+    let conv = &app.store.conversations[STRANGER_892];
+    assert!(!conv.accepted);
+    assert_eq!(system_rows_892(&app, STRANGER_892), vec![body]);
+    assert_eq!(db_conv_892(&app, STRANGER_892), Some((false, false, 0)));
+    assert!(app.pending.contacts_refresh);
+}
+
+#[rstest]
+fn a_contacts_system_message_opens_an_accepted_chat(mut app: App) {
+    stranger_is_a_contact_892(&mut app);
+    app.handle_signal_event(system_892(STRANGER_892, false, "Missed voice call", 1_000));
+    assert!(app.store.conversations[STRANGER_892].accepted);
+}
+
+/// Groups are outside the gate: a group event for a group siggy has not
+/// listed yet creates it accepted, and as a group.
+#[rstest]
+#[case::timer(timer_892(GROUP_892, true, false, 3600, 1_000))]
+#[case::update(system_892(GROUP_892, true, "Group updated", 1_000))]
+fn a_group_system_event_for_an_unlisted_group_is_an_accepted_group(
+    mut app: App,
+    #[case] event: SignalEvent,
+) {
+    app.handle_signal_event(event);
+    let conv = &app.store.conversations[GROUP_892];
+    assert!(conv.accepted);
+    assert!(conv.is_group);
+    assert_eq!(
+        db_conv_892(&app, GROUP_892).map(|(a, g, _)| (a, g)),
+        Some((true, true))
+    );
+}
+
+/// Nothing flips an existing conversation: an accepted 1:1 with a
+/// non-contact stays accepted through their timer update and system rows.
+#[rstest]
+fn a_strangers_timer_update_leaves_an_accepted_chat_accepted(mut app: App) {
+    app.store
+        .get_or_create_conversation(STRANGER_892, "Mallory", false, &app.db);
+    app.handle_signal_event(timer_892(STRANGER_892, false, false, 3600, 1_000));
+    app.handle_signal_event(system_892(STRANGER_892, false, "Missed voice call", 2_000));
+
+    let conv = &app.store.conversations[STRANGER_892];
+    assert!(conv.accepted);
+    assert_eq!(conv.expiration_timer, 3600);
+    assert_eq!(system_rows_892(&app, STRANGER_892).len(), 2);
+    assert_eq!(db_conv_892(&app, STRANGER_892), Some((true, false, 3600)));
+    assert!(
+        !app.pending.contacts_refresh,
+        "no new conversation, no refresh"
+    );
+}
+
+/// ... and a request stays a request, even through our own timer change
+/// (setting a timer is not accepting the request).
+#[rstest]
+fn our_own_timer_sync_leaves_a_request_a_request(mut app: App) {
+    stranger_says_887(&mut app, 1_000);
+    assert!(!app.store.conversations[STRANGER_887].accepted);
+
+    app.handle_signal_event(timer_892(STRANGER_887, false, true, 3600, 2_000));
+    app.handle_signal_event(system_892(STRANGER_887, false, "Missed voice call", 3_000));
+
+    let conv = &app.store.conversations[STRANGER_887];
+    assert!(!conv.accepted);
+    assert_eq!(conv.expiration_timer, 3600);
+    assert_eq!(db_conv_892(&app, STRANGER_887), Some((false, false, 3600)));
 }

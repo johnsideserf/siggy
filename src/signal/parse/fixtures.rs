@@ -423,16 +423,115 @@ fn golden_group_update_system_message() {
     match parse_notification(frame) {
         SignalEvent::SystemMessage {
             conv_id,
+            is_group,
             body,
             timestamp_ms,
             ..
         } => {
             assert_eq!(conv_id, GROUP_ID);
+            assert!(is_group, "a group's system row says so (#892)");
             assert_eq!(body, "Group updated");
             assert_eq!(timestamp_ms, 1700000080000);
         }
         other => panic!("Expected SystemMessage, got {other:?}"),
     }
+}
+
+// --- #892: a timer update says which way it went ---
+//
+// Frames in signal-cli v0.14.10's shape (JsonMessageEnvelope,
+// JsonDataMessage, JsonSyncDataMessage): a pure timer update carries
+// `"message":null` and `"isExpirationUpdate":true`; the booleans are
+// always written; a sync transcript unwraps the same data-message fields
+// next to the destination fields.
+
+/// (conv_id, is_group, is_outgoing, seconds, body, timestamp_ms) of a
+/// timer frame.
+fn timer_fields(frame: &str) -> (String, bool, bool, i64, String, i64) {
+    match parse_notification(frame) {
+        SignalEvent::ExpirationTimerChanged {
+            conv_id,
+            is_group,
+            is_outgoing,
+            seconds,
+            body,
+            timestamp_ms,
+            ..
+        } => (conv_id, is_group, is_outgoing, seconds, body, timestamp_ms),
+        other => panic!("Expected ExpirationTimerChanged, got {other:?}"),
+    }
+}
+
+// Pins: a peer's timer update, as the first envelope from a stranger who
+// shares their profile (sourceName is their profile name), is incoming.
+#[test]
+fn golden_incoming_expiration_update_1to1() {
+    let frame = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15551234567","sourceNumber":"+15551234567","sourceUuid":"abcdef12-3456-7890-abcd-ef1234567890","sourceName":"Alice","sourceDevice":1,"timestamp":1700000090000,"serverReceivedTimestamp":1700000090050,"serverDeliveredTimestamp":1700000090100,"dataMessage":{"timestamp":1700000090000,"message":null,"expiresInSeconds":3600,"isExpirationUpdate":true,"viewOnce":false,"isEndSession":false,"isProfileKeyUpdate":false,"hasProfileKey":true}},"account":"+15550000000","subscription":0}}"#;
+    assert_eq!(
+        timer_fields(frame),
+        (
+            ALICE_NUMBER.to_string(),
+            false,
+            false,
+            3600,
+            "Disappearing messages set to 1 hour".to_string(),
+            1700000090000,
+        )
+    );
+}
+
+// Pins: the same from a stranger with no profile name to show
+// (`sourceName` null): still incoming, keyed by number.
+#[test]
+fn golden_incoming_expiration_update_1to1_nameless() {
+    let frame = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15551234567","sourceNumber":"+15551234567","sourceUuid":"abcdef12-3456-7890-abcd-ef1234567890","sourceName":null,"sourceDevice":1,"timestamp":1700000090500,"serverReceivedTimestamp":1700000090550,"serverDeliveredTimestamp":1700000090600,"dataMessage":{"timestamp":1700000090500,"message":null,"expiresInSeconds":0,"isExpirationUpdate":true,"viewOnce":false,"isEndSession":false,"isProfileKeyUpdate":false,"hasProfileKey":false}},"account":"+15550000000","subscription":0}}"#;
+    assert_eq!(
+        timer_fields(frame),
+        (
+            ALICE_NUMBER.to_string(),
+            false,
+            false,
+            0,
+            "Disappearing messages disabled".to_string(),
+            1700000090500,
+        )
+    );
+}
+
+// Pins: our own timer change from another device (sync sentMessage) is
+// outgoing and keyed by the destination, not by our own number.
+#[test]
+fn golden_sent_sync_expiration_update_1to1() {
+    let frame = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15550000000","sourceNumber":"+15550000000","sourceUuid":"99999999-8888-7777-6666-555555555555","sourceName":"Me","sourceDevice":1,"timestamp":1700000092000,"serverReceivedTimestamp":1700000092050,"serverDeliveredTimestamp":1700000092100,"syncMessage":{"sentMessage":{"destination":"+15559876543","destinationNumber":"+15559876543","destinationUuid":"0f0f0f0f-1111-2222-3333-444444444444","timestamp":1700000092000,"message":null,"expiresInSeconds":604800,"isExpirationUpdate":true,"viewOnce":false,"isEndSession":false,"isProfileKeyUpdate":false,"hasProfileKey":true}}},"account":"+15550000000","subscription":0}}"#;
+    assert_eq!(
+        timer_fields(frame),
+        (
+            BOB_NUMBER.to_string(),
+            false,
+            true,
+            604800,
+            "Disappearing messages set to 1 week".to_string(),
+            1700000092000,
+        )
+    );
+}
+
+// Pins: a timer frame in a group context is keyed by the group and says
+// it is a group, in both directions (a sync has null destinations).
+#[test]
+fn golden_expiration_update_group_both_directions() {
+    let incoming = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15551234567","sourceNumber":"+15551234567","sourceUuid":"abcdef12-3456-7890-abcd-ef1234567890","sourceName":"Alice","sourceDevice":1,"timestamp":1700000093000,"serverReceivedTimestamp":1700000093050,"serverDeliveredTimestamp":1700000093100,"dataMessage":{"timestamp":1700000093000,"message":null,"expiresInSeconds":3600,"isExpirationUpdate":true,"viewOnce":false,"isEndSession":false,"isProfileKeyUpdate":false,"hasProfileKey":true,"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":8,"type":"DELIVER"}}},"account":"+15550000000","subscription":0}}"#;
+    let sync = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15550000000","sourceNumber":"+15550000000","sourceUuid":"99999999-8888-7777-6666-555555555555","sourceName":"Me","sourceDevice":1,"timestamp":1700000094000,"serverReceivedTimestamp":1700000094050,"serverDeliveredTimestamp":1700000094100,"syncMessage":{"sentMessage":{"destination":null,"destinationNumber":null,"destinationUuid":null,"timestamp":1700000094000,"message":null,"expiresInSeconds":3600,"isExpirationUpdate":true,"viewOnce":false,"isEndSession":false,"isProfileKeyUpdate":false,"hasProfileKey":true,"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":9,"type":"DELIVER"}}}},"account":"+15550000000","subscription":0}}"#;
+    let (conv, is_group, is_outgoing, ..) = timer_fields(incoming);
+    assert_eq!(
+        (conv.as_str(), is_group, is_outgoing),
+        (GROUP_ID, true, false)
+    );
+    let (conv, is_group, is_outgoing, ..) = timer_fields(sync);
+    assert_eq!(
+        (conv.as_str(), is_group, is_outgoing),
+        (GROUP_ID, true, true)
+    );
 }
 
 // Pins: syncMessage.readMessages maps to ReadSyncReceived as

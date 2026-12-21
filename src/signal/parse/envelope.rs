@@ -84,6 +84,7 @@ fn parse_receive_event(
             let timestamp = DateTime::from_timestamp_millis(timestamp_ms).unwrap_or_default();
             return Some(SignalEvent::SystemMessage {
                 conv_id,
+                is_group: false,
                 body: "\u{26A0} Safety number changed".to_string(),
                 timestamp,
                 timestamp_ms,
@@ -121,6 +122,7 @@ fn parse_receive_event(
             let timestamp = DateTime::from_timestamp_millis(timestamp_ms).unwrap_or_default();
             return Some(SignalEvent::SystemMessage {
                 conv_id,
+                is_group: false,
                 body: format!("Missed {kind} call"),
                 timestamp,
                 timestamp_ms,
