@@ -19,16 +19,17 @@ pub(super) fn parse_poll_create(
         .get("allowMultiple")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    // signal-cli writes the options as plain strings (#902). A vote's
+    // optionIndexes index into this list, so every entry keeps its place.
     let options: Vec<crate::signal::types::PollOption> = poll_create
         .get("options")
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
                 .enumerate()
-                .filter_map(|(i, opt)| {
-                    let text = opt.get("optionText").and_then(|v| v.as_str())?.to_string();
-                    let id = opt.get("id").and_then(|v| v.as_i64()).unwrap_or(i as i64);
-                    Some(crate::signal::types::PollOption { id, text })
+                .map(|(i, opt)| crate::signal::types::PollOption {
+                    id: i as i64,
+                    text: opt.as_str().unwrap_or_default().to_string(),
                 })
                 .collect()
         })
@@ -77,16 +78,11 @@ pub(super) fn parse_poll_vote(
     let target_timestamp = poll_vote
         .get("targetSentTimestamp")
         .and_then(|v| v.as_i64())?;
-    // A vote is its voter's: none without a sender, whatever authorNumber
-    // says (signal-cli fills that with the poll's author).
-    let Some(sender) = envelope_source(envelope) else {
+    // The voter is the envelope's sender, our own account on a sync
+    // transcript. authorNumber/authorUuid name the poll's author (#903).
+    let Some(voter) = envelope_source(envelope) else {
         return dropped_no_sender("poll vote");
     };
-    let voter = poll_vote
-        .get("authorNumber")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| sender.clone());
     let voter_name = envelope
         .get("sourceName")
         .and_then(|v| v.as_str())
@@ -112,7 +108,7 @@ pub(super) fn parse_poll_vote(
     let conv_id = group_id
         .map(|g| g.to_string())
         .or(destination)
-        .unwrap_or(sender);
+        .unwrap_or_else(|| voter.clone());
 
     Some(SignalEvent::PollVoteReceived {
         conv_id,

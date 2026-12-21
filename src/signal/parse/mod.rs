@@ -1486,11 +1486,7 @@ mod tests {
                     "pollCreate": {
                         "question": "What for lunch?",
                         "allowMultiple": true,
-                        "options": [
-                            {"id": 0, "optionText": "Pizza"},
-                            {"id": 1, "optionText": "Sushi"},
-                            {"id": 2, "optionText": "Tacos"}
-                        ]
+                        "options": ["Pizza", "Sushi", "Tacos"]
                     }
                 }
             }
@@ -1531,10 +1527,7 @@ mod tests {
                         "pollCreate": {
                             "question": "Lunch?",
                             "allowMultiple": false,
-                            "options": [
-                                {"id": 0, "optionText": "Yes"},
-                                {"id": 1, "optionText": "No"}
-                            ]
+                            "options": ["Yes", "No"]
                         }
                     }
                 }
@@ -1613,7 +1606,8 @@ mod tests {
                 "dataMessage": {
                     "timestamp": 1700000001000i64,
                     "pollVote": {
-                        "authorNumber": "+15559876543",
+                        // The poll's author, not the voter (#903).
+                        "authorNumber": "+15551234567",
                         "targetSentTimestamp": 1700000000000i64,
                         "optionIndexes": [0, 2],
                         "voteCount": 1
