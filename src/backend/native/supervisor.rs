@@ -5,7 +5,9 @@
 //! consumes `receive_messages()` item by item - map, journal (KTD-2),
 //! emit, and only then pull the next item. `QueueEmpty` maps to
 //! [`SignalEvent::SyncComplete`] (KTD-5); the wall-clock sync heuristic
-//! never runs natively.
+//! never runs natively. Each peer message is also acked with a delivery
+//! receipt (U16, signal-cli's default), coalesced per sender and released
+//! on `QueueEmpty` or after a short delay ([`DeliveryReceipts`]).
 //!
 //! Reconnect policy (plan flow question Q4 default): network-class errors
 //! retry indefinitely with capped exponential backoff - a laptop that
@@ -37,6 +39,7 @@ use super::attachments;
 use super::journal::{JournalEvent, JournalWriter};
 use super::receive::{self, IdentityResolver};
 use super::runtime::EngineThread;
+use super::send::SendCommand;
 
 /// Connection lifecycle as the main loop sees it, published over a watch
 /// channel so `drain_events` reflects the latest state without queueing.
@@ -107,16 +110,27 @@ pub fn spawn(
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let (status_tx, status_rx) = watch::channel(EngineStatus::Connecting);
     let (command_tx, command_rx) = mpsc::unbounded_channel();
+    let receipt_tx = command_tx.clone();
     let thread = EngineThread::spawn("siggy-native-receive", move || async move {
         // The send loop shares the LocalSet with the receive supervisor
         // (one engine thread, one Manager model each - plan KTD-8); it
-        // exits on its own when the command sender drops with the adapter.
+        // exits on its own once both command senders are gone: the
+        // adapter's, and the supervisor's delivery-receipt clone (U16).
         tokio::task::spawn_local(super::send::run_send_loop(
             store_file.clone(),
             command_rx,
             event_tx.clone(),
         ));
-        run_supervisor(store_file, journal_db, download_dir, event_tx, status_tx).await;
+        // The supervisor feeds the same loop its delivery receipts (U16).
+        run_supervisor(
+            store_file,
+            journal_db,
+            download_dir,
+            event_tx,
+            status_tx,
+            receipt_tx,
+        )
+        .await;
     })?;
     Ok(ReceiveEngine {
         events: event_rx,
@@ -124,6 +138,108 @@ pub fn spawn(
         commands: command_tx,
         thread: Some(thread),
     })
+}
+
+/// How long a pending delivery receipt waits for company before it goes
+/// out on its own. The initial backlog flushes on `QueueEmpty` instead;
+/// this bounds live traffic, which never sees another QueueEmpty.
+const DELIVERY_RECEIPT_FLUSH: Duration = Duration::from_secs(1);
+
+/// Outgoing delivery receipts (U16), coalesced per sender. signal-cli acks
+/// every incoming message by default; native does the same here, batching
+/// so a backlog burst sends one receipt per sender instead of one per
+/// message. Journal replay never passes through here; a redelivered
+/// envelope may ack twice, which receivers ignore.
+#[derive(Default)]
+pub(super) struct DeliveryReceipts {
+    /// Senders in arrival order with their message timestamps.
+    pending: Vec<(presage::libsignal_service::prelude::Uuid, Vec<u64>)>,
+    /// Flush deadline, armed by the first pending receipt.
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl DeliveryReceipts {
+    /// Note one stream item. Returns the batch to send when the item is
+    /// `QueueEmpty` (end of the backlog), else nothing.
+    pub(super) fn observe(
+        &mut self,
+        item: &Received,
+        own_aci: &str,
+    ) -> Vec<(presage::libsignal_service::prelude::Uuid, Vec<u64>)> {
+        if matches!(item, Received::QueueEmpty) {
+            return self.take();
+        }
+        if let Some((sender, ts)) = delivery_receipt_target(item, own_aci) {
+            match self.pending.iter_mut().find(|(s, _)| *s == sender) {
+                Some((_, timestamps)) => {
+                    if !timestamps.contains(&ts) {
+                        timestamps.push(ts);
+                    }
+                }
+                None => self.pending.push((sender, vec![ts])),
+            }
+            self.deadline
+                .get_or_insert_with(|| tokio::time::Instant::now() + DELIVERY_RECEIPT_FLUSH);
+        }
+        Vec::new()
+    }
+
+    /// When the pending batch must go out, if there is one.
+    pub(super) fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.deadline
+    }
+
+    /// Release and clear the pending batch.
+    pub(super) fn take(&mut self) -> Vec<(presage::libsignal_service::prelude::Uuid, Vec<u64>)> {
+        self.deadline = None;
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// The (sender, message timestamp) a delivery receipt acks, for a peer's
+/// own DataMessage or EditMessage only: never sync transcripts or our own
+/// devices' traffic, never typing or receipts (acking a receipt would
+/// ping-pong), never PNI-addressed senders.
+fn delivery_receipt_target(
+    item: &Received,
+    own_aci: &str,
+) -> Option<(presage::libsignal_service::prelude::Uuid, u64)> {
+    use presage::libsignal_service::content::ContentBody;
+    use presage::libsignal_service::protocol::ServiceId;
+    let Received::Content(content) = item else {
+        return None;
+    };
+    if !matches!(
+        content.body,
+        ContentBody::DataMessage(_) | ContentBody::EditMessage(_)
+    ) {
+        return None;
+    }
+    let ServiceId::Aci(aci) = content.metadata.sender else {
+        return None;
+    };
+    let sender: presage::libsignal_service::prelude::Uuid = aci.into();
+    if sender.to_string() == own_aci {
+        return None;
+    }
+    let ts = u64::try_from(content.metadata.timestamp.timestamp_millis()).ok()?;
+    Some((sender, ts))
+}
+
+/// Hand a released batch to the send loop.
+fn flush_delivery_receipts(
+    batch: Vec<(presage::libsignal_service::prelude::Uuid, Vec<u64>)>,
+    commands: &mpsc::UnboundedSender<SendCommand>,
+) {
+    for (sender, timestamps) in batch {
+        if commands
+            .send(SendCommand::DeliveryReceipt { sender, timestamps })
+            .is_err()
+        {
+            debug_log::logf(format_args!("delivery receipts: send loop gone"));
+            return;
+        }
+    }
 }
 
 /// Same schedule as `ReconnectPolicy::backoff` (2s, 4s, ... capped 30s)
@@ -146,6 +262,7 @@ async fn run_supervisor(
     download_dir: PathBuf,
     event_tx: mpsc::UnboundedSender<EngineEvent>,
     status_tx: watch::Sender<EngineStatus>,
+    commands: mpsc::UnboundedSender<SendCommand>,
 ) {
     let journal = match &journal_db {
         Some(path) => match JournalWriter::open(path) {
@@ -170,6 +287,7 @@ async fn run_supervisor(
             &download_dir,
             &event_tx,
             &status_tx,
+            &commands,
             &mut attempt,
         )
         .await;
@@ -205,6 +323,7 @@ async fn run_session(
     download_dir: &std::path::Path,
     event_tx: &mpsc::UnboundedSender<EngineEvent>,
     status_tx: &watch::Sender<EngineStatus>,
+    commands: &mpsc::UnboundedSender<SendCommand>,
     attempt: &mut u32,
 ) -> SessionEnd {
     let Some(path) = store_file.to_str() else {
@@ -267,8 +386,25 @@ async fn run_session(
     // receive-only session that never sees an attachment pointer never
     // pays for it.
     let mut attachments_manager: Option<Manager<SqliteStore, Registered>> = None;
+    let mut receipts = DeliveryReceipts::default();
 
-    while let Some(item) = stream.next().await {
+    loop {
+        // While delivery receipts are pending, also wake at their flush
+        // deadline. `biased`: a ready stream item always goes first, so a
+        // backlog burst keeps coalescing until QueueEmpty. `next()` is
+        // cancel-safe, so losing the race to the timer drops no item.
+        let next = match receipts.deadline() {
+            None => stream.next().await,
+            Some(deadline) => tokio::select! {
+                biased;
+                item = stream.next() => item,
+                _ = tokio::time::sleep_until(deadline) => {
+                    flush_delivery_receipts(receipts.take(), commands);
+                    continue;
+                }
+            },
+        };
+        let Some(item) = next else { break };
         if matches!(item, Received::Contacts) {
             // Payload landed in the store; refresh the resolver and
             // re-emit the directory so late contact sync names existing
@@ -307,7 +443,10 @@ async fn run_session(
                 return SessionEnd::Terminal("event channel closed".into());
             }
         }
+        // Ack only after the message is journaled and handed on (U16).
+        flush_delivery_receipts(receipts.observe(&item, &own_aci), commands);
     }
+    flush_delivery_receipts(receipts.take(), commands);
     SessionEnd::Retry("receive stream ended".into())
 }
 
@@ -583,5 +722,130 @@ mod tests {
         let io = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "socket died");
         let end = classify_manager_error(presage::Error::IoError(io));
         assert!(matches!(end, SessionEnd::Retry(_)));
+    }
+
+    // --- U16: outgoing delivery receipts ---
+
+    use presage::libsignal_service::content::{Content, ContentBody, Metadata};
+    use presage::libsignal_service::prelude::Uuid;
+    use presage::libsignal_service::proto;
+    use presage::libsignal_service::protocol::{Aci, ServiceId};
+
+    const OWN: &str = "8eb3dbda-7a9d-4344-8167-d037a7e2bbbd";
+    const ALICE: &str = "9d0652a3-dcc3-4d11-975f-74d61598733f";
+    const BOB: &str = "0f0f0f0f-1111-2222-3333-444444444444";
+
+    fn item(sender: &str, ts: u64, body: impl Into<ContentBody>) -> Received {
+        let aci = |s: &str| ServiceId::from(Aci::from(s.parse::<Uuid>().unwrap()));
+        let metadata = Metadata {
+            sender: aci(sender),
+            destination: aci(OWN),
+            sender_device: 1u32.try_into().unwrap(),
+            timestamp: chrono::DateTime::from_timestamp_millis(ts as i64).unwrap(),
+            server_timestamp: chrono::DateTime::from_timestamp_millis(ts as i64).unwrap(),
+            needs_receipt: false,
+            unidentified_sender: false,
+            was_plaintext: false,
+            server_guid: None,
+        };
+        Received::Content(Box::new(Content::from_body(body, metadata)))
+    }
+
+    fn text(ts: u64) -> proto::DataMessage {
+        proto::DataMessage {
+            body: Some("hi".into()),
+            timestamp: Some(ts),
+            ..Default::default()
+        }
+    }
+
+    fn edit(ts: u64) -> proto::EditMessage {
+        proto::EditMessage {
+            target_sent_timestamp: Some(ts - 1),
+            data_message: Some(text(ts)),
+        }
+    }
+
+    fn uuid(s: &str) -> Uuid {
+        s.parse().unwrap()
+    }
+
+    /// A backlog burst acks with ONE receipt per sender listing every
+    /// message timestamp (edits included), released when the queue
+    /// drains - not one envelope per message.
+    #[test]
+    fn burst_coalesces_to_one_receipt_per_sender_on_queue_empty() {
+        let mut receipts = DeliveryReceipts::default();
+        assert!(receipts.observe(&item(ALICE, 1, text(1)), OWN).is_empty());
+        assert!(receipts.observe(&item(BOB, 2, text(2)), OWN).is_empty());
+        assert!(receipts.observe(&item(ALICE, 3, edit(3)), OWN).is_empty());
+        // A redelivered duplicate acks once.
+        assert!(receipts.observe(&item(ALICE, 1, text(1)), OWN).is_empty());
+
+        let flushed = receipts.observe(&Received::QueueEmpty, OWN);
+        assert_eq!(
+            flushed,
+            vec![(uuid(ALICE), vec![1, 3]), (uuid(BOB), vec![2])],
+            "one coalesced receipt per sender, in arrival order"
+        );
+        assert!(receipts.deadline().is_none(), "flushed batch is cleared");
+        assert!(receipts.observe(&Received::QueueEmpty, OWN).is_empty());
+    }
+
+    /// Only a peer's own messages are acked: never our sync transcripts or
+    /// our own devices' messages, never typing or receipts (acking a
+    /// receipt would ping-pong forever), never contact syncs.
+    #[test]
+    fn sync_self_typing_and_receipt_items_are_not_acked() {
+        let mut receipts = DeliveryReceipts::default();
+        let sync = proto::SyncMessage {
+            sent: Some(proto::sync_message::Sent {
+                message: Some(text(10)),
+                timestamp: Some(10),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let typing = proto::TypingMessage {
+            timestamp: Some(12),
+            action: Some(proto::typing_message::Action::Started as i32),
+            group_id: None,
+        };
+        let receipt = proto::ReceiptMessage {
+            r#type: Some(proto::receipt_message::Type::Delivery as i32),
+            timestamp: vec![1],
+        };
+        for received in [
+            item(OWN, 10, sync),
+            item(OWN, 11, text(11)),
+            item(ALICE, 12, typing),
+            item(ALICE, 13, receipt),
+            Received::Contacts,
+        ] {
+            assert!(receipts.observe(&received, OWN).is_empty());
+        }
+        assert!(receipts.deadline().is_none(), "nothing pending");
+        assert!(receipts.observe(&Received::QueueEmpty, OWN).is_empty());
+    }
+
+    /// Live traffic after the backlog never sees another QueueEmpty: the
+    /// first pending receipt arms a short flush deadline, and `take`
+    /// releases the batch when it fires.
+    #[test]
+    fn pending_receipts_arm_a_flush_deadline() {
+        let mut receipts = DeliveryReceipts::default();
+        assert!(receipts.deadline().is_none());
+        let before = tokio::time::Instant::now();
+        receipts.observe(&item(ALICE, 1, text(1)), OWN);
+        let deadline = receipts.deadline().expect("armed by the first receipt");
+        assert!(deadline >= before + DELIVERY_RECEIPT_FLUSH);
+        receipts.observe(&item(ALICE, 2, text(2)), OWN);
+        assert_eq!(
+            receipts.deadline(),
+            Some(deadline),
+            "later receipts join the batch without pushing the deadline"
+        );
+        assert_eq!(receipts.take(), vec![(uuid(ALICE), vec![1, 2])]);
+        assert!(receipts.deadline().is_none());
     }
 }

@@ -150,10 +150,12 @@ impl Backend for NativeBackend {
     /// attachments ride the same commands; U15: rich bodies (mentions,
     /// styles, quotes, link previews) too; reactions and remote deletes
     /// route as fire-and-forget commands and edits as token-tracked ones,
-    /// matching what the signal-cli adapter does for each. Everything else
-    /// (the U16+ tail: typing, receipts, timers, message requests, blocking,
-    /// pins, polls, identities, profile, group admin) states its unit
-    /// honestly instead of silently dropping the request (KTD-10 spirit).
+    /// matching what the signal-cli adapter does for each. U16: typing and
+    /// read receipts route as silent fire-and-forget commands (debug log
+    /// only). Everything else (the rest of the U16+ tail: timers, message
+    /// requests, blocking, pins, polls, identities, profile, group admin)
+    /// states its unit honestly instead of silently dropping the request
+    /// (KTD-10 spirit).
     async fn dispatch(&mut self, app: &mut App, req: SendRequest) {
         match req {
             SendRequest::Message {
@@ -354,6 +356,58 @@ impl Backend for NativeBackend {
                 });
                 if engine.commands.send(command).is_err() {
                     app.status_message = "Delete not sent: native engine stopped".to_string();
+                }
+            }
+            SendRequest::Typing {
+                recipient,
+                is_group,
+                stop,
+            } => {
+                // Silent by agreement (U16): typing fires on every typing
+                // burst, failures are frequent offline and not actionable.
+                // Not connected / engine gone: drop it quietly.
+                if self.engine.is_none() {
+                    return;
+                }
+                let wire_ts = self.next_wire_ts();
+                let engine = self.engine.as_ref().expect("checked above");
+                let command = send::SendCommand::Typing(send::OutgoingTyping {
+                    conv_id: recipient,
+                    is_group,
+                    stop,
+                    timestamp_ms: wire_ts as u64,
+                });
+                if engine.commands.send(command).is_err() {
+                    debug_log::logf(format_args!("native typing: engine stopped"));
+                }
+            }
+            SendRequest::ReadReceipt {
+                recipient,
+                timestamps,
+            } => {
+                // Like the signal-cli adapter's sendReceipt: no tracking,
+                // failures reach the debug log only. `send_read_receipts`
+                // was already honored app-side before this was queued.
+                let timestamps: Vec<u64> = timestamps
+                    .into_iter()
+                    .filter_map(|ts| u64::try_from(ts).ok())
+                    .collect();
+                if timestamps.is_empty() {
+                    return;
+                }
+                if self.engine.is_none() {
+                    debug_log::logf(format_args!("native read receipt: not connected"));
+                    return;
+                }
+                let wire_ts = self.next_wire_ts();
+                let engine = self.engine.as_ref().expect("checked above");
+                let command = send::SendCommand::ReadReceipt {
+                    sender: recipient,
+                    timestamps,
+                    timestamp_ms: wire_ts as u64,
+                };
+                if engine.commands.send(command).is_err() {
+                    debug_log::logf(format_args!("native read receipt: engine stopped"));
                 }
             }
             SendRequest::ResolveUsername { username } => match &self.engine {
@@ -1030,17 +1084,249 @@ mod tests {
         backend
             .dispatch(
                 &mut app,
-                SendRequest::Typing {
+                SendRequest::Pin {
                     recipient: "+15550001111".into(),
                     is_group: false,
-                    stop: false,
+                    target_author: "+15550001111".into(),
+                    target_timestamp: 1_700_000_000_000,
+                    pin_duration: 0,
                 },
             )
             .await;
         assert!(
-            app.status_message.contains("typing indicators"),
+            app.status_message.contains("pins"),
             "capability copy names the operation: {}",
             app.status_message
+        );
+    }
+
+    // --- U16: typing and read receipts ---
+
+    fn typing_req(recipient: &str, is_group: bool, stop: bool) -> SendRequest {
+        SendRequest::Typing {
+            recipient: recipient.into(),
+            is_group,
+            stop,
+        }
+    }
+
+    /// Typing routes to the engine for 1:1 and groups, START before STOP
+    /// with increasing wire timestamps, and never touches the status bar
+    /// (it used to hit the unrouted arm twice per typing burst).
+    #[tokio::test]
+    async fn dispatch_routes_typing_to_the_engine_silently() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        let status_before = app.status_message.clone();
+
+        backend
+            .dispatch(&mut app, typing_req("+15550001111", false, false))
+            .await;
+        backend
+            .dispatch(&mut app, typing_req("+15550001111", false, true))
+            .await;
+        backend
+            .dispatch(&mut app, typing_req("Z3JvdXBpZA==", true, false))
+            .await;
+
+        let mut sent = Vec::new();
+        while let Ok(command) = command_rx.try_recv() {
+            let send::SendCommand::Typing(t) = command else {
+                panic!("expected Typing command");
+            };
+            sent.push(t);
+        }
+        let [start, stop, group] = &sent[..] else {
+            panic!("expected three typing commands, got {}", sent.len());
+        };
+        assert_eq!(
+            (start.conv_id.as_str(), start.is_group, start.stop),
+            ("+15550001111", false, false)
+        );
+        assert_eq!(
+            (stop.conv_id.as_str(), stop.is_group, stop.stop),
+            ("+15550001111", false, true)
+        );
+        assert_eq!(
+            (group.conv_id.as_str(), group.is_group, group.stop),
+            ("Z3JvdXBpZA==", true, false)
+        );
+        assert!(start.timestamp_ms < stop.timestamp_ms);
+        assert!(stop.timestamp_ms < group.timestamp_ms);
+        assert_eq!(app.status_message, status_before, "typing is silent");
+        assert!(app.pending.sends.is_empty(), "typing is not token-tracked");
+    }
+
+    /// Not connected or engine gone: typing is dropped silently, never a
+    /// status line per keystroke burst.
+    #[tokio::test]
+    async fn typing_without_a_live_engine_is_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let status_before = app.status_message.clone();
+
+        let mut no_engine = NativeBackend::new();
+        no_engine
+            .dispatch(&mut app, typing_req("+15550001111", false, false))
+            .await;
+        assert_eq!(app.status_message, status_before);
+
+        let (_event_tx, _status_tx, command_rx, mut dead) = engine_backend();
+        drop(command_rx); // engine thread died
+        dead.dispatch(&mut app, typing_req("Z3JvdXBpZA==", true, true))
+            .await;
+        assert_eq!(app.status_message, status_before);
+    }
+
+    /// Read receipts route per sender with the message timestamps; like the
+    /// signal-cli adapter, failures never reach the status bar.
+    #[tokio::test]
+    async fn dispatch_routes_read_receipts_to_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        let status_before = app.status_message.clone();
+
+        backend
+            .dispatch(
+                &mut app,
+                SendRequest::ReadReceipt {
+                    recipient: "+15550001111".into(),
+                    timestamps: vec![1_700_000_000_005, 1_700_000_000_006],
+                },
+            )
+            .await;
+        let send::SendCommand::ReadReceipt {
+            sender, timestamps, ..
+        } = command_rx.try_recv().expect("receipt reaches the engine")
+        else {
+            panic!("expected ReadReceipt command");
+        };
+        assert_eq!(sender, "+15550001111");
+        assert_eq!(timestamps, vec![1_700_000_000_005, 1_700_000_000_006]);
+        assert_eq!(app.status_message, status_before);
+
+        // No engine / dead engine: dropped with a debug log only.
+        let mut no_engine = NativeBackend::new();
+        no_engine
+            .dispatch(
+                &mut app,
+                SendRequest::ReadReceipt {
+                    recipient: "+15550001111".into(),
+                    timestamps: vec![1],
+                },
+            )
+            .await;
+        drop(command_rx);
+        backend
+            .dispatch(
+                &mut app,
+                SendRequest::ReadReceipt {
+                    recipient: "+15550001111".into(),
+                    timestamps: vec![1],
+                },
+            )
+            .await;
+        assert_eq!(app.status_message, status_before);
+    }
+
+    /// #484 under native: the local timestamp is not the wire one, and the
+    /// engine only confirms (SendTimestamp) after presage's send returns -
+    /// which includes a store write and a websocket open AFTER the network
+    /// send. A fast phone's delivery receipt can beat it. The receipt
+    /// buffers, replays on the confirm, and the message is Delivered live
+    /// and after a reload.
+    #[tokio::test]
+    async fn receipt_before_native_send_confirm_buffers_then_delivers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("siggy-test.db");
+        let config_path = dir.path().join("config.toml");
+        let conv = "+15550001111";
+        let mut app = file_backed_app(dir.path());
+        let (event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        app.store
+            .get_or_create_conversation(conv, "Ada", false, &app.db);
+        app.active_conversation = Some(conv.to_string());
+        app.input.buffer = "hello".to_string();
+        app.input.cursor = app.input.buffer.len();
+        // Local and wire timestamps can coincide inside one millisecond;
+        // push the wire clock ahead so the race is deterministic.
+        backend.last_wire_ts = chrono::Utc::now().timestamp_millis() + 60_000;
+
+        let req = app.handle_input().expect("composer produced a send");
+        backend.dispatch(&mut app, req).await;
+        let send::SendCommand::Message {
+            token,
+            timestamp_ms: wire,
+            ..
+        } = command_rx.try_recv().unwrap()
+        else {
+            panic!("expected Message command");
+        };
+        let local_ts = app.store.conversations[conv]
+            .messages
+            .last()
+            .unwrap()
+            .timestamp_ms;
+        assert_ne!(local_ts, wire as i64, "the race needs local != wire");
+
+        let feed = |event| {
+            event_tx
+                .send(EngineEvent {
+                    journal_id: None,
+                    event,
+                })
+                .unwrap()
+        };
+
+        // Receipt first (receive stream)...
+        feed(SignalEvent::ReceiptReceived {
+            sender: conv.to_string(),
+            receipt_type: crate::signal::types::ReceiptKind::Delivery,
+            timestamps: vec![wire as i64],
+        });
+        backend.drain_events(&mut app);
+        assert_eq!(
+            app.store.conversations[conv]
+                .messages
+                .last()
+                .unwrap()
+                .status,
+            Some(crate::signal::types::MessageStatus::Sending),
+            "receipt cannot match before the confirm"
+        );
+        assert_eq!(app.pending.receipts.len(), 1, "receipt buffered");
+
+        // ...confirm second (send task).
+        feed(SignalEvent::SendTimestamp {
+            token,
+            server_ts: wire as i64,
+        });
+        backend.drain_events(&mut app);
+
+        let live = app.store.conversations[conv].messages.last().unwrap();
+        assert_eq!(live.timestamp_ms, wire as i64);
+        assert_eq!(
+            live.status,
+            Some(crate::signal::types::MessageStatus::Delivered),
+            "buffered receipt replayed on the confirm"
+        );
+        assert!(app.pending.receipts.is_empty());
+        drop(app);
+
+        let mut fresh = App::new(
+            "+10000000000".to_string(),
+            Database::open(&db_path).unwrap(),
+            &config_path,
+        );
+        fresh.load_from_db().unwrap();
+        let reloaded = fresh.store.conversations[conv].messages.last().unwrap();
+        assert_eq!(reloaded.timestamp_ms, wire as i64);
+        assert_eq!(
+            reloaded.status,
+            Some(crate::signal::types::MessageStatus::Delivered),
+            "Delivered survives a reload"
         );
     }
 

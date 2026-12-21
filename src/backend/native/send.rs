@@ -13,6 +13,11 @@
 //! `SendFailed` - and a timed-out future is deliberately NOT dropped: a
 //! late `Ok` still emits `SendTimestamp`, which upgrades the message
 //! Failed → Sent through the dedicated status route (the #486 lesson).
+//!
+//! U16 adds the silent sends: typing indicators (serialized through one
+//! queue so a STOP never overtakes its START), read receipts and the
+//! receive supervisor's automatic delivery receipts. None is tracked; the
+//! outcome only reaches the debug log (`drive_silent`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -79,6 +84,40 @@ pub enum SendCommand {
     Edit(OutgoingEdit),
     /// Remote delete ("delete for everyone") of an own message (U15).
     RemoteDelete(OutgoingDelete),
+    /// Typing START/STOP, 1:1 or group (U16). Sent one at a time through
+    /// the typing queue so a STOP never overtakes its START.
+    Typing(OutgoingTyping),
+    /// Read receipt for one sender's messages (U16), queued by the app only
+    /// when `send_read_receipts` is on.
+    ReadReceipt {
+        /// The messages' author: conversation key (E.164 or ACI uuid).
+        sender: String,
+        /// Wire timestamps of the messages read.
+        timestamps: Vec<u64>,
+        /// Wire timestamp of the receipt itself, uniqueness-adjusted.
+        timestamp_ms: u64,
+    },
+    /// Automatic delivery receipt (U16), raised by the receive supervisor
+    /// for a peer's messages, coalesced per sender. signal-cli sends these
+    /// by default; they are not gated by `send_read_receipts`.
+    DeliveryReceipt {
+        sender: Uuid,
+        timestamps: Vec<u64>,
+    },
+}
+
+/// One outgoing typing indicator (U16). Fire-and-forget and silent:
+/// success and failure only reach the debug log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingTyping {
+    /// Conversation key (E.164 or ACI uuid), or with `is_group` the base64
+    /// group id.
+    pub conv_id: String,
+    pub is_group: bool,
+    /// STOPPED rather than STARTED.
+    pub stop: bool,
+    /// Wire timestamp, already uniqueness-adjusted by the adapter.
+    pub timestamp_ms: u64,
 }
 
 /// One outgoing edit as the adapter hands it to the engine (U15). Tracked
@@ -160,6 +199,8 @@ pub(super) async fn run_send_loop(
     event_tx: mpsc::UnboundedSender<EngineEvent>,
 ) {
     let mut manager: Option<Manager<SqliteStore, Registered>> = None;
+    // Started with the first typing command (it needs the Manager).
+    let mut typing_queue: Option<mpsc::UnboundedSender<OutgoingTyping>> = None;
     while let Some(command) = commands.recv().await {
         let Some(manager) = ensure_manager(&mut manager, &store_file, &command, &event_tx).await
         else {
@@ -227,7 +268,165 @@ pub(super) async fn run_send_loop(
                 let event_tx = event_tx.clone();
                 tokio::task::spawn_local(send_delete(manager, delete, event_tx));
             }
+            SendCommand::Typing(typing) => {
+                let queue = typing_queue.get_or_insert_with(|| {
+                    let (tx, rx) = mpsc::unbounded_channel();
+                    let manager = manager.clone();
+                    tokio::task::spawn_local(run_typing_queue(rx, move |t| {
+                        send_typing(manager.clone(), t)
+                    }));
+                    tx
+                });
+                if queue.send(typing).is_err() {
+                    debug_log::logf(format_args!("native typing: queue gone"));
+                }
+            }
+            SendCommand::ReadReceipt {
+                sender,
+                timestamps,
+                timestamp_ms,
+            } => {
+                let manager = manager.clone();
+                tokio::task::spawn_local(send_read_receipt(
+                    manager,
+                    sender,
+                    timestamps,
+                    timestamp_ms,
+                ));
+            }
+            SendCommand::DeliveryReceipt { sender, timestamps } => {
+                let manager = manager.clone();
+                tokio::task::spawn_local(send_delivery_receipt(manager, sender, timestamps));
+            }
         }
+    }
+}
+
+/// Serialized typing sends (U16): one at a time, in command order, so a
+/// STOP never overtakes the START before it (a per-send task would let a
+/// fast STOP land first and leave the peer showing "typing"). Ends when
+/// the send loop drops the sender.
+pub(super) async fn run_typing_queue<F, Fut>(
+    mut queue: mpsc::UnboundedReceiver<OutgoingTyping>,
+    mut send: F,
+) where
+    F: FnMut(OutgoingTyping) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    while let Some(typing) = queue.recv().await {
+        send(typing).await;
+    }
+}
+
+/// One typing indicator. Silent by agreement: typing failures are
+/// frequent offline and not actionable, so they only reach the debug log.
+async fn send_typing(mut manager: Manager<SqliteStore, Registered>, typing: OutgoingTyping) {
+    let ts = typing.timestamp_ms;
+    if typing.is_group {
+        let Some((master_key, _)) = resolve_group(&manager, &typing.conv_id).await else {
+            debug_log::logf(format_args!("native typing: group not found"));
+            return;
+        };
+        let Some(identifier) = outgoing::group_identifier(&typing.conv_id) else {
+            debug_log::logf(format_args!("native typing: malformed group id"));
+            return;
+        };
+        let message = outgoing::typing_message(typing.stop, ts, Some(identifier));
+        drive_silent(
+            manager.send_message_to_group(&master_key, message, ts),
+            "typing",
+            SEND_TIMEOUT,
+        )
+        .await;
+    } else {
+        let Some(recipient) = resolve_aci(&manager, &typing.conv_id).await else {
+            debug_log::logf(format_args!(
+                "native typing: no wire identity for {}",
+                debug_log::mask_phone(&typing.conv_id)
+            ));
+            return;
+        };
+        if typing_to_self(recipient, manager.registration_data().service_ids.aci) {
+            debug_log::logf(format_args!("native typing: skipped for own account"));
+            return;
+        }
+        let message = outgoing::typing_message(typing.stop, ts, None);
+        drive_silent(
+            manager.send_message(Aci::from(recipient), message, ts),
+            "typing",
+            SEND_TIMEOUT,
+        )
+        .await;
+    }
+}
+
+/// Whether a 1:1 typing indicator would go to our own account (Note to
+/// Self, keyed by own number or own ACI). Skipped: there is no other
+/// recipient device for a non-sync message, so libsignal fails it with
+/// "no messages were encrypted", and official clients never send it.
+pub(super) fn typing_to_self(recipient: Uuid, own_aci: Uuid) -> bool {
+    recipient == own_aci
+}
+
+/// One read receipt, 1:1 to the messages' author (also for group
+/// messages). Failures only reach the debug log, like the signal-cli
+/// adapter's handling of `sendReceipt`.
+async fn send_read_receipt(
+    mut manager: Manager<SqliteStore, Registered>,
+    sender: String,
+    timestamps: Vec<u64>,
+    timestamp_ms: u64,
+) {
+    let Some(recipient) = resolve_recipient(&manager, &sender).await else {
+        debug_log::logf(format_args!(
+            "native read receipt: no wire identity for {}",
+            debug_log::mask_phone(&sender)
+        ));
+        return;
+    };
+    let message = outgoing::receipt_message(proto::receipt_message::Type::Read, timestamps);
+    drive_silent(
+        manager.send_message(recipient, message, timestamp_ms),
+        "read receipt",
+        SEND_TIMEOUT,
+    )
+    .await;
+}
+
+/// One automatic delivery receipt. Engine-originated, so its envelope
+/// timestamp comes from the engine clock rather than the adapter's KTD-4
+/// sequence: receipts are not messages, nothing correlates on it.
+async fn send_delivery_receipt(
+    mut manager: Manager<SqliteStore, Registered>,
+    sender: Uuid,
+    timestamps: Vec<u64>,
+) {
+    let ts = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default();
+    let message = outgoing::receipt_message(proto::receipt_message::Type::Delivery, timestamps);
+    drive_silent(
+        manager.send_message(Aci::from(sender), message, ts),
+        "delivery receipt",
+        SEND_TIMEOUT,
+    )
+    .await;
+}
+
+/// Drive a silent send (typing, receipts): the outcome only reaches the
+/// debug log, and a send hung past `timeout` is dropped - a stale typing
+/// indicator or receipt is worth nothing, and the typing queue must not
+/// wedge behind it.
+async fn drive_silent<F, E>(send: F, what: &str, timeout: Duration)
+where
+    F: std::future::Future<Output = Result<(), E>>,
+    E: std::fmt::Display,
+{
+    match tokio::time::timeout(timeout, send).await {
+        Ok(Ok(())) => debug_log::logf(format_args!("native {what} sent")),
+        Ok(Err(e)) => debug_log::logf(format_args!("native {what} failed: {e}")),
+        Err(_) => debug_log::logf(format_args!(
+            "native {what} timed out after {}s",
+            timeout.as_secs()
+        )),
     }
 }
 
@@ -274,6 +473,11 @@ async fn ensure_manager<'a>(
                             SignalEvent::Error(format!("Reaction not sent: {e}")),
                         );
                     }
+                    // Silent sends stay silent: the debug line above is
+                    // their only trace.
+                    SendCommand::Typing(_)
+                    | SendCommand::ReadReceipt { .. }
+                    | SendCommand::DeliveryReceipt { .. } => {}
                 }
                 return None;
             }
@@ -1108,5 +1312,111 @@ mod tests {
         assert_eq!(dm.quote, rich.quote);
         assert_eq!(dm.preview, rich.preview);
         assert!(dm.group_v2.is_some());
+    }
+
+    // --- U16: typing queue ---
+
+    fn typing(stop: bool, timestamp_ms: u64) -> OutgoingTyping {
+        OutgoingTyping {
+            conv_id: "+15550001111".into(),
+            is_group: false,
+            stop,
+            timestamp_ms,
+        }
+    }
+
+    /// A STOP must never overtake its START: with one task per send (the
+    /// U15 pattern) a slow START lands after a fast STOP and the peer shows
+    /// "typing" until their own timeout. The queue sends one at a time, in
+    /// command order, even when the earlier send is the slower one.
+    #[tokio::test]
+    async fn typing_start_then_stop_are_sent_in_order() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(typing(false, 1)).unwrap();
+        tx.send(typing(true, 2)).unwrap();
+        tx.send(typing(false, 3)).unwrap();
+        drop(tx); // queue drains, then ends
+
+        let log: Rc<RefCell<Vec<(&'static str, u64)>>> = Rc::default();
+        let sink = log.clone();
+        run_typing_queue(rx, move |t: OutgoingTyping| {
+            let sink = sink.clone();
+            async move {
+                let what = if t.stop { "stop" } else { "start" };
+                sink.borrow_mut().push((what, t.timestamp_ms));
+                if !t.stop {
+                    // A START that takes longer than the STOP behind it.
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                sink.borrow_mut().push(("done", t.timestamp_ms));
+            }
+        })
+        .await;
+
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                ("start", 1),
+                ("done", 1),
+                ("stop", 2),
+                ("done", 2),
+                ("start", 3),
+                ("done", 3),
+            ],
+            "each typing send completes before the next begins"
+        );
+    }
+
+    /// Note to Self (live finding, U16 PR A): typing to our own account has
+    /// no other recipient device, so libsignal fails it with "no messages
+    /// were encrypted" - and official clients never send it. Both ways a
+    /// 1:1 key can name us (own number, own ACI) must skip; a peer sends.
+    #[test]
+    fn typing_to_own_account_is_skipped_but_a_peer_still_sends() {
+        let own_aci: Uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".parse().unwrap();
+        let own_e164 = "+15551234567";
+
+        // Own number: resolves through the registration data to own ACI.
+        let via_number = own_aci_for_number(own_e164, own_e164, own_aci).unwrap();
+        assert!(typing_to_self(via_number, own_aci), "own number skips");
+
+        // Own ACI as the conversation key (uuid-keyed Note to Self).
+        let RecipientKind::Aci(via_uuid) = classify_recipient(&own_aci.to_string()) else {
+            panic!("uuid key classifies as ACI");
+        };
+        assert!(typing_to_self(via_uuid, own_aci), "own ACI skips");
+
+        // A peer, by uuid key.
+        let peer: Uuid = "0f0f0f0f-1111-2222-3333-444444444444".parse().unwrap();
+        let RecipientKind::Aci(via_peer) = classify_recipient(&peer.to_string()) else {
+            panic!("uuid key classifies as ACI");
+        };
+        assert!(!typing_to_self(via_peer, own_aci), "a peer still sends");
+    }
+
+    /// Typing and receipt sends are silent (debug log only, the adapter's
+    /// choice for receipts and the agreed one for typing): success, failure
+    /// and timeout alike emit no event, so nothing reaches the status bar.
+    #[tokio::test]
+    async fn silent_sends_finish_on_every_outcome() {
+        let quick = Duration::from_millis(10);
+        drive_silent(async { Ok::<(), String>(()) }, "typing", quick).await;
+        drive_silent(
+            async { Err::<(), String>("offline".into()) },
+            "read receipt",
+            quick,
+        )
+        .await;
+        // A hung send gives up at its timeout instead of wedging the
+        // typing queue behind it (production passes the KTD-4 30s).
+        drive_silent(
+            std::future::pending::<Result<(), String>>(),
+            "typing",
+            quick,
+        )
+        .await;
     }
 }
