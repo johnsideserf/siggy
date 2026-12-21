@@ -13,7 +13,9 @@
 //! ([`receipt_message`]). presage persists outgoing receipts in its own
 //! thread store (siggy never reads it); typing it skips. U16 PR B adds the
 //! 1:1 timer change ([`expiration_timer_update`]) and the thread-timer
-//! stamp edits need ([`with_thread_timer`]).
+//! stamp edits need ([`with_thread_timer`]). U16 PR C adds the one
+//! hand-built sync message, the message-request response for our own
+//! devices ([`message_request_response`]).
 //!
 //! Offset semantics match the signal-cli adapter exactly: the composer
 //! already substitutes U+FFFC for each mention and measures every range in
@@ -351,6 +353,56 @@ pub fn with_thread_timer(message: DataMessage, stored: Option<(u32, u32)>) -> Da
         },
         _ => message,
     }
+}
+
+/// The thread a message-request response answers (U16 PR C).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestThread {
+    /// A 1:1 thread, by the peer's ACI.
+    Aci(Uuid),
+    /// A group thread, by its 32-byte group identifier.
+    Group(Vec<u8>),
+}
+
+/// A message-request response for our own devices (U16 PR C): a
+/// SyncMessage carrying only the response and `padding`. Mirrors
+/// libsignal-service's `send_message_request_response`, which presage
+/// leaves unreachable: a 1:1 thread is named by ACI in both the legacy
+/// string and the 16-byte binary form, a group by its identifier. Sent to
+/// our own ACI, so the phone applies the same accept or delete.
+pub fn message_request_response(
+    thread: &RequestThread,
+    kind: proto::sync_message::message_request_response::Type,
+    padding: Vec<u8>,
+) -> proto::SyncMessage {
+    let (thread_aci, thread_aci_binary, group_id) = match thread {
+        RequestThread::Aci(aci) => (Some(aci.to_string()), Some(aci.as_bytes().to_vec()), None),
+        RequestThread::Group(identifier) => (None, None, Some(identifier.clone())),
+    };
+    proto::SyncMessage {
+        message_request_response: Some(proto::sync_message::MessageRequestResponse {
+            thread_aci,
+            thread_aci_binary,
+            group_id,
+            r#type: Some(kind as i32),
+        }),
+        padding: Some(padding),
+        ..Default::default()
+    }
+}
+
+/// Random sync padding, 1..=512 bytes like `SyncMessage::with_padding`
+/// (whose rand version siggy does not depend on). Length-hiding only; the
+/// bytes come from v4 uuids, which use the OS CSPRNG.
+pub fn sync_padding() -> Vec<u8> {
+    let seed = uuid::Uuid::new_v4().as_u128();
+    let len = 1 + (seed % 512) as usize;
+    let mut padding = Vec::with_capacity(len + 16);
+    while padding.len() < len {
+        padding.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+    }
+    padding.truncate(len);
+    padding
 }
 
 /// Layer a group's `group_v2` context over any outgoing DataMessage.
@@ -1817,5 +1869,92 @@ mod tests {
             native.app.store.conversations[BOB_NUMBER].expiration_timer,
             604_800
         );
+    }
+
+    // --- U16 PR C: message-request responses ---
+
+    use proto::sync_message::message_request_response::Type as RequestType;
+
+    /// 1:1 accept: a SyncMessage carrying only the response (and padding),
+    /// naming the thread by ACI in both the legacy string and the 16-byte
+    /// binary form, exactly as libsignal-service's own (unreachable)
+    /// `send_message_request_response` builds it.
+    #[test]
+    fn accept_names_the_thread_by_aci_string_and_binary() {
+        let alice = uuid(ALICE_ACI);
+        let sync =
+            message_request_response(&RequestThread::Aci(alice), RequestType::Accept, vec![9; 7]);
+        assert_eq!(
+            sync.message_request_response,
+            Some(proto::sync_message::MessageRequestResponse {
+                thread_aci: Some(ALICE_ACI.to_string()),
+                thread_aci_binary: Some(alice.as_bytes().to_vec()),
+                group_id: None,
+                r#type: Some(RequestType::Accept as i32),
+            })
+        );
+        assert_eq!(sync.padding, Some(vec![9; 7]));
+        assert_eq!(
+            proto::SyncMessage {
+                message_request_response: None,
+                padding: None,
+                ..sync
+            },
+            proto::SyncMessage::default(),
+            "nothing else rides the sync"
+        );
+    }
+
+    #[test]
+    fn delete_carries_the_delete_type() {
+        let sync = message_request_response(
+            &RequestThread::Aci(uuid(BOB_ACI)),
+            RequestType::Delete,
+            vec![1],
+        );
+        let mrr = sync.message_request_response.expect("response set");
+        assert_eq!(mrr.r#type, Some(RequestType::Delete as i32));
+        assert_eq!(mrr.thread_aci.as_deref(), Some(BOB_ACI));
+        assert_eq!(mrr.group_id, None);
+    }
+
+    /// Group branch (unreachable in siggy today: groups never become
+    /// message requests): the 32-byte group identifier, no ACI.
+    #[test]
+    fn group_response_names_the_thread_by_group_identifier() {
+        let conv_id = crate::backend::native::receive::derive_group_id(&[7u8; 32]).unwrap();
+        let identifier = group_identifier(&conv_id).expect("32-byte identifier");
+        let sync = message_request_response(
+            &RequestThread::Group(identifier.clone()),
+            RequestType::Accept,
+            vec![1],
+        );
+        let mrr = sync.message_request_response.expect("response set");
+        assert_eq!(mrr.group_id, Some(identifier));
+        assert_eq!(mrr.thread_aci, None);
+        assert_eq!(mrr.thread_aci_binary, None);
+        assert_eq!(mrr.r#type, Some(RequestType::Accept as i32));
+    }
+
+    /// Same padding shape as `SyncMessage::with_padding`: 1..=512 bytes.
+    #[test]
+    fn sync_padding_is_between_1_and_512_bytes() {
+        for _ in 0..200 {
+            let len = sync_padding().len();
+            assert!((1..=512).contains(&len), "padding length {len}");
+        }
+    }
+
+    /// The response reaches our other devices only (sent to our own ACI);
+    /// when it echoes back to this device the receive mapping ignores it,
+    /// so the double delivery (Phase A §0 quirk) is harmless here too.
+    #[test]
+    fn own_response_echo_maps_to_nothing() {
+        let sync = message_request_response(
+            &RequestThread::Aci(uuid(ALICE_ACI)),
+            RequestType::Accept,
+            vec![1],
+        );
+        assert!(receive_from(OWN_ACI, ContentBody::SynchronizeMessage(sync), TS).is_empty());
     }
 }

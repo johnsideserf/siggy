@@ -450,7 +450,7 @@ pub fn handle_insert_key(
                 && app
                     .active_conversation
                     .as_ref()
-                    .is_some_and(|id| !app.blocked_conversations.contains(id))
+                    .is_some_and(|id| !app.blocked.conversations.contains(id))
             {
                 app.typing.sent = true;
                 return app.build_typing_request(false);
@@ -563,7 +563,7 @@ pub fn handle_insert_key(
                     && app
                         .active_conversation
                         .as_ref()
-                        .is_some_and(|id| !app.blocked_conversations.contains(id))
+                        .is_some_and(|id| !app.blocked.conversations.contains(id))
                 {
                     app.typing.sent = true;
                     return app.build_typing_request(false);
@@ -602,7 +602,7 @@ fn delete_word_back(app: &mut App) -> Option<SendRequest> {
         && app
             .active_conversation
             .as_ref()
-            .is_some_and(|id| !app.blocked_conversations.contains(id))
+            .is_some_and(|id| !app.blocked.conversations.contains(id))
     {
         app.typing.sent = true;
         return app.build_typing_request(false);

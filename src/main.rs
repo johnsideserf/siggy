@@ -1715,6 +1715,9 @@ async fn run_app<B: backend::Backend>(
     // active backend cannot perform them. Runtime, not compile-time: --demo
     // picks DemoBackend inside the same binary.
     app.group_menu.admin_gated = !backend.supports_group_admin();
+    // Same for blocks (#643 U16): they still apply locally, the copy says
+    // when they cannot reach the phone.
+    app.blocked.sync_gated = !backend.supports_block_sync();
     // Per-backend startup: mark connected and kick off the initial sync
     // (signal-cli), or populate the demo fixtures (see src/backend/).
     backend.startup(&mut app).await;

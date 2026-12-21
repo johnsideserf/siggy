@@ -604,11 +604,7 @@ impl Backend for SignalCliBackend<'_> {
                         app.status_message = format!("message request error: {e}");
                     }
                     _ => {
-                        app.status_message = match response_type.as_str() {
-                            "accept" => "Message request accepted".to_string(),
-                            "delete" => "Message request deleted".to_string(),
-                            _ => String::new(),
-                        };
+                        app.status_message = input::message_request_status(&response_type);
                     }
                 }
             }
@@ -885,5 +881,49 @@ mod tests {
             link_state_from_probe(Err(anyhow::anyhow!("spawn failed"))),
             LinkState::Unlinked
         );
+    }
+
+    /// #643 U16 leaves signal-cli alone: it still syncs blocks, so `/block`
+    /// keeps its plain copy and the adapter still sends the `block` and
+    /// `unblock` RPCs, with no status overwrite on success.
+    #[tokio::test]
+    async fn block_and_unblock_still_reach_signal_cli() {
+        let mut app = test_app();
+        let (mut client, mut wire) = SignalClient::for_test("+10000000000");
+        let mut backend = SignalCliBackend::new(&mut client);
+        assert!(backend.supports_block_sync());
+        app.status_message = "blocked Alice".to_string();
+
+        for (req, method) in [
+            (
+                SendRequest::Block {
+                    recipient: "+15550001111".into(),
+                    is_group: false,
+                },
+                "block",
+            ),
+            (
+                SendRequest::Unblock {
+                    recipient: "Z3JvdXBpZA==".into(),
+                    is_group: true,
+                },
+                "unblock",
+            ),
+        ] {
+            backend.dispatch(&mut app, req).await;
+            let line: serde_json::Value =
+                serde_json::from_str(&wire.try_recv().expect("RPC written")).unwrap();
+            assert_eq!(line["method"], method);
+        }
+        assert_eq!(line_count(&mut wire), 0, "one RPC per request");
+        assert_eq!(app.status_message, "blocked Alice", "no overwrite");
+    }
+
+    fn line_count(wire: &mut mpsc::Receiver<String>) -> usize {
+        let mut n = 0;
+        while wire.try_recv().is_ok() {
+            n += 1;
+        }
+        n
     }
 }

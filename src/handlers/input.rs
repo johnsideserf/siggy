@@ -666,6 +666,19 @@ fn mute(app: &mut App, opt_dur: Option<String>) {
     };
 }
 
+/// Status copy after a block or unblock (`verb`). KTD-10 (#643 U16): on a
+/// backend that cannot sync blocks (native), the block still applies here
+/// but never reaches the phone, and the copy says so.
+fn block_status(verb: &str, name: &str, sync_gated: bool) -> String {
+    if sync_gated {
+        format!(
+            "{verb} {name} on this device only - the native engine can't sync blocks to your phone yet (#643)"
+        )
+    } else {
+        format!("{verb} {name}")
+    }
+}
+
 fn block(app: &mut App) -> Option<SendRequest> {
     let Some(conv_id) = app.active_conversation.clone() else {
         app.status_message = "no active conversation to block".to_string();
@@ -677,7 +690,7 @@ fn block(app: &mut App) -> Option<SendRequest> {
         .get(&conv_id)
         .map(|c| c.is_group)
         .unwrap_or(false);
-    if app.blocked_conversations.contains(&conv_id) {
+    if app.blocked.conversations.contains(&conv_id) {
         let name = app
             .store
             .conversations
@@ -693,8 +706,8 @@ fn block(app: &mut App) -> Option<SendRequest> {
             .get(&conv_id)
             .map(|c| c.name.as_str())
             .unwrap_or(&conv_id);
-        app.status_message = format!("blocked {name}");
-        app.blocked_conversations.insert(conv_id.clone());
+        app.status_message = block_status("blocked", name, app.blocked.sync_gated);
+        app.blocked.conversations.insert(conv_id.clone());
         db_warn(app.db.set_blocked(&conv_id, true), "set_blocked");
         Some(SendRequest::Block {
             recipient: conv_id,
@@ -714,14 +727,14 @@ fn unblock(app: &mut App) -> Option<SendRequest> {
         .get(&conv_id)
         .map(|c| c.is_group)
         .unwrap_or(false);
-    if app.blocked_conversations.remove(&conv_id) {
+    if app.blocked.conversations.remove(&conv_id) {
         let name = app
             .store
             .conversations
             .get(&conv_id)
             .map(|c| c.name.as_str())
             .unwrap_or(&conv_id);
-        app.status_message = format!("unblocked {name}");
+        app.status_message = block_status("unblocked", name, app.blocked.sync_gated);
         db_warn(app.db.set_blocked(&conv_id, false), "set_blocked");
         Some(SendRequest::Unblock {
             recipient: conv_id,
