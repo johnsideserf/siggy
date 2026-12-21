@@ -29,13 +29,22 @@ pub fn parse_signal_event(
 /// identifier route through signal-cli's recipient field correctly (it
 /// accepts both formats). (#315)
 pub(super) fn envelope_source(envelope: &serde_json::Value) -> String {
-    envelope
-        .get("sourceNumber")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| envelope.get("sourceUuid").and_then(|v| v.as_str()))
-        .unwrap_or("unknown")
-        .to_string()
+    envelope_sender(envelope).unwrap_or_else(|| "unknown".to_string())
+}
+
+/// [`envelope_source`] without the "unknown" placeholder: `None` when the
+/// envelope names nobody. For events whose conversation IS the sender
+/// (missed call, safety number), which must not invent one (#896).
+fn envelope_sender(envelope: &serde_json::Value) -> Option<String> {
+    let field = |k: &str| {
+        envelope
+            .get(k)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+    };
+    field("sourceNumber")
+        .or_else(|| field("sourceUuid"))
+        .map(str::to_string)
 }
 
 /// Extract the canonical destination identifier from a sent (sync) message.
@@ -68,15 +77,17 @@ fn parse_receive_event(
         let exc_type = exc.get("type").and_then(|v| v.as_str()).unwrap_or("");
         if exc_type == "UntrustedIdentityException" {
             let envelope = params.get("envelope");
-            let conv_id = envelope
-                .map(envelope_source)
-                .filter(|s| s != "unknown")
-                .or_else(|| {
-                    exc.get("sender")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string())
-                })
-                .unwrap_or_else(|| "unknown".to_string());
+            let sender = envelope.and_then(envelope_sender).or_else(|| {
+                exc.get("sender")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+            });
+            // Nobody to file it under: no conversation is invented (#896).
+            let Some(conv_id) = sender else {
+                crate::debug_log::log("safety-number change with no sender: dropped");
+                return None;
+            };
             let timestamp_ms = envelope
                 .and_then(|e| e.get("timestamp"))
                 .and_then(|v| v.as_i64())
@@ -114,7 +125,11 @@ fn parse_receive_event(
             } else {
                 "voice"
             };
-            let conv_id = envelope_source(envelope);
+            // A call's conversation is the caller's: none without one (#896).
+            let Some(conv_id) = envelope_sender(envelope) else {
+                crate::debug_log::log("missed call with no sender: dropped");
+                return None;
+            };
             let timestamp_ms = envelope
                 .get("timestamp")
                 .and_then(|v| v.as_i64())

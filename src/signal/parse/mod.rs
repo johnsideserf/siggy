@@ -797,6 +797,63 @@ mod tests {
         }
     }
 
+    /// The exception's own `sender` names the person when the envelope
+    /// has no source.
+    #[test]
+    fn parse_untrusted_identity_falls_back_to_exception_sender() {
+        let resp = make_resp(json!({
+            "exception": {
+                "type": "UntrustedIdentityException",
+                "message": "Untrusted identity",
+                "sender": "+15551234567"
+            },
+            "envelope": { "timestamp": 1700000000000_i64 }
+        }));
+        let event = parse_signal_event(&resp, std::path::Path::new("/tmp")).unwrap();
+        match event {
+            SignalEvent::SystemMessage { conv_id, .. } => assert_eq!(conv_id, "+15551234567"),
+            _ => panic!("Expected SystemMessage, got {:?}", event),
+        }
+    }
+
+    /// #896: a safety-number frame naming nobody has no conversation to
+    /// land in. It is dropped, not filed under a made-up "unknown" chat.
+    #[rstest]
+    #[case::no_envelope(json!({
+        "exception": { "type": "UntrustedIdentityException", "message": "Untrusted identity" }
+    }))]
+    #[case::envelope_without_source(json!({
+        "exception": { "type": "UntrustedIdentityException", "message": "Untrusted identity" },
+        "envelope": { "timestamp": 1700000000000_i64 }
+    }))]
+    #[case::empty_ids(json!({
+        "exception": {
+            "type": "UntrustedIdentityException",
+            "message": "Untrusted identity",
+            "sender": ""
+        },
+        "envelope": { "sourceNumber": "", "sourceUuid": "", "timestamp": 1700000000000_i64 }
+    }))]
+    fn parse_untrusted_identity_without_sender_is_dropped(#[case] params: serde_json::Value) {
+        let resp = make_resp(params);
+        let event = parse_signal_event(&resp, std::path::Path::new("/tmp"));
+        assert!(event.is_none(), "expected no event, got {event:?}");
+    }
+
+    /// #896: a missed call from an envelope with no source has no
+    /// conversation either.
+    #[test]
+    fn parse_call_message_without_sender_is_dropped() {
+        let resp = make_resp(json!({
+            "envelope": {
+                "timestamp": 1700000000000_i64,
+                "callMessage": { "offerMessage": { "type": "AUDIO_CALL", "id": 1 } }
+            }
+        }));
+        let event = parse_signal_event(&resp, std::path::Path::new("/tmp"));
+        assert!(event.is_none(), "expected no event, got {event:?}");
+    }
+
     #[test]
     fn parse_group_update() {
         let resp = JsonRpcResponse {

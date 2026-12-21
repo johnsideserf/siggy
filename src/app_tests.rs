@@ -69,6 +69,115 @@ fn group_list_creates_conversations(mut app: App) {
     assert_eq!(app.store.contact_names["g1"], "Family");
 }
 
+fn listed_group(id: &str, name: &str) -> Group {
+    Group {
+        id: id.to_string(),
+        name: name.to_string(),
+        members: vec![],
+        member_uuids: vec![],
+    }
+}
+
+/// The conversation row as the DB has it (what a restart would load).
+fn db_conversation(app: &App, conv_id: &str) -> crate::conversation_store::Conversation {
+    app.db
+        .load_conversations(0)
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == conv_id)
+        .expect("conversation row")
+}
+
+/// #897: before #892 a group's timer or system event could create its
+/// conversation as a 1:1. The group list corrects it, in memory and in
+/// the DB.
+#[rstest]
+fn group_list_corrects_group_stored_as_one_to_one(mut app: App) {
+    app.store
+        .get_or_create_conversation("g1", "g1", false, &app.db);
+
+    app.handle_signal_event(SignalEvent::GroupList(vec![listed_group("g1", "Family")]));
+
+    assert!(app.store.conversations["g1"].is_group);
+    assert!(db_conversation(&app, "g1").is_group);
+    assert_eq!(app.store.conversations["g1"].name, "Family");
+}
+
+/// #897: a wrongly-typed row that some path left a message request is a
+/// group, and groups are never requests: the correction accepts it.
+#[rstest]
+fn group_list_accepts_group_stored_as_one_to_one_request(mut app: App) {
+    app.store
+        .get_or_create_conversation("g1", "g1", false, &app.db);
+    app.store.conversations.get_mut("g1").unwrap().accepted = false;
+    app.db.update_accepted("g1", false).unwrap();
+
+    app.handle_signal_event(SignalEvent::GroupList(vec![listed_group("g1", "Family")]));
+
+    let conv = &app.store.conversations["g1"];
+    assert!(conv.is_group && conv.accepted);
+    let row = db_conversation(&app, "g1");
+    assert!(row.is_group && row.accepted);
+}
+
+/// #897: the correction never touches a 1:1 the group list does not name.
+#[rstest]
+fn group_list_leaves_unlisted_one_to_one_alone(mut app: App) {
+    app.store
+        .get_or_create_conversation("+1", "Alice", false, &app.db);
+    app.store.conversations.get_mut("+1").unwrap().accepted = false;
+    app.db.update_accepted("+1", false).unwrap();
+
+    app.handle_signal_event(SignalEvent::GroupList(vec![listed_group("g1", "Family")]));
+
+    let conv = &app.store.conversations["+1"];
+    assert!(!conv.is_group && !conv.accepted);
+    let row = db_conversation(&app, "+1");
+    assert!(!row.is_group && !row.accepted);
+}
+
+/// #897 across a restart: a wrongly-typed row persisted by an older
+/// siggy loads as a 1:1; once the group list names it, it is a group,
+/// sends go out as group sends, and the next restart loads it as one.
+#[test]
+fn group_stored_as_one_to_one_is_corrected_across_restart() {
+    let (app, db_path) = app_with_file_db();
+    let config_path = db_path.parent().unwrap().join("config.toml");
+    app.db.upsert_conversation("g1", "g1", false).unwrap();
+    drop(app);
+
+    let db = Database::open(&db_path).expect("reopen file db");
+    let mut app = App::new("+10000000000".to_string(), db, &config_path);
+    app.set_connected();
+    app.load_from_db().unwrap();
+    assert!(!app.store.conversations["g1"].is_group, "loads as stored");
+
+    app.handle_signal_event(SignalEvent::GroupList(vec![listed_group("g1", "Family")]));
+    assert!(app.store.conversations["g1"].is_group);
+
+    app.active_conversation = Some("g1".to_string());
+    app.input.buffer = "hi all".to_string();
+    app.input.cursor = app.input.buffer.len();
+    let Some(SendRequest::Message {
+        recipient,
+        is_group,
+        ..
+    }) = app.handle_input()
+    else {
+        panic!("expected SendRequest::Message");
+    };
+    assert_eq!(recipient, "g1");
+    assert!(is_group, "a group send, not a 1:1 send to the group id");
+    drop(app);
+
+    let db = Database::open(&db_path).expect("reopen file db");
+    let mut app = App::new("+10000000000".to_string(), db, &config_path);
+    app.load_from_db().unwrap();
+    let conv = &app.store.conversations["g1"];
+    assert!(conv.is_group);
+    assert_eq!(conv.name, "Family");
+}
+
 // --- Contact names enrich existing conversations ---
 
 #[rstest]

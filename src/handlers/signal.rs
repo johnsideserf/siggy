@@ -1991,6 +1991,19 @@ fn handle_group_list(app: &mut App, groups: Vec<Group>) {
                 "upsert_conversation",
             );
         }
+        // Before #892 a group's timer or system event could create its
+        // conversation as a 1:1, and an existing row keeps its kind (#897).
+        // The group list knows better. Groups are never message requests
+        // (the gate in `get_or_create_gated` skips them), so a request the
+        // wrong kind made is accepted with it.
+        if !conv.is_group {
+            conv.is_group = true;
+            db_warn(app.db.mark_group(&group.id), "mark_group");
+            if !conv.accepted {
+                conv.accepted = true;
+                db_warn(app.db.update_accepted(&group.id, true), "update_accepted");
+            }
+        }
     }
     // Re-resolve reaction senders with any new names from group members.
     app.store.resolve_stored_names(&app.account);
