@@ -307,14 +307,25 @@ pub enum SignalEvent {
         conv_id: String,
         target_timestamp: i64,
     },
+    /// A system row from the wire (signal-cli only: missed call, safety
+    /// number change, group update). The 1:1 ones come from the peer.
     SystemMessage {
         conv_id: String,
+        /// `conv_id` is a group: the request gate (#887) skips it, and a
+        /// missing conversation is created as a group (#892).
+        is_group: bool,
         body: String,
         timestamp: DateTime<Utc>,
         timestamp_ms: i64,
     },
     ExpirationTimerChanged {
         conv_id: String,
+        /// `conv_id` is a group (#892).
+        is_group: bool,
+        /// Our own change (a sync transcript from another device), not
+        /// the peer's: a missing 1:1 it creates is accepted, not a
+        /// request (#892).
+        is_outgoing: bool,
         seconds: i64,
         body: String,
         timestamp: DateTime<Utc>,

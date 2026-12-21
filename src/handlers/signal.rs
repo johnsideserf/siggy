@@ -249,33 +249,28 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
         }
         SignalEvent::SystemMessage {
             conv_id,
+            is_group,
             body,
             timestamp,
             timestamp_ms,
         } => {
+            // The 1:1 ones (missed call, safety number) come from the peer.
+            ensure_system_event_conversation(app, &conv_id, is_group, false);
             handle_system_message(app, &conv_id, &body, timestamp, timestamp_ms);
         }
         SignalEvent::ExpirationTimerChanged {
             conv_id,
+            is_group,
+            is_outgoing,
             seconds,
             body,
             timestamp,
             timestamp_ms,
         } => {
-            // Update conversation timer
-            let is_group = app
-                .store
-                .conversations
-                .get(&conv_id)
-                .map(|c| c.is_group)
-                .unwrap_or(false);
-            let conv_name = app
-                .store
-                .person_name(&conv_id)
-                .map(str::to_string)
-                .unwrap_or_else(|| conv_id.to_string());
-            app.store
-                .get_or_create_conversation(&conv_id, &conv_name, is_group, &app.db);
+            ensure_system_event_conversation(app, &conv_id, is_group, is_outgoing);
+            // A request honours the peer's timer too, as Signal does, and
+            // as their messages' timer already does in
+            // `accept_or_create_conversation`.
             if let Some(conv) = app.store.conversations.get_mut(&conv_id) {
                 conv.expiration_timer = seconds;
             }
@@ -734,27 +729,7 @@ fn remember_sender_identity(app: &mut App, r: &ResolvedMessage) {
 /// Returns the post-mutation `accepted` value -- this is the canonical
 /// snapshot consumers (read-receipt gate, notification policy) should use.
 fn accept_or_create_conversation(app: &mut App, r: &ResolvedMessage) -> bool {
-    // Detect "first message in this conversation" BEFORE creation.
-    let is_new = !app.store.conversations.contains_key(&r.conv_id);
-
-    app.store
-        .get_or_create_conversation(&r.conv_id, &r.conv_name, r.is_group, &app.db);
-
-    // `contact_names` holds the contact list (plus group names) only;
-    // envelope and profile names live in `profile_names` (#887).
-    let is_unaccepted_request = is_new
-        && !r.is_outgoing
-        && !r.is_group
-        && !app.store.contact_names.contains_key(&r.conv_id);
-    if is_unaccepted_request {
-        if let Some(conv) = app.store.conversations.get_mut(&r.conv_id) {
-            conv.accepted = false;
-        }
-        app.db_warn_visible(app.db.update_accepted(&r.conv_id, false), "update_accepted");
-        // The contact list may be stale: ask the backend to re-read it, so
-        // a sender who is a contact after all gets accepted (#887).
-        app.pending.contacts_refresh = true;
-    }
+    let accepted = get_or_create_gated(app, &r.conv_id, &r.conv_name, r.is_group, r.is_outgoing);
 
     if let Some(conv) = app.store.conversations.get_mut(&r.conv_id)
         && conv.expiration_timer != r.msg_expires_in
@@ -766,11 +741,73 @@ fn accept_or_create_conversation(app: &mut App, r: &ResolvedMessage) -> bool {
         );
     }
 
+    accepted
+}
+
+/// The message-request gate (#887), for every wire event that may create
+/// a conversation (#892): ensure `conv_id` exists, and if this call
+/// creates it as a 1:1 that is not our own (`is_outgoing`) with a peer
+/// who is not in the contact list, store it as a request. Only a new
+/// conversation is classified: an existing one keeps its stored
+/// `accepted`, whatever the event.
+///
+/// Returns the conversation's `accepted`.
+fn get_or_create_gated(
+    app: &mut App,
+    conv_id: &str,
+    conv_name: &str,
+    is_group: bool,
+    is_outgoing: bool,
+) -> bool {
+    // Detect "first event in this conversation" BEFORE creation.
+    let is_new = !app.store.conversations.contains_key(conv_id);
+
+    app.store
+        .get_or_create_conversation(conv_id, conv_name, is_group, &app.db);
+
+    // `contact_names` holds the contact list (plus group names) only;
+    // envelope and profile names live in `profile_names` (#887).
+    let is_unaccepted_request =
+        is_new && !is_outgoing && !is_group && !app.store.contact_names.contains_key(conv_id);
+    if is_unaccepted_request {
+        if let Some(conv) = app.store.conversations.get_mut(conv_id) {
+            conv.accepted = false;
+        }
+        app.db_warn_visible(app.db.update_accepted(conv_id, false), "update_accepted");
+        // The contact list may be stale: ask the backend to re-read it, so
+        // a sender who is a contact after all gets accepted (#887).
+        app.pending.contacts_refresh = true;
+    }
+
     app.store
         .conversations
-        .get(&r.conv_id)
+        .get(conv_id)
         .map(|c| c.accepted)
         .unwrap_or(true)
+}
+
+/// Ensure the conversation a wire system event (timer update, missed
+/// call, safety number, group update) lands in exists, through the
+/// request gate (#892): a stranger's first such event opens a request,
+/// as their first message would. An existing conversation keeps its
+/// kind as stored.
+fn ensure_system_event_conversation(
+    app: &mut App,
+    conv_id: &str,
+    is_group: bool,
+    is_outgoing: bool,
+) {
+    let is_group = app
+        .store
+        .conversations
+        .get(conv_id)
+        .map_or(is_group, |c| c.is_group);
+    let conv_name = app
+        .store
+        .person_name(conv_id)
+        .map(str::to_string)
+        .unwrap_or_else(|| conv_id.to_string());
+    get_or_create_gated(app, conv_id, &conv_name, is_group, is_outgoing);
 }
 
 /// Append each `ResolvedEntry` as a `DisplayMessage` in push order. Two
@@ -1127,6 +1164,11 @@ fn queue_trigger_reply(app: &mut App, conv_id: String, is_group: bool, text: Str
         });
 }
 
+/// Append a system row to an existing conversation. It creates none (a
+/// missing conversation gets no row): a wire event creates its
+/// conversation first, through the request gate
+/// ([`ensure_system_event_conversation`], #892), and the local callers
+/// (pin, unpin) act on a conversation that exists.
 pub(super) fn handle_system_message(
     app: &mut App,
     conv_id: &str,
@@ -1134,19 +1176,6 @@ pub(super) fn handle_system_message(
     timestamp: DateTime<Utc>,
     timestamp_ms: i64,
 ) {
-    let is_group = app
-        .store
-        .conversations
-        .get(conv_id)
-        .map(|c| c.is_group)
-        .unwrap_or(false);
-    let conv_name = app
-        .store
-        .person_name(conv_id)
-        .map(str::to_string)
-        .unwrap_or_else(|| conv_id.to_string());
-    app.store
-        .get_or_create_conversation(conv_id, &conv_name, is_group, &app.db);
     let msg = DisplayMessage {
         sender: String::new(),
         timestamp,
@@ -1463,8 +1492,8 @@ fn handle_pin_received(
     pinned: bool,
 ) {
     // A pin targets a message, so without a conversation there is nothing
-    // to pin. Don't let the system message below create one: it would be
-    // an accepted 1:1 with a stranger, skipping the request gate (#887).
+    // to pin, and no conversation to create (#887; the system row below
+    // creates none either since #892).
     let Some(conv) = app.store.conversations.get_mut(conv_id) else {
         return;
     };

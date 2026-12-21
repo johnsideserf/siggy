@@ -76,7 +76,7 @@ pub(super) fn parse_data_message(
     }
 
     // Shared early-return events (pin, unpin, remoteDelete, expirationUpdate, group UPDATE).
-    if let Some(event) = parse_data_payload_event(envelope, data, None) {
+    if let Some(event) = parse_data_payload_event(envelope, data, None, false) {
         return Some(event);
     }
 
@@ -137,7 +137,7 @@ pub(super) fn parse_sent_sync(
 
     // Shared early-return events. Pass destination so conv_id falls back through
     // group_id -> destination -> sender (vs. group_id -> sender for receive).
-    if let Some(event) = parse_data_payload_event(envelope, sent, destination.clone()) {
+    if let Some(event) = parse_data_payload_event(envelope, sent, destination.clone(), true) {
         return Some(event);
     }
 
@@ -305,10 +305,14 @@ fn parse_common_message_fields(
 /// (or `None` for the receive path). It is inserted into the conv_id
 /// fallback chain between `group_id` and `sender`, matching the pre-refactor
 /// behaviour of parse_sent_sync.
+///
+/// `is_outgoing` is true on the sync path (our own sent transcript). It
+/// cannot be read off `destination`: a group transcript has none (#892).
 fn parse_data_payload_event(
     envelope: &serde_json::Value,
     data: &serde_json::Value,
     destination: Option<String>,
+    is_outgoing: bool,
 ) -> Option<SignalEvent> {
     let group_id = data
         .get("groupInfo")
@@ -397,6 +401,8 @@ fn parse_data_payload_event(
         let timestamp = DateTime::from_timestamp_millis(timestamp_ms).unwrap_or_default();
         return Some(SignalEvent::ExpirationTimerChanged {
             conv_id,
+            is_group: group_id.is_some(),
+            is_outgoing,
             seconds,
             body: format_expiration(seconds),
             timestamp,
@@ -426,6 +432,7 @@ fn parse_data_payload_event(
             let timestamp = DateTime::from_timestamp_millis(timestamp_ms).unwrap_or_default();
             return Some(SignalEvent::SystemMessage {
                 conv_id,
+                is_group: true,
                 body: "Group updated".to_string(),
                 timestamp,
                 timestamp_ms,

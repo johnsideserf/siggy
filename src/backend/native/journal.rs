@@ -85,12 +85,21 @@ pub enum JournalEvent {
     },
     TimerChange {
         conv_id: String,
+        // Absent from entries journaled before #892: they replay as an
+        // incoming 1:1 update, the reading the request gate holds to.
+        #[serde(default)]
+        is_group: bool,
+        #[serde(default)]
+        is_outgoing: bool,
         seconds: i64,
         body: String,
         timestamp_ms: i64,
     },
     System {
         conv_id: String,
+        // Absent before #892, as for TimerChange.
+        #[serde(default)]
+        is_group: bool,
         body: String,
         timestamp_ms: i64,
     },
@@ -176,23 +185,29 @@ impl JournalEvent {
             }),
             SignalEvent::ExpirationTimerChanged {
                 conv_id,
+                is_group,
+                is_outgoing,
                 seconds,
                 body,
                 timestamp_ms,
                 ..
             } => Some(Self::TimerChange {
                 conv_id: conv_id.clone(),
+                is_group: *is_group,
+                is_outgoing: *is_outgoing,
                 seconds: *seconds,
                 body: body.clone(),
                 timestamp_ms: *timestamp_ms,
             }),
             SignalEvent::SystemMessage {
                 conv_id,
+                is_group,
                 body,
                 timestamp_ms,
                 ..
             } => Some(Self::System {
                 conv_id: conv_id.clone(),
+                is_group: *is_group,
                 body: body.clone(),
                 timestamp_ms: *timestamp_ms,
             }),
@@ -275,11 +290,15 @@ impl JournalEvent {
             },
             Self::TimerChange {
                 conv_id,
+                is_group,
+                is_outgoing,
                 seconds,
                 body,
                 timestamp_ms,
             } => SignalEvent::ExpirationTimerChanged {
                 conv_id,
+                is_group,
+                is_outgoing,
                 seconds,
                 body,
                 timestamp: ts_utc(timestamp_ms),
@@ -287,10 +306,12 @@ impl JournalEvent {
             },
             Self::System {
                 conv_id,
+                is_group,
                 body,
                 timestamp_ms,
             } => SignalEvent::SystemMessage {
                 conv_id,
+                is_group,
                 body,
                 timestamp: ts_utc(timestamp_ms),
                 timestamp_ms,
@@ -455,6 +476,8 @@ mod tests {
             },
             SignalEvent::ExpirationTimerChanged {
                 conv_id: "+15550001111".into(),
+                is_group: false,
+                is_outgoing: false,
                 seconds: 3600,
                 body: "Disappearing messages set to 1 hour".into(),
                 timestamp: ts_utc(9),
@@ -462,6 +485,7 @@ mod tests {
             },
             SignalEvent::SystemMessage {
                 conv_id: "+15550001111".into(),
+                is_group: false,
                 body: "sys".into(),
                 timestamp: ts_utc(9),
                 timestamp_ms: 9,
@@ -548,6 +572,68 @@ mod tests {
                 assert!(mentions.is_empty());
                 assert!(text_styles.is_empty());
             }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    /// #892: the direction and group flag that decide the request gate
+    /// survive a crash replay.
+    #[test]
+    fn timer_and_system_rows_roundtrip_their_gate_inputs() {
+        let ts = ts_utc(9);
+        for (is_group, is_outgoing) in [(false, false), (false, true), (true, false)] {
+            let event = SignalEvent::ExpirationTimerChanged {
+                conv_id: "+15550001111".into(),
+                is_group,
+                is_outgoing,
+                seconds: 3600,
+                body: "Disappearing messages set to 1 hour".into(),
+                timestamp: ts,
+                timestamp_ms: 9,
+            };
+            match roundtrip(&event) {
+                SignalEvent::ExpirationTimerChanged {
+                    is_group: g,
+                    is_outgoing: o,
+                    seconds,
+                    ..
+                } => assert_eq!((g, o, seconds), (is_group, is_outgoing, 3600)),
+                other => panic!("wrong variant: {other:?}"),
+            }
+        }
+        let event = SignalEvent::SystemMessage {
+            conv_id: "Z3JvdXA=".into(),
+            is_group: true,
+            body: "Group updated".into(),
+            timestamp: ts,
+            timestamp_ms: 9,
+        };
+        match roundtrip(&event) {
+            SignalEvent::SystemMessage { is_group, .. } => assert!(is_group),
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    /// #892: entries journaled before the gate inputs existed still
+    /// replay, as incoming 1:1 events (the gated reading).
+    #[test]
+    fn timer_and_system_rows_journaled_before_892_still_replay() {
+        let timer = r#"{"TimerChange":{"conv_id":"+15550001111","seconds":3600,
+            "body":"Disappearing messages set to 1 hour","timestamp_ms":9}}"#;
+        let parsed: JournalEvent = serde_json::from_str(timer).expect("old entry parses");
+        match parsed.into_signal() {
+            SignalEvent::ExpirationTimerChanged {
+                is_group,
+                is_outgoing,
+                seconds,
+                ..
+            } => assert_eq!((is_group, is_outgoing, seconds), (false, false, 3600)),
+            other => panic!("wrong variant: {other:?}"),
+        }
+        let system = r#"{"System":{"conv_id":"+15550001111","body":"sys","timestamp_ms":9}}"#;
+        let parsed: JournalEvent = serde_json::from_str(system).expect("old entry parses");
+        match parsed.into_signal() {
+            SignalEvent::SystemMessage { is_group, .. } => assert!(!is_group),
             other => panic!("wrong variant: {other:?}"),
         }
     }
