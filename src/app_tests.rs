@@ -7087,6 +7087,269 @@ fn own_sync_edit_of_outgoing_message_applies(mut app: App) {
     assert!(conv.messages[idx].is_edited);
 }
 
+// --- #862: the author check matches ids, never display names ---
+//
+// Display names are user-chosen and not unique: a group member named like
+// the author must not be able to edit or delete the author's message.
+
+const GROUP_862: &str = "group862";
+const AUTHOR_862: &str = "+15550000001";
+const IMPOSTOR_862: &str = "+15550000002";
+const AUTHOR_UUID_862: &str = "aaaaaaaa-bbbb-4ccc-8ddd-000000000001";
+
+/// Two contacts who share the display name "Alice"; the first posts
+/// "original" in a group at `ts`.
+fn seed_same_name_group(app: &mut App, ts: i64) {
+    app.handle_signal_event(SignalEvent::ContactList(vec![
+        Contact {
+            number: Some(AUTHOR_862.to_string()),
+            name: Some("Alice".to_string()),
+            uuid: None,
+            username: None,
+        },
+        Contact {
+            number: Some(IMPOSTOR_862.to_string()),
+            name: Some("Alice".to_string()),
+            uuid: None,
+            username: None,
+        },
+    ]));
+    let mut m = make_msg_with_ts(AUTHOR_862, Some("original"), Some(GROUP_862), false, ts);
+    m.source_name = Some("Alice".to_string());
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+}
+
+fn edit_862(app: &mut App, conv_id: &str, sender: &str, ts: i64, body: &str) {
+    app.handle_signal_event(SignalEvent::EditReceived {
+        conv_id: conv_id.to_string(),
+        sender: sender.to_string(),
+        sender_name: Some("Alice".to_string()),
+        target_timestamp: ts,
+        new_body: body.to_string(),
+        new_timestamp: ts + 1,
+        is_outgoing: false,
+    });
+}
+
+fn delete_862(app: &mut App, conv_id: &str, sender: &str, ts: i64) {
+    app.handle_signal_event(SignalEvent::RemoteDeleteReceived {
+        conv_id: conv_id.to_string(),
+        sender: sender.to_string(),
+        target_timestamp: ts,
+    });
+}
+
+/// The in-memory message at `ts` in `conv_id`.
+fn msg_862<'a>(app: &'a App, conv_id: &str, ts: i64) -> &'a DisplayMessage {
+    let conv = &app.store.conversations[conv_id];
+    &conv.messages[conv.find_msg_idx(ts).expect("message present")]
+}
+
+/// The stored body of the message at `ts` in `conv_id`.
+fn db_body_862(app: &App, conv_id: &str, ts: i64) -> String {
+    app.db
+        .load_messages_page(conv_id, 50, 0)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.timestamp_ms == ts)
+        .expect("row present")
+        .body
+}
+
+#[rstest]
+fn same_name_impostor_edit_is_rejected(mut app: App) {
+    let ts = 1_700_000_000_000;
+    seed_same_name_group(&mut app, ts);
+
+    edit_862(&mut app, GROUP_862, IMPOSTOR_862, ts, "forged");
+
+    let m = msg_862(&app, GROUP_862, ts);
+    assert_eq!(m.body, "original");
+    assert!(!m.is_edited);
+    assert_eq!(db_body_862(&app, GROUP_862, ts), "original");
+}
+
+#[rstest]
+fn same_name_impostor_remote_delete_is_rejected(mut app: App) {
+    let ts = 1_700_000_000_000;
+    seed_same_name_group(&mut app, ts);
+
+    delete_862(&mut app, GROUP_862, IMPOSTOR_862, ts);
+
+    let m = msg_862(&app, GROUP_862, ts);
+    assert!(!m.is_deleted);
+    assert_eq!(m.body, "original");
+    assert_eq!(db_body_862(&app, GROUP_862, ts), "original");
+}
+
+#[rstest]
+fn real_author_edit_and_delete_apply_beside_same_name_contact(mut app: App) {
+    let ts = 1_700_000_000_000;
+    seed_same_name_group(&mut app, ts);
+    let mut later = make_msg_with_ts(AUTHOR_862, Some("second"), Some(GROUP_862), false, ts + 10);
+    later.source_name = Some("Alice".to_string());
+    app.handle_signal_event(SignalEvent::MessageReceived(later));
+
+    edit_862(&mut app, GROUP_862, AUTHOR_862, ts, "fixed");
+    delete_862(&mut app, GROUP_862, AUTHOR_862, ts + 10);
+
+    let edited = msg_862(&app, GROUP_862, ts);
+    assert_eq!(edited.body, "fixed");
+    assert!(edited.is_edited);
+    assert!(msg_862(&app, GROUP_862, ts + 10).is_deleted);
+}
+
+#[rstest]
+fn author_keyed_by_uuid_then_number_may_mutate_after_rekey(mut app: App) {
+    // Both engines key a peer by E.164 once the number is known, else by
+    // ACI uuid. A 1:1 message that arrives before contact sync is stored
+    // with sender_id = uuid; the sync re-keys the conversation to the
+    // number but leaves sender_id alone, and later edits arrive keyed by
+    // the number. The contact list's number<->uuid pairing proves it's
+    // the same account.
+    let ts = 1_700_000_000_000;
+    let mut m = make_msg_with_ts(AUTHOR_UUID_862, Some("original"), None, false, ts);
+    m.source_name = Some("Alice".to_string());
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+    let mut m = make_msg_with_ts(AUTHOR_UUID_862, Some("second"), None, false, ts + 10);
+    m.source_name = Some("Alice".to_string());
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+    app.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some(AUTHOR_862.to_string()),
+        name: Some("Alice".to_string()),
+        uuid: Some(AUTHOR_UUID_862.to_string()),
+        username: None,
+    }]));
+    assert_eq!(msg_862(&app, AUTHOR_862, ts).sender_id, AUTHOR_UUID_862);
+
+    edit_862(&mut app, AUTHOR_862, AUTHOR_862, ts, "fixed");
+    delete_862(&mut app, AUTHOR_862, AUTHOR_862, ts + 10);
+
+    let edited = msg_862(&app, AUTHOR_862, ts);
+    assert_eq!(edited.body, "fixed");
+    assert!(edited.is_edited);
+    assert!(msg_862(&app, AUTHOR_862, ts + 10).is_deleted);
+}
+
+#[rstest]
+fn author_keyed_by_number_then_uuid_may_mutate(mut app: App) {
+    // The reverse: a message stored under the number, a later event keyed
+    // by the uuid (signal-cli without sourceNumber, native without the
+    // number in its store).
+    let ts = 1_700_000_000_000;
+    app.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some(AUTHOR_862.to_string()),
+        name: Some("Alice".to_string()),
+        uuid: Some(AUTHOR_UUID_862.to_string()),
+        username: None,
+    }]));
+    let mut m = make_msg_with_ts(AUTHOR_862, Some("original"), Some(GROUP_862), false, ts);
+    m.source_name = Some("Alice".to_string());
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+
+    edit_862(&mut app, GROUP_862, AUTHOR_UUID_862, ts, "fixed");
+
+    let edited = msg_862(&app, GROUP_862, ts);
+    assert_eq!(edited.body, "fixed");
+    assert!(edited.is_edited);
+}
+
+#[rstest]
+fn uuid_of_another_contact_may_not_mutate(mut app: App) {
+    // The number<->uuid pairing only bridges one account's two ids: the
+    // impostor's own uuid doesn't match the author's number.
+    let ts = 1_700_000_000_000;
+    seed_same_name_group(&mut app, ts);
+    let impostor_uuid = "aaaaaaaa-bbbb-4ccc-8ddd-000000000002";
+    app.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some(IMPOSTOR_862.to_string()),
+        name: Some("Alice".to_string()),
+        uuid: Some(impostor_uuid.to_string()),
+        username: None,
+    }]));
+
+    edit_862(&mut app, GROUP_862, impostor_uuid, ts, "forged");
+
+    assert_eq!(msg_862(&app, GROUP_862, ts).body, "original");
+}
+
+#[rstest]
+fn legacy_row_without_sender_id_keeps_display_name_match(mut app: App) {
+    // Rows written before the sender_id column (schema v6), and demo data,
+    // carry only the display name: the old name match still applies.
+    let ts = 1_700_000_000_000;
+    let conv_id = seed_conv_with_msg(&mut app, "+1", "original", ts);
+    app.store
+        .contact_names
+        .insert("+1".to_string(), "Alice".to_string());
+    app.store.conversations.get_mut(&conv_id).unwrap().messages[0]
+        .sender_id
+        .clear();
+
+    edit_862(&mut app, &conv_id, "+1", ts, "fixed");
+
+    let m = msg_862(&app, &conv_id, ts);
+    assert_eq!(m.body, "fixed");
+    assert!(m.is_edited);
+}
+
+/// Store an incoming group row at `ts` straight into the DB, with no
+/// in-memory copy: a message outside the loaded page.
+fn insert_db_only_862(app: &App, ts: i64, sender_id: &str) {
+    app.db
+        .upsert_conversation(GROUP_862, "Group", true)
+        .unwrap();
+    app.db
+        .insert_message_full(
+            GROUP_862,
+            "Alice",
+            "2023-11-14T22:13:20+00:00",
+            "original",
+            false,
+            None,
+            ts,
+            sender_id,
+            None,
+            None,
+            None,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+}
+
+#[rstest]
+fn db_only_message_rejects_same_name_impostor(mut app: App) {
+    let ts = 1_700_000_000_000;
+    app.store
+        .contact_names
+        .insert(IMPOSTOR_862.to_string(), "Alice".to_string());
+    insert_db_only_862(&app, ts, AUTHOR_862);
+    assert!(!app.store.conversations.contains_key(GROUP_862));
+
+    edit_862(&mut app, GROUP_862, IMPOSTOR_862, ts, "forged");
+    assert_eq!(db_body_862(&app, GROUP_862, ts), "original");
+    delete_862(&mut app, GROUP_862, IMPOSTOR_862, ts);
+    assert_eq!(db_body_862(&app, GROUP_862, ts), "original");
+
+    // The real author still can.
+    edit_862(&mut app, GROUP_862, AUTHOR_862, ts, "fixed");
+    assert_eq!(db_body_862(&app, GROUP_862, ts), "fixed");
+}
+
+#[rstest]
+fn db_only_legacy_row_keeps_display_name_match(mut app: App) {
+    let ts = 1_700_000_000_000;
+    app.store
+        .contact_names
+        .insert(AUTHOR_862.to_string(), "Alice".to_string());
+    insert_db_only_862(&app, ts, "");
+
+    edit_862(&mut app, GROUP_862, AUTHOR_862, ts, "fixed");
+    assert_eq!(db_body_862(&app, GROUP_862, ts), "fixed");
+}
+
 #[rstest]
 fn pin_received_sets_pinned_and_inserts_system_message(mut app: App) {
     let ts = 1_700_000_002_000;
