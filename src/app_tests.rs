@@ -13178,3 +13178,374 @@ fn a_blank_profile_name_changes_nothing(mut app: App) {
     assert_eq!(app.store.conversations[STRANGER_D].name, STRANGER_D);
     assert!(!app.store.uuid_to_name.contains_key(STRANGER_D));
 }
+
+// --- #861: reads sync to our own devices, whatever the receipt setting ---
+//
+// Official clients tell their other devices what was read (SyncMessage.read)
+// even with read receipts off: the receipt goes to the contact, the sync to
+// ourselves. signal-cli's sendReceipt sends both (ManagerImpl.java:816-819).
+
+const ALICE_861: &str = "+15550008611";
+
+/// An accepted 1:1 conversation with Alice.
+fn accepted_861(app: &mut App) {
+    app.store
+        .get_or_create_conversation(ALICE_861, "Alice", false, &app.db);
+    app.store
+        .conversations
+        .get_mut(ALICE_861)
+        .expect("created")
+        .accepted = true;
+}
+
+#[rstest]
+fn reading_in_the_open_chat_queues_a_read_sync_with_receipts_off(mut app: App) {
+    app.sync.active = false;
+    app.send_read_receipts = false;
+    accepted_861(&mut app);
+    app.active_conversation = Some(ALICE_861.to_string());
+
+    let msg = make_msg_with_ts(ALICE_861, Some("hi"), None, false, 1_700_000_000_001);
+    app.handle_signal_event(SignalEvent::MessageReceived(msg));
+
+    assert!(app.pending.read_receipts.is_empty(), "receipts stay off");
+    assert_eq!(
+        app.pending.read_syncs,
+        vec![(ALICE_861.to_string(), 1_700_000_000_001)]
+    );
+}
+
+#[rstest]
+fn reading_in_the_open_chat_queues_receipt_and_sync_with_receipts_on(mut app: App) {
+    app.sync.active = false;
+    app.send_read_receipts = true;
+    accepted_861(&mut app);
+    app.active_conversation = Some(ALICE_861.to_string());
+
+    let msg = make_msg_with_ts(ALICE_861, Some("hi"), None, false, 1_700_000_000_002);
+    app.handle_signal_event(SignalEvent::MessageReceived(msg));
+
+    assert_eq!(
+        app.pending.read_receipts,
+        vec![(ALICE_861.to_string(), vec![1_700_000_000_002])]
+    );
+    assert_eq!(
+        app.pending.read_syncs,
+        vec![(ALICE_861.to_string(), 1_700_000_000_002)]
+    );
+}
+
+#[rstest]
+fn opening_a_chat_syncs_its_unread_messages(mut app: App) {
+    app.send_read_receipts = false;
+    accepted_861(&mut app);
+    for ts in [1_700_000_000_010, 1_700_000_000_011] {
+        let msg = make_msg_with_ts(ALICE_861, Some("hi"), None, false, ts);
+        app.handle_signal_event(SignalEvent::MessageReceived(msg));
+    }
+    assert!(app.pending.read_syncs.is_empty(), "nothing read yet");
+
+    app.join_conversation(ALICE_861);
+
+    assert!(app.pending.read_receipts.is_empty());
+    assert_eq!(
+        app.pending.read_syncs,
+        vec![
+            (ALICE_861.to_string(), 1_700_000_000_010),
+            (ALICE_861.to_string(), 1_700_000_000_011),
+        ]
+    );
+}
+
+/// A message request gets no read receipt (the stranger must not learn we
+/// looked), but our own devices still learn it was read.
+#[rstest]
+fn an_unaccepted_chat_syncs_reads_but_sends_no_receipt(mut app: App) {
+    app.send_read_receipts = true;
+    let msg = make_msg_with_ts(ALICE_861, Some("hi"), None, false, 1_700_000_000_020);
+    app.handle_signal_event(SignalEvent::MessageReceived(msg));
+    assert!(!app.store.conversations[ALICE_861].accepted);
+
+    app.queue_read_receipts_for_conv(ALICE_861, 0);
+
+    assert!(app.pending.read_receipts.is_empty());
+    assert_eq!(
+        app.pending.read_syncs,
+        vec![(ALICE_861.to_string(), 1_700_000_000_020)]
+    );
+}
+
+#[rstest]
+fn own_and_system_rows_are_not_synced_as_read(mut app: App) {
+    app.send_read_receipts = false;
+    accepted_861(&mut app);
+    let mut mine = make_msg_with_ts(
+        &app.account.clone(),
+        Some("me"),
+        None,
+        true,
+        1_700_000_000_030,
+    );
+    mine.destination = Some(ALICE_861.to_string());
+    app.handle_signal_event(SignalEvent::MessageReceived(mine));
+    app.handle_signal_event(SignalEvent::SystemMessage {
+        conv_id: ALICE_861.to_string(),
+        body: "system".to_string(),
+        timestamp: chrono::DateTime::from_timestamp_millis(1_700_000_000_031).unwrap(),
+        timestamp_ms: 1_700_000_000_031,
+    });
+
+    app.queue_read_receipts_for_conv(ALICE_861, 0);
+
+    assert!(app.pending.read_syncs.is_empty());
+}
+
+/// During the initial sync burst nothing counts as read yet; end_sync
+/// syncs what the open chat received, like it sends the receipts.
+#[rstest]
+fn reads_during_the_sync_burst_wait_for_end_sync(mut app: App) {
+    app.send_read_receipts = false;
+    accepted_861(&mut app);
+    app.active_conversation = Some(ALICE_861.to_string());
+    app.sync.active = true;
+
+    let msg = make_msg_with_ts(ALICE_861, Some("hi"), None, false, 1_700_000_000_040);
+    app.handle_signal_event(SignalEvent::MessageReceived(msg));
+    assert!(app.pending.read_syncs.is_empty(), "not read mid-burst");
+
+    app.end_sync();
+    assert_eq!(
+        app.pending.read_syncs,
+        vec![(ALICE_861.to_string(), 1_700_000_000_040)]
+    );
+}
+
+/// A read that came FROM the phone is not echoed back to it.
+#[rstest]
+fn a_read_sync_from_the_phone_is_not_echoed(mut app: App) {
+    app.send_read_receipts = true;
+    accepted_861(&mut app);
+    let msg = make_msg_with_ts(ALICE_861, Some("hi"), None, false, 1_700_000_000_050);
+    app.handle_signal_event(SignalEvent::MessageReceived(msg));
+
+    app.handle_signal_event(SignalEvent::ReadSyncReceived {
+        read_messages: vec![(ALICE_861.to_string(), 1_700_000_000_050)],
+    });
+    app.join_conversation(ALICE_861);
+
+    assert!(app.pending.read_syncs.is_empty());
+    assert!(app.pending.read_receipts.is_empty());
+}
+
+#[rstest]
+fn read_syncs_drain_in_batches(mut app: App) {
+    assert!(app.pending.take_read_sync_batches().is_empty());
+
+    let total = 2 * crate::domain::READ_SYNC_BATCH + 7;
+    app.pending.read_syncs = (0..total as i64)
+        .map(|i| (ALICE_861.to_string(), 1_700_000_000_000 + i))
+        .collect();
+
+    let batches = app.pending.take_read_sync_batches();
+    let sizes: Vec<usize> = batches
+        .iter()
+        .map(|req| match req {
+            SendRequest::ReadSync { messages } => messages.len(),
+            _ => panic!("expected ReadSync"),
+        })
+        .collect();
+    assert_eq!(
+        sizes,
+        vec![
+            crate::domain::READ_SYNC_BATCH,
+            crate::domain::READ_SYNC_BATCH,
+            7
+        ]
+    );
+    assert!(app.pending.read_syncs.is_empty(), "drained");
+    let SendRequest::ReadSync { messages } = &batches[0] else {
+        panic!("expected ReadSync");
+    };
+    assert_eq!(messages[0], (ALICE_861.to_string(), 1_700_000_000_000));
+}
+
+// --- #860: "Delete for me" on the phone deletes the same message here ---
+//
+// Exactly siggy's own local delete (tombstone every row of the message),
+// and only on an exact (conversation, author, timestamp) match: a sync that
+// matches nothing, or matches ambiguously, deletes nothing (KTD-2).
+
+fn delete_for_me_860(app: &mut App, conv_id: &str, author: &str, ts: i64) {
+    app.handle_signal_event(SignalEvent::DeleteForMeReceived {
+        conv_id: conv_id.to_string(),
+        target_author: author.to_string(),
+        target_timestamp: ts,
+    });
+}
+
+#[test]
+fn delete_for_me_tombstones_the_text_and_attachment_rows_of_its_message() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    receive_866(
+        &mut app,
+        ALICE_866,
+        None,
+        ts,
+        Some("original"),
+        None,
+        vec![image_866("pic.png")],
+    );
+
+    delete_for_me_860(&mut app, ALICE_866, ALICE_866, ts);
+
+    let expected = vec![
+        row_866(ALICE_866, "[deleted]", false, true),
+        row_866(ALICE_866, "[deleted]", false, true),
+    ];
+    assert_eq!(live_rows_866(&app, ALICE_866, ts), expected);
+    drop(app);
+    assert_eq!(reloaded_rows_866(&db_path, ALICE_866, ts), expected);
+}
+
+#[test]
+fn delete_for_me_of_an_own_message_tombstones_it() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_100;
+    let account = app.account.clone();
+    let mut mine = make_msg_with_ts(&account, Some("mine"), None, true, ts);
+    mine.destination = Some(ALICE_866.to_string());
+    app.handle_signal_event(SignalEvent::MessageReceived(mine));
+    assert!(msg_862(&app, ALICE_866, ts).is_outgoing());
+
+    delete_for_me_860(&mut app, ALICE_866, &account, ts);
+
+    assert!(msg_862(&app, ALICE_866, ts).is_deleted);
+    drop(app);
+    let reloaded = reload_messages(&db_path, ALICE_866);
+    assert!(
+        reloaded
+            .iter()
+            .any(|m| m.timestamp_ms == ts && m.is_deleted)
+    );
+}
+
+#[test]
+fn same_ms_group_delete_for_me_removes_only_that_authors_message() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_200;
+    same_ms_pair_866(&mut app, ts);
+
+    delete_for_me_860(&mut app, GROUP_866, BOB_866, ts);
+
+    let expected = vec![
+        row_866(ALICE_866, "from alice", false, false),
+        row_866(BOB_866, "[deleted]", false, true),
+    ];
+    assert_eq!(live_rows_866(&app, GROUP_866, ts), expected);
+    drop(app);
+    assert_eq!(reloaded_rows_866(&db_path, GROUP_866, ts), expected);
+}
+
+#[rstest]
+fn delete_for_me_with_the_wrong_author_deletes_nothing(mut app: App) {
+    let ts = 1_700_000_000_300;
+    group_text_866(&mut app, ALICE_866, ts, "from alice");
+
+    delete_for_me_860(&mut app, GROUP_866, BOB_866, ts);
+    // Our own messages are not a wildcard either.
+    let account = app.account.clone();
+    delete_for_me_860(&mut app, GROUP_866, &account, ts);
+
+    assert_eq!(
+        live_rows_866(&app, GROUP_866, ts),
+        vec![row_866(ALICE_866, "from alice", false, false)]
+    );
+}
+
+#[rstest]
+fn delete_for_me_in_the_wrong_conversation_deletes_nothing(mut app: App) {
+    let ts = 1_700_000_000_400;
+    receive_866(&mut app, ALICE_866, None, ts, Some("1:1"), None, vec![]);
+    group_text_866(&mut app, ALICE_866, ts, "group");
+
+    delete_for_me_860(&mut app, GROUP_866, ALICE_866, ts + 1);
+    delete_for_me_860(&mut app, BOB_866, ALICE_866, ts);
+
+    assert_eq!(
+        live_rows_866(&app, ALICE_866, ts),
+        vec![row_866(ALICE_866, "1:1", false, false)]
+    );
+    assert_eq!(
+        live_rows_866(&app, GROUP_866, ts),
+        vec![row_866(ALICE_866, "group", false, false)]
+    );
+    assert!(
+        !app.store.conversations.contains_key(BOB_866),
+        "a delete never creates a conversation"
+    );
+}
+
+/// A row written before sender ids were stored (schema v6) matches every
+/// author, so a delete at its timestamp could hit the wrong message: the
+/// sync is ambiguous there and deletes nothing.
+#[rstest]
+fn delete_for_me_next_to_a_legacy_row_deletes_nothing(mut app: App) {
+    let ts = 1_700_000_000_500;
+    group_text_866(&mut app, ALICE_866, ts, "from alice");
+    app.db
+        .insert_message(GROUP_866, "Someone", "", "legacy", false, None, ts)
+        .expect("legacy row");
+
+    delete_for_me_860(&mut app, GROUP_866, ALICE_866, ts);
+
+    let rows = app.db.load_messages_page(GROUP_866, 50, 0).unwrap();
+    assert!(
+        rows.iter().all(|m| !m.is_deleted),
+        "nothing deleted: {:?}",
+        rows_866(&rows, ts)
+    );
+    assert!(!msg_862(&app, GROUP_866, ts).is_deleted);
+}
+
+/// The phone names the author by ACI; rows are keyed by number when the
+/// contact list pairs them. Same account, so the delete applies.
+#[rstest]
+fn delete_for_me_by_uuid_matches_rows_keyed_by_number(mut app: App) {
+    let uuid = "aaaaaaaa-8600-4000-8000-000000000001";
+    app.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some(ALICE_866.to_string()),
+        name: Some("Alice".to_string()),
+        uuid: Some(uuid.to_string()),
+        username: None,
+    }]));
+    let ts = 1_700_000_000_600;
+    receive_866(&mut app, ALICE_866, None, ts, Some("hi"), None, vec![]);
+
+    delete_for_me_860(&mut app, ALICE_866, uuid, ts);
+
+    assert!(msg_862(&app, ALICE_866, ts).is_deleted);
+}
+
+/// Journal replay delivers the same delete again: still one tombstone,
+/// nothing else touched.
+#[rstest]
+fn delete_for_me_replay_is_idempotent(mut app: App) {
+    let ts = 1_700_000_000_700;
+    receive_866(&mut app, ALICE_866, None, ts, Some("hi"), None, vec![]);
+    receive_866(
+        &mut app,
+        ALICE_866,
+        None,
+        ts + 1,
+        Some("next"),
+        None,
+        vec![],
+    );
+
+    delete_for_me_860(&mut app, ALICE_866, ALICE_866, ts);
+    delete_for_me_860(&mut app, ALICE_866, ALICE_866, ts);
+
+    assert!(msg_862(&app, ALICE_866, ts).is_deleted);
+    assert!(!msg_862(&app, ALICE_866, ts + 1).is_deleted);
+}

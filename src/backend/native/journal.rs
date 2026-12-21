@@ -89,6 +89,12 @@ pub enum JournalEvent {
     ReadSync {
         read_messages: Vec<(String, i64)>,
     },
+    /// #860: a phone-side "delete for me" of one message.
+    DeleteForMe {
+        conv_id: String,
+        target_author: String,
+        target_timestamp: i64,
+    },
 }
 
 /// Millisecond timestamp → the `DateTime<Utc>` twin the event variants
@@ -185,6 +191,15 @@ impl JournalEvent {
             SignalEvent::ReadSyncReceived { read_messages } => Some(Self::ReadSync {
                 read_messages: read_messages.clone(),
             }),
+            SignalEvent::DeleteForMeReceived {
+                conv_id,
+                target_author,
+                target_timestamp,
+            } => Some(Self::DeleteForMe {
+                conv_id: conv_id.clone(),
+                target_author: target_author.clone(),
+                target_timestamp: *target_timestamp,
+            }),
             _ => None,
         }
     }
@@ -273,6 +288,15 @@ impl JournalEvent {
                 timestamp_ms,
             },
             Self::ReadSync { read_messages } => SignalEvent::ReadSyncReceived { read_messages },
+            Self::DeleteForMe {
+                conv_id,
+                target_author,
+                target_timestamp,
+            } => SignalEvent::DeleteForMeReceived {
+                conv_id,
+                target_author,
+                target_timestamp,
+            },
         }
     }
 }
@@ -437,6 +461,11 @@ mod tests {
             SignalEvent::ReadSyncReceived {
                 read_messages: vec![("+15550001111".into(), 42)],
             },
+            SignalEvent::DeleteForMeReceived {
+                conv_id: "+15550001111".into(),
+                target_author: "+15550001111".into(),
+                target_timestamp: 42,
+            },
         ];
         for event in &events {
             // Round-trips without panicking and lands on the same variant.
@@ -510,6 +539,32 @@ mod tests {
                 assert_eq!(new_body, "edited");
                 assert!(mentions.is_empty());
                 assert!(text_styles.is_empty());
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    /// #860, KTD-2: a phone-side delete is acked like any envelope, so a
+    /// crash before it is applied must not lose it. It replays exactly:
+    /// same conversation, author and timestamp, nothing widened.
+    #[test]
+    fn delete_for_me_roundtrips_exactly() {
+        let event = SignalEvent::DeleteForMeReceived {
+            conv_id: "Z3JvdXBpZA==".into(),
+            target_author: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(),
+            target_timestamp: 1_700_000_000_123,
+        };
+        let journaled = JournalEvent::from_signal(&event).expect("journaled");
+        assert!(matches!(journaled, JournalEvent::DeleteForMe { .. }));
+        match roundtrip(&event) {
+            SignalEvent::DeleteForMeReceived {
+                conv_id,
+                target_author,
+                target_timestamp,
+            } => {
+                assert_eq!(conv_id, "Z3JvdXBpZA==");
+                assert_eq!(target_author, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+                assert_eq!(target_timestamp, 1_700_000_000_123);
             }
             other => panic!("wrong variant: {other:?}"),
         }

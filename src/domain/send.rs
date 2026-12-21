@@ -67,6 +67,13 @@ pub enum SendRequest {
         recipient: String,
         timestamps: Vec<i64>,
     },
+    /// Tell our own other devices which messages were read here (#861):
+    /// `(author, timestamp)` per message, the author as a conversation key
+    /// (E.164 or ACI uuid). Queued whenever messages are read, regardless
+    /// of `send_read_receipts`: it goes to us, never to the contact.
+    ReadSync {
+        messages: Vec<(String, i64)>,
+    },
     UpdateExpiration {
         conv_id: String,
         is_group: bool,
@@ -167,6 +174,7 @@ impl SendRequest {
             SendRequest::RemoteDelete { .. } => "deletes",
             SendRequest::Typing { .. } => "typing indicators",
             SendRequest::ReadReceipt { .. } => "read receipts",
+            SendRequest::ReadSync { .. } => "read syncs",
             SendRequest::UpdateExpiration { .. } => "disappearing-message timers",
             SendRequest::CreateGroup { .. }
             | SendRequest::AddGroupMembers { .. }

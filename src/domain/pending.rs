@@ -3,8 +3,9 @@
 //! Tracks send RPCs awaiting a `SendTimestamp` response (`sends`),
 //! receipts that arrived before their matching send (`receipts`), the
 //! queued typing-stop request from conversation switches (`typing_stop`),
-//! and queued outgoing read receipts (`read_receipts`). All four are
-//! drained by the main event loop.
+//! queued outgoing read receipts (`read_receipts`) and read syncs to our
+//! own devices (`read_syncs`, #861). The queues are drained by the main
+//! event loop.
 
 use std::collections::HashMap;
 
@@ -47,6 +48,10 @@ pub struct PendingState {
     pub typing_stop: Option<SendRequest>,
     /// Queued read receipts to dispatch: `(recipient_phone, timestamps)`.
     pub read_receipts: Vec<(String, Vec<i64>)>,
+    /// Messages read here, to sync to our own devices (#861):
+    /// `(author, timestamp)`. Not gated by `send_read_receipts`. Drained by
+    /// the main loop through [`PendingState::take_read_sync_batches`].
+    pub read_syncs: Vec<(String, i64)>,
     /// Auto-replies queued by message triggers (#615), drained by the main
     /// loop into `Backend::dispatch` like any composer send.
     pub trigger_sends: Vec<SendRequest>,
@@ -54,4 +59,20 @@ pub struct PendingState {
     /// (lowercased, no `@`). Cleared when the `UserStatusList` response
     /// arrives (#612).
     pub username_resolve: Option<String>,
+}
+
+/// Most messages one read sync names (#861).
+pub const READ_SYNC_BATCH: usize = 500;
+
+impl PendingState {
+    /// Drain the queued read syncs into `ReadSync` requests of at most
+    /// [`READ_SYNC_BATCH`] messages each, in queue order.
+    pub fn take_read_sync_batches(&mut self) -> Vec<SendRequest> {
+        std::mem::take(&mut self.read_syncs)
+            .chunks(READ_SYNC_BATCH)
+            .map(|chunk| SendRequest::ReadSync {
+                messages: chunk.to_vec(),
+            })
+            .collect()
+    }
 }

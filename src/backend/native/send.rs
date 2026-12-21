@@ -100,6 +100,17 @@ pub enum SendCommand {
         /// Wire timestamp of the receipt itself, uniqueness-adjusted.
         timestamp_ms: u64,
     },
+    /// Read sync to our own devices (#861): which messages were read here,
+    /// so the phone clears them too. Queued by the app whatever
+    /// `send_read_receipts` says (it goes to us, not to the contacts).
+    ReadSync {
+        /// `(author, timestamp)` per message read: the author as a
+        /// conversation key (E.164 or ACI uuid), the message's wire
+        /// timestamp.
+        messages: Vec<(String, u64)>,
+        /// Wire timestamp of the sync itself, uniqueness-adjusted.
+        timestamp_ms: u64,
+    },
     /// Automatic delivery receipt (U16), raised by the receive supervisor
     /// for a peer's messages, coalesced per sender. signal-cli sends these
     /// by default; they are not gated by `send_read_receipts`.
@@ -359,6 +370,13 @@ pub(super) async fn run_send_loop(
                     timestamp_ms,
                 ));
             }
+            SendCommand::ReadSync {
+                messages,
+                timestamp_ms,
+            } => {
+                let manager = manager.clone();
+                tokio::task::spawn_local(send_read_sync(manager, messages, timestamp_ms));
+            }
             SendCommand::DeliveryReceipt { sender, timestamps } => {
                 let manager = manager.clone();
                 tokio::task::spawn_local(send_delivery_receipt(manager, sender, timestamps));
@@ -468,6 +486,52 @@ async fn send_read_receipt(
     .await;
 }
 
+/// One read sync to our own devices (#861), hand-built like the
+/// message-request sync because presage leaves libsignal-service's sync
+/// sender out of reach. Each author resolves to an ACI the way a receipt's
+/// recipient does; one that does not resolve drops only its own entries
+/// (debug log). Silent like receipts: a lost read sync only leaves the
+/// phone's unread badge up. libsignal-service delivers a sync to our own
+/// ACI twice (Phase A §0); marking read is idempotent, so that is harmless.
+async fn send_read_sync(
+    mut manager: Manager<SqliteStore, Registered>,
+    messages: Vec<(String, u64)>,
+    timestamp_ms: u64,
+) {
+    let mut acis: HashMap<String, Option<Uuid>> = HashMap::new();
+    let mut reads = Vec::with_capacity(messages.len());
+    for (author, ts) in messages {
+        if !acis.contains_key(&author) {
+            let aci = resolve_aci(&manager, &author).await;
+            if aci.is_none() {
+                debug_log::logf(format_args!(
+                    "native read sync: no wire identity for {}",
+                    debug_log::mask_phone(&author)
+                ));
+            }
+            acis.insert(author.clone(), aci);
+        }
+        if let Some(Some(aci)) = acis.get(&author) {
+            reads.push((*aci, ts));
+        }
+    }
+    if reads.is_empty() {
+        return;
+    }
+    let own_aci = manager.registration_data().service_ids.aci;
+    let sync = outgoing::read_sync(&reads, outgoing::sync_padding());
+    drive_silent(
+        manager.send_message(
+            Aci::from(own_aci),
+            ContentBody::SynchronizeMessage(sync),
+            timestamp_ms,
+        ),
+        "read sync",
+        SEND_TIMEOUT,
+    )
+    .await;
+}
+
 /// One automatic delivery receipt. Engine-originated, so its envelope
 /// timestamp comes from the engine clock rather than the adapter's KTD-4
 /// sequence: receipts are not messages, nothing correlates on it.
@@ -561,6 +625,7 @@ async fn ensure_manager<'a>(
                     // their only trace.
                     SendCommand::Typing(_)
                     | SendCommand::ReadReceipt { .. }
+                    | SendCommand::ReadSync { .. }
                     | SendCommand::DeliveryReceipt { .. } => {}
                 }
                 return None;
