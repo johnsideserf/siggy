@@ -23,6 +23,9 @@ cargo run -- --demo
 The in-progress native engine ([#642](https://github.com/johnsideserf/siggy/issues/642))
 compiles behind a non-default Cargo feature and has extra prerequisites:
 
+- **A 1.94 or newer toolchain.** The native dependencies (sqlx 0.9,
+  libsignal) need it. The `rust-version` in `Cargo.toml` (1.90) applies to
+  the default build only.
 - **protoc** (the protobuf compiler) on your PATH; the presage dependency
   tree compiles .proto files at build time
 - Network access to git dependencies on first build (presage is pinned to
@@ -33,9 +36,9 @@ cargo build --no-default-features --features native-backend
 ```
 
 Note that `--all-features` fails by design: the two backend features are
-mutually exclusive, one engine per binary. The native build currently
-produces a skeleton (no linking, receive, or send yet) and is not for
-daily use.
+mutually exclusive, one engine per binary. The native engine is a preview:
+it links, receives and sends, but it is not in release builds and is not
+for daily use yet.
 
 ## Making changes
 
