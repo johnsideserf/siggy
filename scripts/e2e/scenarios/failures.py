@@ -190,7 +190,10 @@ def signal_cli_recovers(t):
     t.sees("● connected")
     started = t.rpc("start")[-1]["at"]
     for method in ("listContacts", "listGroups", "listIdentities"):
-        assert any(entry["at"] > started for entry in t.rpc("reply", method)), f"no new {method}"
+        # The first reply already means connected; the others follow.
+        t.eventually(
+            lambda: any(entry["at"] > started for entry in t.rpc("reply", method)), f"a new {method} reply"
+        )
     t.receive(message(ALICE, t.timestamp(), "you're back"))
     t.sees_line("<Alice>", "you're back")
     t.submit("I am")
