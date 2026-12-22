@@ -223,7 +223,7 @@ Theme authors can override siggy's derived colors by shipping a `siggy.toml`
 
 - **Messaging** -- Send and receive 1:1 and group messages
 - **Attachments** -- Image previews rendered inline as halfblock art; non-image attachments shown as `[attachment: filename]`
-- **Clickable links** -- URLs and file paths are OSC 8 hyperlinks (clickable in terminals like Windows Terminal, iTerm2, etc.)
+- **Clickable links** -- Web links and attachment names are OSC 8 hyperlinks (clickable in terminals like Windows Terminal, iTerm2, etc.)
 - **Typing indicators** -- Shows who is typing with contact name resolution
 - **Message sync** -- Messages sent from your phone appear in the TUI
 - **Persistence** -- SQLite message storage with WAL mode; conversations and read markers survive restarts
@@ -233,11 +233,11 @@ Theme authors can override siggy's derived colors by shipping a `siggy.toml`
 - **Message reactions** -- React with `r` in Normal mode; emoji picker with badge display (`👍 2 ❤️ 1`)
 - **Reply / quote** -- Press `q` on a focused message to reply with quoted context
 - **Edit messages** -- Press `e` to edit your own sent messages
-- **Delete messages** -- Press `d` to delete locally or remotely (for your own messages)
+- **Delete messages** -- Press `dd` to delete locally or remotely (for your own messages)
 - **Delete conversations** -- Use `/delete` to remove the current conversation locally (declines pending message requests)
 - **Message search** -- `/search <query>` with `n`/`N` to jump between results
 - **@mentions** -- Type `@` in group chats to mention members with autocomplete
-- **Message selection** -- Focused message highlight when scrolling; `J`/`K` to jump between messages
+- **Message selection** -- Focused message highlight when scrolling; `j`/`k` to move between messages
 - **Read receipts** -- Status symbols on outgoing messages (Sending → Sent → Delivered → Read → Viewed)
 - **Disappearing messages** -- Honors Signal's disappearing message timers; set per-conversation with `/disappearing`
 - **Group management** -- Create groups, add/remove members, rename, leave via `/group`
@@ -303,8 +303,8 @@ Press `Esc` to enter Normal mode.
 
 | Key | Action |
 |---|---|
-| `j` / `k` | Scroll down / up 1 line |
-| `J` / `K` | Jump to previous / next message |
+| `j` / `k` | Focus next / previous message |
+| `Ctrl+E` / `Ctrl+Y` | Scroll down / up 1 line |
 | `Ctrl+D` / `Ctrl+U` | Scroll down / up half page |
 | `g` / `G` | Scroll to top / bottom |
 | `h` / `l` | Move cursor left / right |
@@ -316,7 +316,7 @@ Press `Esc` to enter Normal mode.
 | `r` | React to focused message |
 | `q` | Reply / quote focused message |
 | `e` | Edit own sent message |
-| `d` | Delete message (local or remote) |
+| `dd` | Delete message (local or remote) |
 | `n` / `N` | Jump to next / previous search match |
 | `i` | Enter Insert mode |
 | `a` | Enter Insert mode (cursor right 1) |

@@ -72,8 +72,9 @@ signal-cli answers, and then reloads your contacts and groups.
 3. If the reason says the account is not registered or the authorization
    failed, the device was unlinked. Run `siggy --setup` to link it again.
 
-Messages and votes that signal-cli did not take are marked as failed or undone.
-siggy does not send them later by itself.
+Messages that signal-cli did not take are marked as failed. Votes, reactions,
+pins and other changes are undone, and the status bar says so. siggy does not
+send any of them later by itself.
 
 ## Messages from other devices aren't syncing
 

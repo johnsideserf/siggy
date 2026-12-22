@@ -117,8 +117,8 @@ changes in the status bar.
 
 | Key | Action |
 |---|---|
-| `j` / `k` | Scroll down / up 1 line |
-| `J` / `K` | Jump to previous / next message |
+| `j` / `k` | Focus next / previous message |
+| `Ctrl+E` / `Ctrl+Y` | Scroll down / up 1 line |
 | `Ctrl+D` / `Ctrl+U` | Scroll down / up half page |
 | `g` / `G` | Scroll to top / bottom |
 
@@ -133,7 +133,7 @@ changes in the status bar.
 | `q` | Reply to focused message (quote reply) |
 | `e` | Edit own outgoing message |
 | `f` | Forward focused message |
-| `d` | Delete focused message |
+| `dd` | Delete focused message |
 | `p` | Pin / unpin focused message |
 | `s` | Filter sidebar conversations |
 | `Q` | Jump to quoted message |

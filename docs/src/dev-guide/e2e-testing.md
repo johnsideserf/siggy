@@ -99,5 +99,5 @@ PR that fixes a bug must also remove its `t.xfail(...)` line, which turns the
 scenario into a regression test.
 
 Some bugs make signal-cli reject a request. Name the method in the same line,
-`t.xfail(912, rejects=["sendPollVote"])`, so that this exception goes away
+`t.xfail(920, rejects=["sendReceipt"])`, so that this exception goes away
 with the marker.

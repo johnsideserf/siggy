@@ -28,7 +28,7 @@ Signal formatting is rendered in the chat area:
 - **Strikethrough** -- displayed with terminal strikethrough
 - **Monospace** -- displayed in gray
 - **Spoiler** -- hidden behind block characters (`████`); focus the message
-  with `J`/`K` in Normal mode to reveal the text while focused
+  with `j`/`k` in Normal mode to reveal the text while focused
 
 Styles compose correctly with @mentions and link highlighting. Since v1.18.0,
 styles are saved with the message and survive a restart. Messages stored by
@@ -101,13 +101,18 @@ In Normal mode, act on the focused message:
 - **`e` -- Edit** -- edit your own outgoing messages. The original text is
   loaded into the input buffer with its style markers and mentions. For a
   message with an attachment, only the caption is loaded and the
-  `[image: …]` part is kept. Edited messages display "(edited)".
-- **`d` -- Delete** -- delete a message. Outgoing messages offer "delete for
+  `[image: …]` part is kept. The file itself can't be edited. Edited messages
+  display "(edited)".
+- **`dd` -- Delete** -- delete a message. Outgoing messages offer "delete for
   everyone" (remote delete) or "delete locally". Incoming messages can be
   deleted locally. Deleted messages show as "[deleted]". A message you delete
   for everyone stays until Signal has confirmed it, and is kept if that fails.
 
 All three features sync across devices and persist in the database.
+
+These actions, and the others below, stay with the message you started them on,
+even if new messages arrive meanwhile. If that message is gone, siggy does
+nothing and says so in the status bar.
 
 While editing, what you type is always the message text. It is never run as
 a command, even if it starts with `/` or is `:q`; press `Esc` to leave the
@@ -133,10 +138,13 @@ part of their number or id, as in "You (+1***0123)". So is anyone called
 Press `f` in Normal mode on a focused message to forward it to another
 conversation. A filterable picker overlay lets you choose the destination.
 
-Forwarding a photo or another attachment sends the file itself, with its
-caption if it has one. If the file is no longer on this computer, siggy says so
-in the status bar and sends nothing. The same goes for a file you sent from
-siggy before its last restart, because siggy doesn't keep where it was.
+Forwarding a photo or another attachment sends the file itself. The caption of
+a received file is a message of its own in siggy, so forward it separately. A
+file you sent from siggy goes with its caption.
+
+If the file is no longer on this computer, siggy says so in the status bar and
+sends nothing. The same goes for a file you sent from siggy before its last
+restart, because siggy doesn't keep where it was.
 
 ### Message action menu
 
@@ -146,7 +154,7 @@ menu. Available actions depend on the message type:
 | Action | Key | Available on |
 |---|---|---|
 | Reply | `q` | Non-deleted messages |
-| Edit | `e` | Your own outgoing messages |
+| Edit | `e` | Your own texts and captions |
 | React | `r` | All messages |
 | Copy | `y` | All messages |
 | Forward | `f` | Non-deleted messages |
@@ -170,14 +178,15 @@ restrict voting to one option. Polls display inline as bar charts showing vote
 counts and percentages.
 
 Press Enter on a poll message in Normal mode and choose Vote. Select options
-with Space, then press Enter to vote. Vote again to change your choice. Your
-votes sync across devices. If a vote can't be sent, siggy puts your previous
-one back and says so in the status bar.
+with Space, then press Enter to vote. Vote again to change your choice; the
+list always opens with nothing ticked. Your votes sync across devices. If a
+vote can't be sent, siggy puts your previous one back and says so in the
+status bar.
 
 From v1.18.1, polls that other people create, and polls you create on your
-phone, appear in siggy like any other message. Polls sent to you before you
-upgrade stay missing. Votes you cast in siggy before v1.18.1 never reached
-anyone, although siggy still shows them: vote again to send them.
+phone, appear in siggy like any other message. Polls that arrived in an
+earlier version stay missing. Votes you cast in siggy before v1.18.1 never
+reached anyone, although siggy still shows them: vote again to send them.
 
 Up to v1.17.1, every vote received through signal-cli 0.14.x was counted as
 the poll author's. From v1.18.0, votes on polls you create in siggy go to the
@@ -185,7 +194,7 @@ person who cast them. A poll that got votes before the upgrade can keep one
 stale vote, filed under you. It holds the choices of the last person who
 voted back then, and it still counts.
 
-A poll ends when the person who created it ends it.
+Only the person who created a poll can end it.
 
 ### Sticker messages
 
@@ -209,8 +218,10 @@ Unread state, receipts, history and search.
 All conversations, messages, and read markers are stored in a SQLite database with
 WAL (Write-Ahead Logging) mode for safe concurrent access. Data survives app restarts.
 
-The database is stored alongside the config file:
-- **Linux / macOS:** `~/.config/siggy/siggy.db`
+The database is stored in your data directory, unless `db_path` in the config
+says otherwise:
+- **Linux:** `~/.local/share/siggy/siggy.db`
+- **macOS:** `~/Library/Application Support/siggy/siggy.db`
 - **Windows:** `%APPDATA%\siggy\siggy.db`
 
 ### Message history pagination
@@ -246,9 +257,9 @@ letting them know you've read their messages. This can be toggled off via
 
 ### Cross-device read sync
 
-When you read messages on your phone or another linked device, siggy
-receives the read sync and marks those conversations as read. Unread counts
-update automatically.
+When you read messages on your phone or another linked device, siggy marks the
+same messages as read, in the chat they belong to. Unread counts update
+automatically.
 
 ### Typing indicators
 
@@ -263,8 +274,10 @@ Certain Signal events display as system messages (dimmed, centered) in the chat:
 
 - **Missed calls** -- "Missed voice call" / "Missed video call"
 - **Safety number changes** -- warning when a contact's safety number changes
-- **Group updates** -- group metadata changes (member adds/removes)
-- **Disappearing message timer** -- e.g. "Disappearing messages set to 1 day"
+- **Group updates** -- "Group updated" when a member changes the group, such as
+  its members or its disappearing message timer
+- **Disappearing message timer** -- in 1:1 chats, e.g. "Disappearing messages
+  set to 1 day"
 
 ### Visible message selection
 
@@ -272,8 +285,8 @@ Certain Signal events display as system messages (dimmed, centered) in the chat:
 
 When scrolling in Normal mode, the focused message gets a subtle dark background
 highlight. This makes it clear which message `r` (react) and `y`/`Y` (copy) will
-target. Use `J`/`K` (Shift+j/k) to jump between messages, skipping date
-separators and system messages.
+target. Use `k`/`j` to move to the previous or next message, skipping date
+separators and system messages. The first press highlights the newest message.
 
 ### Jump to quoted message
 
@@ -337,7 +350,7 @@ Images, files, links and previews.
   stops playback. Set `audio_player` in the config to use a specific command
   instead (see [Configuration](configuration.md)). If no player is available
   it falls back to opening the file in your OS default app.
-- **Other files** -- shown as `[attachment: filename]` with the download path
+- **Other files** -- shown as `[attachment: filename]`, linked to the saved file
 - **Send files** -- use `/attach` to open a file browser and attach a file to
   your next message
 - **Clipboard paste** -- use `/paste` to send images directly from your clipboard
@@ -367,10 +380,10 @@ keeps the existing files, and `/clearcache` deletes them. See
 
 ### Clickable links
 
-URLs and file paths in messages are rendered as
+Web links in messages and the names of attachments are rendered as
 [OSC 8 hyperlinks](https://gist.github.com/egmontkob/eb114294efbcd5adb1944c9f3cb5feda).
 In supported terminals (Windows Terminal, iTerm2, Kitty, etc.), you can click them
-to open in your browser.
+to open them. A file path in the text of a message is not a link.
 
 ### Link previews
 
@@ -589,7 +602,7 @@ Mouse support is enabled by default. Toggle via `/settings` > "Mouse support".
 mouse events, so a plain click-and-drag doesn't select text in your terminal.
 Ways to copy:
 
-- **Copy a message** -- in Normal mode, move to a message (`J`/`K`) and press
+- **Copy a message** -- in Normal mode, move to a message (`k`/`j`) and press
   `y` to copy its text, or `Y` for the full line with time and sender. Insert
   mode uses `Alt+y`. The action menu (`Enter`) has Copy too. This copies just
   the message, without the sidebar or borders.
@@ -785,6 +798,9 @@ Safety rails, because message bodies are controlled by whoever messages you:
 - Each rule is rate limited per conversation, so two auto-responders cannot
   reply to each other forever.
 - Rules with no `from`/`conversation` filter load with a warning.
+
+A received poll counts as a message with the text `📊 <question>`, so an
+`exact` or `prefix` rule needs the `📊 ` too.
 
 In the TUI, `/triggers` reloads the file and reports the rule count;
 warnings go to the debug log. In `--watch` mode, each firing logs a
