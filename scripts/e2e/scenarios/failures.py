@@ -4,6 +4,8 @@ import os
 
 from records import ALICE, CLUB, ME, message, reaction
 
+from .messages import _edit_twice
+
 FAILED = 1  # siggy's MessageStatus
 
 
@@ -69,6 +71,35 @@ def failed_delete(t):
     t.catch_up(ALICE)
     t.sees_line("<you>", "too late")
     t.stored([(0,)], "SELECT is_deleted FROM messages WHERE timestamp_ms = ?", sent)
+
+
+def failed_delete_of_edited_message(t):
+    """A failed delete keeps an edited message, and the next one deletes it."""
+    query = "SELECT body, is_edited, is_deleted FROM messages"
+    t.start()
+    latest = _edit_twice(t)
+    t.rules({"method": "remoteDelete", "fail": "network"})
+    t.normal_mode()
+    _delete_for_everyone(t)
+    t.requested("remoteDelete", targetTimestamp=latest)
+    t.sees("Message not deleted: Failed to send message")
+    t.sees_line("<you>", "(edited)", "count: 1 2 3")
+    t.stored([("count: 1 2 3", 1, 0)], query)
+    t.rules()
+    t.restart()
+    t.open_chat(ALICE)
+    t.sees_line("<you>", "(edited)", "count: 1 2 3")
+
+    t.normal_mode()
+    _delete_for_everyone(t)
+    t.sees("Message deleted for everyone", "[deleted]")
+    named = [request["params"]["targetTimestamp"] for request in t.rpc("request", "remoteDelete")]
+    assert named == [latest, latest], named
+    t.stored([("[deleted]", 1, 1)], query)
+    t.restart()
+    t.open_chat(ALICE)
+    t.sees_line("[deleted]")
+    t.no_longer_sees("count: 1")
 
 
 def failed_delete_with_attachment(t):

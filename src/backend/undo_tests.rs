@@ -29,6 +29,10 @@ const CAROL: &str = "c0c0c0c0-1111-2222-3333-444444444444";
 const GROUP: &str = "dGVzdGdyb3VwaWQ=";
 /// Our own message, with everything a message can have.
 const RICH: i64 = 1_700_000_000_000;
+/// Its edits (#915).
+const EDIT_1: i64 = RICH + 10;
+const EDIT_2: i64 = RICH + 20;
+const EDIT_3: i64 = RICH + 30;
 const POLL: i64 = 1_700_000_001_000;
 const FAILED: &str = "Failed to send message";
 
@@ -293,6 +297,84 @@ impl Rig {
         }
     }
 
+    /// Do `act`, which goes wrong. Returns the reason the user should see.
+    async fn fail(&mut self, act: Act, conv_id: &str, failure: Failure) -> &'static str {
+        match failure {
+            Failure::Refused => {
+                let request = self.act(act, conv_id).await;
+                self.answer(&request, Some(FAILED));
+                FAILED
+            }
+            Failure::Exits => {
+                self.act(act, conv_id).await;
+                for event in self.client.exit_for_test() {
+                    self.event(event);
+                }
+                "signal-cli stopped"
+            }
+            Failure::AlreadyGone => {
+                self.act(act, conv_id).await;
+                SignalCliBackend::new(&mut self.client).drain_events(&mut self.app);
+                "signal-cli stopped"
+            }
+            Failure::NotRunning => {
+                self.client.end_for_test();
+                self.act(act, conv_id).await;
+                "signal-cli is not running"
+            }
+            Failure::PipeClosed => {
+                self.wire.close();
+                let request = act.request(&mut self.app, conv_id);
+                self.dispatch(request).await;
+                "to signal-cli stdin"
+            }
+        }
+    }
+
+    /// The phone edits our message; the new text says when.
+    fn phone_edit(&mut self, conv_id: &str, target: i64, timestamp: i64) {
+        self.event(SignalEvent::EditReceived {
+            conv_id: conv_id.to_string(),
+            sender: ME.to_string(),
+            sender_name: None,
+            target_timestamp: target,
+            new_body: format!("edit {}", timestamp - RICH),
+            mentions: Vec::new(),
+            text_styles: Vec::new(),
+            new_timestamp: timestamp,
+            is_outgoing: true,
+        });
+    }
+
+    fn edit_twice(&mut self, conv_id: &str) {
+        self.phone_edit(conv_id, RICH, EDIT_1);
+        self.phone_edit(conv_id, EDIT_1, EDIT_2);
+    }
+
+    /// Edit our message in the composer. Returns the request signal-cli got.
+    async fn edit_here(&mut self, conv_id: &str, text: &str) -> Value {
+        self.open_editor(conv_id);
+        self.app.input.buffer = text.to_string();
+        let request = self.app.handle_input().expect("an edit");
+        self.dispatch(request).await;
+        serde_json::from_str(&self.wire.try_recv().expect("a request")).unwrap()
+    }
+
+    fn open_editor(&mut self, conv_id: &str) {
+        self.app.active_conversation = Some(conv_id.to_string());
+        self.app.scroll.focused_index = self.app.store.conversations[conv_id].find_msg_idx(RICH);
+        self.app.execute_action_by_hint(ActionMenuHint::Edit);
+        assert!(self.app.editing_message.is_some());
+    }
+
+    /// signal-cli has sent `request`, a message or an edit.
+    fn sent(&mut self, request: &Value, timestamp: i64) {
+        let reply = json!({ "jsonrpc": "2.0", "id": request["id"],
+            "result": { "timestamp": timestamp, "results": [] } });
+        let event = self.client.read_line_for_test(&reply.to_string());
+        self.event(event.expect("an answer to a send"));
+    }
+
     /// Check `expected` live and after a restart.
     fn both(&self, check: impl Fn(&App, &str)) {
         check(&self.app, "live");
@@ -416,36 +498,7 @@ async fn a_failed_action_changes_nothing(
     let live = state(&rig.app, conv_id);
     let stored = state(&app_at(&rig.path), conv_id);
 
-    let reason = match failure {
-        Failure::Refused => {
-            let request = rig.act(act, conv_id).await;
-            rig.answer(&request, Some(FAILED));
-            FAILED
-        }
-        Failure::Exits => {
-            rig.act(act, conv_id).await;
-            for event in rig.client.exit_for_test() {
-                rig.event(event);
-            }
-            "signal-cli stopped"
-        }
-        Failure::AlreadyGone => {
-            rig.act(act, conv_id).await;
-            SignalCliBackend::new(&mut rig.client).drain_events(&mut rig.app);
-            "signal-cli stopped"
-        }
-        Failure::NotRunning => {
-            rig.client.end_for_test();
-            rig.act(act, conv_id).await;
-            "signal-cli is not running"
-        }
-        Failure::PipeClosed => {
-            rig.wire.close();
-            let request = act.request(&mut rig.app, conv_id);
-            rig.dispatch(request).await;
-            "to signal-cli stdin"
-        }
-    };
+    let reason = rig.fail(act, conv_id, failure).await;
 
     assert_same(&live, &state(&rig.app, conv_id), "live");
     assert_same(
@@ -893,6 +946,353 @@ async fn a_deleted_message_gets_no_reaction_back() {
     let before = state(&rig.app, ALICE);
     rig.answer(&request, Some(FAILED));
     assert_same(&before, &state(&rig.app, ALICE), "live");
+}
+
+// --- Edited messages (#915): a request names the latest revision, and what
+// it changes here is the message ---
+
+/// `event`, naming what it is about by `timestamp`.
+fn naming(mut event: SignalEvent, timestamp: i64) -> SignalEvent {
+    match &mut event {
+        SignalEvent::ReactionReceived {
+            target_timestamp, ..
+        }
+        | SignalEvent::PinReceived {
+            target_timestamp, ..
+        }
+        | SignalEvent::UnpinReceived {
+            target_timestamp, ..
+        }
+        | SignalEvent::PollTerminated {
+            target_timestamp, ..
+        } => *target_timestamp = timestamp,
+        _ => unreachable!(),
+    }
+    event
+}
+
+/// The message has this text or is deleted, on every row.
+fn assert_text(app: &App, conv_id: &str, text: Option<&str>, when: &str) {
+    let rows = rows(app, conv_id, RICH);
+    assert_eq!(rows.len(), 2, "text and photo, {when}");
+    for row in &rows {
+        assert_eq!(row.is_deleted, text.is_none(), "{when}");
+        assert_eq!(row.body == "[deleted]", text.is_none(), "{when}");
+    }
+    if let Some(text) = text {
+        assert_eq!(rows[0].body, text, "{when}");
+    }
+}
+
+/// `a_failed_action_changes_nothing`, for a message that was edited twice.
+#[rstest]
+#[tokio::test]
+async fn a_failed_action_changes_nothing_on_an_edited_message(
+    #[values(
+        (Act::React("👍"), None),
+        (Act::React("👍"), Some("🔥")),
+        (Act::React("🔥"), Some("🔥")),
+        (Act::Pin, None),
+        (Act::Unpin, None),
+        (Act::Delete, Some("🔥"))
+    )]
+    act: (Act, Option<&str>),
+    #[values(ALICE, CAROL, GROUP)] conv_id: &str,
+    #[values(
+        Failure::Refused,
+        Failure::Exits,
+        Failure::AlreadyGone,
+        Failure::NotRunning,
+        Failure::PipeClosed
+    )]
+    failure: Failure,
+) {
+    let (act, reacted_before) = act;
+    let mut rig = Rig::new(conv_id);
+    if let Some(emoji) = reacted_before {
+        rig.event(reaction(ME, conv_id, emoji, false));
+    }
+    rig.prepare(act, conv_id);
+    rig.edit_twice(conv_id);
+    let live = state(&rig.app, conv_id);
+    let stored = state(&app_at(&rig.path), conv_id);
+
+    let reason = rig.fail(act, conv_id, failure).await;
+    assert!(rig.app.status_message.contains(reason));
+    assert!(rig.app.pending.undos.is_empty(), "nothing left to undo");
+    assert_same(&live, &state(&rig.app, conv_id), "live");
+    let restarted = state(&app_at(&rig.path), conv_id);
+    assert_same(&stored, &restarted, "after restart");
+}
+
+/// What an action on a twice edited message leaves, also when the phone
+/// edits the message once more before signal-cli answers.
+#[rstest]
+#[tokio::test]
+async fn an_answered_action_on_an_edited_message(
+    #[values(Act::React("👍"), Act::React("🔥"), Act::Pin, Act::Unpin, Act::Delete)] act: Act,
+    #[values(true, false)] ok: bool,
+    #[values(None, Some(RICH), Some(EDIT_2))] further_edit_of: Option<i64>,
+    #[values(ALICE, CAROL, GROUP)] conv_id: &str,
+) {
+    let mut rig = Rig::new(conv_id);
+    rig.event(reaction(ME, conv_id, "🔥", false));
+    rig.prepare(act, conv_id);
+    rig.edit_twice(conv_id);
+    let request = rig.act(act, conv_id).await;
+    assert_eq!(request["params"]["targetTimestamp"], EDIT_2);
+    if let Some(target) = further_edit_of {
+        rig.phone_edit(conv_id, target, EDIT_3);
+    }
+    rig.answer(&request, (!ok).then_some(FAILED));
+
+    let text = match further_edit_of {
+        _ if ok && act == Act::Delete => None,
+        Some(_) => Some("edit 30"),
+        None => Some("edit 20"),
+    };
+    let own = match act {
+        Act::React("🔥") | Act::Delete if ok => None,
+        Act::React(emoji) if ok => Some(emoji),
+        _ => Some("🔥"),
+    };
+    let pinned = (act == Act::Unpin) != (ok && matches!(act, Act::Pin | Act::Unpin));
+    rig.both(|app, when| {
+        assert_text(app, conv_id, text, when);
+        // A deleted message's reactions stay in the DB (r916, not fixed).
+        if text.is_some() || when == "live" {
+            assert_eq!(own_reaction(app, conv_id).as_deref(), own, "{when}");
+        }
+        for row in rows(app, conv_id, RICH) {
+            assert_eq!(row.is_pinned, pinned, "{when}");
+        }
+    });
+}
+
+/// Two changes on their way that name different revisions of one message
+/// are changes of the same thing.
+#[rstest]
+#[tokio::test]
+async fn overlapping_changes_may_name_different_revisions(
+    #[values((Act::React("👍"), Act::React("🔥")), (Act::Pin, Act::Unpin))] acts: (Act, Act),
+    #[values(
+        ([(0, false), (1, true)], 2),
+        ([(1, true), (0, false)], 2),
+        ([(0, true), (1, false)], 1),
+        ([(1, false), (0, true)], 1),
+        ([(0, false), (1, false)], 0),
+        ([(1, false), (0, false)], 0),
+        ([(0, true), (1, true)], 2),
+        ([(1, true), (0, true)], 2)
+    )]
+    outcome: ([(usize, bool); 2], usize),
+    #[values(ALICE, GROUP)] conv_id: &str,
+) {
+    let (answers, last_that_worked) = outcome;
+    let mut rig = Rig::new(conv_id);
+    rig.edit_twice(conv_id);
+    let first = rig.act(acts.0, conv_id).await;
+    rig.phone_edit(conv_id, EDIT_2, EDIT_3);
+    let second = rig.act(acts.1, conv_id).await;
+    assert_eq!(first["params"]["targetTimestamp"], EDIT_2);
+    assert_eq!(second["params"]["targetTimestamp"], EDIT_3);
+    let requests = [first, second];
+    for (index, ok) in answers {
+        rig.answer(&requests[index], (!ok).then_some(FAILED));
+    }
+    let shown = [None, Some(acts.0), Some(acts.1)][last_that_worked];
+    rig.both(|app, when| {
+        assert_text(app, conv_id, Some("edit 30"), when);
+        let own = match shown {
+            Some(Act::React(emoji)) => Some(emoji),
+            _ => None,
+        };
+        assert_eq!(own_reaction(app, conv_id).as_deref(), own, "{when}");
+        for row in rows(app, conv_id, RICH) {
+            assert_eq!(row.is_pinned, shown == Some(Act::Pin), "{when}");
+        }
+    });
+}
+
+/// A change from elsewhere may name any revision too. It is what a failed
+/// one of ours falls back to.
+#[rstest]
+#[tokio::test]
+async fn a_change_from_elsewhere_may_name_any_revision(
+    #[values(
+        (Act::React("👍"), Some("😂")),
+        (Act::React("👍"), None),
+        (Act::Pin, None),
+        (Act::Unpin, None)
+    )]
+    change: (Act, Option<&str>),
+    #[values(RICH, EDIT_1, EDIT_2)] named: i64,
+    #[values(ME, ALICE)] pinned_by_whom: &str,
+    #[values(ALICE, GROUP)] conv_id: &str,
+) {
+    let (act, phone) = change;
+    let mut rig = Rig::new(conv_id);
+    if let Act::React(_) = act {
+        rig.event(reaction(ME, conv_id, "🔥", false));
+    }
+    rig.prepare(act, conv_id);
+    rig.edit_twice(conv_id);
+    let request = rig.act(act, conv_id).await;
+    let event = match act {
+        Act::React(_) => reaction(ME, conv_id, phone.unwrap_or("👍"), phone.is_none()),
+        _ => pinned_by(pinned_by_whom, conv_id, act == Act::Pin),
+    };
+    rig.event(naming(event, named));
+    rig.answer(&request, Some(FAILED));
+    rig.both(|app, when| {
+        assert_text(app, conv_id, Some("edit 20"), when);
+        assert_eq!(own_reaction(app, conv_id).as_deref(), phone, "{when}");
+        for row in rows(app, conv_id, RICH) {
+            assert_eq!(row.is_pinned, act == Act::Pin, "{when}");
+        }
+    });
+}
+
+/// Signal clients don't edit polls, but a revision's timestamp is one
+/// anyway.
+#[tokio::test]
+async fn a_poll_end_from_elsewhere_may_name_a_revision() {
+    let mut rig = Rig::new(GROUP);
+    rig.phone_edit(GROUP, POLL, POLL + 10);
+    let request = rig.act(Act::EndPoll, GROUP).await;
+    let end = SignalEvent::PollTerminated {
+        conv_id: GROUP.to_string(),
+        target_timestamp: POLL,
+    };
+    rig.event(naming(end, POLL + 10));
+    rig.answer(&request, Some(FAILED));
+    rig.both(|app, when| {
+        let row = &rows(app, GROUP, POLL)[0];
+        assert!(row.poll_data.as_ref().unwrap().closed, "{when}");
+    });
+}
+
+/// Our own edit and a delete on their way together: once the delete has
+/// worked, nothing brings the text back.
+#[rstest]
+#[tokio::test]
+async fn a_delete_wins_over_an_edit_on_its_way(
+    #[values(false, true)] edit_first: bool,
+    #[values(false, true)] edit_answered_first: bool,
+    #[values(ALICE, GROUP)] conv_id: &str,
+) {
+    let mut rig = Rig::new(conv_id);
+    rig.edit_twice(conv_id);
+    let (edit, delete) = if edit_first {
+        let edit = rig.edit_here(conv_id, "one last edit").await;
+        (edit, rig.act(Act::Delete, conv_id).await)
+    } else {
+        let delete = rig.act(Act::Delete, conv_id).await;
+        (rig.edit_here(conv_id, "one last edit").await, delete)
+    };
+    assert_eq!(edit["params"]["editTimestamp"], EDIT_2);
+    assert_eq!(delete["params"]["targetTimestamp"], EDIT_2);
+    if edit_answered_first {
+        rig.sent(&edit, EDIT_3);
+        rig.both(|app, when| assert_text(app, conv_id, Some("one last edit"), when));
+        rig.answer(&delete, None);
+    } else {
+        rig.answer(&delete, None);
+        rig.both(|app, when| assert_text(app, conv_id, None, when));
+        rig.sent(&edit, EDIT_3);
+    }
+    rig.both(|app, when| assert_text(app, conv_id, None, when));
+    // Nor does one from the phone that comes late.
+    rig.phone_edit(conv_id, EDIT_3, EDIT_3 + 10);
+    rig.both(|app, when| assert_text(app, conv_id, None, when));
+}
+
+/// The message is deleted, from here or from the phone, while the user is
+/// still typing an edit of it.
+#[rstest]
+#[tokio::test]
+async fn an_edit_of_a_message_deleted_meanwhile_is_refused(
+    #[values(false, true)] deleted_here: bool,
+    #[values(ALICE, GROUP)] conv_id: &str,
+) {
+    let mut rig = Rig::new(conv_id);
+    rig.edit_twice(conv_id);
+    if deleted_here {
+        let delete = rig.act(Act::Delete, conv_id).await;
+        rig.open_editor(conv_id);
+        rig.answer(&delete, None);
+    } else {
+        rig.open_editor(conv_id);
+        rig.event(SignalEvent::RemoteDeleteReceived {
+            conv_id: conv_id.to_string(),
+            sender: ME.to_string(),
+            target_timestamp: EDIT_2,
+        });
+    }
+    rig.app.input.buffer = "too late".to_string();
+    assert!(rig.app.handle_input().is_none());
+    assert_eq!(
+        rig.app.status_message,
+        "can't edit: this message was deleted"
+    );
+    assert_eq!(rig.app.input.buffer, "too late", "what was typed is kept");
+    rig.both(|app, when| assert_text(app, conv_id, None, when));
+}
+
+/// Until the server has it, a message has no timestamp to edit it by
+/// either. The edit goes out once it has one.
+#[rstest]
+#[tokio::test]
+async fn an_edit_waits_for_the_message_to_be_sent(
+    #[values(ALICE, GROUP)] conv_id: &str,
+    #[values(true, false)] sent: bool,
+) {
+    let mut rig = Rig::new(conv_id);
+    rig.app.active_conversation = Some(conv_id.to_string());
+    rig.app.input.buffer = "helo".to_string();
+    let message = rig.app.handle_input().expect("a message");
+    rig.dispatch(message).await;
+    let send: Value = serde_json::from_str(&rig.wire.try_recv().unwrap()).unwrap();
+    let body = |app: &App| {
+        let messages = &app.store.conversations[conv_id].messages;
+        messages.last().unwrap().body.clone()
+    };
+    assert_eq!(body(&rig.app), "helo");
+
+    rig.app.scroll.focused_index = Some(rig.app.store.conversations[conv_id].messages.len() - 1);
+    rig.app.execute_action_by_hint(ActionMenuHint::Edit);
+    rig.app.input.buffer = "hello *you* :wave:".to_string();
+    for _ in 0..2 {
+        assert!(rig.app.handle_input().is_none());
+        assert_eq!(
+            rig.app.status_message,
+            "can't edit: this message is still being sent"
+        );
+        assert_eq!(rig.app.input.buffer, "hello *you* :wave:");
+        assert_eq!(rig.app.input.cursor, rig.app.input.buffer.len());
+        assert!(rig.app.editing_message.is_some(), "still editing");
+        rig.both(|app, when| assert_eq!(body(app), "helo", "{when}"));
+    }
+
+    if !sent {
+        rig.answer(&send, Some(FAILED));
+        assert!(rig.app.handle_input().is_none());
+        assert_eq!(
+            rig.app.status_message,
+            "can't edit: this message was never sent"
+        );
+        assert_eq!(rig.app.input.buffer, "hello *you* :wave:");
+        return rig.both(|app, when| assert_eq!(body(app), "helo", "{when}"));
+    }
+    let sent_at = chrono::Utc::now().timestamp_millis() + 5_000;
+    rig.sent(&send, sent_at);
+    let edit = rig.app.handle_input().expect("an edit");
+    rig.dispatch(edit).await;
+    let edit: Value = serde_json::from_str(&rig.wire.try_recv().unwrap()).unwrap();
+    assert_eq!(edit["params"]["editTimestamp"], sent_at);
+    assert_eq!(edit["params"]["message"], "hello you 👋");
+    assert!(rig.app.editing_message.is_none());
+    rig.both(|app, when| assert_eq!(body(app), "hello you 👋", "{when}"));
 }
 
 /// The chat went away while the reaction was on its way: nothing comes

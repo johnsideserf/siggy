@@ -9162,8 +9162,20 @@ fn styled_incoming_after_emoji_and_accent_survives_reload() {
     assert_eq!(msg_852(&fresh, "+1", ts).style_ranges, live);
 }
 
+/// The message composed here at `ts` was sent, and the server kept its
+/// timestamp. Only then can it be edited (#915).
+fn sent_as_is(app: &mut App, conv_id: &str, ts: i64) {
+    let token = SendToken::new("composed");
+    let send = (conv_id.to_string(), ts);
+    app.pending.sends.insert(token.clone(), send);
+    app.handle_signal_event(SignalEvent::SendTimestamp {
+        token,
+        server_ts: ts,
+    });
+}
+
 /// Send `text` from the composer in a fresh 1:1 with "+1"; returns the
-/// local echo's timestamp.
+/// message's timestamp.
 fn compose_852(app: &mut App, text: &str) -> i64 {
     if !app.store.conversations.contains_key("+1") {
         app.store
@@ -9172,7 +9184,10 @@ fn compose_852(app: &mut App, text: &str) -> i64 {
     app.active_conversation = Some("+1".to_string());
     app.input.buffer = text.to_string();
     app.input.cursor = app.input.buffer.len();
-    assert!(app.handle_input().is_some(), "send request built");
+    let request = app.handle_input().expect("send request built");
+    if let SendRequest::Message { local_ts_ms, .. } = request {
+        sent_as_is(app, "+1", local_ts_ms);
+    }
     app.store.conversations["+1"]
         .messages
         .last()
@@ -9976,6 +9991,112 @@ fn own_sync_echo_replay_inserts_once(mut app: App) {
         "replayed sync echo must not duplicate"
     );
     assert_eq!(app.db.load_messages_page("+2", 50, 0).unwrap().len(), 1);
+}
+
+/// Our own message, sent to Alice from another device.
+fn own_echo_915(text: Option<&str>, photos: &[&str]) -> SignalMessage {
+    let mut echo = make_msg_with_ts("+10000000000", text, None, true, T0_913);
+    echo.destination = Some(OURS_915.conv().to_string());
+    echo.attachments = photos.iter().map(|name| image_866(name)).collect();
+    echo
+}
+
+/// The message's bodies, the same live and after a restart.
+fn own_bodies_915(app: &App, db_path: &std::path::Path) -> Vec<String> {
+    let bodies = |app: &App| -> Vec<String> {
+        let messages = &app.store.conversations[OURS_915.conv()].messages;
+        messages.iter().map(|m| m.body.clone()).collect()
+    };
+    let live = bodies(app);
+    assert_eq!(bodies(&restart_852(db_path)), live, "after restart");
+    live
+}
+
+/// The transcript of our own message is delivered again after the message
+/// was edited or deleted: it is still the same message (#915).
+#[rstest]
+fn a_replayed_own_message_is_known_whatever_became_of_it(
+    #[values(
+        (Some("v0"), &[][..]),
+        (Some("v0"), &["a.png", "b.png"][..]),
+        (None, &["a.png", "b.png"][..])
+    )]
+    message: (Option<&str>, &[&str]),
+    #[values("untouched", "edited", "deleted")] became: &str,
+) {
+    let (text, photos) = message;
+    let (mut app, db_path) = app_914();
+    let echo = own_echo_915(text, photos);
+    app.handle_signal_event(SignalEvent::MessageReceived(echo.clone()));
+    let rows = photos.len() + usize::from(text.is_some());
+    assert_eq!(own_bodies_915(&app, &db_path).len(), rows);
+    match became {
+        "edited" => OURS_915.edit(&mut app, T0_913, T1_915),
+        "deleted" => OURS_915.delete(&mut app, T0_913),
+        _ => {}
+    }
+    let before = own_bodies_915(&app, &db_path);
+    app.handle_signal_event(SignalEvent::MessageReceived(echo.clone()));
+    assert_eq!(own_bodies_915(&app, &db_path), before);
+    let mut app = restart_852(&db_path);
+    app.handle_signal_event(SignalEvent::MessageReceived(echo));
+    assert_eq!(own_bodies_915(&app, &db_path), before);
+}
+
+/// siggy stopped after storing the first row of our message. The transcript
+/// comes again and brings the others, also if the text was edited since.
+#[rstest]
+fn a_replayed_own_message_brings_its_missing_rows(#[values(false, true)] edited: bool) {
+    let (mut app, db_path) = app_914();
+    app.handle_signal_event(SignalEvent::MessageReceived(own_echo_915(Some("v0"), &[])));
+    if edited {
+        OURS_915.edit(&mut app, T0_913, T1_915);
+    }
+    let whole = own_echo_915(Some("v0"), &["a.png", "b.png"]);
+    app.handle_signal_event(SignalEvent::MessageReceived(whole));
+    let text = if edited { "v1" } else { "v0" };
+    assert_eq!(
+        own_bodies_915(&app, &db_path),
+        [text, "[image: a.png]", "[image: b.png]"]
+    );
+}
+
+/// Rows from before schema v16 are not numbered.
+#[test]
+fn a_replayed_own_message_is_known_without_row_numbers() {
+    let (mut app, db_path) = app_914();
+    let echo = own_echo_915(Some("v0"), &["a.png", "b.png"]);
+    app.handle_signal_event(SignalEvent::MessageReceived(echo.clone()));
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute("UPDATE messages SET entry_seq = 0", [])
+        .unwrap();
+    OURS_915.edit(&mut app, T0_913, T1_915);
+    app.handle_signal_event(SignalEvent::MessageReceived(echo));
+    assert_eq!(
+        own_bodies_915(&app, &db_path),
+        ["v1", "[image: a.png]", "[image: b.png]"]
+    );
+}
+
+/// Two messages written here in the same millisecond (two auto-replies,
+/// say) are two messages.
+#[test]
+fn messages_sent_here_in_one_millisecond_are_all_shown() {
+    let (mut app, db_path) = app_914();
+    app.handle_signal_event(SignalEvent::MessageReceived(own_echo_915(Some("v0"), &[])));
+    let mut reply = msg_852(&app, OURS_915.conv(), T0_913).clone();
+    reply.status = Some(MessageStatus::Sending);
+    reply.timestamp_ms = T1_915;
+    for body in ["one", "two"] {
+        let reply = DisplayMessage {
+            body: body.to_string(),
+            ..reply.clone()
+        };
+        let added = app.on_message_added(OURS_915.conv(), reply, WireQuote::default(), false, 0);
+        assert!(added.is_some(), "{body}");
+    }
+    assert_eq!(own_bodies_915(&app, &db_path), ["v0", "one", "two"]);
 }
 
 #[rstest]
@@ -13469,17 +13590,14 @@ fn send_with_bob_882(app: &mut App, text: &str) -> (Wire882, i64) {
         body,
         mentions,
         text_styles,
+        local_ts_ms,
         ..
     }) = app.handle_input()
     else {
         panic!("expected SendRequest::Message");
     };
-    let ts = app.store.conversations["+1"]
-        .messages
-        .last()
-        .unwrap()
-        .timestamp_ms;
-    ((body, mentions, text_styles), ts)
+    sent_as_is(app, "+1", local_ts_ms);
+    ((body, mentions, text_styles), local_ts_ms)
 }
 
 /// Edit the message at `ts` by key and send it unchanged: the composer text
@@ -15942,4 +16060,771 @@ fn a_poll_leaves_a_same_millisecond_message_alone() {
             assert_eq!(m.poll_votes.len(), usize::from(is_poll), "{when}");
         }
     }
+}
+
+// --- #915: any revision's timestamp names the message ---
+//
+// Every edit is a message with a timestamp of its own, and the next edit,
+// a delete, a receipt, a reaction or a quote usually names the newest one.
+// The message is sent at T0, its edits at T1, T2 and T3.
+
+const T1_915: i64 = T0_913 + 10;
+const T2_915: i64 = T0_913 + 20;
+const T3_915: i64 = T0_913 + 30;
+
+/// The chat a message is in, and whether we wrote it on our phone.
+#[derive(Clone, Copy)]
+struct Chat915 {
+    peer: Peer913,
+    group: bool,
+    ours: bool,
+}
+
+const THEIRS_915: Chat915 = Chat915 {
+    peer: NUMBERED_913,
+    group: false,
+    ours: false,
+};
+const THEIRS_UUID_915: Chat915 = Chat915 {
+    peer: UUID_ONLY_913,
+    ..THEIRS_915
+};
+const THEIRS_GROUP_915: Chat915 = Chat915 {
+    group: true,
+    ..THEIRS_915
+};
+const THEIRS_UUID_GROUP_915: Chat915 = Chat915 {
+    group: true,
+    ..THEIRS_UUID_915
+};
+const OURS_915: Chat915 = Chat915 {
+    ours: true,
+    ..THEIRS_915
+};
+const OURS_UUID_915: Chat915 = Chat915 {
+    ours: true,
+    ..THEIRS_UUID_915
+};
+const OURS_GROUP_915: Chat915 = Chat915 {
+    ours: true,
+    ..THEIRS_GROUP_915
+};
+
+impl Chat915 {
+    fn conv(self) -> &'static str {
+        if self.group { G1_914 } else { self.peer.key() }
+    }
+
+    fn author(self) -> Peer913 {
+        if self.ours { ME_913 } else { self.peer }
+    }
+
+    /// A data message to this chat, whoever sends it.
+    fn data(self, ts: i64, fields: serde_json::Value) -> serde_json::Value {
+        let mut data = data_913(ts, fields);
+        if self.group {
+            data["groupInfo"] = serde_json::json!({
+                "groupId": G1_914, "groupName": "Test Group", "revision": 7, "type": "DELIVER"
+            });
+        }
+        data
+    }
+
+    /// `key` with `payload` from the author's device; ours arrives as a
+    /// sync transcript.
+    fn deliver(self, app: &mut App, ts: i64, key: &str, payload: serde_json::Value) {
+        if !self.ours {
+            return receive_frame_913(app, self.peer, ts, key, payload);
+        }
+        let mut sent = match key {
+            "dataMessage" => payload,
+            _ => serde_json::json!({ key: payload }),
+        };
+        let to = (!self.group).then_some(self.peer);
+        sent["destination"] = to.map(Peer913::key).into();
+        sent["destinationNumber"] = to.and_then(|p| p.number).into();
+        sent["destinationUuid"] = to.map(|p| p.uuid).into();
+        let sync = serde_json::json!({ "sentMessage": sent });
+        receive_frame_913(app, ME_913, ts, "syncMessage", sync);
+    }
+
+    fn data_message(self, app: &mut App, ts: i64, fields: serde_json::Value) {
+        self.deliver(app, ts, "dataMessage", self.data(ts, fields));
+    }
+
+    /// The message itself.
+    fn message(self, app: &mut App) {
+        self.data_message(app, T0_913, serde_json::json!({ "message": "v0" }));
+    }
+
+    /// The edit sent at `ts` that names `target`. Its text says which it is.
+    fn edit(self, app: &mut App, target: i64, ts: i64) {
+        let text = format!("v{}", (ts - T0_913) / 10);
+        let edit = serde_json::json!({
+            "targetSentTimestamp": target,
+            "dataMessage": self.data(ts, serde_json::json!({ "message": text }))
+        });
+        self.deliver(app, ts, "editMessage", edit);
+    }
+
+    fn delete(self, app: &mut App, target: i64) {
+        let delete = serde_json::json!({
+            "remoteDelete": { "targetTimestamp": target, "timestamp": target }
+        });
+        self.data_message(app, T3_915 + 1, delete);
+    }
+
+    /// The message with its three edits, each naming the one before.
+    fn edited_three_times(self, app: &mut App) {
+        self.message(app);
+        self.edit(app, T0_913, T1_915);
+        self.edit(app, T1_915, T2_915);
+        self.edit(app, T2_915, T3_915);
+    }
+}
+
+/// The message is the only row, with this text, live and after a restart.
+fn assert_text_915(app: &App, db_path: &std::path::Path, chat: Chat915, text: &str) {
+    check_poll_910(app, db_path, chat.conv(), |_, m, when| {
+        assert_eq!(m.body, text, "{when}");
+        assert_eq!(m.is_edited, text != "v0", "{when}");
+        assert!(!m.is_deleted, "{when}");
+    });
+}
+
+fn assert_deleted_915(app: &App, db_path: &std::path::Path, chat: Chat915) {
+    check_poll_910(app, db_path, chat.conv(), |_, m, when| {
+        assert!(m.is_deleted, "{when}");
+        assert_eq!(m.body, "[deleted]", "{when}");
+    });
+}
+
+/// The third edit names the newest revision, the original, or the one
+/// between them.
+#[rstest]
+fn a_chain_of_edits_applies(
+    #[values(
+        THEIRS_915,
+        THEIRS_UUID_915,
+        THEIRS_GROUP_915,
+        THEIRS_UUID_GROUP_915,
+        OURS_915,
+        OURS_UUID_915,
+        OURS_GROUP_915
+    )]
+    chat: Chat915,
+    #[values([T1_915, T2_915], [T0_913, T0_913], [T1_915, T1_915])] targets: [i64; 2],
+) {
+    let (mut app, db_path) = app_914();
+    chat.message(&mut app);
+    chat.edit(&mut app, T0_913, T1_915);
+    assert_text_915(&app, &db_path, chat, "v1");
+    chat.edit(&mut app, targets[0], T2_915);
+    assert_text_915(&app, &db_path, chat, "v2");
+    chat.edit(&mut app, targets[1], T3_915);
+    assert_text_915(&app, &db_path, chat, "v3");
+}
+
+#[rstest]
+fn a_chain_of_edits_survives_a_restart_in_between(#[values(THEIRS_915, OURS_915)] chat: Chat915) {
+    let (mut app, db_path) = app_914();
+    chat.message(&mut app);
+    chat.edit(&mut app, T0_913, T1_915);
+    let mut app = restart_852(&db_path);
+    chat.edit(&mut app, T1_915, T2_915);
+    let mut app = restart_852(&db_path);
+    chat.edit(&mut app, T2_915, T3_915);
+    assert_text_915(&app, &db_path, chat, "v3");
+}
+
+/// The message and its edits, each naming the one before, in every order.
+#[rstest]
+fn edits_apply_in_any_order(#[values(THEIRS_GROUP_915, OURS_UUID_915)] chat: Chat915) {
+    for order in 0..24 {
+        let (mut app, db_path) = app_914();
+        let mut left = vec![0, 1, 2, 3];
+        let picks = [order / 6, order / 2 % 3, order % 2, 0];
+        for pick in picks {
+            match left.remove(pick) {
+                0 => chat.message(&mut app),
+                n => chat.edit(&mut app, T0_913 + 10 * (n - 1), T0_913 + 10 * n),
+            }
+        }
+        assert_text_915(&app, &db_path, chat, "v3");
+    }
+}
+
+#[rstest]
+fn an_older_or_repeated_edit_changes_nothing(#[values(THEIRS_915, OURS_GROUP_915)] chat: Chat915) {
+    let (mut app, db_path) = app_914();
+    chat.message(&mut app);
+    chat.edit(&mut app, T0_913, T2_915);
+    chat.edit(&mut app, T0_913, T1_915);
+    assert_text_915(&app, &db_path, chat, "v2");
+    chat.edit(&mut app, T0_913, T2_915);
+    chat.edit(&mut app, T0_913, T1_915);
+    assert_text_915(&app, &db_path, chat, "v2");
+    // The late one is a revision like any other.
+    chat.edit(&mut app, T1_915, T3_915);
+    assert_text_915(&app, &db_path, chat, "v3");
+}
+
+#[rstest]
+fn a_delete_may_name_any_revision(
+    #[values(THEIRS_915, THEIRS_UUID_GROUP_915, OURS_915, OURS_GROUP_915)] chat: Chat915,
+    #[values(T0_913, T1_915, T2_915, T3_915)] target: i64,
+) {
+    let (mut app, db_path) = app_914();
+    chat.edited_three_times(&mut app);
+    chat.delete(&mut app, target);
+    assert_deleted_915(&app, &db_path, chat);
+    // An edit that comes after it brings no text back.
+    chat.edit(&mut app, T3_915, T3_915 + 10);
+    assert_deleted_915(&app, &db_path, chat);
+}
+
+/// "Delete for me" on another of our devices, native backend only.
+#[rstest]
+fn a_delete_for_me_may_name_any_revision(
+    #[values(THEIRS_GROUP_915, OURS_915)] chat: Chat915,
+    #[values(T0_913, T1_915, T3_915)] target: i64,
+) {
+    let (mut app, db_path) = app_914();
+    chat.edited_three_times(&mut app);
+    let mut delete = |author: Peer913| {
+        app.handle_signal_event(SignalEvent::DeleteForMeReceived {
+            conv_id: chat.conv().to_string(),
+            target_author: author.key().to_string(),
+            target_timestamp: target,
+        });
+    };
+    delete(UUID_ONLY_913);
+    assert_text_915(&restart_852(&db_path), &db_path, chat, "v3");
+    delete(chat.author());
+    assert_deleted_915(&app, &db_path, chat);
+}
+
+/// A delete that comes before the message, or before the edit it names.
+#[rstest]
+#[case::before_the_message(T0_913, false)]
+#[case::before_message_and_edit(T1_915, false)]
+#[case::before_the_edit(T1_915, true)]
+fn a_delete_that_arrives_first_applies_later(
+    #[values(THEIRS_915, OURS_GROUP_915)] chat: Chat915,
+    #[case] target: i64,
+    #[case] message_first: bool,
+) {
+    let (mut app, db_path) = app_914();
+    if message_first {
+        chat.message(&mut app);
+        chat.delete(&mut app, target);
+    } else {
+        chat.delete(&mut app, target);
+        chat.message(&mut app);
+    }
+    chat.edit(&mut app, T0_913, T1_915);
+    assert_deleted_915(&app, &db_path, chat);
+}
+
+/// Naming a revision gives nobody a right to change someone's message.
+#[rstest]
+fn only_the_author_may_name_a_revision(
+    #[values(T0_913, T1_915, T2_915)] target: i64,
+    #[values(false, true)] ours: bool,
+) {
+    let author = Chat915 {
+        ours,
+        ..THEIRS_GROUP_915
+    };
+    let other = Chat915 {
+        ours: !ours,
+        ..THEIRS_GROUP_915
+    };
+    let (mut app, db_path) = app_914();
+    author.message(&mut app);
+    author.edit(&mut app, T0_913, T1_915);
+    author.edit(&mut app, T1_915, T2_915);
+    for intruder in [other, THEIRS_UUID_GROUP_915] {
+        intruder.edit(&mut app, target, T3_915);
+        intruder.delete(&mut app, target);
+    }
+    assert_text_915(&app, &db_path, author, "v2");
+    // Nor do their attempts wait for a message to apply to.
+    author.edit(&mut app, T2_915, T2_915 + 5);
+    assert_text_915(&app, &db_path, author, "v2");
+}
+
+/// An edit kept for later is still its sender's: it can't apply to another
+/// person's message.
+#[test]
+fn an_early_edit_or_delete_stays_with_its_sender() {
+    let (mut app, db_path) = app_914();
+    THEIRS_UUID_GROUP_915.edit(&mut app, T0_913, T1_915);
+    THEIRS_UUID_GROUP_915.delete(&mut app, T0_913);
+    THEIRS_GROUP_915.message(&mut app);
+    assert_text_915(&app, &db_path, THEIRS_GROUP_915, "v0");
+}
+
+/// Two members' messages and edits share their milliseconds.
+#[test]
+fn a_shared_revision_timestamp_names_each_authors_own_message() {
+    let (mut app, db_path) = app_914();
+    for chat in [THEIRS_GROUP_915, THEIRS_UUID_GROUP_915] {
+        chat.message(&mut app);
+        chat.edit(&mut app, T0_913, T1_915);
+    }
+    THEIRS_GROUP_915.edit(&mut app, T1_915, T2_915);
+    THEIRS_UUID_GROUP_915.delete(&mut app, T1_915);
+    for (when, app) in [("live", &app), ("after restart", &restart_852(&db_path))] {
+        for m in &app.store.conversations[G1_914].messages {
+            let deleted = m.sender_id == UUID_ONLY_913.key();
+            let text = if deleted { "[deleted]" } else { "v2" };
+            assert_eq!((m.body.as_str(), m.is_deleted), (text, deleted), "{when}");
+        }
+    }
+}
+
+#[rstest]
+fn a_reaction_may_name_any_revision(
+    #[values(THEIRS_915, THEIRS_UUID_GROUP_915, OURS_915, OURS_GROUP_915)] chat: Chat915,
+    #[values(T0_913, T1_915, T3_915)] target: i64,
+) {
+    let (mut app, db_path) = app_914();
+    chat.edited_three_times(&mut app);
+    let author = chat.author();
+    let react = |app: &mut App, ts: i64, remove: bool| {
+        let from = Chat915 {
+            ours: false,
+            ..chat
+        };
+        let reaction = serde_json::json!({ "reaction": {
+            "emoji": "👍", "targetAuthor": author.key(), "targetAuthorNumber": author.number,
+            "targetAuthorUuid": author.uuid, "targetSentTimestamp": target, "isRemove": remove
+        }});
+        from.data_message(app, ts, reaction);
+    };
+    react(&mut app, T3_915 + 1, false);
+    check_poll_910(&app, &db_path, chat.conv(), |_, m, when| {
+        let emoji: Vec<&str> = m.reactions.iter().map(|r| r.emoji.as_str()).collect();
+        assert_eq!(emoji, ["👍"], "{when}");
+    });
+    react(&mut app, T3_915 + 2, true);
+    check_poll_910(&app, &db_path, chat.conv(), |_, m, when| {
+        assert!(m.reactions.is_empty(), "{when}");
+    });
+}
+
+fn receipt_915(app: &mut App, kind: ReceiptKind, ts: i64) {
+    app.handle_signal_event(SignalEvent::ReceiptReceived {
+        sender: NUMBERED_913.key().to_string(),
+        receipt_type: kind,
+        timestamps: vec![ts],
+    });
+}
+
+fn assert_status_915(app: &App, db_path: &std::path::Path, chat: Chat915, status: MessageStatus) {
+    check_poll_910(app, db_path, chat.conv(), |_, m, when| {
+        assert_eq!(m.status, Some(status), "{when}");
+    });
+}
+
+#[rstest]
+fn a_receipt_may_name_any_revision(
+    #[values(OURS_915, OURS_GROUP_915)] chat: Chat915,
+    #[values(T0_913, T1_915, T3_915)] target: i64,
+) {
+    let (mut app, db_path) = app_914();
+    chat.edited_three_times(&mut app);
+    receipt_915(&mut app, ReceiptKind::Delivery, target);
+    assert_status_915(&app, &db_path, chat, MessageStatus::Delivered);
+    receipt_915(&mut app, ReceiptKind::Read, target);
+    assert_status_915(&app, &db_path, chat, MessageStatus::Read);
+}
+
+/// The receipt for an edit made on the phone can beat the edit's transcript.
+#[test]
+fn a_receipt_that_arrives_before_its_edit_applies() {
+    let (mut app, db_path) = app_914();
+    OURS_915.message(&mut app);
+    receipt_915(&mut app, ReceiptKind::Read, T1_915);
+    OURS_915.edit(&mut app, T0_913, T1_915);
+    assert_status_915(&app, &db_path, OURS_915, MessageStatus::Read);
+    assert!(app.pending.receipts.is_empty());
+}
+
+/// Enough newer messages that the edited one is not on the loaded page.
+fn push_off_the_page_915(app: &mut App, db_path: &std::path::Path) -> App {
+    for i in 0..120 {
+        let newer = serde_json::json!({ "message": "newer" });
+        THEIRS_915.data_message(app, T3_915 + 100 + i, newer);
+    }
+    let app = restart_852(db_path);
+    let conv = &app.store.conversations[THEIRS_915.conv()];
+    assert_eq!(conv.find_msg_idx(T0_913), None, "not loaded");
+    app
+}
+
+fn stored_915(db_path: &std::path::Path) -> DisplayMessage {
+    let db = Database::open(db_path).unwrap();
+    let rows = db.load_messages_page(THEIRS_915.conv(), 500, 0).unwrap();
+    rows.into_iter().find(|m| m.timestamp_ms == T0_913).unwrap()
+}
+
+#[rstest]
+fn a_revision_of_a_message_that_is_not_loaded_is_found(#[values(false, true)] ours: bool) {
+    let chat = Chat915 { ours, ..THEIRS_915 };
+    let (mut app, db_path) = app_914();
+    chat.message(&mut app);
+    chat.edit(&mut app, T0_913, T1_915);
+    let mut app = push_off_the_page_915(&mut app, &db_path);
+
+    chat.edit(&mut app, T1_915, T2_915);
+    assert_eq!(stored_915(&db_path).body, "v2");
+    if ours {
+        receipt_915(&mut app, ReceiptKind::Read, T2_915);
+        // Resolved against the DB at the latest when it gives up waiting.
+        for i in 0..70 {
+            receipt_915(&mut app, ReceiptKind::Delivery, 1_000 + i);
+        }
+        assert_eq!(stored_915(&db_path).status, Some(MessageStatus::Read));
+    }
+    chat.delete(&mut app, T2_915);
+    assert!(stored_915(&db_path).is_deleted);
+}
+
+/// The jump to a quoted message, for a quote that names a revision.
+#[rstest]
+fn a_quote_may_name_any_revision(
+    #[values(THEIRS_915, OURS_GROUP_915)] chat: Chat915,
+    #[values(T0_913, T1_915, T3_915)] target: i64,
+) {
+    let (mut app, db_path) = app_914();
+    chat.edited_three_times(&mut app);
+    let author = chat.author();
+    let quoting = serde_json::json!({ "message": "that one", "quote": {
+        "id": target, "author": author.key(), "authorNumber": author.number,
+        "authorUuid": author.uuid, "text": "v3", "attachments": []
+    }});
+    let from = Chat915 {
+        ours: false,
+        ..chat
+    };
+    from.data_message(&mut app, T3_915 + 1, quoting);
+    let mut restarted = restart_852(&db_path);
+    for (when, app) in [("live", &mut app), ("after restart", &mut restarted)] {
+        app.active_conversation = Some(chat.conv().to_string());
+        app.scroll.focused_index = Some(1);
+        app.jump_to_quote();
+        assert_eq!(app.scroll.focused_index, Some(0), "{when}");
+    }
+}
+
+#[rstest]
+fn a_pin_may_name_any_revision(
+    #[values(THEIRS_915, OURS_GROUP_915)] chat: Chat915,
+    #[values(T0_913, T1_915, T3_915)] target: i64,
+) {
+    let (mut app, db_path) = app_914();
+    chat.edited_three_times(&mut app);
+    let author = chat.author();
+    for (key, pinned) in [("pinMessage", true), ("unpinMessage", false)] {
+        let pin = serde_json::json!({ key: {
+            "targetAuthor": author.key(), "targetAuthorNumber": author.number,
+            "targetAuthorUuid": author.uuid, "targetSentTimestamp": target,
+            "pinDurationSeconds": -1
+        }});
+        let from = Chat915 {
+            ours: false,
+            ..chat
+        };
+        from.data_message(&mut app, T3_915 + 1, pin);
+        for (when, app) in [("live", &app), ("after restart", &restart_852(&db_path))] {
+            let m = msg_852(app, chat.conv(), T0_913);
+            assert_eq!(m.is_pinned, pinned, "{when}");
+        }
+    }
+}
+
+#[rstest]
+#[case::known_revision(false)]
+#[case::read_before_the_edit(true)]
+fn a_read_sync_may_name_a_revision(
+    #[values(THEIRS_915, THEIRS_UUID_GROUP_915)] chat: Chat915,
+    #[case] read_first: bool,
+) {
+    let (mut app, db_path) = app_914();
+    chat.message(&mut app);
+    assert_unread_914(&app, &db_path, &[(chat.conv(), 1)]);
+    let read = [(chat.peer.key(), T1_915)];
+    if read_first {
+        phone_read_914(&mut app, &read);
+    }
+    chat.edit(&mut app, T0_913, T1_915);
+    if !read_first {
+        phone_read_914(&mut app, &read);
+    }
+    assert_unread_914(&app, &db_path, &[(chat.conv(), 0)]);
+}
+
+/// Signal clients don't edit polls, but a revision's timestamp is one
+/// anyway.
+#[test]
+fn a_vote_and_a_poll_end_may_name_a_revision() {
+    let (mut app, db_path) = app_914();
+    receive_910(&mut app, NUMBERED_913, false, T0_913, poll_910());
+    THEIRS_915.edit(&mut app, T0_913, T1_915);
+    let mut vote = poll_vote_910(&[1], 1);
+    vote["pollVote"]["targetSentTimestamp"] = T1_915.into();
+    receive_910(&mut app, NUMBERED_913, false, T1_915 + 1, vote);
+    let end = serde_json::json!({ "pollTerminate": { "targetSentTimestamp": T1_915 } });
+    receive_910(&mut app, NUMBERED_913, false, T1_915 + 2, end);
+    check_poll_910(&app, &db_path, NUMBERED_913.key(), |_, m, when| {
+        assert_eq!(m.poll_votes.len(), 1, "{when}");
+        assert!(m.poll_data.as_ref().unwrap().closed, "{when}");
+    });
+}
+
+/// Select the message in its open chat.
+fn select_915(app: &mut App, chat: Chat915) {
+    app.active_conversation = Some(chat.conv().to_string());
+    let conv = &app.store.conversations[chat.conv()];
+    app.scroll.focused_index = conv.find_msg_idx(T0_913);
+    assert!(app.scroll.focused_index.is_some());
+    app.mode = InputMode::Normal;
+}
+
+/// Edit the message in the composer. Returns the revision the request
+/// names, with the request on its way under the token `token`.
+fn edit_here_915(app: &mut App, chat: Chat915, text: &str, token: &str) -> i64 {
+    select_915(app, chat);
+    assert!(route_key_edit(app, KeyCode::Char('e')).is_none());
+    app.input.buffer = text.to_string();
+    let Some(SendRequest::Edit {
+        recipient,
+        edit_timestamp,
+        local_ts_ms,
+        ..
+    }) = app.handle_input()
+    else {
+        panic!("expected an edit");
+    };
+    app.pending
+        .sends
+        .insert(SendToken::new(token), (recipient, local_ts_ms));
+    edit_timestamp
+}
+
+fn confirm_915(app: &mut App, token: &str, server_ts: i64) {
+    app.handle_signal_event(SignalEvent::SendTimestamp {
+        token: SendToken::new(token),
+        server_ts,
+    });
+}
+
+#[rstest]
+fn our_edits_name_the_latest_revision(
+    #[values(OURS_915, OURS_UUID_915, OURS_GROUP_915)] chat: Chat915,
+) {
+    let (mut app, db_path) = app_914();
+    chat.message(&mut app);
+    assert_eq!(edit_here_915(&mut app, chat, "here", "a"), T0_913);
+    confirm_915(&mut app, "a", T1_915);
+    assert_eq!(edit_here_915(&mut app, chat, "again", "b"), T1_915);
+    confirm_915(&mut app, "b", T2_915);
+    assert_text_915(&app, &db_path, chat, "again");
+
+    // One made on the phone is the latest, then one here after a restart.
+    chat.edit(&mut app, T2_915, T3_915);
+    assert_text_915(&app, &db_path, chat, "v3");
+    let mut app = restart_852(&db_path);
+    assert_eq!(edit_here_915(&mut app, chat, "last", "c"), T3_915);
+}
+
+/// A receipt for our edit may come before signal-cli's answer to it.
+#[rstest]
+fn receipts_for_our_edit_update_the_message(#[values(false, true)] receipt_first: bool) {
+    let (mut app, db_path) = app_914();
+    OURS_915.message(&mut app);
+    edit_here_915(&mut app, OURS_915, "here", "a");
+    if receipt_first {
+        receipt_915(&mut app, ReceiptKind::Delivery, T1_915);
+    }
+    confirm_915(&mut app, "a", T1_915);
+    if !receipt_first {
+        receipt_915(&mut app, ReceiptKind::Delivery, T1_915);
+    }
+    assert_status_915(&app, &db_path, OURS_915, MessageStatus::Delivered);
+}
+
+/// An edit made on the phone before ours arrives after ours was sent.
+#[rstest]
+fn an_older_phone_edit_leaves_our_edit_alone(#[values(false, true)] confirmed: bool) {
+    let (mut app, db_path) = app_914();
+    OURS_915.message(&mut app);
+    edit_here_915(&mut app, OURS_915, "here", "a");
+    if confirmed {
+        confirm_915(&mut app, "a", T2_915);
+    }
+    OURS_915.edit(&mut app, T0_913, T1_915);
+    assert_text_915(&app, &db_path, OURS_915, "here");
+}
+
+/// An edit that never went out doesn't count as the newest.
+#[test]
+fn a_failed_edit_gives_way_to_a_phone_edit() {
+    let (mut app, db_path) = app_914();
+    OURS_915.message(&mut app);
+    edit_here_915(&mut app, OURS_915, "here", "a");
+    app.handle_signal_event(SignalEvent::SendFailed {
+        token: SendToken::new("a"),
+    });
+    OURS_915.edit(&mut app, T0_913, T1_915);
+    assert_text_915(&app, &db_path, OURS_915, "v1");
+    assert_eq!(edit_here_915(&mut app, OURS_915, "again", "b"), T1_915);
+}
+
+/// The phone edits or deletes a message sent here before signal-cli's
+/// answer says what its timestamp is.
+#[rstest]
+fn a_phone_change_that_beats_the_sends_answer_applies(#[values(false, true)] delete: bool) {
+    let (mut app, db_path) = app_914();
+    alice_is_a_contact_910(&mut app);
+    app.join_conversation(NUMBERED_913.key());
+    app.input.buffer = "v0".to_string();
+    let Some(SendRequest::Message { local_ts_ms, .. }) = app.handle_input() else {
+        panic!("expected a message");
+    };
+    let conv = NUMBERED_913.key().to_string();
+    app.pending
+        .sends
+        .insert(SendToken::new("m"), (conv, local_ts_ms));
+    if delete {
+        OURS_915.delete(&mut app, T0_913);
+    } else {
+        OURS_915.edit(&mut app, T0_913, T1_915);
+    }
+    confirm_915(&mut app, "m", T0_913);
+    if delete {
+        assert_deleted_915(&app, &db_path, OURS_915);
+    } else {
+        assert_text_915(&app, &db_path, OURS_915, "v1");
+    }
+}
+
+/// What we send about an edited message names its latest revision, while
+/// the change here lands on the message.
+#[rstest]
+fn our_requests_name_the_latest_revision(
+    #[values(THEIRS_915, THEIRS_UUID_GROUP_915, OURS_915, OURS_GROUP_915)] chat: Chat915,
+) {
+    use crate::handlers::keys;
+    let (mut app, db_path) = app_914();
+    chat.edited_three_times(&mut app);
+
+    select_915(&mut app, chat);
+    match app.prepare_reaction_send_emoji("👍") {
+        Some(SendRequest::Reaction {
+            target_timestamp, ..
+        }) => assert_eq!(target_timestamp, T3_915),
+        _ => panic!("expected a reaction"),
+    }
+
+    assert!(keys::execute_pin_toggle(&mut app).is_none());
+    match keys::handle_pin_duration_key(&mut app, KeyCode::Enter) {
+        Some(SendRequest::Pin {
+            target_timestamp, ..
+        }) => assert_eq!(target_timestamp, T3_915),
+        _ => panic!("expected a pin"),
+    }
+    for (when, app) in [("live", &app), ("after restart", &restart_852(&db_path))] {
+        let m = msg_852(app, chat.conv(), T0_913);
+        assert_eq!((m.reactions.len(), m.is_pinned), (1, true), "{when}");
+    }
+    select_915(&mut app, chat);
+    match keys::execute_pin_toggle(&mut app) {
+        Some(SendRequest::Unpin {
+            target_timestamp, ..
+        }) => assert_eq!(target_timestamp, T3_915),
+        _ => panic!("expected an unpin"),
+    }
+    assert!(!msg_852(&app, chat.conv(), T0_913).is_pinned);
+
+    select_915(&mut app, chat);
+    keys::execute_reply(&mut app);
+    app.input.buffer = "a reply".to_string();
+    match app.handle_input() {
+        Some(SendRequest::Message {
+            quote_timestamp, ..
+        }) => assert_eq!(quote_timestamp, Some(T3_915)),
+        _ => panic!("expected a message"),
+    }
+    // Our own quote leads back to the message too.
+    app.scroll.focused_index = Some(app.store.conversations[chat.conv()].messages.len() - 1);
+    app.jump_to_quote();
+    assert_eq!(app.scroll.focused_index, Some(0));
+
+    select_915(&mut app, chat);
+    let request = keys::handle_delete_confirm_key(&mut app, KeyCode::Char('y'));
+    match &request {
+        Some(SendRequest::RemoteDelete {
+            target_timestamp, ..
+        }) => assert_eq!(*target_timestamp, T3_915),
+        None => assert!(!chat.ours),
+        _ => panic!("expected a delete"),
+    }
+    // Ours goes once the request has worked (#916).
+    if let Some(request) = request {
+        assert!(!msg_852(&app, chat.conv(), T0_913).is_deleted);
+        let worked = crate::handlers::undo::of(&app, &request).unwrap();
+        crate::handlers::undo::succeed(&mut app, worked);
+    }
+    assert!(msg_852(&app, chat.conv(), T0_913).is_deleted);
+}
+
+/// Reading an edited message says so of the revision that was read.
+#[test]
+fn a_read_receipt_names_the_latest_revision() {
+    let (mut app, _db_path) = app_914();
+    alice_is_a_contact_910(&mut app);
+    THEIRS_915.message(&mut app);
+    THEIRS_915.edit(&mut app, T0_913, T1_915);
+    app.join_conversation(THEIRS_915.conv());
+    let alice = THEIRS_915.conv().to_string();
+    assert_eq!(
+        app.pending.read_receipts,
+        [(alice.clone(), vec![T1_915])],
+        "to the sender"
+    );
+    assert_eq!(app.pending.read_syncs, [(alice, T1_915)], "to our devices");
+}
+
+/// A message edited before siggy kept revisions: only its original
+/// timestamp is known, until the next edit that names it.
+#[test]
+fn an_edit_from_before_the_upgrade_has_no_known_revision() {
+    let (mut app, db_path) = app_914();
+    THEIRS_915.message(&mut app);
+    let alice = RowAuthor::Ids(vec![THEIRS_915.conv().to_string()]);
+    app.db
+        .update_message_body(THEIRS_915.conv(), T0_913, &alice, "v1", &[], None)
+        .unwrap();
+    let mut app = restart_852(&db_path);
+    THEIRS_915.edit(&mut app, T1_915, T2_915);
+    assert_text_915(&app, &db_path, THEIRS_915, "v1");
+    THEIRS_915.edit(&mut app, T0_913, T3_915);
+    assert_text_915(&app, &db_path, THEIRS_915, "v3");
+    THEIRS_915.edit(&mut app, T3_915, T3_915 + 10);
+    assert_text_915(&app, &db_path, THEIRS_915, "v4");
+}
+
+/// What waits for its message is bounded, and the oldest goes first.
+#[test]
+fn early_edits_are_bounded() {
+    let (mut app, db_path) = app_914();
+    THEIRS_915.edit(&mut app, T0_913, T1_915);
+    for i in 0..200 {
+        THEIRS_915.edit(&mut app, 1_000 + i, 2_000 + i);
+    }
+    THEIRS_915.message(&mut app);
+    assert_text_915(&app, &db_path, THEIRS_915, "v0");
 }

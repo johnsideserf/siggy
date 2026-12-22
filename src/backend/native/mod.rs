@@ -2270,12 +2270,9 @@ mod tests {
             server_ts: original_ts,
         });
 
-        for outcome in ["confirmed", "failed"] {
-            // An edit's local_ts_ms is "now"; landing in the very
-            // millisecond of the original's wire ts would let the edit's
-            // confirmation match the row (impossible at human speed, and
-            // the same on signal-cli).
-            tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+        // Each edit names the latest revision that went out (#915).
+        let mut latest_ts = original_ts;
+        for outcome in ["failed", "confirmed", "failed", "failed"] {
             app.editing_message = Some(crate::app::EditTarget {
                 timestamp_ms: original_ts,
                 conv_id: conv.to_string(),
@@ -2288,11 +2285,9 @@ mod tests {
             let send::SendCommand::Edit(edit) = command_rx.try_recv().unwrap() else {
                 panic!("expected Edit command");
             };
-            assert_eq!(
-                edit.target_timestamp as i64, original_ts,
-                "targets the original"
-            );
+            assert_eq!(edit.target_timestamp as i64, latest_ts, "{outcome}");
             let event = if outcome == "confirmed" {
+                latest_ts = edit.timestamp_ms as i64;
                 SignalEvent::SendTimestamp {
                     token: edit.token.clone(),
                     server_ts: edit.timestamp_ms as i64,

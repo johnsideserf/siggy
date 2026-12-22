@@ -113,7 +113,9 @@ a command, even if it starts with `/` or is `:q`; press `Esc` to leave the
 edit first. Emoji shortcodes already in the message (such as a literal
 `:heart:`) stay as written, and only the ones you type during the edit turn
 into emoji. Leading and trailing spaces are trimmed, as on a normal send. An
-empty edit is cancelled.
+empty edit is cancelled. If the message can't be edited because it is still
+being sent, was never sent or has been deleted, the status bar says so and the
+edit stays open with your text.
 
 Sometimes siggy can't tell who sent a message. That happens with a group
 message that arrived with no sender (shown as "Unknown sender"), or with a

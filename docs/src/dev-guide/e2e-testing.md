@@ -85,7 +85,7 @@ A scenario for an open bug says so right before the first check that the bug
 breaks:
 
 ```python
-    t.xfail(915)
+    t.xfail(1234)  # the issue's number
     t.sees_line("<Alice>", "(edited)", "draft three")
 ```
 

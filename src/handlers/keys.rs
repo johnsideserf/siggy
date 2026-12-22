@@ -25,6 +25,8 @@ use crate::keybindings::{self, BindingMode, KeyAction};
 use crate::list_overlay::{ListKeyAction, classify_list_key};
 use crate::signal::types::{MessageStatus, PollVote};
 
+use super::revisions;
+
 // ---------------------------------------------------------------------------
 // Shared message actions (#493)
 //
@@ -78,7 +80,8 @@ pub(crate) fn execute_reply(app: &mut App) -> Option<SendRequest> {
         } else {
             msg.body.clone()
         };
-        let ts = msg.timestamp_ms;
+        let conv_id = app.active_conversation.as_deref().unwrap_or_default();
+        let ts = revisions::latest(app, conv_id, msg.timestamp_ms, &RowAuthor::of_row(msg));
         app.reply_target = Some((phone, snippet, ts));
         app.mode = InputMode::Insert;
     }
@@ -249,11 +252,12 @@ pub(crate) fn execute_pin_toggle(app: &mut App) -> Option<SendRequest> {
         super::signal::set_pinned(app, &conv_id, target_timestamp, false);
         app.scroll.offset = 0;
         app.scroll.focused_index = None;
+        let author = app.store.row_author(&target_author, &app.account);
         Some(SendRequest::Unpin {
-            recipient: conv_id,
             is_group,
             target_author,
-            target_timestamp,
+            target_timestamp: revisions::latest(app, &conv_id, target_timestamp, &author),
+            recipient: conv_id,
         })
     } else {
         // Open pin duration picker.
@@ -286,11 +290,17 @@ pub fn handle_pin_duration_key(app: &mut App, code: KeyCode) -> Option<SendReque
             app.scroll.offset = 0;
             app.scroll.focused_index = None;
 
+            let author = app.store.row_author(&pending.target_author, &app.account);
             Some(SendRequest::Pin {
+                target_timestamp: revisions::latest(
+                    app,
+                    &pending.conv_id,
+                    pending.target_timestamp,
+                    &author,
+                ),
                 recipient: pending.conv_id,
                 is_group: pending.is_group,
                 target_author: pending.target_author,
-                target_timestamp: pending.target_timestamp,
                 pin_duration: duration,
             })
         }
@@ -2279,8 +2289,8 @@ pub fn handle_delete_confirm_key(app: &mut App, code: KeyCode) -> Option<SendReq
                 .unwrap_or_else(|| conv.messages.len().saturating_sub(1));
             let msg = conv.messages.get(index)?;
             let target_timestamp = msg.timestamp_ms;
+            let author = RowAuthor::of_row(msg);
             if !msg.is_outgoing() {
-                let author = RowAuthor::of_row(msg);
                 delete_message_locally(app, &conv_id, target_timestamp, &author);
                 return None;
             }
@@ -2292,9 +2302,9 @@ pub fn handle_delete_confirm_key(app: &mut App, code: KeyCode) -> Option<SendReq
             }
             // Ours stays until the request has worked (`handlers::undo`).
             Some(SendRequest::RemoteDelete {
-                recipient: conv_id,
                 is_group,
-                target_timestamp,
+                target_timestamp: revisions::latest(app, &conv_id, target_timestamp, &author),
+                recipient: conv_id,
             })
         }
         KeyCode::Char('l') => {

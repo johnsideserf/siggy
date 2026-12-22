@@ -27,6 +27,7 @@ use crate::input;
 use crate::signal::types::{Reaction, SendToken};
 
 use super::keys::delete_message_locally;
+use super::revisions;
 use super::signal::{
     SignalCliHint, handle_system_message, set_pinned, set_poll_closed, store_poll_vote,
 };
@@ -41,6 +42,14 @@ pub(crate) fn of(app: &App, request: &SendRequest) -> Option<Undo> {
             .collect();
         names.join(", ")
     };
+    // The request names the message's latest revision; what it changes here
+    // is kept under the message's own timestamp (#915). Looked up once, as
+    // the request goes out: an edit that comes later changes nothing about
+    // it, and requests that name different revisions have the same target.
+    let own_timestamp = |conv_id: &str, author: &str, named: i64| {
+        let author = app.store.row_author(author, &app.account);
+        revisions::original(app, Some(conv_id), named, Some(&author))
+    };
     Some(match request {
         SendRequest::PollVote { undo, .. } => undo.clone(),
         SendRequest::Reaction {
@@ -52,29 +61,29 @@ pub(crate) fn of(app: &App, request: &SendRequest) -> Option<Undo> {
         } => Undo::Reaction {
             conv_id: conv_id.clone(),
             target_author: target_author.clone(),
-            target_timestamp: *target_timestamp,
+            target_timestamp: own_timestamp(conv_id, target_author, *target_timestamp),
             previous: previous.clone(),
         },
         SendRequest::Pin {
             recipient,
+            target_author,
             target_timestamp,
             ..
-        } => Undo::Pin {
-            conv_id: recipient.clone(),
-            target_timestamp: *target_timestamp,
-            pinned: true,
-            previous: false,
-        },
-        SendRequest::Unpin {
+        }
+        | SendRequest::Unpin {
             recipient,
+            target_author,
             target_timestamp,
             ..
-        } => Undo::Pin {
-            conv_id: recipient.clone(),
-            target_timestamp: *target_timestamp,
-            pinned: false,
-            previous: true,
-        },
+        } => {
+            let pinned = matches!(request, SendRequest::Pin { .. });
+            Undo::Pin {
+                conv_id: recipient.clone(),
+                target_timestamp: own_timestamp(recipient, target_author, *target_timestamp),
+                pinned,
+                previous: !pinned,
+            }
+        }
         SendRequest::PollTerminate {
             recipient,
             poll_timestamp,
@@ -116,7 +125,7 @@ pub(crate) fn of(app: &App, request: &SendRequest) -> Option<Undo> {
             ..
         } => Undo::Delete {
             conv_id: recipient.clone(),
-            target_timestamp: *target_timestamp,
+            target_timestamp: own_timestamp(recipient, &app.account, *target_timestamp),
         },
         SendRequest::UpdateExpiration {
             conv_id,

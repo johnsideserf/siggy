@@ -371,6 +371,24 @@ const MIGRATIONS: &[Migration] = &[
             COMMIT;
         ",
     },
+    // The timestamps of a message's edits (#915). They belong to the row,
+    // so they follow it through a re-key or a timestamp rewrite and go when
+    // it is deleted, on whichever path. Nothing to backfill: edits applied
+    // before this version left no timestamp behind.
+    Migration {
+        version: 22,
+        sql: "
+            BEGIN;
+            CREATE TABLE message_revisions (
+                message_rowid  INTEGER NOT NULL REFERENCES messages(rowid) ON DELETE CASCADE,
+                revision_ts_ms INTEGER NOT NULL,
+                PRIMARY KEY (message_rowid, revision_ts_ms)
+            ) WITHOUT ROWID;
+            CREATE INDEX idx_message_revisions_ts ON message_revisions(revision_ts_ms);
+            UPDATE schema_version SET version = 22;
+            COMMIT;
+        ",
+    },
 ];
 
 /// Which rows at one `(conversation_id, timestamp_ms)` belong to the message
@@ -631,10 +649,27 @@ impl Database {
     /// `UPDATE OR IGNORE`: a moved row that collides with an identical twin
     /// already under `to` (same dedup key - the envelope was delivered on
     /// both sides of the re-key boundary) stays behind and is dropped with
-    /// the rest of the source conversation, which is exactly dedup.
+    /// the rest of the source conversation, which is exactly dedup. Of two
+    /// twins, the one that was edited stays (#915).
     pub fn merge_conversation(&self, from: &str, to: &str) -> Result<()> {
         self.conn.execute_batch("SAVEPOINT rekey;")?;
         let moved = (|| -> Result<()> {
+            self.conn.execute(
+                "DELETE FROM messages WHERE rowid IN (
+                    SELECT kept.rowid FROM message_revisions r
+                    JOIN messages moved ON moved.rowid = r.message_rowid
+                    JOIN messages kept ON kept.conversation_id = ?2
+                     AND kept.timestamp_ms = moved.timestamp_ms
+                     AND kept.sender_id = moved.sender_id
+                     AND kept.entry_seq = moved.entry_seq
+                    WHERE moved.conversation_id = ?1
+                      AND moved.sender <> 'you' AND moved.sender_id <> ''
+                      AND kept.sender <> 'you'
+                      AND NOT EXISTS (SELECT 1 FROM message_revisions
+                                      WHERE message_rowid = kept.rowid)
+                 )",
+                params![from, to],
+            )?;
             self.conn.execute(
                 "UPDATE OR IGNORE messages SET conversation_id = ?2 WHERE conversation_id = ?1",
                 params![from, to],
@@ -1120,17 +1155,24 @@ impl Database {
     /// dedup index because the #480 send-confirm dance rewrites their
     /// timestamp_ms (#640 U6). Matches the sync-transcript replay shape: an
     /// outgoing row in this conversation with this (server) timestamp and
-    /// this body already exists. Body is included so multi-entry outgoing
-    /// messages (text + attachments, same timestamp) are not misjudged.
-    pub fn outgoing_message_exists(&self, conv_id: &str, timestamp_ms: i64, body: &str) -> bool {
+    /// this `entry_seq` already exists. Its text doesn't matter, as the
+    /// message may have been edited or deleted since (#915). Outgoing rows
+    /// from before schema v16 are not numbered, so the body counts too.
+    pub fn outgoing_message_exists(
+        &self,
+        conv_id: &str,
+        timestamp_ms: i64,
+        entry_seq: i64,
+        body: &str,
+    ) -> bool {
         use rusqlite::OptionalExtension;
         self.conn
             .query_row(
                 "SELECT 1 FROM messages
                   WHERE conversation_id = ?1 AND timestamp_ms = ?2
-                    AND sender = 'you' AND body = ?3
+                    AND sender = 'you' AND (entry_seq = ?3 OR body = ?4)
                   LIMIT 1",
-                params![conv_id, timestamp_ms, body],
+                params![conv_id, timestamp_ms, entry_seq, body],
                 |_| Ok(()),
             )
             .optional()
@@ -1489,6 +1531,124 @@ impl Database {
             true,
             &[&body, &style_ranges_json(style_ranges)],
         )
+    }
+
+    // --- Revisions (#915) ---
+
+    /// Which message a wire timestamp names. Everything aimed at a message
+    /// (an edit, delete, receipt, reaction, quote, pin, vote or read) may
+    /// name the message itself or any of its edits. Returns the message's
+    /// own timestamp, its identity here; that is `timestamp_ms` itself
+    /// unless it is a known edit's.
+    ///
+    /// `conv_id` and `author` narrow the search as far as the caller knows
+    /// them. A timestamp that could be two messages' edits names neither.
+    pub fn original_timestamp(
+        &self,
+        conv_id: Option<&str>,
+        timestamp_ms: i64,
+        author: Option<&RowAuthor>,
+    ) -> Result<i64> {
+        let by_author = author.map_or("is_system = 0".to_string(), |a| a.where_sql(false, 3));
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&timestamp_ms, &conv_id];
+        let ids = author.map_or(&[][..], RowAuthor::ids);
+        args.extend(ids.iter().map(|id| id as &dyn rusqlite::ToSql));
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT DISTINCT m.conversation_id, m.timestamp_ms
+             FROM message_revisions r JOIN messages m ON m.rowid = r.message_rowid
+             WHERE r.revision_ts_ms = ?1 AND (?2 IS NULL OR m.conversation_id = ?2)
+               AND {by_author}
+             LIMIT 2"
+        ))?;
+        let named = stmt
+            .query_map(args.as_slice(), |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<std::result::Result<Vec<(String, i64)>, _>>()?;
+        let [(conv, original)] = named.as_slice() else {
+            return Ok(timestamp_ms);
+        };
+        // A message sent at that very time is the better match.
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT EXISTS (SELECT 1 FROM messages
+                            WHERE timestamp_ms = ?1 AND conversation_id = ?2 AND {by_author})"
+        ))?;
+        args[1] = conv;
+        let exact: bool = stmt.query_row(args.as_slice(), |row| row.get(0))?;
+        Ok(if exact { timestamp_ms } else { *original })
+    }
+
+    /// The timestamp of the latest revision of `author`'s message at
+    /// `timestamp_ms`: what other clients expect to be named. The message's
+    /// own when it has no known edit.
+    pub fn latest_timestamp(
+        &self,
+        conv_id: &str,
+        timestamp_ms: i64,
+        author: &RowAuthor,
+    ) -> Result<i64> {
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&conv_id, &timestamp_ms];
+        args.extend(author.ids().iter().map(|id| id as &dyn rusqlite::ToSql));
+        let latest: Option<i64> = self.conn.query_row(
+            &format!(
+                "SELECT MAX(r.revision_ts_ms)
+                 FROM messages m JOIN message_revisions r ON r.message_rowid = m.rowid
+                 WHERE m.conversation_id = ?1 AND m.timestamp_ms = ?2 AND {}",
+                author.where_sql(false, 3)
+            ),
+            args.as_slice(),
+            |row| row.get(0),
+        )?;
+        Ok(latest.unwrap_or(timestamp_ms))
+    }
+
+    /// The row that keeps the revisions of `author`'s message at
+    /// `timestamp_ms`: its text row, or an attachment row if it has none.
+    pub fn revised_row(
+        &self,
+        conv_id: &str,
+        timestamp_ms: i64,
+        author: &RowAuthor,
+    ) -> Result<Option<i64>> {
+        use rusqlite::OptionalExtension;
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&conv_id, &timestamp_ms];
+        args.extend(author.ids().iter().map(|id| id as &dyn rusqlite::ToSql));
+        let row = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT rowid FROM messages
+                     WHERE conversation_id = ?1 AND timestamp_ms = ?2 AND {}
+                     ORDER BY is_attachment, rowid LIMIT 1",
+                    author.where_sql(false, 3)
+                ),
+                args.as_slice(),
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Whether an edit sent at `timestamp_ms` is newer than every edit the
+    /// message already has. Nothing is news to a deleted message.
+    pub fn is_newest_revision(&self, message_rowid: i64, timestamp_ms: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT is_deleted = 0 AND NOT EXISTS (
+                SELECT 1 FROM message_revisions
+                WHERE message_rowid = ?1 AND revision_ts_ms >= ?2)
+             FROM messages WHERE rowid = ?1",
+            params![message_rowid, timestamp_ms],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Remember that the message was edited at `timestamp_ms`. Does nothing
+    /// if it is known, or the message is gone.
+    pub fn record_revision(&self, message_rowid: i64, timestamp_ms: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO message_revisions (message_rowid, revision_ts_ms)
+             SELECT rowid, ?2 FROM messages WHERE rowid = ?1",
+            params![message_rowid, timestamp_ms],
+        )?;
+        Ok(())
     }
 
     /// Mark `author`'s message at `timestamp_ms` as deleted (locally or by
@@ -2226,6 +2386,178 @@ mod tests {
             "unique row moved, colliding twin deduped away"
         );
         assert!(db.load_messages_page(uuid, 50, 0).unwrap().is_empty());
+    }
+
+    // --- Revisions (#915) ---
+
+    const ALICE_UUID_915: &str = "00000000-0000-4000-8000-000000000101";
+
+    /// Alice's message at `ts` in `conv`, edited at each of `edits`.
+    fn edited_915(db: &Database, conv: &str, ts: i64, body: &str, edits: &[i64]) -> i64 {
+        db.upsert_conversation(conv, conv, false).unwrap();
+        db.insert_message_full(
+            conv,
+            "Alice",
+            "2026-01-01T00:00:00Z",
+            body,
+            false,
+            None,
+            ts,
+            ALICE_UUID_915,
+            None,
+            None,
+            None,
+            60,
+            1,
+            0,
+            &[],
+            false,
+        )
+        .unwrap();
+        let row = db.revised_row(conv, ts, &alice_915()).unwrap().unwrap();
+        for edit in edits {
+            db.record_revision(row, *edit).unwrap();
+        }
+        row
+    }
+
+    fn alice_915() -> RowAuthor {
+        RowAuthor::Ids(vec!["+12025550101".into(), ALICE_UUID_915.into()])
+    }
+
+    fn revisions_915(db: &Database) -> Vec<(i64, i64)> {
+        let mut stmt = db
+            .conn
+            .prepare("SELECT message_rowid, revision_ts_ms FROM message_revisions ORDER BY 1, 2")
+            .unwrap();
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    #[rstest]
+    fn a_timestamp_names_the_message_or_one_of_its_revisions(db: Database) {
+        edited_915(&db, "a", 1000, "v2", &[1010, 1020]);
+        let alice = alice_915();
+        let bob = RowAuthor::Ids(vec!["+12025550102".into()]);
+        let named = |conv, ts, author| db.original_timestamp(conv, ts, author).unwrap();
+        for ts in [1000, 1010, 1020] {
+            assert_eq!(named(Some("a"), ts, Some(&alice)), 1000);
+            assert_eq!(named(Some("a"), ts, None), 1000);
+            assert_eq!(named(None, ts, Some(&alice)), 1000);
+            // Another chat's or person's timestamp is only itself.
+            assert_eq!(named(Some("b"), ts, None), ts);
+            assert_eq!(named(Some("a"), ts, Some(&bob)), ts);
+            assert_eq!(named(Some("a"), ts, Some(&RowAuthor::Me)), ts);
+        }
+        assert_eq!(named(Some("a"), 1030, None), 1030);
+
+        // Two candidates: neither. A message sent then: that one.
+        edited_915(&db, "b", 900, "v1", &[1020]);
+        assert_eq!(named(None, 1020, Some(&alice)), 1020);
+        assert_eq!(named(Some("b"), 1020, None), 900);
+        edited_915(&db, "a", 1010, "another", &[]);
+        assert_eq!(named(Some("a"), 1010, Some(&alice)), 1010);
+    }
+
+    #[rstest]
+    fn the_newest_revision_is_the_one_sent_last(db: Database) {
+        let row = edited_915(&db, "a", 1000, "v1", &[1020, 1010]);
+        let latest = |ts| db.latest_timestamp("a", ts, &alice_915()).unwrap();
+        assert_eq!(latest(1000), 1020);
+        assert_eq!(latest(5), 5, "no such message");
+        for (ts, newest) in [(1009, false), (1020, false), (1021, true)] {
+            assert_eq!(db.is_newest_revision(row, ts).unwrap(), newest, "{ts}");
+        }
+        db.mark_message_deleted("a", 1000, &alice_915()).unwrap();
+        assert!(!db.is_newest_revision(row, 1021).unwrap());
+    }
+
+    /// Every way a message goes takes its revisions along, and only its own.
+    #[rstest]
+    fn revisions_go_with_their_message(db: Database) {
+        edited_915(&db, "a", 1000, "v1", &[1010, 1020]);
+        let kept = edited_915(&db, "b", 1000, "v1", &[1010]);
+        db.delete_conversation("a").unwrap();
+        assert_eq!(revisions_915(&db), [(kept, 1010)]);
+
+        db.record_revision(kept + 100, 1).unwrap();
+        assert_eq!(revisions_915(&db).len(), 1, "no message, no revision");
+
+        let expired = db.delete_expired_messages(i64::MAX).unwrap();
+        assert_eq!(expired, [("b".to_string(), 1000)]);
+        assert_eq!(revisions_915(&db), []);
+    }
+
+    #[rstest]
+    fn revisions_follow_a_corrected_timestamp(db: Database) {
+        db.upsert_conversation("a", "a", false).unwrap();
+        let sent = Some(MessageStatus::Sending);
+        db.insert_message("a", "you", "2026-01-01T00:00:00Z", "hi", false, sent, 1000)
+            .unwrap();
+        let row = db.revised_row("a", 1000, &RowAuthor::Me).unwrap().unwrap();
+        db.record_revision(row, 1010).unwrap();
+        db.update_message_timestamp_ms("a", 1000, 1005, MessageStatus::Sent.to_i32())
+            .unwrap();
+        let named = db.original_timestamp(None, 1010, Some(&RowAuthor::Me));
+        assert_eq!(named.unwrap(), 1005);
+    }
+
+    /// Of a message stored in both conversations, the edited copy stays.
+    #[rstest]
+    #[case::source_edited(&[1010], &[], "from")]
+    #[case::target_edited(&[], &[1010], "to")]
+    #[case::neither(&[], &[], "to")]
+    fn revisions_follow_a_merged_conversation(
+        db: Database,
+        #[case] from: &[i64],
+        #[case] to: &[i64],
+        #[case] kept: &str,
+    ) {
+        edited_915(&db, "from", 1000, "from", from);
+        edited_915(&db, "to", 1000, "to", to);
+        edited_915(&db, "from", 2000, "only there", &[2010]);
+        db.merge_conversation("from", "to").unwrap();
+        let bodies: Vec<String> = db
+            .load_messages_page("to", 10, 0)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.body)
+            .collect();
+        assert_eq!(bodies, [kept, "only there"]);
+        assert_eq!(revisions_915(&db).len(), from.len() + to.len() + 1);
+        let named = |ts| db.original_timestamp(Some("to"), ts, None).unwrap();
+        assert_eq!(named(2010), 2000);
+        if kept == "from" {
+            assert_eq!(named(1010), 1000);
+        }
+    }
+
+    #[test]
+    fn upgrade_from_v21_keeps_messages_and_starts_without_revisions() {
+        let db = db_at_version(21);
+        db.upsert_conversation("a", "a", false).unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO messages (conversation_id, sender, timestamp, body, sender_id,
+                                       timestamp_ms, is_edited)
+                 VALUES ('a', 'Alice', '2026-01-01T00:00:00Z', 'v1', ?1, 1000, 1)",
+                params![ALICE_UUID_915],
+            )
+            .unwrap();
+        db.migrate().unwrap();
+        let v: i64 = db
+            .conn
+            .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v as usize, MIGRATIONS.len());
+        let loaded = db.load_messages_page("a", 10, 0).unwrap();
+        assert_eq!((loaded[0].body.as_str(), loaded[0].is_edited), ("v1", true));
+        assert_eq!(revisions_915(&db), []);
+        // The original timestamp still names it, and new edits are kept.
+        let row = db.revised_row("a", 1000, &alice_915()).unwrap().unwrap();
+        assert!(db.is_newest_revision(row, 1010).unwrap());
+        db.record_revision(row, 1010).unwrap();
+        assert_eq!(db.latest_timestamp("a", 1000, &alice_915()).unwrap(), 1010);
     }
 
     #[test]

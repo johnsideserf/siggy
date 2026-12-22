@@ -12,6 +12,9 @@ use crate::signal::types::{LinkPreview, PollVote, ProfileChanges, SendToken, Sty
 
 /// What a request means for this device, for when its outcome is known
 /// (#912, #916). `handlers::undo` makes it from the request and settles it.
+///
+/// A message is named by its own timestamp here, while the request names
+/// its latest revision (#915).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Undo {
     // Shown at once. `previous` is what to put back on a failure.
