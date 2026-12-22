@@ -267,7 +267,10 @@ async fn run_receive_stream<H: Headless>(engine: &mut H) -> Result<()> {
     use std::io::Write;
     loop {
         match engine.next_event().await {
-            Some(signal::types::SignalEvent::MessageReceived(msg)) => {
+            Some(
+                signal::types::SignalEvent::MessageReceived(msg)
+                | signal::types::SignalEvent::PollCreated { message: msg, .. },
+            ) => {
                 if msg.is_outgoing {
                     continue;
                 }
@@ -317,7 +320,10 @@ async fn run_watch(config: &Config) -> Result<()> {
     let mut client = backend::headless::start(config).await?;
     loop {
         match client.next_event().await {
-            Some(signal::types::SignalEvent::MessageReceived(msg)) => {
+            Some(
+                signal::types::SignalEvent::MessageReceived(msg)
+                | signal::types::SignalEvent::PollCreated { message: msg, .. },
+            ) => {
                 let Some(body) = msg.body.as_deref().filter(|b| !b.is_empty()) else {
                     continue;
                 };

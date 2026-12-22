@@ -1973,19 +1973,23 @@ impl Database {
 
     // --- Polls ---
 
+    /// Store the poll on the row of `author`'s message at `timestamp_ms`.
     pub fn upsert_poll_data(
         &self,
         conv_id: &str,
         timestamp_ms: i64,
+        author: &RowAuthor,
         poll_data: &PollData,
     ) -> Result<()> {
         let json = serde_json::to_string(poll_data)?;
-        self.conn.execute(
-            "UPDATE messages SET poll_data = ?3
-             WHERE conversation_id = ?1 AND timestamp_ms = ?2",
-            params![conv_id, timestamp_ms, json],
-        )?;
-        Ok(())
+        self.update_message_rows(
+            "poll_data = ?3",
+            conv_id,
+            timestamp_ms,
+            author,
+            true,
+            &[&json],
+        )
     }
 
     pub fn upsert_link_preview(
@@ -2030,18 +2034,31 @@ impl Database {
         &self,
         conv_id: &str,
         poll_timestamp: i64,
-        voter: &str,
-        voter_name: Option<&str>,
-        option_indexes: &[i64],
-        vote_count: i64,
+        vote: &PollVote,
     ) -> Result<()> {
-        let indexes_json = serde_json::to_string(option_indexes)?;
+        let indexes_json = serde_json::to_string(&vote.option_indexes)?;
         self.conn.execute(
             "INSERT INTO poll_votes (conv_id, poll_timestamp, voter, voter_name, option_indexes, vote_count)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(conv_id, poll_timestamp, voter)
              DO UPDATE SET option_indexes = excluded.option_indexes, vote_count = excluded.vote_count, voter_name = excluded.voter_name",
-            params![conv_id, poll_timestamp, voter, voter_name, indexes_json, vote_count],
+            params![
+                conv_id,
+                poll_timestamp,
+                vote.voter,
+                vote.voter_name,
+                indexes_json,
+                vote.vote_count
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Forget `voter`'s vote on a poll.
+    pub fn delete_poll_vote(&self, conv_id: &str, poll_timestamp: i64, voter: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM poll_votes WHERE conv_id = ?1 AND poll_timestamp = ?2 AND voter = ?3",
+            params![conv_id, poll_timestamp, voter],
         )?;
         Ok(())
     }
@@ -2070,28 +2087,16 @@ impl Database {
         Ok(rows)
     }
 
-    pub fn close_poll(&self, conv_id: &str, poll_timestamp: i64) -> Result<()> {
-        let poll_json: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT poll_data FROM messages WHERE conversation_id = ?1 AND timestamp_ms = ?2",
-                params![conv_id, poll_timestamp],
-                |row| row.get(0),
-            )
-            .ok()
-            .flatten();
-        if let Some(json_str) = poll_json
-            && let Ok(mut poll_data) = serde_json::from_str::<PollData>(&json_str)
-        {
-            poll_data.closed = true;
-            let updated = serde_json::to_string(&poll_data)?;
-            self.conn.execute(
-                "UPDATE messages SET poll_data = ?3
-                     WHERE conversation_id = ?1 AND timestamp_ms = ?2",
-                params![conv_id, poll_timestamp, updated],
-            )?;
-        }
-        Ok(())
+    /// Mark the poll at `poll_timestamp` ended. Returns whether one is
+    /// stored there.
+    pub fn close_poll(&self, conv_id: &str, poll_timestamp: i64) -> Result<bool> {
+        // `closed` is a plain bool in the stored PollData.
+        let changed = self.conn.execute(
+            "UPDATE messages SET poll_data = json_set(poll_data, '$.closed', json('true'))
+             WHERE conversation_id = ?1 AND timestamp_ms = ?2 AND poll_data IS NOT NULL",
+            params![conv_id, poll_timestamp],
+        )?;
+        Ok(changed > 0)
     }
 }
 

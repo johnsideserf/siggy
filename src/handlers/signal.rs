@@ -19,6 +19,7 @@ use crate::conversation_store::{
     short_name,
 };
 use crate::db::{Database, RowAuthor};
+use crate::domain::Undo;
 use crate::signal::types::{
     Contact, Group, IdentityInfo, LinkPreview, Mention, MessageStatus, PollData, PollVote,
     ProfileNameEntry, Reaction, ReceiptKind, SignalEvent, SignalMessage, StyleType, TextStyle,
@@ -42,7 +43,7 @@ fn path_to_file_uri(path: &str) -> String {
 /// the user nothing. This maps the recognized classes to one clear message;
 /// the raw error always still goes to the debug log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SignalCliHint {
+pub(super) enum SignalCliHint {
     /// signal-cli lacks a JSON-RPC method siggy called: the build is outdated.
     Outdated,
     /// signal-cli threw while processing an incoming envelope, so the message
@@ -52,7 +53,7 @@ enum SignalCliHint {
 
 impl SignalCliHint {
     /// Classify an error string, or `None` to fall back to showing it raw.
-    fn classify(err: &str) -> Option<Self> {
+    pub(super) fn classify(err: &str) -> Option<Self> {
         if err.contains("Method not implemented") {
             return Some(Self::Outdated);
         }
@@ -70,7 +71,7 @@ impl SignalCliHint {
         None
     }
 
-    fn message(self) -> &'static str {
+    pub(super) fn message(self) -> &'static str {
         match self {
             Self::Outdated => {
                 "signal-cli looks outdated (missing a feature siggy uses); upgrade it to the latest version"
@@ -97,7 +98,7 @@ impl SignalCliHint {
 /// Dispatch a `SignalEvent` from the signal-cli backend to the appropriate handler.
 pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
     match event {
-        SignalEvent::MessageReceived(msg) => handle_message(app, msg),
+        SignalEvent::MessageReceived(msg) => handle_message(app, msg, None),
         SignalEvent::ReceiptReceived {
             sender,
             receipt_type,
@@ -111,6 +112,9 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
         SignalEvent::SendFailed { token } => {
             app.status_message = "send failed".to_string();
             handle_send_failed(app, &token);
+        }
+        SignalEvent::RequestFinished { token, error } => {
+            super::undo::finish(app, &token, error.as_deref());
         }
         SignalEvent::TypingIndicator {
             sender,
@@ -215,12 +219,8 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
                 .remember_envelope_name(&sender, sender_name.as_deref());
             handle_pin_received(app, &conv_id, &sender, target_timestamp, false);
         }
-        SignalEvent::PollCreated {
-            conv_id,
-            timestamp,
-            poll_data,
-        } => {
-            handle_poll_created(app, &conv_id, timestamp, poll_data);
+        SignalEvent::PollCreated { message, poll_data } => {
+            handle_message(app, message, Some(poll_data));
         }
         SignalEvent::PollVoteReceived {
             conv_id,
@@ -232,15 +232,13 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
         } => {
             app.store
                 .remember_envelope_name(&voter, voter_name.as_deref());
-            handle_poll_vote(
-                app,
-                &conv_id,
-                target_timestamp,
-                &voter,
-                voter_name.as_deref(),
-                &option_indexes,
+            let vote = PollVote {
+                voter,
+                voter_name,
+                option_indexes,
                 vote_count,
-            );
+            };
+            handle_poll_vote(app, &conv_id, target_timestamp, vote);
         }
         SignalEvent::PollTerminated {
             conv_id,
@@ -388,6 +386,8 @@ struct ResolvedMessage {
     created_files: Vec<String>,
     /// Wire-format quote fields, for DB persistence via `on_message_added`.
     wire_quote: WireQuote,
+    /// The poll, when the message is one (#910).
+    poll_data: Option<PollData>,
     /// Original message body used as the desktop-notification preview string.
     /// Read only by [`apply_notification_policy`] when the OS notification fires.
     notification_preview_body: Option<String>,
@@ -650,6 +650,7 @@ fn resolve_incoming(app: &App, msg: &SignalMessage) -> Option<ResolvedMessage> {
             )
             .collect(),
         wire_quote,
+        poll_data: None,
         notification_preview_body: msg.body.clone(),
         source_to_remember,
     })
@@ -830,18 +831,14 @@ fn ensure_system_event_conversation(
 /// "first-entry only" fields are carried in `take()`-shaped locals so they
 /// land on the body row (or, when there is no body, the first attachment
 /// row) and not on subsequent attachment entries:
-/// - `deferred_poll`: a poll event that arrived before this message and was
-///   buffered; attaches once to avoid duplicate poll-data rendering.
+/// - `poll_data`: the poll, if the message is one.
 /// - `entry_wire_quote`: the message's quote payload, which historically
 ///   got copy-persisted to every attachment row and produced duplicate
 ///   quote rendering on reload.
 ///
 /// Returns true when at least one entry was newly persisted (not a replay).
 fn append_entries(app: &mut App, r: &ResolvedMessage) -> bool {
-    let mut deferred_poll = app
-        .poll_vote
-        .pending_polls
-        .remove(&(r.conv_id.clone(), r.msg_ts_ms));
+    let mut poll_data = r.poll_data.clone();
     let mut entry_wire_quote = Some(r.wire_quote.clone());
     let mut any_new = false;
 
@@ -868,7 +865,7 @@ fn append_entries(app: &mut App, r: &ResolvedMessage) -> bool {
             is_attachment: entry.is_attachment,
             expires_in_seconds: r.msg_expires_in,
             expiration_start_ms: r.msg_expiration_start,
-            poll_data: deferred_poll.take(),
+            poll_data: poll_data.take(),
             poll_votes: Vec::new(),
             preview: None,
             preview_image_lines: None,
@@ -889,10 +886,23 @@ fn append_entries(app: &mut App, r: &ResolvedMessage) -> bool {
 
 /// Persist the artifacts that hang off a message but live outside the
 /// per-entry rows: raw body + mention ranges (so the display body can be
-/// re-resolved when the contact list later fills in unknown UUIDs), and the
-/// first link preview (decoded and attached to the body row, with the
-/// preview row itself written to the DB).
+/// re-resolved when the contact list later fills in unknown UUIDs), the
+/// poll, and the first link preview (decoded and attached to the body row,
+/// with the preview row itself written to the DB).
 fn persist_message_extras(app: &mut App, r: &ResolvedMessage) {
+    if let Some(poll_data) = &r.poll_data {
+        let author = if r.is_outgoing {
+            RowAuthor::Me
+        } else {
+            RowAuthor::Ids(vec![r.sender_id.clone()])
+        };
+        app.db_warn_visible(
+            app.db
+                .upsert_poll_data(&r.conv_id, r.msg_ts_ms, &author, poll_data),
+            "upsert_poll_data",
+        );
+        apply_early_poll_events(app, &r.conv_id, r.msg_ts_ms);
+    }
     // Provenance (#787): only reached for a newly persisted message, never a
     // replay. First owner of a path wins.
     if !r.created_files.is_empty() {
@@ -1065,10 +1075,12 @@ fn notify_new_messages(app: &mut App, m: &NewMessages, conv_accepted: bool) {
     }
 }
 
-fn handle_message(app: &mut App, msg: SignalMessage) {
-    let Some(resolved) = resolve_incoming(app, &msg) else {
+/// A message from the wire; `poll_data` when it is a poll (#910).
+fn handle_message(app: &mut App, msg: SignalMessage, poll_data: Option<PollData>) {
+    let Some(mut resolved) = resolve_incoming(app, &msg) else {
         return;
     };
+    resolved.poll_data = poll_data;
     let is_active = app
         .active_conversation
         .as_ref()
@@ -1547,84 +1559,110 @@ fn handle_pin_received(
     handle_system_message(app, conv_id, &body, now, now_ms);
 }
 
-fn handle_poll_created(app: &mut App, conv_id: &str, timestamp: i64, poll_data: PollData) {
-    // The poll arrives as a regular message too — find it and attach poll_data.
-    // If the message hasn't arrived yet (race), buffer the poll data so
-    // handle_message can attach it when the message arrives. Buffer even
-    // when the CONVERSATION doesn't exist yet (first-ever contact whose
-    // poll event is ordered before its companion message), or the poll
-    // renders as bare text until restart (#485).
-    let target_idx = app
-        .store
-        .conversations
-        .get_mut(conv_id)
-        .and_then(|conv| conv.find_msg_idx(timestamp));
-    match target_idx {
-        Some(idx) => {
-            if let Some(conv) = app.store.conversations.get_mut(conv_id) {
-                conv.messages[idx].poll_data = Some(poll_data.clone());
+/// Apply what arrived before the poll at `timestamp` was stored under that
+/// timestamp: its votes (already in the DB) and its end.
+fn apply_early_poll_events(app: &mut App, conv_id: &str, timestamp: i64) {
+    match app.db.load_poll_votes(conv_id, timestamp) {
+        Ok(votes) => {
+            if let Some(conv) = app.store.conversations.get_mut(conv_id)
+                && let Some(msg) = conv.poll_at_mut(timestamp)
+            {
+                msg.poll_votes = votes;
             }
         }
-        None => {
-            app.poll_vote
-                .pending_polls
-                .insert((conv_id.to_string(), timestamp), poll_data.clone());
-        }
+        Err(e) => crate::debug_log::logf(format_args!("load_poll_votes: {e}")),
     }
-    app.db_warn_visible(
-        app.db.upsert_poll_data(conv_id, timestamp, &poll_data),
-        "upsert_poll_data",
-    );
+    if app.pending.take_poll_end(conv_id, timestamp) {
+        handle_poll_terminated(app, conv_id, timestamp);
+    }
 }
 
-pub(super) fn handle_poll_vote(
-    app: &mut App,
+/// `voter`'s stored vote on a poll, which need not be loaded.
+fn stored_poll_vote(
+    app: &App,
     conv_id: &str,
-    target_timestamp: i64,
+    poll_timestamp: i64,
     voter: &str,
-    voter_name: Option<&str>,
-    option_indexes: &[i64],
-    vote_count: i64,
-) {
-    if let Some(conv) = app.store.conversations.get_mut(conv_id)
-        && let Some(idx) = conv.find_msg_idx(target_timestamp)
-    {
-        let msg = &mut conv.messages[idx];
-        // Upsert vote in memory
-        if let Some(existing) = msg.poll_votes.iter_mut().find(|v| v.voter == voter) {
-            existing.option_indexes = option_indexes.to_vec();
-            existing.vote_count = vote_count;
-            existing.voter_name = voter_name.map(|s| s.to_string());
-        } else {
-            msg.poll_votes.push(PollVote {
-                voter: voter.to_string(),
-                voter_name: voter_name.map(|s| s.to_string()),
-                option_indexes: option_indexes.to_vec(),
-                vote_count,
-            });
+) -> Option<PollVote> {
+    match app.db.load_poll_votes(conv_id, poll_timestamp) {
+        Ok(votes) => votes.into_iter().find(|v| v.voter == voter),
+        Err(e) => {
+            crate::debug_log::logf(format_args!("load_poll_votes: {e}"));
+            None
         }
     }
+}
+
+/// Our own vote on a poll, cast here or on another device.
+pub(super) fn own_poll_vote(app: &App, conv_id: &str, poll_timestamp: i64) -> Option<PollVote> {
+    stored_poll_vote(app, conv_id, poll_timestamp, &app.account)
+}
+
+/// A vote from the wire. One with a lower count than the stored vote is an
+/// older vote that arrived late.
+fn handle_poll_vote(app: &mut App, conv_id: &str, poll_timestamp: i64, vote: PollVote) {
+    let stored = stored_poll_vote(app, conv_id, poll_timestamp, &vote.voter);
+    if stored.is_none_or(|s| s.vote_count <= vote.vote_count) {
+        store_poll_vote(app, conv_id, poll_timestamp, vote);
+        return;
+    }
+    // Older than a vote of ours that is still on its way: what to fall
+    // back to if that one fails.
+    if vote.voter != app.account {
+        return;
+    }
+    for undo in app.pending.undos.values_mut() {
+        let Undo::PollVote {
+            conv_id: conv,
+            poll_timestamp: ts,
+            sent,
+            previous,
+        } = undo;
+        if conv == conv_id
+            && *ts == poll_timestamp
+            && vote.vote_count < sent.vote_count
+            && previous
+                .as_ref()
+                .is_none_or(|p| p.vote_count <= vote.vote_count)
+        {
+            *previous = Some(vote);
+            return;
+        }
+    }
+}
+
+/// Set a person's vote on a poll, in memory and in the DB. The poll itself
+/// may not be stored yet ([`apply_early_poll_events`]).
+pub(super) fn store_poll_vote(app: &mut App, conv_id: &str, poll_timestamp: i64, vote: PollVote) {
     app.db_warn_visible(
-        app.db.upsert_poll_vote(
-            conv_id,
-            target_timestamp,
-            voter,
-            voter_name,
-            option_indexes,
-            vote_count,
-        ),
+        app.db.upsert_poll_vote(conv_id, poll_timestamp, &vote),
         "upsert_poll_vote",
     );
+    if let Some(conv) = app.store.conversations.get_mut(conv_id)
+        && let Some(msg) = conv.poll_at_mut(poll_timestamp)
+    {
+        match msg.poll_votes.iter_mut().find(|v| v.voter == vote.voter) {
+            Some(existing) => *existing = vote,
+            None => msg.poll_votes.push(vote),
+        }
+    }
 }
 
 fn handle_poll_terminated(app: &mut App, conv_id: &str, target_timestamp: i64) {
     if let Some(conv) = app.store.conversations.get_mut(conv_id)
-        && let Some(idx) = conv.find_msg_idx(target_timestamp)
-        && let Some(ref mut poll) = conv.messages[idx].poll_data
+        && let Some(msg) = conv.poll_at_mut(target_timestamp)
+        && let Some(ref mut poll) = msg.poll_data
     {
         poll.closed = true;
     }
-    app.db_warn_visible(app.db.close_poll(conv_id, target_timestamp), "close_poll");
+    let closed = app.db.close_poll(conv_id, target_timestamp);
+    if matches!(closed, Ok(false)) {
+        crate::debug_log::logf(format_args!(
+            "poll end: poll not stored, kept for later: ts={target_timestamp}"
+        ));
+        app.pending.keep_poll_end(conv_id, target_timestamp);
+    }
+    app.db_warn_visible(closed, "close_poll");
 }
 
 /// Where the message a read sync names is stored (#914).
@@ -2216,6 +2254,15 @@ fn handle_send_timestamp(app: &mut App, token: &crate::signal::types::SendToken,
                 ),
                 "update_message_timestamp_ms",
             );
+            // Votes on a poll of ours name the timestamp it only has now.
+            let is_poll = app
+                .store
+                .conversations
+                .get_mut(&conv_id)
+                .is_some_and(|conv| conv.poll_at_mut(effective_ts).is_some());
+            if is_poll {
+                apply_early_poll_events(app, &conv_id, effective_ts);
+            }
         }
 
         // Replay any buffered receipts that may have arrived before this

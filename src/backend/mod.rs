@@ -565,6 +565,17 @@ mod tests {
                 poll_timestamp: 9,
                 option_indexes: vec![0],
                 vote_count: 1,
+                undo: crate::domain::Undo::PollVote {
+                    conv_id: "+15551234567".into(),
+                    poll_timestamp: 9,
+                    sent: crate::signal::types::PollVote {
+                        voter: "+10000000000".into(),
+                        voter_name: None,
+                        option_indexes: vec![0],
+                        vote_count: 1,
+                    },
+                    previous: None,
+                },
             },
         )
         .await;

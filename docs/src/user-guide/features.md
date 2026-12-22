@@ -156,20 +156,21 @@ Create polls with `/poll "question" "option1" "option2"`. Add `--single` to
 restrict voting to one option. Polls display inline as bar charts showing vote
 counts and percentages.
 
-Press Enter on a poll message in Normal mode to open the vote overlay. Select
-options with Space (multi-select) or Enter (single-select), then confirm. Your
-votes sync across devices.
+Press Enter on a poll message in Normal mode and choose Vote. Select options
+with Space, then press Enter to vote. Vote again to change your choice. Your
+votes sync across devices. If a vote can't be sent, siggy puts your previous
+one back and says so in the status bar.
+
+From v1.18.1, polls that other people create, and polls you create on your
+phone, appear in siggy like any other message. Polls sent to you before you
+upgrade stay missing. Votes you cast in siggy before v1.18.1 never reached
+anyone, although siggy still shows them: vote again to send them.
 
 Up to v1.17.1, every vote received through signal-cli 0.14.x was counted as
 the poll author's. From v1.18.0, votes on polls you create in siggy go to the
 person who cast them. A poll that got votes before the upgrade can keep one
 stale vote, filed under you. It holds the choices of the last person who
 voted back then, and it still counts.
-
-**Known issue:** with signal-cli 0.14.x, polls that other people create don't
-appear in siggy yet
-([#910](https://github.com/johnsideserf/siggy/issues/910)). Use your phone to
-see and vote on them.
 
 ### Sticker messages
 

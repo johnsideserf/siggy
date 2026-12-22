@@ -563,13 +563,23 @@ fn golden_sync_read_messages() {
 // JsonPollTerminate carries only the target timestamp.
 
 /// (question, allow_multiple, [(id, text)]) of a poll-create frame, plus
-/// its conversation.
+/// its conversation. Its author and body are checked here too (#910).
 fn poll_create_fields(frame: &str) -> (String, String, bool, Vec<(i64, String)>) {
     match parse_notification(frame) {
-        SignalEvent::PollCreated {
-            conv_id, poll_data, ..
-        } => (
-            conv_id,
+        SignalEvent::PollCreated { message, poll_data } => (
+            {
+                assert_eq!(message.body, Some(poll_data.message_body()));
+                let author = if message.is_outgoing {
+                    ACCOUNT
+                } else {
+                    ALICE_NUMBER
+                };
+                assert_eq!(message.source, author);
+                message
+                    .group_id
+                    .or(message.destination)
+                    .unwrap_or(message.source)
+            },
             poll_data.question,
             poll_data.allow_multiple,
             poll_data

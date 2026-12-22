@@ -14,7 +14,7 @@ use std::collections::HashMap;
 
 use crate::keybindings::{KeyAction, KeyCombo};
 use crate::settings_profile::SettingsProfile;
-use crate::signal::types::{IdentityInfo, PollData, PollOption};
+use crate::signal::types::{IdentityInfo, PollOption};
 use crate::theme::Theme;
 
 /// Which sub-overlay of the /group menu is currently active.
@@ -236,7 +236,7 @@ pub struct KeybindingsOverlayState {
     pub available_profiles: Vec<String>,
 }
 
-/// State for the poll vote overlay and pending poll data.
+/// State for the poll vote overlay.
 #[derive(Default)]
 pub struct PollVoteOverlayState {
     /// Cursor position in poll vote overlay
@@ -245,8 +245,10 @@ pub struct PollVoteOverlayState {
     pub selections: Vec<bool>,
     /// Pending poll vote context
     pub pending: Option<PollVotePending>,
-    /// Buffered poll data for races (keyed by conv_id + timestamp)
-    pub pending_polls: HashMap<(String, i64), PollData>,
+    /// The count of the last vote sent on a poll this session, by
+    /// `(conv_id, poll_timestamp)`. A failed vote is undone in the DB, but
+    /// may have reached someone, so its count is not used again (#912).
+    pub spent_counts: HashMap<(String, i64), i64>,
 }
 
 /// State for the settings profile manager overlay.

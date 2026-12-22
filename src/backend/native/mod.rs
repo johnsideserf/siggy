@@ -577,10 +577,15 @@ impl Backend for NativeBackend {
                 }
             },
             other => {
-                app.status_message = format!(
+                let reason = format!(
                     "native engine: {} not implemented yet (#642)",
                     other.kind_name()
                 );
+                // Already shown here, but never sent (#912).
+                if let Some(undo) = other.into_undo() {
+                    handlers::undo::undo(app, undo, &reason);
+                }
+                app.status_message = reason;
             }
         }
     }
@@ -929,6 +934,41 @@ mod tests {
         let mut app = file_backed_app(dir.path());
         let mut backend = NativeBackend::new();
         assert!(!backend.drain_events(&mut app));
+    }
+
+    /// This engine can't send votes yet, so one must not stay on screen as
+    /// if it had been sent (#912).
+    #[tokio::test]
+    async fn a_vote_this_engine_cannot_send_is_undone() {
+        use crate::signal::types::{PollData, PollOption};
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, _command_rx, mut backend) = engine_backend();
+        let poll_data = PollData {
+            question: "Lunch?".to_string(),
+            options: vec![PollOption {
+                id: 0,
+                text: "yes".to_string(),
+            }],
+            allow_multiple: false,
+            closed: false,
+        };
+        let message = incoming_message();
+        let (conv_id, ts) = (message.source.clone(), message.timestamp.timestamp_millis());
+        app.handle_signal_event(SignalEvent::PollCreated { message, poll_data });
+        app.active_conversation = Some(conv_id.clone());
+        app.scroll.focused_index = Some(0);
+        app.execute_action_by_hint(crate::app::ActionMenuHint::Vote);
+        app.poll_vote.selections = vec![true];
+        let vote = app.handle_poll_vote_key(crossterm::event::KeyCode::Enter);
+        assert_eq!(app.db.load_poll_votes(&conv_id, ts).unwrap().len(), 1);
+
+        backend.dispatch(&mut app, vote.expect("a vote")).await;
+
+        assert!(app.db.load_poll_votes(&conv_id, ts).unwrap().is_empty());
+        let conv = &app.store.conversations[&conv_id];
+        assert!(conv.messages[0].poll_votes.is_empty());
+        assert!(app.status_message.contains("polls not implemented yet"));
     }
 
     // --- U12 dispatch: send routing (KTD-4) ---

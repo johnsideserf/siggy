@@ -8,7 +8,22 @@
 
 use std::path::PathBuf;
 
-use crate::signal::types::{LinkPreview, StyleType};
+use crate::signal::types::{LinkPreview, PollVote, StyleType};
+
+/// What a request changed here before it went out, with the value to put
+/// back if it fails (#912). The request carries it; the backend's dispatch
+/// files it in `PendingState::undos` under the request's token, or undoes
+/// it at once when the request can't go out (`handlers::undo`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Undo {
+    /// Our vote on the poll at `poll_timestamp`: `sent` replaced `previous`.
+    PollVote {
+        conv_id: String,
+        poll_timestamp: i64,
+        sent: PollVote,
+        previous: Option<PollVote>,
+    },
+}
 
 /// A request from the UI to the main loop to send something.
 // Under the native feature the adapter routes messages, username lookup,
@@ -138,6 +153,7 @@ pub enum SendRequest {
         poll_timestamp: i64,
         option_indexes: Vec<i64>,
         vote_count: i64,
+        undo: Undo,
     },
     PollTerminate {
         recipient: String,
@@ -163,6 +179,16 @@ pub enum SendRequest {
 }
 
 impl SendRequest {
+    /// How to undo what the request already changed here, for a backend
+    /// that can't send it.
+    #[cfg_attr(not(feature = "native-backend"), allow(dead_code))]
+    pub fn into_undo(self) -> Option<Undo> {
+        match self {
+            SendRequest::PollVote { undo, .. } => Some(undo),
+            _ => None,
+        }
+    }
+
     /// Short human-readable name of the operation, for capability copy
     /// ("native engine: reactions not implemented yet") when a backend
     /// cannot route a variant (KTD-10 honest-gaps rule, #642 U12).

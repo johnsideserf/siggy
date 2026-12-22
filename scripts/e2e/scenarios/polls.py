@@ -18,7 +18,6 @@ def poll_received(t):
     t.open_chat(CLUB)
     asked = t.timestamp()
     t.receive(message(ALICE, asked, group=CLUB, **poll_create("Pizza night?", "Friday", "Saturday")))
-    t.xfail(910)
     t.sees("Pizza night?", "Friday", "Saturday")
     t.stored([(CLUB.id,)], "SELECT conversation_id FROM messages WHERE timestamp_ms = ?", asked)
 
@@ -37,6 +36,36 @@ def vote_in_poll(t):
     t.no_longer_sees("Actions")
     t.press("Space")
     t.press("Enter")
-    t.requested("sendPollVote", pollTimestamp=asked)
-    t.xfail(912, rejects=["sendPollVote"])
-    t.delivered("sendPollVote", groupId=CLUB.id, pollTimestamp=asked, option=[0])
+    t.delivered("sendPollVote", groupId=CLUB.id, pollTimestamp=asked, option=[0], voteCount=1)
+
+
+def _vote(t, *keys):
+    """Vote on the selected poll; `keys` move and tick in the overlay."""
+    t.press("Enter")
+    t.sees("Actions", "Vote")
+    t.press("v")
+    t.no_longer_sees("Actions")
+    t.press(*keys)
+    t.press("Enter")
+
+
+def failed_vote_on_received_poll(t):
+    """A changed vote counts up; one that fails puts the previous one back."""
+    votes = "SELECT option_indexes FROM poll_votes WHERE poll_timestamp = ?"
+    t.start()
+    t.open_chat(CLUB)
+    asked = t.timestamp()
+    t.receive(message(ALICE, asked, group=CLUB, **poll_create("Pizza night?", "Friday", "Saturday")))
+    t.sees("Pizza night?", "Friday", "Saturday")
+    t.normal_mode()
+    _vote(t, "Space")
+    t.delivered("sendPollVote", pollAuthor=ALICE.number, pollTimestamp=asked, option=[0], voteCount=1)
+    t.stored([("[0]",)], votes, asked)
+    t.rules({"method": "sendPollVote", "fail": "network"})
+    _vote(t, "Space", "j", "Space")
+    t.requested("sendPollVote", pollTimestamp=asked, voteCount=2)
+    t.stored([("[0]",)], votes, asked)
+    t.restart()
+    t.open_chat(CLUB)
+    t.sees_line("✓", "Friday")
+    t.stored([("[0]",)], votes, asked)

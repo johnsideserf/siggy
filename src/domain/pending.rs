@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use super::send::SendRequest;
+use super::send::{SendRequest, Undo};
 use crate::signal::types::{ReceiptKind, SendToken};
 
 /// A receipt that arrived before the message it targets was matchable
@@ -57,6 +57,15 @@ pub struct PendingState {
     /// for it, oldest first. In memory only, at most
     /// [`Self::MAX_UNMATCHED_READS`]; see [`PendingState::keep_unmatched_read`].
     pub unmatched_reads: VecDeque<(String, i64)>,
+    /// Ends of polls that are not stored, `(conv_id, poll_timestamp)`,
+    /// waiting for the poll like [`Self::unmatched_reads`], at most
+    /// [`Self::MAX_UNMATCHED_POLL_ENDS`]. Early votes need no such place:
+    /// they are stored by the poll's timestamp.
+    pub unmatched_poll_ends: VecDeque<(String, i64)>,
+    /// How to undo each request that is on its way and already changed
+    /// something here (#912). Filed by the backend's dispatch, removed by
+    /// the request's `RequestFinished`.
+    pub undos: HashMap<SendToken, Undo>,
     /// Auto-replies queued by message triggers (#615), drained by the main
     /// loop into `Backend::dispatch` like any composer send.
     pub trigger_sends: Vec<SendRequest>,
@@ -106,6 +115,31 @@ impl PendingState {
             keep
         });
         taken
+    }
+
+    /// Most entries [`Self::unmatched_poll_ends`] holds.
+    pub const MAX_UNMATCHED_POLL_ENDS: usize = 100;
+
+    /// Keep the end of a poll that is not stored yet, dropping the oldest
+    /// one when full.
+    pub fn keep_poll_end(&mut self, conv_id: &str, poll_timestamp: i64) {
+        let entry = (conv_id.to_string(), poll_timestamp);
+        if self.unmatched_poll_ends.contains(&entry) {
+            return;
+        }
+        if self.unmatched_poll_ends.len() >= Self::MAX_UNMATCHED_POLL_ENDS {
+            self.unmatched_poll_ends.pop_front();
+            crate::debug_log::log("poll end: too many without a poll, oldest dropped");
+        }
+        self.unmatched_poll_ends.push_back(entry);
+    }
+
+    /// Take the kept end of this poll; whether there was one.
+    pub fn take_poll_end(&mut self, conv_id: &str, poll_timestamp: i64) -> bool {
+        let before = self.unmatched_poll_ends.len();
+        self.unmatched_poll_ends
+            .retain(|(conv, ts)| conv != conv_id || *ts != poll_timestamp);
+        self.unmatched_poll_ends.len() < before
     }
 
     /// Drain the queued read syncs into `ReadSync` requests of at most
