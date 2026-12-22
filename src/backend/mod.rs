@@ -28,6 +28,8 @@ pub mod native;
 pub mod reconnect;
 #[cfg(feature = "signal-cli-backend")]
 pub mod signal_cli;
+#[cfg(all(test, feature = "signal-cli-backend"))]
+mod undo_tests;
 
 use std::time::Duration;
 
@@ -291,6 +293,7 @@ mod tests {
                 target_author: "+15559876543".into(),
                 target_timestamp: 1,
                 remove: false,
+                previous: None,
             },
         )
         .await;

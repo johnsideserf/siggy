@@ -98,6 +98,9 @@ pub(crate) const PASTE_CLEANUP_DELAY_SECS: u64 = 10;
 /// other `status_message` as a highlighted transient notice (#643).
 pub(crate) const AMBIENT_STATUS_PREFIX: &str = "connected | ";
 
+/// `status_message` until the backend has started.
+const INITIAL_STATUS: &str = "connecting...";
+
 /// Snap a byte position to the nearest valid char boundary at or before `pos`.
 pub(crate) fn floor_char_boundary(buf: &str, pos: usize) -> usize {
     let pos = pos.min(buf.len());
@@ -1964,10 +1967,9 @@ impl App {
         let target_author = self.store.message_author_id(&conv_id, msg, &self.account)?;
 
         // Check if user already reacted with the same emoji (toggle → remove)
-        let is_remove = msg
-            .reactions
-            .iter()
-            .any(|r| r.is_from_me() && r.emoji == emoji);
+        let own = msg.reactions.iter().find(|r| r.is_from_me());
+        let previous = own.map(|r| r.emoji.clone());
+        let is_remove = previous.as_deref() == Some(emoji);
 
         // Optimistic local update
         if let Some(conv) = self.store.conversations.get_mut(&conv_id)
@@ -2019,6 +2021,7 @@ impl App {
             target_author,
             target_timestamp,
             remove: is_remove,
+            previous,
         })
     }
 
@@ -2192,16 +2195,7 @@ impl App {
                         .unwrap_or(false);
                     let poll_timestamp = msg.timestamp_ms;
                     // Optimistic close
-                    if let Some(conv) = self.store.conversations.get_mut(&conv_id)
-                        && let Some(idx) = conv.find_msg_idx(poll_timestamp)
-                        && let Some(ref mut poll) = conv.messages[idx].poll_data
-                    {
-                        poll.closed = true;
-                    }
-                    self.db_warn_visible(
-                        self.db.close_poll(&conv_id, poll_timestamp),
-                        "close_poll",
-                    );
+                    crate::handlers::signal::set_poll_closed(self, &conv_id, poll_timestamp, true);
                     return Some(SendRequest::PollTerminate {
                         recipient: conv_id,
                         is_group,
@@ -2439,7 +2433,7 @@ impl App {
             input: InputState::default(),
             sidebar_visible: true,
             scroll: ScrollState::default(),
-            status_message: "connecting...".to_string(),
+            status_message: INITIAL_STATUS.to_string(),
             should_quit: false,
             triggers: crate::trigger::TriggerEngine::default(),
             account,
@@ -2868,11 +2862,14 @@ impl App {
         }
         self.mark_read();
 
-        // Update status. While the engine is down or being (re)started, the
-        // status bar already says so (#918).
-        if self.connected {
-            self.status_message = "connected".to_string();
-        } else if self.connection_error.is_none() && self.pending.engine_start.is_none() {
+        // While the engine is down or being (re)started, the status bar
+        // already says so (#918). A notice, such as what failed during the
+        // sync, stays (#916).
+        if !self.connected
+            && self.connection_error.is_none()
+            && self.pending.engine_start.is_none()
+            && self.notice().is_none_or(|n| n == INITIAL_STATUS)
+        {
             self.status_message = "disconnected".to_string();
         }
     }
@@ -4362,6 +4359,12 @@ impl App {
             }
             None => Some(format!("{AMBIENT_STATUS_PREFIX}no conversation selected")),
         }
+    }
+
+    /// `status_message`, unless it is empty or ambient.
+    pub(crate) fn notice(&self) -> Option<&str> {
+        Some(self.status_message.as_str())
+            .filter(|s| !s.is_empty() && !s.starts_with(AMBIENT_STATUS_PREFIX))
     }
 
     pub(crate) fn update_status(&mut self) {

@@ -8,14 +8,13 @@
 
 use std::path::PathBuf;
 
-use crate::signal::types::{LinkPreview, PollVote, ProfileChanges, StyleType};
+use crate::signal::types::{LinkPreview, PollVote, ProfileChanges, SendToken, StyleType};
 
-/// What a request changed here before it went out, with the value to put
-/// back if it fails (#912). The request carries it; the backend's dispatch
-/// files it in `PendingState::undos` under the request's token, or undoes
-/// it at once when the request can't go out (`handlers::undo`).
+/// What a request means for this device, for when its outcome is known
+/// (#912, #916). `handlers::undo` makes it from the request and settles it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Undo {
+    // Shown at once. `previous` is what to put back on a failure.
     /// Our vote on the poll at `poll_timestamp`: `sent` replaced `previous`.
     PollVote {
         conv_id: String,
@@ -23,6 +22,69 @@ pub enum Undo {
         sent: PollVote,
         previous: Option<PollVote>,
     },
+    Reaction {
+        conv_id: String,
+        target_author: String,
+        target_timestamp: i64,
+        previous: Option<String>,
+    },
+    Pin {
+        conv_id: String,
+        target_timestamp: i64,
+        pinned: bool,
+        previous: bool,
+    },
+    PollEnd {
+        conv_id: String,
+        poll_timestamp: i64,
+        /// Whether it had ended before.
+        previous: bool,
+    },
+    Block {
+        conv_id: String,
+        blocked: bool,
+        previous: bool,
+    },
+    /// A message request.
+    Accept {
+        conv_id: String,
+    },
+
+    // Done once the request has worked, so a failure changes nothing.
+    /// Our message at `target_timestamp`, for everyone.
+    Delete {
+        conv_id: String,
+        target_timestamp: i64,
+    },
+    Timer {
+        conv_id: String,
+        is_group: bool,
+        seconds: i64,
+        /// When it was asked for (ms).
+        since: i64,
+    },
+    Rename {
+        group_id: String,
+        name: String,
+    },
+    Leave {
+        group_id: String,
+    },
+    /// Changes nothing here: only what to say.
+    Report {
+        waiting: Option<String>,
+        done: String,
+        failed: String,
+    },
+}
+
+/// A request on its way whose outcome matters here.
+pub struct InFlight {
+    pub token: SendToken,
+    pub undo: Undo,
+    /// A later change of the same thing has worked: this one's outcome no
+    /// longer shows.
+    pub superseded: bool,
 }
 
 /// A request from the UI to the main loop to send something.
@@ -54,6 +116,8 @@ pub enum SendRequest {
         target_author: String,
         target_timestamp: i64,
         remove: bool,
+        /// Our reaction this one replaced or removed.
+        previous: Option<String>,
     },
     Edit {
         recipient: String,
@@ -178,16 +242,6 @@ pub enum SendRequest {
 }
 
 impl SendRequest {
-    /// How to undo what the request already changed here, for a backend
-    /// that can't send it.
-    #[cfg_attr(not(feature = "native-backend"), allow(dead_code))]
-    pub fn into_undo(self) -> Option<Undo> {
-        match self {
-            SendRequest::PollVote { undo, .. } => Some(undo),
-            _ => None,
-        }
-    }
-
     /// Short human-readable name of the operation, for capability copy
     /// ("native engine: reactions not implemented yet") when a backend
     /// cannot route a variant (KTD-10 honest-gaps rule, #642 U12).
@@ -237,6 +291,7 @@ mod tests {
                 target_author: String::new(),
                 target_timestamp: 0,
                 remove: false,
+                previous: None,
             }
             .kind_name(),
             "reactions"

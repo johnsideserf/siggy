@@ -103,7 +103,8 @@ In Normal mode, act on the focused message:
   `[image: …]` part is kept. Edited messages display "(edited)".
 - **`d` -- Delete** -- delete a message. Outgoing messages offer "delete for
   everyone" (remote delete) or "delete locally". Incoming messages can be
-  deleted locally. Deleted messages show as "[deleted]".
+  deleted locally. Deleted messages show as "[deleted]". A message you delete
+  for everyone stays until Signal has confirmed it, and is kept if that fails.
 
 All three features sync across devices and persist in the database.
 
@@ -506,7 +507,8 @@ with `/disappearing <duration>` (alias `/dm`):
 - `30s`, `5m`, `1h`, `1d`, `1w` -- set the timer
 - `off` -- disable disappearing messages
 
-Timer changes from other devices sync automatically.
+The timer changes once Signal has confirmed it; the status bar says so, or why
+it failed. Timer changes from other devices sync automatically.
 
 ### Identity verification
 

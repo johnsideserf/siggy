@@ -642,6 +642,58 @@ mod snapshot_tests {
         assert!(bar.contains(&app.status_message), "{bar}");
     }
 
+    /// An error during the startup sync shows beside its progress, and
+    /// stays once the sync is over (#916).
+    #[test]
+    fn status_bar_keeps_an_error_through_the_startup_sync() {
+        use crate::signal::types::{SignalEvent, SignalMessage};
+        let mut app = demo_app();
+        app.update_status();
+        app.sync.active = true;
+        let receive = |app: &mut App| {
+            app.handle_signal_event(SignalEvent::MessageReceived(SignalMessage {
+                source: "+15550001111".to_string(),
+                body: Some("hi".to_string()),
+                timestamp: chrono::Utc::now(),
+                ..Default::default()
+            }));
+        };
+        let bar = |app: &mut App| {
+            let screen = render_to_string(app, 100, 30);
+            screen.lines().last().unwrap().to_string()
+        };
+
+        receive(&mut app);
+        assert_eq!(bar(&mut app), " Syncing... (1 messages received)");
+        app.handle_signal_event(SignalEvent::Error("sendTyping: no".to_string()));
+        receive(&mut app);
+        assert_eq!(
+            bar(&mut app),
+            " Syncing... (2 messages received) │ error: sendTyping: no"
+        );
+        app.end_sync();
+        assert!(bar(&mut app).contains("● connected │ error: sendTyping: no │"));
+    }
+
+    /// All three at once: signal-cli stops during the sync, for a long
+    /// reason, and an action fails with it (#916, #918).
+    #[test]
+    fn status_bar_shows_a_failed_action_when_signal_cli_stops_during_sync() {
+        let mut app = demo_app();
+        app.sync.active = true;
+        app.sync.message_count = 3;
+        app.connected = false;
+        app.connection_error = Some(
+            "signal-cli: Error while checking account +1***...100: Connection closed!".to_string(),
+        );
+        app.status_message = "Reaction not sent: signal-cli is not running".to_string();
+        let output = render_to_string(&mut app, 100, 30);
+        let bar = output.lines().last().unwrap();
+        assert!(!bar.contains("Syncing"), "{bar}");
+        assert!(bar.contains("● error: signal-cli: "), "{bar}");
+        assert!(bar.contains(&app.status_message), "{bar}");
+    }
+
     #[test]
     fn test_sidebar_layout() {
         let mut app = demo_app();

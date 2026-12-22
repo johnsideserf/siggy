@@ -246,8 +246,8 @@ pub enum SignalEvent {
     SendFailed {
         token: SendToken,
     },
-    /// The outcome of a request that changed something here before it went
-    /// out (`PendingState::undos`, #912): `error` says why it failed.
+    /// The outcome of a request that changes something here
+    /// (`PendingState::undos`, #912): `error` says why it failed.
     RequestFinished {
         token: SendToken,
         error: Option<String>,

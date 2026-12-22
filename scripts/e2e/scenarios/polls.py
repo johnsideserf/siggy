@@ -91,6 +91,7 @@ def failed_vote_on_received_poll(t):
     t.rules({"method": "sendPollVote", "fail": "network"})
     _vote(t, "Space", "j", "Space")
     t.requested("sendPollVote", pollTimestamp=asked, voteCount=2)
+    t.sees("Vote not sent")
     t.stored([("[0]",)], votes, asked)
     t.restart()
     t.open_chat(CLUB)

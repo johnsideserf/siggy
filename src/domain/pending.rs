@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use super::send::{SendRequest, Undo};
+use super::send::{InFlight, SendRequest};
 use crate::signal::types::{ReceiptKind, SendToken};
 
 /// A receipt that arrived before the message it targets was matchable
@@ -77,10 +77,10 @@ pub struct PendingState {
     /// [`Self::MAX_UNMATCHED_POLL_ENDS`]. Early votes need no such place:
     /// they are stored by the poll's timestamp.
     pub unmatched_poll_ends: VecDeque<(String, i64)>,
-    /// How to undo each request that is on its way and already changed
-    /// something here (#912). Filed by the backend's dispatch, removed by
-    /// the request's `RequestFinished`.
-    pub undos: HashMap<SendToken, Undo>,
+    /// Each request on its way whose outcome changes something here (#912),
+    /// in the order they were sent. Filed by the backend's dispatch,
+    /// removed by the request's `RequestFinished`.
+    pub undos: Vec<InFlight>,
     /// Auto-replies queued by message triggers (#615), drained by the main
     /// loop into `Backend::dispatch` like any composer send.
     pub trigger_sends: Vec<SendRequest>,

@@ -10,7 +10,6 @@
 
 use std::time::Instant;
 
-use chrono::Utc;
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use crate::app::{
@@ -24,7 +23,7 @@ use crate::domain::{EmojiPickerAction, EmojiPickerSource, PaletteItem, PollVoteP
 use crate::input::{next_char_pos, prev_char_pos};
 use crate::keybindings::{self, BindingMode, KeyAction};
 use crate::list_overlay::{ListKeyAction, classify_list_key};
-use crate::signal::types::PollVote;
+use crate::signal::types::{MessageStatus, PollVote};
 
 // ---------------------------------------------------------------------------
 // Shared message actions (#493)
@@ -247,21 +246,9 @@ pub(crate) fn execute_pin_toggle(app: &mut App) -> Option<SendRequest> {
 
     if was_pinned {
         // Unpin immediately -- no duration needed.
-        if let Some(conv) = app.store.conversations.get_mut(&conv_id)
-            && let Some(idx) = conv.find_msg_idx(target_timestamp)
-        {
-            conv.messages[idx].is_pinned = false;
-        }
-        app.db_warn_visible(
-            app.db.set_message_pinned(&conv_id, target_timestamp, false),
-            "set_message_pinned",
-        );
+        super::signal::set_pinned(app, &conv_id, target_timestamp, false);
         app.scroll.offset = 0;
         app.scroll.focused_index = None;
-        let body = "you unpinned a message";
-        let now = Utc::now();
-        let now_ms = now.timestamp_millis();
-        super::signal::handle_system_message(app, &conv_id, body, now, now_ms);
         Some(SendRequest::Unpin {
             recipient: conv_id,
             is_group,
@@ -295,22 +282,9 @@ pub fn handle_pin_duration_key(app: &mut App, code: KeyCode) -> Option<SendReque
             let pending = app.pin_duration.pending.take()?;
 
             // Optimistically pin.
-            if let Some(conv) = app.store.conversations.get_mut(&pending.conv_id)
-                && let Some(idx) = conv.find_msg_idx(pending.target_timestamp)
-            {
-                conv.messages[idx].is_pinned = true;
-            }
-            app.db_warn_visible(
-                app.db
-                    .set_message_pinned(&pending.conv_id, pending.target_timestamp, true),
-                "set_message_pinned",
-            );
+            super::signal::set_pinned(app, &pending.conv_id, pending.target_timestamp, true);
             app.scroll.offset = 0;
             app.scroll.focused_index = None;
-            let body = "you pinned a message";
-            let now = Utc::now();
-            let now_ms = now.timestamp_millis();
-            super::signal::handle_system_message(app, &pending.conv_id, body, now, now_ms);
 
             Some(SendRequest::Pin {
                 recipient: pending.conv_id,
@@ -2304,22 +2278,24 @@ pub fn handle_delete_confirm_key(app: &mut App, code: KeyCode) -> Option<SendReq
                 .focused_index
                 .unwrap_or_else(|| conv.messages.len().saturating_sub(1));
             let msg = conv.messages.get(index)?;
-            let is_outgoing = msg.is_outgoing();
             let target_timestamp = msg.timestamp_ms;
-            let author = RowAuthor::of_row(msg);
-
-            // Apply local delete
-            delete_message_locally(app, &conv_id, target_timestamp, &author);
-
-            // Send remote delete only for outgoing messages
-            if is_outgoing {
-                return Some(SendRequest::RemoteDelete {
-                    recipient: conv_id,
-                    is_group,
-                    target_timestamp,
-                });
+            if !msg.is_outgoing() {
+                let author = RowAuthor::of_row(msg);
+                delete_message_locally(app, &conv_id, target_timestamp, &author);
+                return None;
             }
-            None
+            // Others know it by the timestamp it gets once it is sent.
+            if msg.status == Some(MessageStatus::Sending) {
+                app.status_message =
+                    "can't delete for everyone: this message is still being sent".to_string();
+                return None;
+            }
+            // Ours stays until the request has worked (`handlers::undo`).
+            Some(SendRequest::RemoteDelete {
+                recipient: conv_id,
+                is_group,
+                target_timestamp,
+            })
         }
         KeyCode::Char('l') => {
             // Local-only delete (for outgoing messages)

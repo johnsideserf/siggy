@@ -14,8 +14,7 @@ use crate::app::{self, App, SendRequest};
 use crate::config::Config;
 use crate::debug_log;
 use crate::domain::EngineStart;
-use crate::handlers;
-use crate::input;
+use crate::handlers::{self, undo};
 use crate::link;
 use crate::signal::client::SignalClient;
 use crate::signal::types::{LinkState, SignalEvent};
@@ -330,6 +329,7 @@ impl Backend for SignalCliBackend<'_> {
 
     /// Dispatch a SendRequest to signal-cli.
     async fn dispatch(&mut self, app: &mut App, req: SendRequest) {
+        let undo = undo::of(app, &req);
         match req {
             SendRequest::Message {
                 recipient,
@@ -408,8 +408,9 @@ impl Backend for SignalCliBackend<'_> {
                 target_author,
                 target_timestamp,
                 remove,
+                previous: _,
             } => {
-                if let Err(e) = self
+                let sent = self
                     .client
                     .send_reaction(
                         &conv_id,
@@ -419,10 +420,8 @@ impl Backend for SignalCliBackend<'_> {
                         target_timestamp,
                         remove,
                     )
-                    .await
-                {
-                    app.status_message = format!("reaction error: {e}");
-                }
+                    .await;
+                undo::settle(app, sent, undo);
             }
             SendRequest::Edit {
                 recipient,
@@ -472,13 +471,11 @@ impl Backend for SignalCliBackend<'_> {
                 is_group,
                 target_timestamp,
             } => {
-                if let Err(e) = self
+                let sent = self
                     .client
                     .send_remote_delete(&recipient, is_group, target_timestamp)
-                    .await
-                {
-                    app.status_message = format!("delete error: {e}");
-                }
+                    .await;
+                undo::settle(app, sent, undo);
             }
             SendRequest::Typing {
                 recipient,
@@ -512,7 +509,7 @@ impl Backend for SignalCliBackend<'_> {
                 is_group,
                 seconds,
             } => {
-                let result = if is_group {
+                let sent = if is_group {
                     self.client
                         .send_update_group_expiration(&conv_id, seconds)
                         .await
@@ -521,113 +518,49 @@ impl Backend for SignalCliBackend<'_> {
                         .send_update_contact_expiration(&conv_id, seconds)
                         .await
                 };
-                app.status_message = match result {
-                    Err(e) => format!("expiration error: {e}"),
-                    Ok(_) => input::disappearing_status(seconds),
-                };
+                undo::settle(app, sent, undo);
             }
-            SendRequest::CreateGroup { name } => match self.client.create_group(&name, &[]).await {
-                Err(e) => {
-                    app.status_message = format!("create group error: {e}");
-                }
-                _ => {
-                    app.status_message = format!("Created group \"{}\"", name);
+            SendRequest::CreateGroup { name } => {
+                let sent = self.client.create_group(&name, &[]).await;
+                if undo::settle(app, sent, undo) {
                     let _ = self.client.list_groups().await;
                 }
-            },
+            }
             SendRequest::AddGroupMembers { group_id, members } => {
-                match self.client.add_group_members(&group_id, &members).await {
-                    Err(e) => {
-                        app.status_message = format!("add member error: {e}");
-                    }
-                    _ => {
-                        let names: Vec<String> = members
-                            .iter()
-                            .map(|m| {
-                                app.store
-                                    .person_name(m)
-                                    .map(str::to_string)
-                                    .unwrap_or_else(|| m.clone())
-                            })
-                            .collect();
-                        app.status_message = format!("Added {}", names.join(", "));
-                        let _ = self.client.list_groups().await;
-                    }
+                let sent = self.client.add_group_members(&group_id, &members).await;
+                if undo::settle(app, sent, undo) {
+                    let _ = self.client.list_groups().await;
                 }
             }
             SendRequest::RemoveGroupMembers { group_id, members } => {
-                match self.client.remove_group_members(&group_id, &members).await {
-                    Err(e) => {
-                        app.status_message = format!("remove member error: {e}");
-                    }
-                    _ => {
-                        let names: Vec<String> = members
-                            .iter()
-                            .map(|m| {
-                                app.store
-                                    .person_name(m)
-                                    .map(str::to_string)
-                                    .unwrap_or_else(|| m.clone())
-                            })
-                            .collect();
-                        app.status_message = format!("Removed {}", names.join(", "));
-                        let _ = self.client.list_groups().await;
-                    }
+                let sent = self.client.remove_group_members(&group_id, &members).await;
+                if undo::settle(app, sent, undo) {
+                    let _ = self.client.list_groups().await;
                 }
             }
             SendRequest::RenameGroup { group_id, name } => {
-                match self.client.rename_group(&group_id, &name).await {
-                    Err(e) => {
-                        app.status_message = format!("rename group error: {e}");
-                    }
-                    _ => {
-                        // Update locally for instant visual feedback
-                        if let Some(conv) = app.store.conversations.get_mut(&group_id) {
-                            conv.name = name.clone();
-                        }
-                        app.store
-                            .contact_names
-                            .insert(group_id.clone(), name.clone());
-                        app.status_message = format!("Renamed group to \"{}\"", name);
-                        let _ = self.client.list_groups().await;
-                    }
+                let sent = self.client.rename_group(&group_id, &name).await;
+                if undo::settle(app, sent, undo) {
+                    let _ = self.client.list_groups().await;
                 }
             }
-            SendRequest::LeaveGroup { group_id } => match self.client.quit_group(&group_id).await {
-                Err(e) => {
-                    app.status_message = format!("leave group error: {e}");
-                }
-                _ => {
-                    let name = app
-                        .store
-                        .conversations
-                        .get(&group_id)
-                        .map(|c| c.name.clone())
-                        .unwrap_or_else(|| group_id.clone());
-                    app.store.conversations.remove(&group_id);
-                    app.store.conversation_order.retain(|id| id != &group_id);
-                    app.store.groups.remove(&group_id);
-                    if app.active_conversation.as_ref() == Some(&group_id) {
-                        app.active_conversation = None;
-                    }
-                    app.status_message = format!("Left group \"{}\"", name);
-                }
-            },
+            SendRequest::LeaveGroup { group_id } => {
+                let sent = self.client.quit_group(&group_id).await;
+                undo::settle(app, sent, undo);
+            }
             SendRequest::Block {
                 recipient,
                 is_group,
             } => {
-                if let Err(e) = self.client.block_contact(&recipient, is_group).await {
-                    app.status_message = format!("block error: {e}");
-                }
+                let sent = self.client.block_contact(&recipient, is_group).await;
+                undo::settle(app, sent, undo);
             }
             SendRequest::Unblock {
                 recipient,
                 is_group,
             } => {
-                if let Err(e) = self.client.unblock_contact(&recipient, is_group).await {
-                    app.status_message = format!("unblock error: {e}");
-                }
+                let sent = self.client.unblock_contact(&recipient, is_group).await;
+                undo::settle(app, sent, undo);
             }
             SendRequest::Pin {
                 recipient,
@@ -636,7 +569,7 @@ impl Backend for SignalCliBackend<'_> {
                 target_timestamp,
                 pin_duration,
             } => {
-                if let Err(e) = self
+                let sent = self
                     .client
                     .send_pin_message(
                         &recipient,
@@ -645,10 +578,8 @@ impl Backend for SignalCliBackend<'_> {
                         target_timestamp,
                         pin_duration,
                     )
-                    .await
-                {
-                    app.status_message = format!("pin error: {e}");
-                }
+                    .await;
+                undo::settle(app, sent, undo);
             }
             SendRequest::Unpin {
                 recipient,
@@ -656,13 +587,11 @@ impl Backend for SignalCliBackend<'_> {
                 target_author,
                 target_timestamp,
             } => {
-                if let Err(e) = self
+                let sent = self
                     .client
                     .send_unpin_message(&recipient, is_group, &target_author, target_timestamp)
-                    .await
-                {
-                    app.status_message = format!("unpin error: {e}");
-                }
+                    .await;
+                undo::settle(app, sent, undo);
             }
             SendRequest::PollCreate {
                 recipient,
@@ -693,9 +622,9 @@ impl Backend for SignalCliBackend<'_> {
                 poll_timestamp,
                 option_indexes,
                 vote_count,
-                undo,
+                undo: _,
             } => {
-                match self
+                let sent = self
                     .client
                     .send_poll_vote(
                         &recipient,
@@ -705,42 +634,30 @@ impl Backend for SignalCliBackend<'_> {
                         &option_indexes,
                         vote_count,
                     )
-                    .await
-                {
-                    Ok(token) => handlers::undo::track(app, token, undo),
-                    Err(e) => handlers::undo::undo(app, undo, &e.to_string()),
-                }
+                    .await;
+                undo::settle(app, sent, undo);
             }
             SendRequest::PollTerminate {
                 recipient,
                 is_group,
                 poll_timestamp,
             } => {
-                if let Err(e) = self
+                let sent = self
                     .client
                     .send_poll_terminate(&recipient, is_group, poll_timestamp)
-                    .await
-                {
-                    app.status_message = format!("end poll error: {e}");
-                }
+                    .await;
+                undo::settle(app, sent, undo);
             }
             SendRequest::MessageRequestResponse {
                 recipient,
                 is_group,
                 response_type,
             } => {
-                match self
+                let sent = self
                     .client
                     .send_message_request_response(&recipient, is_group, &response_type)
-                    .await
-                {
-                    Err(e) => {
-                        app.status_message = format!("message request error: {e}");
-                    }
-                    _ => {
-                        app.status_message = input::message_request_status(&response_type);
-                    }
-                }
+                    .await;
+                undo::settle(app, sent, undo);
             }
             SendRequest::ListIdentities => {
                 let _ = self.client.list_identities().await;
@@ -807,6 +724,9 @@ impl Backend for SignalCliBackend<'_> {
         let outcome = drain_budgeted(&mut self.client.event_rx, app, DrainBudget::DEFAULT);
         if outcome.disconnected {
             self.record_disconnect(app);
+            // Normally nothing: the reader has settled every request, and
+            // later ones are refused. This is for a reader that broke off.
+            undo::fail_all(app, "signal-cli stopped");
         }
         outcome.handled > 0
     }

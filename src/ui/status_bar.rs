@@ -21,11 +21,28 @@ use crate::domain::EngineStart;
 pub(super) fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect, sidebar_auto_hidden: bool) {
     let theme = &app.theme;
 
-    // Sync progress indicator (overrides normal status bar, except when the
-    // engine is down or not up again yet, #918)
+    // Transient notice (#643 Tier-3 finding): status_message stopped
+    // rendering when this bar became composed segments (b1a120a), making
+    // every capability/error copy write-only. Ambient lines (the
+    // AMBIENT_STATUS_PREFIX family update_status writes) stay hidden -
+    // the bar already renders that content via its own segments; anything
+    // else is a notice.
+    let mut notice: Vec<Span> = Vec::new();
+    if let Some(text) = app.notice() {
+        notice.push(Span::styled(" │ ", Style::default().fg(theme.fg_muted)));
+        notice.push(Span::styled(
+            text,
+            Style::default()
+                .fg(theme.warning)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    // Sync progress indicator (overrides normal status bar, except for a
+    // notice (#916) and when the engine is down or not up again yet, #918)
     let stopped = app.connection_error.is_some() || app.pending.engine_start.is_some();
     if app.sync.active && app.sync.message_count > 0 && !stopped {
-        let bar = Line::from(vec![
+        let mut bar = Line::from(vec![
             Span::styled(
                 " Syncing... ",
                 Style::default()
@@ -37,6 +54,7 @@ pub(super) fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect, sidebar_
                 Style::default().fg(theme.statusbar_fg),
             ),
         ]);
+        bar.spans.extend(notice);
         frame.render_widget(
             Paragraph::new(bar).style(Style::default().bg(theme.statusbar_bg)),
             area,
@@ -72,21 +90,12 @@ pub(super) fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect, sidebar_
     }
     segments.push(Span::styled("│ ", Style::default().fg(theme.fg_muted)));
 
-    // Transient notice (#643 Tier-3 finding): status_message stopped
-    // rendering when this bar became composed segments (b1a120a), making
-    // every capability/error copy write-only. Ambient lines (the
-    // AMBIENT_STATUS_PREFIX family update_status writes) stay hidden -
-    // the bar already renders that content via its own segments; anything
-    // else is a notice.
-    let notice = Some(app.status_message.as_str())
-        .filter(|s| !s.is_empty() && !s.starts_with(crate::app::AMBIENT_STATUS_PREFIX));
-
     // Connection status dot
     if let Some(ref err) = app.connection_error {
         segments.push(Span::styled(" ● error: ", Style::default().fg(theme.error)));
         // The notice after it says what happens next or what to do, so a
         // long reason makes room for it (#918).
-        let notice_width = notice.map_or(0, |n| n.chars().count() + 3);
+        let notice_width: usize = notice.iter().map(Span::width).sum();
         let used: usize = segments.iter().map(Span::width).sum();
         let room = usize::from(area.width).saturating_sub(used + notice_width);
         segments.push(Span::styled(
@@ -123,15 +132,7 @@ pub(super) fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect, sidebar_
         ));
     }
 
-    if let Some(notice) = notice {
-        segments.push(Span::styled(" │ ", Style::default().fg(theme.fg_muted)));
-        segments.push(Span::styled(
-            notice,
-            Style::default()
-                .fg(theme.warning)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
+    segments.extend(notice);
 
     // Pipe separator
     segments.push(Span::styled(" │ ", Style::default().fg(theme.fg_muted)));

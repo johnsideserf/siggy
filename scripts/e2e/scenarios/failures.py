@@ -1,6 +1,8 @@
 """When signal-cli says no, is slow, or dies."""
 
-from records import ALICE, CLUB, ME, message
+import os
+
+from records import ALICE, CLUB, ME, message, reaction
 
 FAILED = 1  # siggy's MessageStatus
 
@@ -50,17 +52,112 @@ def _send_and_focus(t, chat, text):
     return sent
 
 
+def _delete_for_everyone(t):
+    """Delete the selected message."""
+    t.press("d", "d")
+    t.sees("for everyone")
+    t.press("y")
+
+
 def failed_delete(t):
     """A failed delete for everyone leaves the message in place."""
     sent = _send_and_focus(t, ALICE, "too late")
     t.rules({"method": "remoteDelete", "fail": "network"})
-    t.press("d", "d")
-    t.sees("for everyone")
-    t.press("y")
+    _delete_for_everyone(t)
     t.requested("remoteDelete", targetTimestamp=sent)
+    t.sees("Message not deleted: Failed to send message")
     t.catch_up(ALICE)
-    t.xfail(916)
     t.sees_line("<you>", "too late")
+    t.stored([(0,)], "SELECT is_deleted FROM messages WHERE timestamp_ms = ?", sent)
+
+
+def failed_delete_with_attachment(t):
+    """A failed delete keeps every part of the message, also after a restart."""
+    path = os.path.join(t.home, "ticket.txt")
+    with open(path, "w", encoding="utf-8") as file:
+        file.write("seat 12")
+    t.start()
+    t.open_chat(ALICE)
+    question = t.timestamp()
+    t.receive(message(ALICE, question, "got the ticket?"))
+    t.sees("got the ticket?")
+    t.normal_mode()
+    t.press("q")
+    t.no_longer_sees("Press i to type")
+    t.submit("/attach")
+    t.sees("ticket.txt")
+    t.press("Enter")
+    t.sees("[doc: ticket.txt] >")
+    t.submit("here it is")
+    sent = t.delivered("send", message="here it is", attachment=[path], quoteTimestamp=question)["timestamp"]
+    t.receive(message(ALICE, t.timestamp(), **reaction("👍", ME, sent)))
+    t.sees_line("👍", "1")
+    rows = "SELECT * FROM messages WHERE conversation_id = ? ORDER BY rowid"
+    t.stored([(sent,)], "SELECT DISTINCT timestamp_ms FROM messages WHERE sender = 'you'")
+    before = t.query(rows, ALICE.id)
+
+    t.rules({"method": "remoteDelete", "fail": "network"})
+    t.normal_mode()
+    _delete_for_everyone(t)
+    t.requested("remoteDelete", targetTimestamp=sent)
+    t.sees("Message not deleted: Failed to send message")
+
+    def intact():
+        t.sees_line("<you>", "here it is")
+        t.sees("got the ticket?", "ticket.txt")
+        t.sees_line("👍", "1")
+        t.stored(before, rows, ALICE.id)
+        t.stored([("👍",)], "SELECT emoji FROM reactions")
+
+    intact()
+    t.restart()
+    t.open_chat(ALICE)
+    intact()
+    assert os.path.exists(path)
+
+
+def slow_delete(t):
+    """The message stays until signal-cli has confirmed its delete."""
+    sent = _send_and_focus(t, ALICE, "wrong chat")
+    t.rules({"method": "remoteDelete", "delay": 2})
+    _delete_for_everyone(t)
+    t.sees("Deleting message for everyone...")
+    t.sees_line("<you>", "wrong chat")
+    t.stored([(0,)], "SELECT is_deleted FROM messages WHERE timestamp_ms = ?", sent)
+    t.sees("Message deleted for everyone", "[deleted]")
+    t.no_longer_sees("wrong chat")
+    t.stored([(1,)], "SELECT is_deleted FROM messages WHERE timestamp_ms = ?", sent)
+
+
+def _unanswered_delete(t, text):
+    """A delete that signal-cli got and has not answered."""
+    sent = _send_and_focus(t, ALICE, text)
+    t.rules({"method": "remoteDelete", "silent": True})
+    _delete_for_everyone(t)
+    t.eventually(lambda: t.rpc("request", "remoteDelete"), "a remoteDelete request")
+    t.sees("Deleting message for everyone...")
+    return sent
+
+
+def delete_interrupted_by_signal_cli(t):
+    """signal-cli dies before it answers a delete: the message is kept."""
+    sent = _unanswered_delete(t, "still here")
+    t.kill_signal_cli(stderr="Connection closed unexpectedly")
+    t.eventually(lambda: len(t.rpc("start")) == 2, "a second signal-cli process")
+    t.sees("Message not deleted: signal-cli stopped")
+    t.sees_line("<you>", "still here")
+    t.restart()
+    t.open_chat(ALICE)
+    t.sees_line("<you>", "still here")
+    t.stored([(0,)], "SELECT is_deleted FROM messages WHERE timestamp_ms = ?", sent)
+
+
+def delete_interrupted_by_quitting(t):
+    """siggy ends before a delete is answered: the message is kept."""
+    sent = _unanswered_delete(t, "closed too early")
+    t.restart()
+    t.open_chat(ALICE)
+    t.sees_line("<you>", "closed too early")
     t.stored([(0,)], "SELECT is_deleted FROM messages WHERE timestamp_ms = ?", sent)
 
 
@@ -72,37 +169,141 @@ def failed_reaction(t):
     t.sees("React")
     t.press("1")
     t.requested("sendReaction", targetTimestamp=sent)
-    t.catch_up(ALICE)
-    t.xfail(916)
+    t.sees("Reaction not sent: Failed to send message")
     t.stored([], "SELECT emoji FROM reactions")
+    t.no_longer_sees("👍")
+    t.restart()
+    t.open_chat(ALICE)
+    t.sees_line("<you>", "nice weather")
     t.no_longer_sees("👍")
 
 
+def failed_reaction_change(t):
+    """A reaction that can't be changed or removed is still there."""
+    sent = _send_and_focus(t, ALICE, "new bike")
+    t.press("r")
+    t.sees("React")
+    t.press("1")
+    t.delivered("sendReaction", targetTimestamp=sent, emoji="👍")
+    t.sees_line("👍", "1")
+    t.rules({"method": "sendReaction", "fail": "network"})
+    for key, params in (("2", {"emoji": "👎"}), ("1", {"emoji": "👍", "remove": True})):
+        t.press("r")
+        t.sees("React")
+        t.press(key)
+        t.requested("sendReaction", targetTimestamp=sent, **params)
+        t.sees("Reaction not sent: Failed to send message")
+        t.stored([("👍",)], "SELECT emoji FROM reactions")
+        t.sees_line("👍", "1")
+        t.no_longer_sees("👎")
+    t.restart()
+    t.open_chat(ALICE)
+    t.sees_line("👍", "1")
+
+
 def failed_pin(t):
-    """A failed pin is taken back."""
+    """A failed pin is taken back, and the chat never says it was pinned."""
     sent = _send_and_focus(t, ALICE, "door code")
     t.rules({"method": "sendPinMessage", "fail": "network"})
     t.press("p")
     t.sees("Forever")
     t.press("Enter")
     t.requested("sendPinMessage", targetTimestamp=sent)
-    t.catch_up(ALICE)
-    t.xfail(916)
-    t.stored([(0,)], "SELECT pinned FROM messages WHERE timestamp_ms = ?", sent)
+    t.sees("Message not pinned: Failed to send message")
+    t.stored([("door code", 0)], "SELECT body, pinned FROM messages")
     t.no_longer_sees("(pinned)")
+    t.restart()
+    t.open_chat(ALICE)
+    t.sees_line("<you>", "door code")
+    t.no_longer_sees("pinned")
 
 
 def failed_group_timer(t):
-    """A failed timer change leaves the old timer."""
+    """A failed timer change leaves the old timer, also on new messages."""
     t.start()
     t.open_chat(CLUB)
-    t.rules({"method": "updateGroup", "fail": "network"})
+    t.rules({"method": "updateGroup", "fail": "network", "delay": 2})
     t.submit("/disappearing 5m")
+    t.submit("sent meanwhile")
+    t.delivered("send", groupId=CLUB.id, message="sent meanwhile")
     t.requested("updateGroup", groupId=CLUB.id, expiration=300)
+    t.sees("Disappearing messages not changed: Failed to send message")
+    timer = "SELECT expiration_timer FROM conversations WHERE id = ?"
+    t.stored([(0,)], timer, CLUB.id)
+    t.stored([("sent meanwhile", 0)], "SELECT body, expires_in_seconds FROM messages")
+    t.restart()
+    t.open_chat(CLUB)
+    t.sees_line("<you>", "sent meanwhile")
+    t.stored([(0,)], timer, CLUB.id)
+
+
+def failed_group_changes(t):
+    """A group that can't be renamed or left stays as it was."""
+    t.start()
+    t.open_chat(CLUB)
+    t.rules({"method": "updateGroup", "fail": "network"}, {"method": "quitGroup", "fail": "network"})
+    t.submit("/group")
+    t.sees("Rename")
+    t.press("n")
+    t.sees("Climbing Club")
+    t.type(" 2")
+    t.press("Enter")
+    t.requested("updateGroup", groupId=CLUB.id, name="Climbing Club 2")
+    t.sees("Group not renamed: Failed to send message", "╭ #Climbing Club")
+    t.no_longer_sees("Club 2")
+    t.submit("/group")
+    t.sees("Leave")
+    t.press("l")
+    t.sees("Leave #Climbing Club?")
+    t.press("y")
+    t.requested("quitGroup", groupId=CLUB.id)
+    t.sees("Group not left: Failed to send message", "╭ #Climbing Club")
+    t.stored([("Climbing Club",)], "SELECT name FROM conversations WHERE id = ?", CLUB.id)
+
+
+def failed_block(t):
+    """siggy shows a contact as blocked exactly when signal-cli blocks them."""
+
+    def check(expected):
+        t.stored([(expected,)], "SELECT blocked FROM conversations WHERE id = ?", ALICE.id)
+        assert t.account_state()["contacts"][ALICE.uuid]["blocked"] == bool(expected)
+
+    t.start()
     t.open_chat(ALICE)
+    t.rules({"method": "block", "fail": "internal"})
+    t.submit("/block")
+    t.sees("Not blocked: scripted failure")
+    check(0)
+    # signal-cli stores a block before it uses the network.
+    t.rules({"method": "block", "fail": "network"}, {"method": "unblock", "fail": "network"})
+    t.submit("/block")
+    t.sees("Blocked, but your other devices were not told: Failed to sync block")
+    check(1)
+    t.submit("/unblock")
+    t.sees("Unblocked, but your other devices were not told: Failed to sync unblock")
+    check(0)
+
+
+def error_during_startup_sync(t):
+    """An error shows beside the sync's progress, and stays after it."""
+    t.start()
+    t.open_chat(ALICE)
+    sent = t.timestamp()
+    t.receive(message(ALICE, sent, "good morning"))
+    t.sees("Syncing... (1 messages received)", "good morning")
+    t.rules({"method": "sendReaction", "fail": "network"})
+    t.normal_mode()
+    t.press("r")
+    t.sees("React")
+    t.press("1")
+    t.requested("sendReaction", targetTimestamp=sent)
+    error = "Reaction not sent: Failed to send message"
+    t.sees_line("Syncing...", error)
     t.catch_up(ALICE)
-    t.xfail(916)
-    t.stored([(0,)], "SELECT expiration_timer FROM conversations WHERE id = ?", CLUB.id)
+    t.sees_line("Syncing...", error)
+    # The sync lasts 10 s, or longer while messages keep coming.
+    t.eventually(lambda: "● connected" in t.pane(), "the end of the startup sync", timeout=30)
+    t.sees_line("● connected", error)
 
 
 def group_timer(t):
@@ -201,6 +402,34 @@ def signal_cli_recovers(t):
     t.sees_line("○", "<you>", "I am")
     # The failed ones were not sent behind the user's back.
     assert len(t.rpc("request", "send")) == 1
+
+
+def actions_while_signal_cli_is_down(t):
+    """What fails because signal-cli is down is undone at once, and siggy
+    still says so when it is back."""
+    sent = _send_and_focus(t, ALICE, "are you there?")
+    t.signal_cli_exits_on_start(after=2.5, stderr=ACCOUNT_CHECK, times=2)
+    t.kill_signal_cli(stderr="Connection closed unexpectedly")
+    t.sees("● reconnecting (1/6)")
+    # signal-cli never gets to this one.
+    t.press("r")
+    t.sees("React")
+    t.press("1")
+    t.stored([("👍",)], "SELECT emoji FROM reactions")
+    t.sees("retrying in 2s (2/6)")
+    t.stored([], "SELECT emoji FROM reactions")
+    t.sees_line("● reconnecting (2/6)", "Reaction not sent: signal-cli stopped")
+    t.sees("retrying in 4s (3/6)")
+    _delete_for_everyone(t)
+    t.sees("Message not deleted: signal-cli is not running")
+    t.sees_line("● connected", "Message not deleted: signal-cli is not running")
+    t.sees_line("<you>", "are you there?")
+    t.stored([(0,)], "SELECT is_deleted FROM messages WHERE timestamp_ms = ?", sent)
+    # Neither was sent behind the user's back, and both work again.
+    assert not t.rpc("request", "sendReaction") and not t.rpc("request", "remoteDelete")
+    _delete_for_everyone(t)
+    t.delivered("remoteDelete", targetTimestamp=sent)
+    t.sees("Message deleted for everyone", "[deleted]")
 
 
 def signal_cli_keeps_dying(t):
