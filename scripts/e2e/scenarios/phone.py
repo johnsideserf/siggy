@@ -64,6 +64,5 @@ def group_read_on_phone(t):
     t.stored([(1,)], UNREAD, ALICE.id, ALICE.id)
     t.receive(phone_read(t.timestamp(), (ALICE, in_group)))
     t.catch_up(BOB)
-    t.xfail(914)
     t.stored([(0,)], UNREAD, CLUB.id, CLUB.id)
     t.stored([(1,)], UNREAD, ALICE.id, ALICE.id)
