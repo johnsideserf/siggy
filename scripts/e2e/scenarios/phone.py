@@ -1,0 +1,71 @@
+"""What the user does on their phone reaches siggy as sync messages."""
+
+from records import ALICE, BOB, CAROL, CLUB, ME, message, phone_edited, phone_read, phone_sent, reaction
+
+# Messages a chat has beyond its read marker.
+UNREAD = """
+    SELECT count(*) FROM messages WHERE conversation_id = ? AND rowid >
+        coalesce((SELECT last_read_rowid FROM read_markers WHERE conversation_id = ?), 0)
+"""
+
+
+def sent_from_phone(t):
+    """Messages sent from the phone appear in the right chat."""
+    t.start()
+    t.receive(phone_sent(ALICE, t.timestamp(), "on my way"), phone_sent(CLUB, t.timestamp(), "running late"))
+    t.open_chat(ALICE)
+    t.sees_line("<you>", "on my way")
+    t.open_chat(CLUB)
+    t.sees_line("<you>", "running late")
+
+
+def changed_on_phone(t):
+    """An edit and a reaction made on the phone apply."""
+    _change_on_phone(t, ALICE)
+
+
+def changed_on_phone_without_number(t):
+    """The same for a contact known only by uuid."""
+    _change_on_phone(t, CAROL, known_bug=913)
+
+
+def _change_on_phone(t, friend, known_bug=None):
+    t.start()
+    t.open_chat(friend)
+    sent = t.timestamp()
+    t.receive(phone_sent(friend, sent, "bring snaks"))
+    if known_bug:
+        t.xfail(known_bug)
+    t.sees_line("<you>", "bring snaks")
+    t.receive(
+        phone_edited(friend, t.timestamp(), sent, "bring snacks"),
+        phone_sent(friend, t.timestamp(), **reaction("👍", ME, sent)),
+    )
+    t.sees_line("<you>", "(edited)", "bring snacks")
+    t.sees_line("👍", "1")
+    t.stored([(friend.id,)], "SELECT DISTINCT conversation_id FROM messages")
+
+
+def read_on_phone(t):
+    """A 1:1 message read on the phone is read here too."""
+    t.start()
+    received = t.timestamp()
+    t.receive(message(ALICE, received, "psst"))
+    t.stored([(1,)], UNREAD, ALICE.id, ALICE.id)
+    t.receive(phone_read(t.timestamp(), (ALICE, received)))
+    t.stored([(0,)], UNREAD, ALICE.id, ALICE.id)
+
+
+def group_read_on_phone(t):
+    """Reading a group on the phone leaves its sender's 1:1 chat unread."""
+    t.start()
+    t.open_chat(BOB)
+    in_group = t.timestamp()
+    t.receive(message(ALICE, in_group, "for all", CLUB), message(ALICE, t.timestamp(), "just for you"))
+    t.stored([(1,)], UNREAD, CLUB.id, CLUB.id)
+    t.stored([(1,)], UNREAD, ALICE.id, ALICE.id)
+    t.receive(phone_read(t.timestamp(), (ALICE, in_group)))
+    t.catch_up(BOB)
+    t.xfail(914)
+    t.stored([(0,)], UNREAD, CLUB.id, CLUB.id)
+    t.stored([(1,)], UNREAD, ALICE.id, ALICE.id)
