@@ -165,7 +165,10 @@ group, create a new group, or leave. Only available in group conversations
 ```
 
 Navigate fields with `j`/`k`, press Enter to edit a field inline, Enter again
-to confirm (or Esc to cancel). Move to Save and press Enter to push changes.
+to confirm (or Esc to cancel). Press `x` to clear a field. Move to Save and
+press Enter to push the changed fields; the others keep their value. Versions
+before v1.18.1 cleared every field you didn't retype. See
+[Profile editor](features.md#profile-editor).
 
 **Show app info:**
 ```

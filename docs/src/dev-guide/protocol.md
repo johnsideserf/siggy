@@ -88,7 +88,7 @@ outbound request). They have a `method` field but no `id`:
 | Method | Purpose |
 |---|---|
 | `send` | Send a message (also used for edits via `editTimestamp` param) |
-| `listContacts` | Request the contact address book |
+| `listContacts` | Request the contact address book, or our own profile |
 | `listGroups` | Request the list of groups |
 | `sendSyncRequest` | Request a sync from the primary device |
 | `sendReaction` | Send an emoji reaction to a message |

@@ -2,8 +2,8 @@
 //!
 //! Edit your own Signal profile: given/family name, about line, and
 //! about-emoji. Each field can be selected and entered for editing
-//! (block-cursor visible while typing). A `[ Save ]` button at index
-//! 4 commits all four fields.
+//! (block-cursor visible while typing). A `[ Save ]` button after them
+//! commits the changed fields (`handlers::profile`).
 
 use ratatui::{
     Frame,
@@ -15,6 +15,10 @@ use ratatui::{
 
 use super::super::{PROFILE_POPUP_WIDTH, centered_popup};
 use crate::app::App;
+use crate::handlers::profile::SAVE_INDEX;
+
+/// What the borders and the label column leave for a value.
+const VALUE_WIDTH: usize = PROFILE_POPUP_WIDTH as usize - 2 - 17;
 
 pub(in crate::ui) fn draw_profile(frame: &mut Frame, app: &App, area: Rect) {
     let theme = &app.theme;
@@ -34,20 +38,28 @@ pub(in crate::ui) fn draw_profile(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(theme.fg_secondary)
         };
 
+        // "(empty)" only when we know that it is (#917).
+        let (text, is_placeholder) = match (app.profile.change(i), app.profile.known(i)) {
+            (Some(""), _) => ("(will be cleared)", true),
+            (Some(new), _) => (new, false),
+            (None, Some("")) => ("(empty)", true),
+            (None, Some(current)) => (current, false),
+            (None, None) => ("(unchanged)", true),
+        };
         let value = if is_editing {
-            format!("{}\u{2588}", app.profile.edit_buffer) // block cursor
-        } else {
-            let v = &app.profile.fields[i];
-            if v.is_empty() {
-                "(empty)".to_string()
-            } else {
-                v.clone()
+            // Typing happens at the end, so that part must fit.
+            let mut start = app.profile.edit_buffer.chars();
+            while Span::raw(start.as_str()).width() >= VALUE_WIDTH {
+                start.next();
             }
+            format!("{}\u{2588}", start.as_str()) // block cursor
+        } else {
+            text.to_string()
         };
 
         let value_style = if is_editing || is_selected {
             Style::default().bg(theme.bg_selected).fg(theme.fg)
-        } else if app.profile.fields[i].is_empty() {
+        } else if is_placeholder {
             Style::default().fg(theme.fg_muted)
         } else {
             Style::default().fg(theme.fg)
@@ -71,7 +83,8 @@ pub(in crate::ui) fn draw_profile(frame: &mut Frame, app: &App, area: Rect) {
     lines.push(Line::from(""));
 
     // Save button
-    let save_selected = app.profile.index == 4;
+    let saving = app.profile.save.is_some();
+    let save_selected = app.profile.index == SAVE_INDEX;
     let save_style = if save_selected {
         Style::default()
             .bg(theme.bg_selected)
@@ -80,14 +93,21 @@ pub(in crate::ui) fn draw_profile(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         Style::default().fg(theme.fg_secondary)
     };
-    lines.push(Line::from(Span::styled("  [ Save ]", save_style)));
+    let save_label = if saving {
+        "  [ Saving... ]"
+    } else {
+        "  [ Save ]"
+    };
+    lines.push(Line::from(Span::styled(save_label, save_style)));
 
     // Footer
     lines.push(Line::from(""));
     let footer = if app.profile.editing {
         "  Type to edit | Enter confirm | Esc cancel"
+    } else if saving {
+        "  Esc close"
     } else {
-        "  j/k navigate | Enter edit | Esc close"
+        "  j/k move | Enter edit | x clear | Esc close"
     };
     lines.push(Line::from(Span::styled(
         footer,

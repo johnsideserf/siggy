@@ -14,7 +14,7 @@ use std::collections::HashMap;
 
 use crate::keybindings::{KeyAction, KeyCombo};
 use crate::settings_profile::SettingsProfile;
-use crate::signal::types::{IdentityInfo, PollOption};
+use crate::signal::types::{IdentityInfo, PollOption, ProfileChanges, ProfileFields, SendToken};
 use crate::theme::Theme;
 
 /// Which sub-overlay of the /group menu is currently active.
@@ -185,17 +185,42 @@ pub struct VerifyOverlayState {
     pub confirming: bool,
 }
 
-/// State for the profile editor overlay.
+/// State for the profile editor overlay (#917). The keys and the backend's
+/// answers are handled in `handlers::profile`.
 #[derive(Default)]
 pub struct ProfileOverlayState {
     /// Cursor position in profile editor
     pub index: usize,
     /// Whether currently editing a profile field
     pub editing: bool,
-    /// Profile fields: [given_name, family_name, about, about_emoji]
-    pub fields: [String; 4],
+    /// Our profile as Signal has it. `None` while it loads, and when the
+    /// backend can't tell.
+    pub current: Option<ProfileFields>,
+    /// What the user entered since the last save.
+    pub edits: ProfileChanges,
     /// Temp buffer while editing a profile field
     pub edit_buffer: String,
+    /// What `edit_buffer` held when editing began.
+    pub edit_start: String,
+    /// The request for `current` that is on its way.
+    pub load: Option<SendToken>,
+    /// The update that is on its way. `edits` don't change until it is
+    /// answered, because it may fail.
+    pub save: Option<SendToken>,
+}
+
+impl ProfileOverlayState {
+    /// The current value of `field`, if it is known.
+    pub fn known(&self, field: usize) -> Option<&str> {
+        self.current.as_ref().map(|fields| fields[field].as_str())
+    }
+
+    /// The new value of `field`, if the user changed it.
+    pub fn change(&self, field: usize) -> Option<&str> {
+        self.edits[field]
+            .as_deref()
+            .filter(|value| self.known(field) != Some(value))
+    }
 }
 
 /// State for the group management menu overlay.

@@ -53,8 +53,9 @@ CLUB = Group(
 # --- Answers to requests ---------------------------------------------------
 
 
-def contact(person, *, blocked=False, expiration=0, unregistered=False):
-    """JsonContact, as ListContactsCommand fills it."""
+def contact(person, *, blocked=False, expiration=0, unregistered=False, profile=None):
+    """JsonContact, as ListContactsCommand fills it. `profile` has the names
+    and about texts if they differ from the default ones."""
     return {
         "number": person["number"],
         "uuid": person["uuid"],
@@ -82,6 +83,7 @@ def contact(person, *, blocked=False, expiration=0, unregistered=False):
             "hasAvatar": False,
             "mobileCoinAddress": None,
             "badges": [],
+            **(profile or {}),
         },
     }
 

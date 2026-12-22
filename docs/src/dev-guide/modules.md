@@ -81,6 +81,8 @@ Event and key handling extracted from `app.rs`:
   archive, export, and the other slash-command arms).
 - `handlers/keys.rs` -- global, Normal-mode, Insert-mode, overlay, and mouse
   handlers.
+- `handlers/profile.rs` -- the `/profile` editor: keys, loading, and saving
+  only what changed.
 
 ### `domain/`
 

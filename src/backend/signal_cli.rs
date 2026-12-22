@@ -769,23 +769,14 @@ impl Backend for SignalCliBackend<'_> {
                     }
                 }
             }
-            SendRequest::UpdateProfile {
-                given_name,
-                family_name,
-                about,
-                about_emoji,
-            } => {
-                match self
-                    .client
-                    .update_profile(&given_name, &family_name, &about, &about_emoji)
-                    .await
-                {
-                    Err(e) => {
-                        app.status_message = format!("profile error: {e}");
-                    }
-                    _ => {
-                        app.status_message = "Profile updated".to_string();
-                    }
+            // Without an answer the editor shows the fields as unchanged.
+            SendRequest::LoadProfile => {
+                app.profile.load = self.client.load_own_profile().await.ok();
+            }
+            SendRequest::UpdateProfile { changes } => {
+                match self.client.update_profile(&changes).await {
+                    Ok(token) => app.profile.save = Some(token),
+                    Err(e) => handlers::profile::save_failed(app, &e.to_string()),
                 }
             }
         }
@@ -870,6 +861,7 @@ impl Backend for SignalCliBackend<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::OverlayKind;
     use crate::db::{Database, RowAuthor};
     use crate::signal::types::{MessageStatus, PollData, PollOption, SignalMessage};
     use crossterm::event::KeyCode;
@@ -1757,6 +1749,502 @@ mod tests {
         assert!(pick_912(&mut app, ALICE_912, &[]).is_none());
         let conv = &app.store.conversations[ALICE_912];
         assert!(conv.messages[0].poll_votes.is_empty());
+    }
+
+    // --- #917: /profile sends only what the user changed ---
+
+    const GIVEN: usize = 0;
+    const FAMILY: usize = 1;
+    const ABOUT: usize = 2;
+    const EMOJI: usize = 3;
+    const SAVE: usize = 4;
+
+    /// siggy with `/profile` just opened, and signal-cli's end of the wire.
+    struct Profile917 {
+        app: App,
+        client: SignalClient,
+        wire: mpsc::Receiver<String>,
+        /// The request for our own profile that opening it wrote.
+        load: serde_json::Value,
+    }
+
+    impl Profile917 {
+        async fn open() -> Self {
+            let (client, wire) = SignalClient::for_test(ME_912);
+            let mut profile = Self {
+                app: test_app(),
+                client,
+                wire,
+                load: serde_json::Value::Null,
+            };
+            profile.reopen().await;
+            profile
+        }
+
+        /// Opened, and signal-cli has answered with a full profile.
+        async fn open_loaded() -> Self {
+            let mut profile = Self::open().await;
+            profile.answer_load(own_profile_917(
+                "Ann",
+                Some("Example"),
+                Some("Climbing"),
+                Some("🧗"),
+            ));
+            profile
+        }
+
+        async fn reopen(&mut self) {
+            self.app.input.buffer = "/profile".to_string();
+            let req = self.app.handle_input();
+            self.dispatch(req).await;
+            assert!(self.is_open());
+            let mut requests = self.requests();
+            assert_eq!(requests.len(), 1, "one request, for our own profile");
+            self.load = requests.remove(0);
+        }
+
+        async fn dispatch(&mut self, req: Option<SendRequest>) {
+            if let Some(req) = req {
+                SignalCliBackend::new(&mut self.client)
+                    .dispatch(&mut self.app, req)
+                    .await;
+            }
+        }
+
+        async fn press(&mut self, code: KeyCode) {
+            let req = self.app.handle_profile_key(code);
+            self.dispatch(req).await;
+        }
+
+        async fn go_to(&mut self, row: usize) {
+            for _ in 0..SAVE {
+                self.press(KeyCode::Up).await;
+            }
+            for _ in 0..row {
+                self.press(KeyCode::Down).await;
+            }
+        }
+
+        /// Open `field` for editing and replace its text, without confirming.
+        async fn type_over(&mut self, field: usize, text: &str) {
+            self.go_to(field).await;
+            self.press(KeyCode::Enter).await;
+            for _ in 0..20 {
+                self.press(KeyCode::Backspace).await;
+            }
+            for c in text.chars() {
+                self.press(KeyCode::Char(c)).await;
+            }
+        }
+
+        async fn edit(&mut self, field: usize, text: &str) {
+            self.type_over(field, text).await;
+            self.press(KeyCode::Enter).await;
+        }
+
+        async fn clear(&mut self, field: usize) {
+            self.go_to(field).await;
+            self.press(KeyCode::Char('x')).await;
+        }
+
+        /// Press Save. Returns the requests that wrote.
+        async fn save(&mut self) -> Vec<serde_json::Value> {
+            self.go_to(SAVE).await;
+            self.press(KeyCode::Enter).await;
+            self.requests()
+        }
+
+        /// Press Save. Returns the params of the one updateProfile, without
+        /// our account.
+        async fn saved_params(&mut self) -> serde_json::Value {
+            let requests = self.save().await;
+            assert_eq!(requests.len(), 1, "one request per save");
+            assert_eq!(requests[0]["method"], "updateProfile");
+            let mut params = requests[0]["params"].clone();
+            assert_eq!(params["account"], ME_912);
+            params.as_object_mut().unwrap().remove("account");
+            params
+        }
+
+        fn requests(&mut self) -> Vec<serde_json::Value> {
+            let mut lines = Vec::new();
+            while let Ok(line) = self.wire.try_recv() {
+                lines.push(serde_json::from_str(&line).unwrap());
+            }
+            lines
+        }
+
+        /// signal-cli answers `request` with `key` ("result" or "error").
+        fn answer(&mut self, request: &serde_json::Value, key: &str, value: serde_json::Value) {
+            let reply = serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], key: value });
+            if let Some(event) = self.client.read_line_for_test(&reply.to_string()) {
+                self.app.handle_signal_event(event);
+            }
+        }
+
+        fn answer_load(&mut self, result: serde_json::Value) {
+            let load = self.load.clone();
+            self.answer(&load, "result", result);
+        }
+
+        fn is_open(&self) -> bool {
+            self.app.is_overlay(OverlayKind::Profile)
+        }
+
+        /// The four values on screen.
+        fn shown(&mut self) -> [String; 4] {
+            let screen = ratatui::backend::TestBackend::new(100, 40);
+            let mut terminal = ratatui::Terminal::new(screen).unwrap();
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut self.app))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let rows: Vec<String> = (0..40)
+                .map(|y| (0..100).map(|x| buffer[(x, y)].symbol()).collect())
+                .collect();
+            ["Given name ", "Family name ", "About   ", "About emoji "].map(|label| {
+                let (_, rest) = rows.iter().find_map(|row| row.split_once(label)).unwrap();
+                rest.split('│').next().unwrap().trim().to_string()
+            })
+        }
+    }
+
+    /// signal-cli's answer about our own account (ListContactsCommand).
+    fn own_profile_917(
+        given_name: &str,
+        family_name: Option<&str>,
+        about: Option<&str>,
+        about_emoji: Option<&str>,
+    ) -> serde_json::Value {
+        serde_json::json!([{
+            "number": ME_912, "uuid": null, "name": null, "profileSharing": false,
+            "profile": {
+                "lastUpdateTimestamp": 1, "givenName": given_name, "familyName": family_name,
+                "about": about, "aboutEmoji": about_emoji, "hasAvatar": false, "badges": [],
+            },
+        }])
+    }
+
+    /// listContacts leaves our own account out unless it is asked for with
+    /// `allRecipients`: it may not count as a contact.
+    #[tokio::test]
+    async fn opening_the_profile_asks_for_our_own() {
+        let mut profile = Profile917::open().await;
+        assert_eq!(profile.load["method"], "listContacts");
+        assert_eq!(
+            profile.load["params"],
+            serde_json::json!({ "account": ME_912, "recipient": [ME_912], "allRecipients": true })
+        );
+        assert_eq!(profile.shown(), ["(unchanged)"; 4], "still loading");
+
+        profile.answer_load(own_profile_917("Ann", Some("Example"), None, Some("")));
+        assert_eq!(profile.shown(), ["Ann", "Example", "(empty)", "(empty)"]);
+        assert!(profile.app.store.conversations.is_empty(), "no chat for it");
+    }
+
+    /// signal-cli reports a profile it could not fetch as one with no
+    /// values. Every real profile has a given name.
+    #[rstest]
+    #[case::unknown_account("result", serde_json::json!([]))]
+    #[case::no_profile("result", serde_json::json!([{ "number": ME_912, "profile": null }]))]
+    #[case::never_fetched("result", serde_json::json!([{
+        "number": ME_912,
+        "profile": { "givenName": null, "familyName": null, "about": null, "aboutEmoji": null },
+    }]))]
+    #[case::error("error", serde_json::json!({ "code": -32603, "message": "boom", "data": null }))]
+    #[tokio::test]
+    async fn an_unavailable_profile_is_not_shown_as_empty(
+        #[case] key: &str,
+        #[case] value: serde_json::Value,
+    ) {
+        let mut profile = Profile917::open().await;
+        let load = profile.load.clone();
+        profile.answer(&load, key, value);
+        assert_eq!(profile.shown(), ["(unchanged)"; 4]);
+        profile.edit(GIVEN, "Robin").await;
+        assert_eq!(
+            profile.saved_params().await,
+            serde_json::json!({ "givenName": "Robin" })
+        );
+    }
+
+    /// The whole request each time: signal-cli keeps a field that is left
+    /// out and clears one that is "" (ProfileHelper.setProfile).
+    #[rstest]
+    #[case::given(&[(GIVEN, "Robin")], serde_json::json!({ "givenName": "Robin" }))]
+    #[case::family(&[(FAMILY, "Doe")], serde_json::json!({ "familyName": "Doe" }))]
+    #[case::about(&[(ABOUT, "Sailing")], serde_json::json!({ "about": "Sailing" }))]
+    #[case::emoji(&[(EMOJI, "⛵")], serde_json::json!({ "aboutEmoji": "⛵" }))]
+    #[case::two(
+        &[(FAMILY, "Doe"), (EMOJI, "⛵")],
+        serde_json::json!({ "familyName": "Doe", "aboutEmoji": "⛵" })
+    )]
+    #[case::all(
+        &[(GIVEN, "Robin"), (FAMILY, "Doe"), (ABOUT, "Sailing"), (EMOJI, "⛵")],
+        serde_json::json!({
+            "givenName": "Robin", "familyName": "Doe", "about": "Sailing", "aboutEmoji": "⛵",
+        })
+    )]
+    #[tokio::test]
+    async fn only_changed_fields_are_sent(
+        #[case] edits: &[(usize, &str)],
+        #[case] expected: serde_json::Value,
+        #[values(false, true)] loaded: bool,
+    ) {
+        let mut profile = if loaded {
+            Profile917::open_loaded().await
+        } else {
+            Profile917::open().await
+        };
+        for (field, text) in edits {
+            profile.edit(*field, text).await;
+        }
+        assert_eq!(profile.saved_params().await, expected);
+    }
+
+    #[tokio::test]
+    async fn emptying_a_known_field_clears_it() {
+        let mut profile = Profile917::open_loaded().await;
+        profile.edit(FAMILY, "").await;
+        assert_eq!(profile.shown()[FAMILY], "(will be cleared)");
+        assert_eq!(
+            profile.saved_params().await,
+            serde_json::json!({ "familyName": "" })
+        );
+    }
+
+    /// Without the current value an empty input could mean "clear" or
+    /// "never mind", so clearing has a key of its own.
+    #[rstest]
+    #[tokio::test]
+    async fn x_clears_a_field_even_if_the_profile_is_unknown(#[values(false, true)] loaded: bool) {
+        let mut profile = if loaded {
+            Profile917::open_loaded().await
+        } else {
+            Profile917::open().await
+        };
+        let before = profile.shown();
+        profile.clear(ABOUT).await;
+        assert_eq!(profile.shown()[ABOUT], "(will be cleared)");
+        profile.clear(ABOUT).await;
+        assert_eq!(profile.shown(), before, "x again takes it back");
+
+        profile.clear(ABOUT).await;
+        profile.clear(EMOJI).await;
+        assert_eq!(
+            profile.saved_params().await,
+            serde_json::json!({ "about": "", "aboutEmoji": "" })
+        );
+    }
+
+    #[tokio::test]
+    async fn saving_without_a_change_sends_nothing() {
+        for loaded in [false, true] {
+            let mut profile = if loaded {
+                Profile917::open_loaded().await
+            } else {
+                Profile917::open().await
+            };
+            let before = profile.shown();
+            // Looked at, typed and taken back, and retyped as it was.
+            profile.go_to(ABOUT).await;
+            profile.press(KeyCode::Enter).await;
+            profile.press(KeyCode::Enter).await;
+            profile.type_over(FAMILY, "Doe").await;
+            profile.press(KeyCode::Esc).await;
+            if loaded {
+                profile.edit(FAMILY, "Doe").await;
+                profile.edit(FAMILY, "Example").await;
+            } else {
+                profile.edit(FAMILY, "Doe").await;
+                profile.edit(FAMILY, "").await;
+            }
+            assert_eq!(profile.shown(), before);
+
+            assert_eq!(profile.save().await, Vec::<serde_json::Value>::new());
+            assert_eq!(profile.app.status_message, "Nothing to change");
+        }
+    }
+
+    /// Signal profiles need a given name. signal-cli would upload "".
+    #[tokio::test]
+    async fn an_empty_given_name_is_refused() {
+        let mut profile = Profile917::open_loaded().await;
+        for text in ["", "  "] {
+            profile.app.status_message.clear();
+            profile.edit(GIVEN, text).await;
+            assert_eq!(profile.app.status_message, "The given name can't be empty");
+            profile.press(KeyCode::Esc).await;
+            assert_eq!(profile.shown()[GIVEN], "Ann");
+        }
+        profile.app.status_message.clear();
+        profile.clear(GIVEN).await;
+        assert_eq!(profile.app.status_message, "The given name can't be empty");
+        assert_eq!(profile.save().await, Vec::<serde_json::Value>::new());
+    }
+
+    #[tokio::test]
+    async fn a_late_profile_does_not_overwrite_what_the_user_types() {
+        let mut profile = Profile917::open().await;
+        profile.edit(FAMILY, "Doe").await;
+        profile.clear(EMOJI).await;
+        profile.type_over(ABOUT, "Sai").await;
+
+        profile.answer_load(own_profile_917(
+            "Ann",
+            Some("Example"),
+            Some("Climbing"),
+            Some("🧗"),
+        ));
+        assert_eq!(profile.shown(), ["Ann", "Doe", "Sai█", "(will be cleared)"]);
+
+        for c in "ling".chars() {
+            profile.press(KeyCode::Char(c)).await;
+        }
+        profile.press(KeyCode::Enter).await;
+        assert_eq!(
+            profile.saved_params().await,
+            serde_json::json!({ "familyName": "Doe", "about": "Sailing", "aboutEmoji": "" })
+        );
+    }
+
+    /// A loaded text can be wider than the editor. What is typed goes to its
+    /// end, so that is the part to show.
+    #[tokio::test]
+    async fn editing_a_long_text_shows_its_end() {
+        let mut profile = Profile917::open().await;
+        let about = format!("{} 🧗 the end", "Climbing ".repeat(10));
+        profile.answer_load(own_profile_917("Ann", None, Some(&about), None));
+        let shown = profile.shown()[ABOUT].clone();
+        assert!(shown.starts_with("Climbing "), "got {shown:?}");
+        profile.go_to(ABOUT).await;
+        profile.press(KeyCode::Enter).await;
+        let shown = profile.shown()[ABOUT].clone();
+        assert!(shown.ends_with("the end█"), "got {shown:?}");
+    }
+
+    /// The input was empty because the value was unknown, not because the
+    /// user emptied it.
+    #[tokio::test]
+    async fn a_late_profile_does_not_turn_an_untouched_input_into_a_clear() {
+        let mut profile = Profile917::open().await;
+        profile.go_to(ABOUT).await;
+        profile.press(KeyCode::Enter).await;
+        profile.answer_load(own_profile_917("Ann", None, Some("Climbing"), None));
+        profile.press(KeyCode::Enter).await;
+        assert_eq!(profile.shown()[ABOUT], "Climbing");
+        assert_eq!(profile.save().await, Vec::<serde_json::Value>::new());
+    }
+
+    /// An answer to an earlier `/profile` can be older than a save since.
+    #[tokio::test]
+    async fn only_the_latest_load_counts() {
+        let mut profile = Profile917::open().await;
+        let earlier = profile.load.clone();
+        profile.press(KeyCode::Esc).await;
+        profile.reopen().await;
+        profile.answer(&earlier, "result", own_profile_917("Old", None, None, None));
+        assert_eq!(profile.shown(), ["(unchanged)"; 4]);
+        profile.answer_load(own_profile_917("Ann", None, None, None));
+        assert_eq!(profile.shown()[GIVEN], "Ann");
+    }
+
+    #[tokio::test]
+    async fn a_profile_is_updated_once_signal_cli_says_so() {
+        let mut profile = Profile917::open_loaded().await;
+        profile.edit(GIVEN, "Robin").await;
+        let request = profile.save().await.remove(0);
+        assert_ne!(profile.app.status_message, "Profile updated");
+        assert!(profile.is_open());
+        assert_eq!(
+            profile.save().await,
+            Vec::<serde_json::Value>::new(),
+            "already on its way"
+        );
+
+        profile.answer(&request, "result", serde_json::json!({}));
+        assert_eq!(profile.app.status_message, "Profile updated");
+        assert!(!profile.is_open());
+
+        profile.reopen().await;
+        assert_eq!(profile.shown(), ["(unchanged)"; 4], "the edits are done");
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Failure917 {
+        ErrorReply,
+        Exit,
+        NotRunning,
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_failed_update_keeps_what_the_user_typed(
+        #[values(Failure917::ErrorReply, Failure917::Exit, Failure917::NotRunning)]
+        failure: Failure917,
+    ) {
+        let mut profile = Profile917::open_loaded().await;
+        profile.edit(GIVEN, "Robin").await;
+        profile.clear(ABOUT).await;
+        if failure == Failure917::NotRunning {
+            profile.wire.close();
+        }
+        let requests = profile.save().await;
+        match failure {
+            Failure917::ErrorReply => profile.answer(
+                &requests[0],
+                "error",
+                serde_json::json!({ "code": -3, "message": "Update profile error: x", "data": null }),
+            ),
+            Failure917::Exit => {
+                for event in profile.client.exit_for_test() {
+                    profile.app.handle_signal_event(event);
+                }
+            }
+            Failure917::NotRunning => {}
+        }
+        let status = &profile.app.status_message;
+        assert!(
+            status.starts_with("Profile update failed: "),
+            "got {status:?}"
+        );
+        assert!(profile.is_open());
+        assert_eq!(
+            profile.shown(),
+            ["Robin", "Example", "(will be cleared)", "🧗"]
+        );
+        if failure == Failure917::ErrorReply {
+            assert_eq!(
+                profile.saved_params().await,
+                serde_json::json!({ "givenName": "Robin", "about": "" }),
+                "Save again retries"
+            );
+        }
+    }
+
+    /// Esc drops the edits, unless they are being saved: that can still fail.
+    #[tokio::test]
+    async fn closing_the_profile_while_it_saves_keeps_a_failed_edit() {
+        let mut profile = Profile917::open_loaded().await;
+        profile.edit(GIVEN, "Robin").await;
+        let request = profile.save().await.remove(0);
+        profile.press(KeyCode::Esc).await;
+        assert!(!profile.is_open());
+        profile.answer(
+            &request,
+            "error",
+            serde_json::json!({ "code": -3, "message": "offline", "data": null }),
+        );
+        assert_eq!(
+            profile.app.status_message,
+            "Profile update failed: offline (/profile to retry)"
+        );
+        profile.reopen().await;
+        assert_eq!(profile.shown()[GIVEN], "Robin");
+
+        profile.press(KeyCode::Esc).await;
+        profile.reopen().await;
+        assert_eq!(profile.shown()[GIVEN], "(unchanged)");
     }
 
     fn line_count(wire: &mut mpsc::Receiver<String>) -> usize {

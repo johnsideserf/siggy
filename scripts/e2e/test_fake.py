@@ -245,6 +245,17 @@ class Fake(unittest.TestCase):
             profile, {"givenName": "Robin", "familyName": "Example", "about": "", "aboutEmoji": None}
         )
 
+    def test_own_profile_needs_all_recipients(self):
+        fake = self.start()
+        fake.call("updateProfile", givenName="Robin", about="hello")
+        me = {"recipient": [ME.number]}
+        self.assertEqual(fake.call("listContacts", **me)["result"], [])
+        [own] = fake.call("listContacts", **me, allRecipients=True)["result"]
+        self.assertEqual(own["number"], ME.number)
+        self.assertEqual((own["profile"]["givenName"], own["profile"]["about"]), ("Robin", "hello"))
+        [alice] = fake.call("listContacts", recipient=[ALICE.number])["result"]
+        self.assertEqual(alice["profile"]["givenName"], "Alice")
+
     def test_exits_with_a_reason(self):
         fake = self.start(exit_on_start={"code": 3, "stderr": "Connection closed!", "after": 0.1})
         self.assertEqual(fake.process.wait(WAIT), 3)

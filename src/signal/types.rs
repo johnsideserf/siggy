@@ -221,6 +221,14 @@ pub enum ConnectionEvent {
     Reconnecting { attempt: u32 },
 }
 
+/// The editable parts of a Signal profile, in the order the profile editor
+/// shows them: given name, family name, about, about emoji. Empty means unset.
+pub type ProfileFields = [String; 4];
+
+/// New values for [`ProfileFields`]. `None` leaves a field as it is, and an
+/// empty one clears it.
+pub type ProfileChanges = [Option<String>; 4];
+
 /// Events received from signal-cli
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
@@ -354,6 +362,12 @@ pub enum SignalEvent {
         read_messages: Vec<(String, i64)>,
     },
     ContactList(Vec<Contact>),
+    /// Our own profile, as asked for by the request `token` (#917). Not sent
+    /// when the profile is unknown.
+    OwnProfile {
+        token: SendToken,
+        fields: ProfileFields,
+    },
     /// Profile names for non-contacts (native only, U16 PR D). Never
     /// journaled: re-emitted from the store at every session start.
     ProfileNames(Vec<ProfileNameEntry>),
@@ -504,6 +518,7 @@ impl SignalEvent {
                 format!("ReadSyncReceived(count={})", read_messages.len(),)
             }
             Self::ContactList(contacts) => format!("ContactList(count={})", contacts.len()),
+            Self::OwnProfile { token, .. } => format!("OwnProfile(token={token})"),
             Self::ProfileNames(names) => format!("ProfileNames(count={})", names.len()),
             Self::GroupList(groups) => format!("GroupList(count={})", groups.len()),
             Self::IdentityList(ids) => format!("IdentityList(count={})", ids.len()),

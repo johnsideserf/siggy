@@ -231,10 +231,21 @@ class Account:
     # --- Contacts, profile and lists ---
 
     def _listContacts(self, p):
-        people = self.state["people"]
+        # RecipientStore.getRecipients: only contacts unless told otherwise, and
+        # our own account need not be one.
+        people, contacts = self.state["people"], self.state["contacts"]
+        listed = people if p["all-recipients"] else contacts
+        if p["recipient"]:
+            wanted = {self.resolve(recipient)["uuid"] for recipient in p["recipient"]}
+            listed = [uuid for uuid in listed if uuid in wanted]
         return [
-            records.contact(people[uuid], unregistered=not people[uuid]["registered"], **stored)
-            for uuid, stored in self.state["contacts"].items()
+            records.contact(
+                people[uuid],
+                unregistered=not people[uuid]["registered"],
+                profile=self.state["profile"] if uuid == self.state["me"] else None,
+                **contacts.get(uuid, {}),
+            )
+            for uuid in listed
         ]
 
     def _listGroups(self, p):
