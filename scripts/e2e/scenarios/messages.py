@@ -1,0 +1,278 @@
+"""1:1 messages: sending, receiving and everything done to a message."""
+
+import os
+
+from records import (
+    ALICE,
+    CAROL,
+    ME,
+    STRANGER,
+    attachment,
+    edit,
+    message,
+    quote,
+    reaction,
+    receipt,
+    remote_delete,
+)
+
+SENT, DELIVERED, READ = 3, 4, 5  # siggy's MessageStatus
+
+ROWS = "SELECT sender, body FROM messages WHERE conversation_id = ? ORDER BY timestamp_ms"
+
+
+def direct_chat(t):
+    """A 1:1 chat works both ways."""
+    t.start()
+    t.open_chat(ALICE)
+    t.receive(message(ALICE, t.timestamp(), "are you up?"))
+    t.sees_line("<Alice>", "are you up?")
+    t.submit("just woke up")
+    t.delivered("send", recipient=[ALICE.number], message="just woke up")
+    t.sees_line("○", "<you>", "just woke up")
+    t.stored([("Alice", "are you up?"), ("you", "just woke up")], ROWS, ALICE.number)
+
+
+def direct_chat_without_number(t):
+    """A 1:1 chat works with a contact known only by uuid."""
+    t.allow_errors("sendReceipt")  # read_receipt_without_number, #920
+    t.start()
+    t.open_chat(CAROL)
+    t.receive(message(CAROL, t.timestamp(), "new phone, who dis?"))
+    t.sees_line("<Carol>", "new phone, who dis?")
+    t.submit("it's me")
+    t.delivered("send", recipient=[CAROL.uuid], message="it's me")
+    t.sees_line("○", "<you>", "it's me")
+    t.stored([("Carol", "new phone, who dis?"), ("you", "it's me")], ROWS, CAROL.uuid)
+
+
+def read_receipt(t):
+    """Opening a chat with a new message tells its sender it was read."""
+    t.start()
+    received = t.timestamp()
+    t.receive(message(ALICE, received, "read me"))
+    t.stored([(ALICE.number,)], "SELECT id FROM conversations WHERE NOT is_group")
+    t.open_chat(ALICE)
+    t.delivered("sendReceipt", type="read", targetTimestamp=[received])
+
+
+def read_receipt_without_number(t):
+    """The same for a sender known only by uuid."""
+    t.start()
+    received = t.timestamp()
+    t.receive(message(CAROL, received, "read me"))
+    t.stored([(CAROL.uuid,)], "SELECT id FROM conversations WHERE NOT is_group")
+    t.open_chat(CAROL)
+    t.requested("sendReceipt", type="read", targetTimestamp=[received])
+    t.xfail(920, rejects=["sendReceipt"])
+    t.delivered("sendReceipt", type="read", targetTimestamp=[received])
+
+
+def receipts_update_status(t):
+    """A sent message turns delivered, then read."""
+    status = "SELECT status FROM messages WHERE body = 'ping'"
+    t.start()
+    t.open_chat(ALICE)
+    t.submit("ping")
+    sent = t.delivered("send")["timestamp"]
+    t.stored([(SENT,)], status)
+    t.receive(receipt(ALICE, t.timestamp(), "delivery", sent))
+    t.stored([(DELIVERED,)], status)
+    t.receive(receipt(ALICE, t.timestamp(), "read", sent))
+    t.stored([(READ,)], status)
+
+
+def edit_own_message(t):
+    """Editing a sent message replaces it here and for the recipient."""
+    t.start()
+    t.open_chat(ALICE)
+    t.submit("see you at 7")
+    sent = t.delivered("send")["timestamp"]
+    t.sees_line("○", "see you at 7")
+    t.normal_mode()
+    t.press("e")
+    t.no_longer_sees("Press i to type")
+    t.type("pm")
+    t.press("Enter")
+    t.delivered("send", recipient=[ALICE.number], message="see you at 7pm", editTimestamp=sent)
+    t.sees_line("<you>", "(edited)", "see you at 7pm")
+    t.stored([("see you at 7pm", 1)], "SELECT body, is_edited FROM messages")
+
+
+def edit_received(t):
+    """An edit from the other side replaces the message."""
+    t.start()
+    t.open_chat(ALICE)
+    original = t.timestamp()
+    t.receive(message(ALICE, original, "lunch at noom"))
+    t.sees("lunch at noom")
+    t.receive(edit(ALICE, t.timestamp(), original, "lunch at noon"))
+    t.sees_line("<Alice>", "(edited)", "lunch at noon")
+    t.stored([("lunch at noon", 1)], "SELECT body, is_edited FROM messages")
+
+
+def second_edit_received(t):
+    """A second edit applies too. It targets the first edit's timestamp."""
+    t.start()
+    t.open_chat(ALICE)
+    original, first = t.timestamp(), t.timestamp()
+    t.receive(message(ALICE, original, "draft one"), edit(ALICE, first, original, "draft two"))
+    t.sees_line("<Alice>", "(edited)", "draft two")
+    t.receive(edit(ALICE, t.timestamp(), first, "draft three"))
+    t.xfail(915)
+    t.sees_line("<Alice>", "(edited)", "draft three")
+    t.stored([("draft three",)], "SELECT body FROM messages")
+
+
+def delete_own_message(t):
+    """Delete for everyone removes the message here and for the recipient."""
+    t.start()
+    t.open_chat(ALICE)
+    t.submit("wrong window")
+    sent = t.delivered("send")["timestamp"]
+    t.sees_line("○", "wrong window")
+    t.normal_mode()
+    t.press("d", "d")
+    t.sees("for everyone")
+    t.press("y")
+    t.delivered("remoteDelete", recipient=[ALICE.number], targetTimestamp=sent)
+    t.sees_line("[deleted]")
+    t.no_longer_sees("wrong window")
+    t.stored([(1,)], "SELECT is_deleted FROM messages")
+
+
+def delete_received(t):
+    """A message its sender deletes disappears."""
+    t.start()
+    t.open_chat(ALICE)
+    original = t.timestamp()
+    t.receive(message(ALICE, original, "forget this"))
+    t.sees("forget this")
+    t.receive(message(ALICE, t.timestamp(), **remote_delete(original)))
+    t.sees_line("[deleted]")
+    t.no_longer_sees("forget this")
+    t.stored([(1,)], "SELECT is_deleted FROM messages")
+
+
+def reactions(t):
+    """Reactions work both ways."""
+    t.start()
+    t.open_chat(ALICE)
+    received = t.timestamp()
+    t.receive(message(ALICE, received, "I got the job"))
+    t.sees("I got the job")
+    t.normal_mode()
+    t.press("r")
+    t.sees("React")
+    t.press("1")
+    t.delivered("sendReaction", emoji="👍", targetAuthor=ALICE.number, targetTimestamp=received)
+    t.sees_line("👍", "1")
+    t.receive(message(ALICE, t.timestamp(), **reaction("🔥", ALICE, received)))
+    t.sees_line("👍", "🔥")
+    t.stored([("👍",), ("🔥",)], "SELECT emoji FROM reactions WHERE target_ts_ms = ? ORDER BY emoji", received)
+
+
+def reply(t):
+    """A reply quotes the message, both ways."""
+    t.start()
+    t.open_chat(ALICE)
+    question = t.timestamp()
+    t.receive(message(ALICE, question, "tea or coffee?"))
+    t.sees("tea or coffee?")
+    t.normal_mode()
+    t.press("q")
+    t.no_longer_sees("Press i to type")
+    t.submit("tea please")
+    sent = t.delivered(
+        "send",
+        message="tea please",
+        quoteTimestamp=question,
+        quoteAuthor=ALICE.number,
+        quoteMessage="tea or coffee?",
+    )
+    t.stored([("tea or coffee?",)], "SELECT quote_body FROM messages WHERE body = 'tea please'")
+    answer = message(ALICE, t.timestamp(), "coming up", **quote(ME, sent["timestamp"], "tea please"))
+    t.receive(answer)
+    t.sees_line("<Alice>", "coming up")
+    t.stored([("tea please",)], "SELECT quote_body FROM messages WHERE body = 'coming up'")
+
+
+def attachment_received(t):
+    """A received file lands in the download folder."""
+    folder = os.path.join(t.root, "data", "signal-cli", "attachments")
+    os.makedirs(folder)
+    with open(os.path.join(folder, "fictional-id.txt"), "w", encoding="utf-8") as file:
+        file.write("eggs, milk")
+    t.start()
+    t.open_chat(ALICE)
+    part = attachment("fictional-id.txt", "text/plain", "shopping.txt", 10)
+    t.receive(message(ALICE, t.timestamp(), "the list", **part))
+    t.sees("[attachment: shopping.txt]", "the list")
+    t.eventually(lambda: "shopping.txt" in os.listdir(t.downloads), "shopping.txt in the download folder")
+
+
+def attachment_sent(t):
+    """A file picked with /attach is sent with the next message."""
+    path = os.path.join(t.home, "ticket.txt")
+    with open(path, "w", encoding="utf-8") as file:
+        file.write("seat 12")
+    t.start()
+    t.open_chat(ALICE)
+    t.submit("/attach")
+    t.sees("ticket.txt")
+    t.press("Enter")
+    t.sees("[doc: ticket.txt] >")
+    t.submit("your ticket")
+    # The fake checks that the file exists.
+    t.delivered("send", recipient=[ALICE.number], message="your ticket", attachment=[path])
+    t.sees("ticket.txt", "your ticket")
+
+
+def restart(t):
+    """After a restart, chats, messages and states are still there."""
+    t.start()
+    t.open_chat(ALICE)
+    received = t.timestamp()
+    t.receive(message(ALICE, received, "keep this"))
+    t.receive(message(ALICE, t.timestamp(), **reaction("❤️", ALICE, received)))
+    t.sees("keep this", "❤️")
+    t.submit("kept")
+    sent = t.delivered("send")["timestamp"]
+    t.stored([(SENT, sent)], "SELECT status, timestamp_ms FROM messages WHERE body = 'kept'")
+    t.restart()
+    t.open_chat(ALICE)
+    t.sees_line("<Alice>", "keep this")
+    t.sees_line("❤️")
+    t.sees_line("○", "<you>", "kept")
+    t.receive(message(ALICE, t.timestamp(), "still works"))
+    t.sees_line("<Alice>", "still works")
+
+
+def message_while_offline(t):
+    """A message that arrived while siggy was closed shows up."""
+    t.start()
+    t.stop()
+    t.receive(message(ALICE, t.timestamp(), "missed you"))
+    t.start()
+    t.open_chat(ALICE)
+    t.sees_line("<Alice>", "missed you")
+
+
+def message_request(t):
+    """A stranger's message waits for approval, then the chat is normal."""
+    accepted = "SELECT accepted FROM conversations WHERE id = ?"
+    t.account(strangers=[STRANGER])
+    t.start()
+    first = t.timestamp()
+    t.receive(message(STRANGER, first, "we met at the gym"))
+    t.stored([(0,)], accepted, STRANGER.number)
+    t.submit(f"/join {STRANGER.number}")
+    t.sees("Message Request")
+    assert not t.rpc("request", "sendReceipt"), "a read receipt went out before accepting"
+    t.press("a")
+    t.requested("sendMessageRequestResponse", type="accept")
+    t.stored([(1,)], accepted, STRANGER.number)
+    t.no_longer_sees("Message Request")
+    t.sees_line("<Sam>", "we met at the gym")
+    t.submit("hi Sam")
+    t.delivered("send", recipient=[STRANGER.number], message="hi Sam")
