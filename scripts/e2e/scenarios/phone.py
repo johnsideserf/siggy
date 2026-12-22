@@ -26,16 +26,14 @@ def changed_on_phone(t):
 
 def changed_on_phone_without_number(t):
     """The same for a contact known only by uuid."""
-    _change_on_phone(t, CAROL, known_bug=913)
+    _change_on_phone(t, CAROL)
 
 
-def _change_on_phone(t, friend, known_bug=None):
+def _change_on_phone(t, friend):
     t.start()
     t.open_chat(friend)
     sent = t.timestamp()
     t.receive(phone_sent(friend, sent, "bring snaks"))
-    if known_bug:
-        t.xfail(known_bug)
     t.sees_line("<you>", "bring snaks")
     t.receive(
         phone_edited(friend, t.timestamp(), sent, "bring snacks"),
