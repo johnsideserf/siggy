@@ -80,7 +80,10 @@ impl Act {
                 app.handle_pin_duration_key(KeyCode::Enter)
             }
             Act::Unpin => app.execute_action_by_hint(ActionMenuHint::PinToggle),
-            Act::Delete => app.handle_delete_confirm_key(KeyCode::Char('y')),
+            Act::Delete => {
+                app.open_overlay(OverlayKind::DeleteConfirm);
+                app.handle_delete_confirm_key(KeyCode::Char('y'))
+            }
             Act::EndPoll => app.execute_action_by_hint(ActionMenuHint::EndPoll),
             Act::Timer(duration) => command(app, &format!("/disappearing {duration}")),
             Act::Block => command(app, "/block"),
@@ -604,6 +607,7 @@ async fn a_message_on_its_way_cannot_be_deleted_for_everyone() {
     conv.messages[index].status = Some(MessageStatus::Sending);
     rig.app.active_conversation = Some(ALICE.to_string());
     rig.app.scroll.focused_index = Some(index);
+    rig.app.open_overlay(OverlayKind::DeleteConfirm);
     let request = rig.app.handle_delete_confirm_key(KeyCode::Char('y'));
     assert!(request.is_none());
     assert_eq!(

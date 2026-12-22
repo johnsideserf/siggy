@@ -70,6 +70,7 @@ mod tests {
         let own = messages.iter().position(|m| m.is_outgoing()).unwrap();
 
         app.scroll.focused_index = Some(own);
+        app.open_overlay(crate::app::OverlayKind::DeleteConfirm);
         let delete = app.handle_delete_confirm_key(KeyCode::Char('y')).unwrap();
         DemoBackend.dispatch(&mut app, delete).await;
         app.input.buffer = "/disappearing 1h".to_string();

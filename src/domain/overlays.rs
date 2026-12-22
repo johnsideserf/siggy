@@ -12,6 +12,8 @@
 
 use std::collections::HashMap;
 
+use crate::conversation_store::DisplayMessage;
+use crate::db::RowAuthor;
 use crate::keybindings::{KeyAction, KeyCombo};
 use crate::settings_profile::SettingsProfile;
 use crate::signal::types::{IdentityInfo, PollOption, ProfileChanges, ProfileFields, SendToken};
@@ -29,12 +31,58 @@ pub enum GroupMenuState {
     LeaveConfirm, // y/n confirmation
 }
 
-/// Context saved when the pin duration picker is open (remembers which message is being pinned).
-pub struct PinPending {
+/// The message something was opened on (#944): an overlay, a reply, the
+/// first `d` of `dd`. Found again by what identifies the message, since its
+/// place in the list, or being the newest, can change before the next key.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MessageTarget {
     pub conv_id: String,
-    pub is_group: bool,
-    pub target_author: String,
-    pub target_timestamp: i64,
+    pub author: RowAuthor,
+    /// The message's own timestamp, not that of an edit.
+    pub timestamp_ms: i64,
+    /// Which of the message's rows: its text and attachments have one each.
+    pub row: usize,
+    /// It was a deleted message to begin with, so it isn't gone.
+    pub was_deleted: bool,
+}
+
+impl MessageTarget {
+    /// The message at `index`. `None` for a system row, which is no message.
+    pub fn new(conv_id: &str, messages: &[DisplayMessage], index: usize) -> Option<Self> {
+        let msg = messages.get(index).filter(|m| !m.is_system)?;
+        let mut target = Self {
+            conv_id: conv_id.to_string(),
+            author: RowAuthor::of_row(msg),
+            timestamp_ms: msg.timestamp_ms,
+            row: 0,
+            was_deleted: msg.is_deleted,
+        };
+        target.row = target.rows(&messages[..index]).count();
+        Some(target)
+    }
+
+    fn rows(&self, messages: &[DisplayMessage]) -> impl Iterator<Item = usize> {
+        messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.timestamp_ms == self.timestamp_ms && self.author.owns(m, false))
+            .map(|(i, _)| i)
+    }
+
+    /// Where the message is now. `None` once it is gone: expired or deleted.
+    pub fn find(&self, messages: &[DisplayMessage]) -> Option<usize> {
+        self.rows(messages)
+            .nth(self.row)
+            .filter(|&i| self.was_deleted || !messages[i].is_deleted)
+    }
+
+    /// Our message sent at `local_ts` got its timestamp from the server.
+    pub fn sent(&mut self, conv_id: &str, local_ts: i64, server_ts: i64) {
+        if self.conv_id == conv_id && self.author == RowAuthor::Me && self.timestamp_ms == local_ts
+        {
+            self.timestamp_ms = server_ts;
+        }
+    }
 }
 
 /// Context saved when the poll vote overlay is open.
@@ -152,8 +200,6 @@ pub struct ForwardOverlayState {
     pub filter: String,
     /// Filtered list of (conv_id, display_name)
     pub filtered: Vec<(String, String)>,
-    /// Body of the message being forwarded
-    pub body: String,
 }
 
 /// State for the pin duration picker overlay.
@@ -161,8 +207,6 @@ pub struct ForwardOverlayState {
 pub struct PinDurationOverlayState {
     /// Cursor position in pin duration picker
     pub index: usize,
-    /// Pending pin context (conversation, target message)
-    pub pending: Option<PinPending>,
 }
 
 /// State for the theme picker overlay.

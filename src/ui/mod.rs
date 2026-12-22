@@ -490,7 +490,7 @@ mod tests {
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
-    use crate::app::{App, InputMode, PinPending};
+    use crate::app::{App, InputMode};
     use crate::db::Database;
     use crate::domain::{EmojiPickerSource, EngineStart};
     use crate::image_render::ImageProtocol;
@@ -1188,12 +1188,6 @@ mod snapshot_tests {
         let mut app = demo_app();
         app.open_overlay(OverlayKind::PinDuration);
         app.pin_duration.index = 1;
-        app.pin_duration.pending = Some(PinPending {
-            conv_id: "+15551234567".to_string(),
-            is_group: false,
-            target_author: "+15551234567".to_string(),
-            target_timestamp: 1000,
-        });
         let output = render_to_string(&mut app, 100, 30);
         insta::assert_snapshot!(output);
     }
@@ -1201,9 +1195,9 @@ mod snapshot_tests {
     #[test]
     fn test_action_menu_overlay() {
         let mut app = demo_app();
+        app.scroll.focused_index = Some(0);
         app.open_overlay(OverlayKind::ActionMenu);
         app.action_menu.index = 0;
-        app.scroll.focused_index = Some(0);
         let output = render_to_string(&mut app, 100, 30);
         insta::assert_snapshot!(output);
     }
@@ -1230,7 +1224,6 @@ mod snapshot_tests {
             ("+15551234567".to_string(), "Alice".to_string()),
             ("+15559876543".to_string(), "Bob".to_string()),
         ];
-        app.forward.body = "Hello world".to_string();
         let output = render_to_string(&mut app, 100, 30);
         insta::assert_snapshot!(output);
     }

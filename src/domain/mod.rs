@@ -38,8 +38,8 @@ pub use mouse::MouseState;
 pub use notification::{NotificationPreview, NotificationState};
 pub use overlays::{
     ActionMenuState, ContactsOverlayState, ForwardOverlayState, GroupMenuOverlayState,
-    GroupMenuState, HelpOverlayState, KeybindingsOverlayState, PaletteItem, PaletteState,
-    PinDurationOverlayState, PinPending, PollVoteOverlayState, PollVotePending,
+    GroupMenuState, HelpOverlayState, KeybindingsOverlayState, MessageTarget, PaletteItem,
+    PaletteState, PinDurationOverlayState, PollVoteOverlayState, PollVotePending,
     ProfileOverlayState, SettingsOverlayState, SettingsProfileOverlayState, SidebarFilterState,
     ThemePickerState, VerifyOverlayState,
 };

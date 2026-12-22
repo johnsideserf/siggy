@@ -2102,9 +2102,21 @@ fn handle_contact_list(app: &mut App, contacts: Vec<Contact>) {
             let was_active = |slot: &Option<String>| slot.as_deref() == Some(uuid.as_str());
             let active = was_active(&app.active_conversation);
             let prev_active = was_active(&app.prev_active_conversation);
+            let on_screen = active || app.active_conversation.as_ref() == Some(&key);
+            let focused = app.focused_target();
             app.store.rekey_conversation(&app.db, uuid, &key, &display);
             if active {
                 app.active_conversation = Some(key.clone());
+            }
+            // The two lists are one now: old indexes name other messages.
+            app.scroll.positions.remove(&key);
+            if on_screen {
+                app.scroll.jump_stack.clear();
+                app.scroll.focused_index = app
+                    .store
+                    .conversations
+                    .get(&key)
+                    .and_then(|conv| focused?.find(&conv.messages));
             }
             if prev_active {
                 app.prev_active_conversation = Some(key.clone());
@@ -2405,6 +2417,14 @@ fn handle_send_timestamp(app: &mut App, token: &crate::signal::types::SendToken,
                     .messages
                     .partition_point(|m| m.timestamp_ms <= effective_ts);
                 conv.messages.insert(new_idx, msg);
+                let active = app.active_conversation.as_ref() == Some(&conv_id);
+                app.scroll.follow(&conv_id, active, |i| {
+                    if i == idx {
+                        return Some(new_idx);
+                    }
+                    let i = i - usize::from(i > idx);
+                    Some(i + usize::from(i >= new_idx))
+                });
                 found = true;
             }
         }
@@ -2415,6 +2435,12 @@ fn handle_send_timestamp(app: &mut App, token: &crate::signal::types::SendToken,
                 && edit.timestamp_ms == local_ts
             {
                 edit.timestamp_ms = effective_ts;
+            }
+            // So does anything else that is open on it (#944).
+            let reply = app.reply_target.as_mut().map(|(_, _, target)| target);
+            let opened = [&mut app.scroll.opened_on, &mut app.scroll.dd_on];
+            for target in opened.into_iter().flatten().chain(reply) {
+                target.sent(&conv_id, local_ts, effective_ts);
             }
             // Update the DB row's timestamp_ms from local → server
             app.db_warn_visible(
