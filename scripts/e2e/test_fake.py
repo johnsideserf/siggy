@@ -175,6 +175,13 @@ class Fake(unittest.TestCase):
                     self.assertEqual(len(reply["error"]["data"]["response"]["results"]), 1)
                 fake.close()
 
+    def test_block_is_kept_without_network(self):
+        fake = self.start([{"method": "block", "fail": "network"}])
+        reply = fake.call("block", recipient=[ALICE.number])
+        self.assert_error(reply, -32603, "Failed to sync block to linked devices: ")
+        contacts = fake.call("listContacts")["result"]
+        self.assertEqual([c["name"] for c in contacts if c["isBlocked"]], [ALICE.name])
+
     def test_bad_requests(self):
         fake = self.start()
         to_alice = {"recipient": [ALICE.number]}

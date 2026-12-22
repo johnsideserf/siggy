@@ -1953,6 +1953,27 @@ impl Database {
         Ok(())
     }
 
+    /// Our messages sent from `since_ms` on with the timer `old` have the
+    /// timer `new`, counted from when they were sent.
+    pub fn change_sent_timer(
+        &self,
+        conv_id: &str,
+        since_ms: i64,
+        old: i64,
+        new: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            &format!(
+                "UPDATE messages SET expires_in_seconds = ?4,
+                     expiration_start_ms = CASE WHEN ?4 > 0 THEN timestamp_ms ELSE 0 END
+                 WHERE conversation_id = ?1 AND timestamp_ms >= ?2 AND is_system = 0
+                     AND expires_in_seconds = ?3 AND {OUTGOING_ROW_SQL}"
+            ),
+            params![conv_id, since_ms, old, new],
+        )?;
+        Ok(())
+    }
+
     /// Delete every expired disappearing-message row. Returns the distinct
     /// `(conversation_id, timestamp_ms)` of the deleted messages, so their
     /// provenance rows can be looked up afterwards (#787).
@@ -2087,14 +2108,19 @@ impl Database {
         Ok(rows)
     }
 
-    /// Mark the poll at `poll_timestamp` ended. Returns whether one is
-    /// stored there.
-    pub fn close_poll(&self, conv_id: &str, poll_timestamp: i64) -> Result<bool> {
+    /// Mark the poll at `poll_timestamp` ended, or open again. Returns
+    /// whether one is stored there.
+    pub fn set_poll_closed(
+        &self,
+        conv_id: &str,
+        poll_timestamp: i64,
+        closed: bool,
+    ) -> Result<bool> {
         // `closed` is a plain bool in the stored PollData.
         let changed = self.conn.execute(
-            "UPDATE messages SET poll_data = json_set(poll_data, '$.closed', json('true'))
+            "UPDATE messages SET poll_data = json_set(poll_data, '$.closed', json(?3))
              WHERE conversation_id = ?1 AND timestamp_ms = ?2 AND poll_data IS NOT NULL",
-            params![conv_id, poll_timestamp],
+            params![conv_id, poll_timestamp, closed.to_string()],
         )?;
         Ok(changed > 0)
     }

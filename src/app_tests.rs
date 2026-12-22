@@ -7709,6 +7709,28 @@ fn end_sync_keeps_the_reconnect_notice(mut app: App) {
     assert_eq!(app.status_message, notice);
 }
 
+/// The end of the sync only speaks up if siggy is offline and nothing else
+/// is on screen: what failed during the sync stays (#916, #918).
+#[rstest]
+#[case::failure(true, "Reaction not sent: no", "Reaction not sent: no")]
+#[case::failure_offline(false, "Reaction not sent: no", "Reaction not sent: no")]
+#[case::connected(true, "connected | Alice", "connected | Alice")]
+#[case::offline(false, "connected | Alice", "disconnected")]
+#[case::never_connected(false, "connecting...", "disconnected")]
+#[case::offline_and_silent(false, "", "disconnected")]
+fn end_sync_replaces_no_notice(
+    mut app: App,
+    #[case] connected: bool,
+    #[case] before: &str,
+    #[case] after: &str,
+) {
+    app.sync.active = true;
+    app.connected = connected;
+    app.status_message = before.to_string();
+    app.end_sync();
+    assert_eq!(app.status_message, after);
+}
+
 #[rstest]
 fn end_sync_no_bell_when_no_suppressed(mut app: App) {
     app.sync.active = true;
@@ -8433,10 +8455,10 @@ fn group_disappearing_timer_is_gated_without_group_admin(mut app: App) {
     assert_eq!(db_expiration_timer(&app, "g1"), Some(300), "DB untouched");
 }
 
-/// signal-cli (group admin supported): unchanged behaviour - local timer
-/// and DB first, then the request.
+/// signal-cli (group admin supported): the request goes out, and the timer
+/// here waits for it to work (#916).
 #[rstest]
-fn group_disappearing_timer_with_group_admin_behaves_as_before(mut app: App) {
+fn group_disappearing_timer_with_group_admin_waits_for_the_answer(mut app: App) {
     group_with_timer(&mut app);
     app.group_menu.admin_gated = false;
 
@@ -8451,8 +8473,8 @@ fn group_disappearing_timer_with_group_admin_behaves_as_before(mut app: App) {
         ),
         "group timer request goes out as before"
     );
-    assert_eq!(app.store.conversations["g1"].expiration_timer, 3600);
-    assert_eq!(db_expiration_timer(&app, "g1"), Some(3600));
+    assert_eq!(app.store.conversations["g1"].expiration_timer, 300);
+    assert_eq!(db_expiration_timer(&app, "g1"), Some(300));
 }
 
 /// The gate is group-only: a 1:1 timer on the native engine still goes out.
@@ -15253,12 +15275,14 @@ fn a_timer_misfiled_on_note_to_self_can_be_reset() {
     app.handle_signal_event(timer_892(ME_913.key(), false, true, 3600, T0_913));
     app.active_conversation = Some(ME_913.key().to_string());
     app.input.buffer = "/disappearing off".to_string();
-    let req = app.handle_input();
+    let req = app.handle_input().expect("a request");
     assert!(matches!(
         req,
-        Some(SendRequest::UpdateExpiration { ref conv_id, is_group: false, seconds: 0 })
+        SendRequest::UpdateExpiration { ref conv_id, is_group: false, seconds: 0 }
             if conv_id == ME_913.key()
     ));
+    let worked = crate::handlers::undo::of(&app, &req).unwrap();
+    crate::handlers::undo::succeed(&mut app, worked);
     live_and_reloaded_913(app, &db_path, ME_913, |app, when| {
         let conv = &app.store.conversations[ME_913.key()];
         assert_eq!(conv.expiration_timer, 0, "{when}");

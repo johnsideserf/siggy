@@ -25,7 +25,8 @@ pub mod supervisor;
 use crate::app::{App, SendRequest};
 use crate::config::Config;
 use crate::debug_log;
-use crate::handlers;
+use crate::domain::Undo;
+use crate::handlers::{self, undo};
 use crate::signal::types::LinkState;
 
 use super::Backend;
@@ -154,6 +155,14 @@ fn apply_status(app: &mut App, status: &EngineStatus) {
     }
 }
 
+/// A request can't go out: undo what it changed here, and say why.
+fn not_sent(app: &mut App, undo: Option<Undo>, status: String) {
+    if let Some(undo) = undo {
+        undo::revert(app, undo);
+    }
+    app.status_message = status;
+}
+
 impl Backend for NativeBackend {
     fn display_name(&self) -> &'static str {
         ENGINE_NAME
@@ -192,6 +201,9 @@ impl Backend for NativeBackend {
     /// identities, profile, group admin) states its unit honestly instead
     /// of silently dropping the request (KTD-10 spirit).
     async fn dispatch(&mut self, app: &mut App, req: SendRequest) {
+        // The engine reports no outcome that could be waited for: a change
+        // is applied once it is queued, and undone if it can't be (#916).
+        let undo = undo::of(app, &req);
         match req {
             SendRequest::Message {
                 recipient,
@@ -274,18 +286,19 @@ impl Backend for NativeBackend {
                 target_author,
                 target_timestamp,
                 remove,
+                previous: _,
             } => {
                 // The app already applied the reaction locally and in the
-                // DB (prepare_reaction_send_emoji); like signal-cli's
-                // sendReaction this is fire-and-forget: no pending send
-                // token, and a failure only reaches the status bar.
+                // DB (prepare_reaction_send_emoji). Fire-and-forget: no
+                // pending send token, and a failure in the engine only
+                // reaches the status bar.
                 let Ok(target_timestamp) = u64::try_from(target_timestamp) else {
-                    app.status_message = "Reaction not sent: invalid target message".to_string();
-                    return;
+                    let status = "Reaction not sent: invalid target message";
+                    return not_sent(app, undo, status.to_string());
                 };
                 if self.engine.is_none() {
-                    app.status_message = "Reaction not sent: not connected".to_string();
-                    return;
+                    let status = "Reaction not sent: not connected";
+                    return not_sent(app, undo, status.to_string());
                 }
                 let wire_ts = self.next_wire_ts();
                 let engine = self.engine.as_ref().expect("checked above");
@@ -303,7 +316,8 @@ impl Backend for NativeBackend {
                     timestamp_ms: wire_ts as u64,
                 });
                 if engine.commands.send(command).is_err() {
-                    app.status_message = "Reaction not sent: native engine stopped".to_string();
+                    let status = "Reaction not sent: native engine stopped";
+                    not_sent(app, undo, status.to_string());
                 }
             }
             SendRequest::Edit {
@@ -366,9 +380,9 @@ impl Backend for NativeBackend {
                 is_group,
                 target_timestamp,
             } => {
-                // The app already tombstoned the message locally and in the
-                // DB; like signal-cli's remoteDelete this is fire-and-forget:
-                // no pending send token, failures reach the status bar.
+                // Fire-and-forget: no pending send token, failures in the
+                // engine reach the status bar. The message is deleted here
+                // once the request is queued.
                 let Ok(target_timestamp) = u64::try_from(target_timestamp) else {
                     app.status_message = "Delete not sent: invalid target message".to_string();
                     return;
@@ -391,6 +405,8 @@ impl Backend for NativeBackend {
                 });
                 if engine.commands.send(command).is_err() {
                     app.status_message = "Delete not sent: native engine stopped".to_string();
+                } else if let Some(undo) = undo {
+                    undo::apply(app, undo);
                 }
             }
             SendRequest::Typing {
@@ -476,10 +492,9 @@ impl Backend for NativeBackend {
                 is_group,
                 seconds,
             } => {
-                // Mirrors signal-cli's updateContact: the app already set
-                // the local timer and the DB (set_disappearing); this is
-                // fire-and-forget with the optimistic status once queued,
-                // and a failure only reaches the status bar. No rollback.
+                // Fire-and-forget: the timer changes here, with its status,
+                // once the request is queued, and a failure in the engine
+                // only reaches the status bar.
                 if is_group {
                     // Gated app-side before any local write; defensive: a
                     // DataMessage cannot change a v2 group's timer.
@@ -506,21 +521,21 @@ impl Backend for NativeBackend {
                     seconds: wire_seconds,
                     timestamp_ms: wire_ts as u64,
                 });
-                app.status_message = if engine.commands.send(command).is_err() {
-                    "Disappearing timer not sent: native engine stopped".to_string()
-                } else {
-                    crate::input::disappearing_status(seconds)
-                };
+                if engine.commands.send(command).is_err() {
+                    app.status_message =
+                        "Disappearing timer not sent: native engine stopped".to_string();
+                } else if let Some(undo) = undo {
+                    undo::succeed(app, undo);
+                }
             }
             SendRequest::MessageRequestResponse {
                 recipient,
                 is_group,
                 response_type,
             } => {
-                // Mirrors signal-cli's sendMessageRequestResponse: the app
-                // already accepted or deleted the conversation locally;
-                // fire-and-forget with the optimistic status once queued,
-                // failures reach the status bar. No rollback.
+                // The app already accepted or deleted the conversation
+                // locally; fire-and-forget with the optimistic status once
+                // queued, failures in the engine reach the status bar.
                 let what = send::MESSAGE_REQUEST_RESPONSE;
                 let Some(response) = send::RequestResponse::parse(&response_type) else {
                     app.status_message =
@@ -528,8 +543,7 @@ impl Backend for NativeBackend {
                     return;
                 };
                 if self.engine.is_none() {
-                    app.status_message = format!("{what} not sent: not connected");
-                    return;
+                    return not_sent(app, undo, format!("{what} not sent: not connected"));
                 }
                 let wire_ts = self.next_wire_ts();
                 let engine = self.engine.as_ref().expect("checked above");
@@ -544,11 +558,11 @@ impl Backend for NativeBackend {
                         response,
                         timestamp_ms: wire_ts as u64,
                     });
-                app.status_message = if engine.commands.send(command).is_err() {
-                    format!("{what} not sent: native engine stopped")
-                } else {
-                    crate::input::message_request_status(&response_type)
-                };
+                if engine.commands.send(command).is_err() {
+                    not_sent(app, undo, format!("{what} not sent: native engine stopped"));
+                } else if let Some(undo) = undo {
+                    undo::succeed(app, undo);
+                }
             }
             SendRequest::Block { .. } | SendRequest::Unblock { .. } => {
                 // OPTION 1 (#643 decisions): no wire call at all - never
@@ -581,11 +595,7 @@ impl Backend for NativeBackend {
                     "native engine: {} not implemented yet (#642)",
                     other.kind_name()
                 );
-                // Already shown here, but never sent (#912).
-                if let Some(undo) = other.into_undo() {
-                    handlers::undo::undo(app, undo, &reason);
-                }
-                app.status_message = reason;
+                not_sent(app, undo, reason);
             }
         }
     }
@@ -1724,8 +1734,8 @@ mod tests {
         );
     }
 
-    /// Composer → engine: `/disappearing 1h` on a 1:1 sets the local timer
-    /// first (as on signal-cli), then reaches the engine.
+    /// Composer → engine: `/disappearing 1h` on a 1:1 reaches the engine,
+    /// and sets the local timer once it is queued.
     #[tokio::test]
     async fn composer_timer_command_reaches_the_engine() {
         let dir = tempfile::tempdir().unwrap();
@@ -1740,8 +1750,8 @@ mod tests {
         app.input.cursor = app.input.buffer.len();
 
         let req = app.handle_input().expect("timer request");
-        assert_eq!(app.store.conversations[conv].expiration_timer, 3600);
         backend.dispatch(&mut app, req).await;
+        assert_eq!(app.store.conversations[conv].expiration_timer, 3600);
         let send::SendCommand::ExpirationTimer(timer) = command_rx.try_recv().unwrap() else {
             panic!("expected ExpirationTimer command");
         };
@@ -1963,6 +1973,7 @@ mod tests {
             target_author: "+15559876543".into(),
             target_timestamp: 1_700_000_010_000,
             remove,
+            previous: None,
         }
     }
 
@@ -2014,6 +2025,69 @@ mod tests {
             app.status_message, status_before,
             "no capability copy: reactions are routed now"
         );
+    }
+
+    /// #916: what the engine gets shows here, and what never leaves (no
+    /// engine, a dead one, or not implemented) is undone or never done.
+    #[tokio::test]
+    async fn actions_that_never_leave_change_nothing_here() {
+        use crate::app::ActionMenuHint;
+        use crossterm::event::KeyCode;
+
+        const ADA: &str = "+15550001111";
+        const TS: i64 = 1_700_000_010_000;
+        type Act = fn(&mut App) -> Option<SendRequest>;
+        let acts: [(&str, bool, Act); 5] = [
+            ("react", true, |app| app.prepare_reaction_send_emoji("👍")),
+            ("delete", true, |app| {
+                app.handle_delete_confirm_key(KeyCode::Char('y'))
+            }),
+            ("timer", true, |app| {
+                app.input.buffer = "/disappearing 1h".to_string();
+                app.handle_input()
+            }),
+            ("accept", true, |app| {
+                app.handle_message_request_key(KeyCode::Char('a'))
+            }),
+            ("pin", false, |app| {
+                app.execute_action_by_hint(ActionMenuHint::PinToggle);
+                app.handle_pin_duration_key(KeyCode::Enter)
+            }),
+        ];
+        let state = |app: &App| format!("{:#?}", app.store.conversations[ADA]);
+        for (name, routed, act) in acts {
+            for engine_works in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut app = file_backed_app(dir.path());
+                app.handle_signal_event(SignalEvent::MessageReceived(SignalMessage {
+                    source: ADA.to_string(),
+                    timestamp: chrono::DateTime::from_timestamp_millis(TS - 1).unwrap(),
+                    body: Some("hello".to_string()),
+                    ..Default::default()
+                }));
+                app.handle_signal_event(SignalEvent::MessageReceived(SignalMessage {
+                    source: "+10000000000".to_string(),
+                    destination: Some(ADA.to_string()),
+                    is_outgoing: true,
+                    timestamp: chrono::DateTime::from_timestamp_millis(TS).unwrap(),
+                    body: Some("mine".to_string()),
+                    ..Default::default()
+                }));
+                app.active_conversation = Some(ADA.to_string());
+                let before = state(&app);
+                let request = act(&mut app).unwrap_or_else(|| panic!("{name}: a request"));
+
+                let (_event_tx, _status_tx, command_rx, mut backend) = engine_backend();
+                if engine_works {
+                    backend.dispatch(&mut app, request).await;
+                } else {
+                    drop(command_rx);
+                    backend.dispatch(&mut app, request).await;
+                }
+                let changed = state(&app) != before;
+                assert_eq!(changed, routed && engine_works, "{name}, {engine_works}");
+            }
+        }
     }
 
     /// The reaction timestamps share the message clock: a reaction and a

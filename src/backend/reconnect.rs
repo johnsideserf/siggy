@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use crate::app::App;
 use crate::config::Config;
 use crate::domain::EngineStart;
+use crate::handlers::undo;
 
 use super::Backend;
 
@@ -27,6 +28,11 @@ pub const SLOW_RETRY: Duration = Duration::from_secs(60);
 /// the uptime itself spaces the starts.
 pub const STABLE_UPTIME: Duration = Duration::from_secs(60);
 const _: () = assert!(STABLE_UPTIME.as_secs() >= SLOW_RETRY.as_secs());
+
+/// The main loop's notice when the startup sync takes long. A stop says more,
+/// so it doesn't come back after one.
+pub const SLOW_SYNC_HINT: &str =
+    "Sync is taking longer than expected. Run siggy --check to verify your link.";
 
 /// The engine process, as far as the supervisor knows.
 #[derive(Clone, Copy, Default)]
@@ -50,6 +56,9 @@ pub struct Supervisor {
     attempts: u32,
     /// The status notice shown while waiting, to take back only our own.
     notice: String,
+    /// The notice it replaced, usually what failed because the engine
+    /// stopped. It shows again once the engine is being started (#916).
+    covered: Option<String>,
 }
 
 impl Supervisor {
@@ -108,6 +117,10 @@ impl Supervisor {
         config: &Config,
         now: Instant,
     ) {
+        // The old process is gone and the new one knows nothing of what it
+        // was asked. Before the start, so that only the old one's requests
+        // are on the list (#916).
+        undo::fail_all(app, "the connection was lost");
         self.attempts += 1;
         if let Err(reason) = backend.try_reconnect(config).await {
             app.connection_error = Some(reason);
@@ -122,8 +135,9 @@ impl Supervisor {
         } else {
             EngineStart::SlowRetry
         });
-        if app.status_message == self.notice {
-            app.status_message.clear();
+        let covered = self.covered.take();
+        if app.notice().is_none_or(|n| n == self.notice) {
+            app.status_message = covered.unwrap_or_default();
         }
         backend.resync_after_reconnect().await;
     }
@@ -147,6 +161,12 @@ impl Supervisor {
         self.process = Process::Stopped {
             retry_at: now + delay,
         };
+        if let Some(notice) = app.notice()
+            && notice != self.notice
+            && notice != SLOW_SYNC_HINT
+        {
+            self.covered = Some(notice.to_string());
+        }
         self.notice = format!("{} {what}; retrying {when}", backend.display_name());
         app.status_message.clone_from(&self.notice);
     }
@@ -166,6 +186,8 @@ mod tests {
     use super::*;
     use crate::backend::mock::MockBackend;
     use crate::db::Database;
+    use crate::domain::Undo;
+    use crate::signal::types::SendToken;
 
     const EVERY_MINUTE: &str = "mock stopped; retrying every minute";
 
@@ -482,6 +504,132 @@ mod tests {
             l.app.status_message,
             "send error: signal-cli is not running"
         );
+    }
+
+    /// What failed because the engine stopped is back on screen as soon as
+    /// the next process is started, however many that takes, and stays once
+    /// it is connected. While waiting, the retry notice shows (#916).
+    #[tokio::test]
+    async fn a_failure_survives_the_reconnect() {
+        for failed_starts in [0, 1, 8] {
+            let mut l = Loop::new();
+            l.answers().await;
+            l.app.status_message = "Pin not sent".to_string();
+            l.backend.reconnect_ok = failed_starts == 0;
+            l.exits().await;
+            for start in 1..=failed_starts {
+                assert!(
+                    l.app.status_message.contains("; retrying "),
+                    "{}",
+                    l.app.status_message
+                );
+                l.backend.reconnect_ok = start == failed_starts;
+                l.wait_for_start().await;
+            }
+            assert!(l.app.pending.engine_start.is_some());
+            assert_eq!(l.app.status_message, "Pin not sent", "{failed_starts}");
+
+            // This one exits too, without an answer.
+            l.exits().await;
+            assert!(l.app.status_message.contains("; retrying "));
+            l.wait_for_start().await;
+            l.answers().await;
+            assert!(l.app.connected);
+            assert_eq!(l.app.status_message, "Pin not sent", "{failed_starts}");
+        }
+    }
+
+    /// Opening another chat clears the notice, but the failure behind it was
+    /// never on screen.
+    #[tokio::test]
+    async fn a_failure_survives_a_change_of_chat_while_waiting() {
+        let mut l = Loop::new();
+        l.app.status_message = "Pin not sent".to_string();
+        l.exits().await;
+        l.app.update_status();
+        l.wait_for_start().await;
+        assert_eq!(l.app.status_message, "Pin not sent");
+    }
+
+    #[tokio::test]
+    async fn the_newest_failure_is_the_one_that_stays() {
+        let mut l = Loop::new();
+        l.app.status_message = "Pin not sent".to_string();
+        l.exits().await;
+        l.app.status_message = "Vote not sent".to_string();
+        l.wait_for_start().await;
+        assert_eq!(l.app.status_message, "Vote not sent");
+        l.exits().await;
+        l.wait_for_start().await;
+        l.answers().await;
+        assert_eq!(l.app.status_message, "Vote not sent");
+        // Seen and gone: nothing brings it back.
+        l.app.update_status();
+        l.exits().await;
+        l.wait_for_start().await;
+        assert_eq!(l.app.notice(), None);
+    }
+
+    /// The hint to check the link is wrong once signal-cli has said why it
+    /// stopped (#918).
+    #[tokio::test]
+    async fn the_slow_sync_hint_does_not_come_back() {
+        let mut l = Loop::new();
+        l.app.status_message = SLOW_SYNC_HINT.to_string();
+        l.exits().await;
+        l.wait_for_start().await;
+        assert_eq!(l.app.notice(), None);
+    }
+
+    /// A restart settles what the old process left unanswered, once, and
+    /// nothing that the new one was asked (#916).
+    #[tokio::test]
+    async fn a_restart_fails_only_what_the_old_process_was_asked() {
+        let ask = |l: &mut Loop, id: &str| {
+            let report = Undo::Report {
+                waiting: None,
+                done: format!("{id} done"),
+                failed: format!("{id} not done"),
+            };
+            assert!(undo::settle(
+                &mut l.app,
+                Ok(SendToken::new(id)),
+                Some(report)
+            ));
+        };
+        let waiting = |l: &Loop| -> Vec<String> {
+            let undos = l.app.pending.undos.iter();
+            undos.map(|f| format!("{:?}", f.token)).collect()
+        };
+        for (worked, can_start) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut l = Loop::new();
+            if worked {
+                l.answers().await;
+            }
+            ask(&mut l, "old");
+            l.backend.reconnect_ok = can_start;
+            l.exits().await;
+            if !worked {
+                l.wait_for_start().await;
+            }
+            assert!(waiting(&l).is_empty(), "also when the start failed");
+            if !can_start {
+                l.backend.reconnect_ok = true;
+                l.wait_for_start().await;
+            }
+            assert_eq!(
+                l.app.status_message,
+                "old not done: the connection was lost"
+            );
+
+            ask(&mut l, "new");
+            l.after(30).await;
+            l.answers().await;
+            l.after(30).await;
+            assert_eq!(waiting(&l).len(), 1, "the new process still has it");
+            undo::finish(&mut l.app, &SendToken::new("new"), None);
+            assert_eq!(l.app.status_message, "new done");
+        }
     }
 
     #[tokio::test]

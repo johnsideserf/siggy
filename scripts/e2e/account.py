@@ -85,6 +85,12 @@ class Account:
         handler = getattr(self, f"_{method}", None)
         if handler is not None and failure is None:
             return handler(p)
+        if method in ("block", "unblock") and failure == "network":
+            # ManagerImpl.setContactsBlocked and setGroupsBlocked store it
+            # before they use the network, and BlockCommand says so.
+            handler(p)
+            reason = f"Failed to sync {method} to linked devices: Network unreachable"
+            raise java_exception("UnexpectedErrorException", reason)
         if command.offline == "results":
             return self._deliver(method, p, failure)
         if failure is not None:

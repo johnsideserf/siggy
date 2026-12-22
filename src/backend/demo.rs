@@ -2,12 +2,11 @@
 //!
 //! `--demo` runs the full UI against fixture data with no signal-cli
 //! involved: every outgoing [`SendRequest`] is swallowed, no events are ever
-//! produced, and there is no connection to lose or reconnect. This replaces
-//! the no-op arms of the retired `MessagingBackend::Demo` enum variant in
-//! `main.rs`, byte for byte.
+//! produced, and there is no connection to lose or reconnect.
 
 use crate::app::{App, SendRequest};
 use crate::config::Config;
+use crate::handlers::undo;
 
 use super::Backend;
 
@@ -18,13 +17,15 @@ impl Backend for DemoBackend {
         "demo"
     }
 
-    /// Demo mode swallows sends entirely; the composer's optimistic local
-    /// echo (added by the input handlers before dispatch) is all the user
-    /// sees, exactly as with the old enum's no-op arm. The profile editor has
-    /// no such echo, so it gets a message (#917).
+    /// Demo mode sends nothing: the composer's optimistic local echo (added
+    /// by the input handlers before dispatch) is all the user sees. Actions
+    /// that wait for an answer, such as a delete, work right away. The profile
+    /// editor has no echo either, so it gets a message (#917).
     async fn dispatch(&mut self, app: &mut App, req: SendRequest) {
         if matches!(req, SendRequest::UpdateProfile { .. }) {
             app.status_message = "Demo mode: the profile is not saved".to_string();
+        } else if let Some(undo) = undo::of(app, &req) {
+            undo::succeed(app, undo);
         }
     }
 
@@ -49,4 +50,34 @@ impl Backend for DemoBackend {
     }
 
     async fn resync_after_reconnect(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyCode;
+
+    /// Nothing answers in demo mode, so what waits for an answer (#916)
+    /// must not wait for ever.
+    #[tokio::test]
+    async fn a_delete_and_a_timer_work_at_once() {
+        let config_path = crate::test_support::test_tempdir().join("config.toml");
+        let db = crate::db::Database::open_in_memory().unwrap();
+        let mut app = App::new("+10000000000".to_string(), db, &config_path);
+        DemoBackend.startup(&mut app).await;
+        let conv_id = app.active_conversation.clone().unwrap();
+        let messages = &app.store.conversations[&conv_id].messages;
+        let own = messages.iter().position(|m| m.is_outgoing()).unwrap();
+
+        app.scroll.focused_index = Some(own);
+        let delete = app.handle_delete_confirm_key(KeyCode::Char('y')).unwrap();
+        DemoBackend.dispatch(&mut app, delete).await;
+        app.input.buffer = "/disappearing 1h".to_string();
+        let timer = app.handle_input().unwrap();
+        DemoBackend.dispatch(&mut app, timer).await;
+
+        let conv = &app.store.conversations[&conv_id];
+        assert!(conv.messages[own].is_deleted);
+        assert_eq!(conv.expiration_timer, 3600);
+    }
 }

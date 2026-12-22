@@ -710,7 +710,6 @@ fn track_sync_progress(app: &mut App, r: &ResolvedMessage) {
     }
     app.sync.message_count += 1;
     app.sync.last_message_time = Some(Instant::now());
-    app.status_message = format!("Syncing... ({} messages received)", app.sync.message_count);
     app.maybe_capture_sync_pin(&r.conv_id);
 }
 
@@ -1306,6 +1305,22 @@ fn handle_reaction(
     // reaction sent from here (`prepare_reaction_send_emoji`), so one
     // reaction per user holds across devices (#854).
     let db_sender = if is_self { OUTGOING_SENDER } else { sender };
+    if is_self {
+        super::undo::changed_elsewhere(app, |undo, store| {
+            if let Undo::Reaction {
+                conv_id: conv,
+                target_author: author,
+                target_timestamp: ts,
+                previous,
+            } = undo
+                && conv == conv_id
+                && *ts == target_timestamp
+                && store.same_account(author, target_author)
+            {
+                *previous = (!is_remove).then(|| emoji.to_string());
+            }
+        });
+    }
     if is_remove {
         app.db_warn_visible(
             app.db
@@ -1526,6 +1541,22 @@ fn delete_for_me_matches_exactly(
     })
 }
 
+/// Pin or unpin the message at `timestamp`: every row of it (text and
+/// attachments), in memory as in the DB.
+pub(super) fn set_pinned(app: &mut App, conv_id: &str, timestamp: i64, pinned: bool) {
+    if let Some(conv) = app.store.conversations.get_mut(conv_id) {
+        for m in &mut conv.messages {
+            if m.timestamp_ms == timestamp && !m.is_system {
+                m.is_pinned = pinned;
+            }
+        }
+    }
+    app.db_warn_visible(
+        app.db.set_message_pinned(conv_id, timestamp, pinned),
+        "set_message_pinned",
+    );
+}
+
 fn handle_pin_received(
     app: &mut App,
     conv_id: &str,
@@ -1536,16 +1567,23 @@ fn handle_pin_received(
     // A pin targets a message, so without a conversation there is nothing
     // to pin, and no conversation to create (#887; the system row below
     // creates none either since #892).
-    let Some(conv) = app.store.conversations.get_mut(conv_id) else {
+    if !app.store.conversations.contains_key(conv_id) {
         return;
-    };
-    if let Some(idx) = conv.find_msg_idx(target_timestamp) {
-        conv.messages[idx].is_pinned = pinned;
     }
-    app.db_warn_visible(
-        app.db.set_message_pinned(conv_id, target_timestamp, pinned),
-        "set_message_pinned",
-    );
+    set_pinned(app, conv_id, target_timestamp, pinned);
+    super::undo::changed_elsewhere(app, |undo, _| {
+        if let Undo::Pin {
+            conv_id: conv,
+            target_timestamp: ts,
+            previous,
+            ..
+        } = undo
+            && conv == conv_id
+            && *ts == target_timestamp
+        {
+            *previous = pinned;
+        }
+    });
     // Insert system message — resolve sender to display name
     let sender_display = if sender == app.account {
         "you".to_string()
@@ -1605,32 +1643,34 @@ pub(super) fn own_poll_vote(app: &App, conv_id: &str, poll_timestamp: i64) -> Op
 /// older vote that arrived late.
 fn handle_poll_vote(app: &mut App, conv_id: &str, poll_timestamp: i64, vote: PollVote) {
     let stored = stored_poll_vote(app, conv_id, poll_timestamp, &vote.voter);
-    if stored.is_none_or(|s| s.vote_count <= vote.vote_count) {
+    let shows = stored.is_none_or(|s| s.vote_count <= vote.vote_count);
+    if vote.voter == app.account {
+        // From another device. Votes on their way from here fall back to
+        // it, unless it is older than what they fall back to already.
+        let mut older_only = !shows;
+        super::undo::changed_elsewhere(app, |undo, _| {
+            if let Undo::PollVote {
+                conv_id: conv,
+                poll_timestamp: ts,
+                sent,
+                previous,
+            } = undo
+                && conv == conv_id
+                && *ts == poll_timestamp
+                && (shows
+                    || older_only
+                        && vote.vote_count < sent.vote_count
+                        && previous
+                            .as_ref()
+                            .is_none_or(|p| p.vote_count <= vote.vote_count))
+            {
+                *previous = Some(vote.clone());
+                older_only = false;
+            }
+        });
+    }
+    if shows {
         store_poll_vote(app, conv_id, poll_timestamp, vote);
-        return;
-    }
-    // Older than a vote of ours that is still on its way: what to fall
-    // back to if that one fails.
-    if vote.voter != app.account {
-        return;
-    }
-    for undo in app.pending.undos.values_mut() {
-        let Undo::PollVote {
-            conv_id: conv,
-            poll_timestamp: ts,
-            sent,
-            previous,
-        } = undo;
-        if conv == conv_id
-            && *ts == poll_timestamp
-            && vote.vote_count < sent.vote_count
-            && previous
-                .as_ref()
-                .is_none_or(|p| p.vote_count <= vote.vote_count)
-        {
-            *previous = Some(vote);
-            return;
-        }
     }
 }
 
@@ -1651,21 +1691,39 @@ pub(super) fn store_poll_vote(app: &mut App, conv_id: &str, poll_timestamp: i64,
     }
 }
 
-fn handle_poll_terminated(app: &mut App, conv_id: &str, target_timestamp: i64) {
+/// End a poll, or open it again. Returns false if none is stored there.
+pub(crate) fn set_poll_closed(app: &mut App, conv_id: &str, timestamp: i64, closed: bool) -> bool {
     if let Some(conv) = app.store.conversations.get_mut(conv_id)
-        && let Some(msg) = conv.poll_at_mut(target_timestamp)
+        && let Some(msg) = conv.poll_at_mut(timestamp)
         && let Some(ref mut poll) = msg.poll_data
     {
-        poll.closed = true;
+        poll.closed = closed;
     }
-    let closed = app.db.close_poll(conv_id, target_timestamp);
-    if matches!(closed, Ok(false)) {
+    let stored = app.db.set_poll_closed(conv_id, timestamp, closed);
+    let missing = matches!(stored, Ok(false));
+    app.db_warn_visible(stored, "set_poll_closed");
+    !missing
+}
+
+fn handle_poll_terminated(app: &mut App, conv_id: &str, target_timestamp: i64) {
+    super::undo::changed_elsewhere(app, |undo, _| {
+        if let Undo::PollEnd {
+            conv_id: conv,
+            poll_timestamp,
+            previous,
+        } = undo
+            && conv == conv_id
+            && *poll_timestamp == target_timestamp
+        {
+            *previous = true;
+        }
+    });
+    if !set_poll_closed(app, conv_id, target_timestamp, true) {
         crate::debug_log::logf(format_args!(
             "poll end: poll not stored, kept for later: ts={target_timestamp}"
         ));
         app.pending.keep_poll_end(conv_id, target_timestamp);
     }
-    app.db_warn_visible(closed, "close_poll");
 }
 
 /// Where the message a read sync names is stored (#914).

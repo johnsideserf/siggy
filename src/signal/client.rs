@@ -348,14 +348,14 @@ impl SignalClient {
         recipient: &str,
         is_group: bool,
         target_timestamp: i64,
-    ) -> Result<()> {
+    ) -> Result<SendToken> {
         let mut params = serde_json::json!({
             "targetTimestamp": target_timestamp,
             "account": self.account,
         });
         Self::set_target(&mut params, recipient, is_group);
-        self.send_rpc("remoteDelete", params).await?;
-        Ok(())
+        let id = self.send_rpc("remoteDelete", params).await?;
+        Ok(SendToken::new(id))
     }
 
     pub async fn send_pin_message(
@@ -365,7 +365,7 @@ impl SignalClient {
         target_author: &str,
         target_timestamp: i64,
         pin_duration: i64,
-    ) -> Result<()> {
+    ) -> Result<SendToken> {
         let mut params = serde_json::json!({
             "targetAuthor": target_author,
             "targetTimestamp": target_timestamp,
@@ -373,8 +373,8 @@ impl SignalClient {
             "account": self.account,
         });
         Self::set_target(&mut params, recipient, is_group);
-        self.send_rpc("sendPinMessage", params).await?;
-        Ok(())
+        let id = self.send_rpc("sendPinMessage", params).await?;
+        Ok(SendToken::new(id))
     }
 
     pub async fn send_unpin_message(
@@ -383,7 +383,7 @@ impl SignalClient {
         is_group: bool,
         target_author: &str,
         target_timestamp: i64,
-    ) -> Result<()> {
+    ) -> Result<SendToken> {
         let mut params = serde_json::json!({
             "targetAuthor": target_author,
             "targetTimestamp": target_timestamp,
@@ -391,8 +391,8 @@ impl SignalClient {
             "account": self.account,
         });
         Self::set_target(&mut params, recipient, is_group);
-        self.send_rpc("sendUnpinMessage", params).await?;
-        Ok(())
+        let id = self.send_rpc("sendUnpinMessage", params).await?;
+        Ok(SendToken::new(id))
     }
 
     pub async fn list_groups(&self) -> Result<()> {
@@ -466,7 +466,7 @@ impl SignalClient {
         target_author: &str,
         target_timestamp: i64,
         remove: bool,
-    ) -> Result<()> {
+    ) -> Result<SendToken> {
         let params = build_send_reaction_params(
             &self.account,
             recipient,
@@ -476,8 +476,8 @@ impl SignalClient {
             target_timestamp,
             remove,
         );
-        self.send_rpc("sendReaction", params).await?;
-        Ok(())
+        let id = self.send_rpc("sendReaction", params).await?;
+        Ok(SendToken::new(id))
     }
 
     pub async fn send_typing(&self, recipient: &str, is_group: bool, stop: bool) -> Result<()> {
@@ -507,14 +507,14 @@ impl SignalClient {
         recipient: &str,
         is_group: bool,
         response_type: &str,
-    ) -> Result<()> {
+    ) -> Result<SendToken> {
         let mut params = serde_json::json!({
             "type": response_type,
             "account": self.account,
         });
         Self::set_target(&mut params, recipient, is_group);
-        self.send_rpc("sendMessageRequestResponse", params).await?;
-        Ok(())
+        let id = self.send_rpc("sendMessageRequestResponse", params).await?;
+        Ok(SendToken::new(id))
     }
 
     /// Set the disappearing message timer for a 1:1 contact.
@@ -522,14 +522,14 @@ impl SignalClient {
         &self,
         recipient: &str,
         seconds: i64,
-    ) -> Result<()> {
+    ) -> Result<SendToken> {
         let params = build_update_contact_expiration_params(&self.account, recipient, seconds);
-        self.send_rpc("updateContact", params).await?;
-        Ok(())
+        let id = self.send_rpc("updateContact", params).await?;
+        Ok(SendToken::new(id))
     }
 
     /// Create a new group with the given name (optionally with initial members).
-    pub async fn create_group(&self, name: &str, members: &[String]) -> Result<()> {
+    pub async fn create_group(&self, name: &str, members: &[String]) -> Result<SendToken> {
         let mut params = serde_json::json!({
             "name": name,
             "account": self.account,
@@ -537,41 +537,45 @@ impl SignalClient {
         if !members.is_empty() {
             params["members"] = serde_json::json!(members);
         }
-        self.send_rpc("updateGroup", params).await?;
-        Ok(())
+        let id = self.send_rpc("updateGroup", params).await?;
+        Ok(SendToken::new(id))
     }
 
     /// Add members to an existing group.
-    pub async fn add_group_members(&self, group_id: &str, members: &[String]) -> Result<()> {
+    pub async fn add_group_members(&self, group_id: &str, members: &[String]) -> Result<SendToken> {
         let params = serde_json::json!({
             "groupId": group_id,
             "members": members,
             "account": self.account,
         });
-        self.send_rpc("updateGroup", params).await?;
-        Ok(())
+        let id = self.send_rpc("updateGroup", params).await?;
+        Ok(SendToken::new(id))
     }
 
     /// Remove members from an existing group.
-    pub async fn remove_group_members(&self, group_id: &str, members: &[String]) -> Result<()> {
+    pub async fn remove_group_members(
+        &self,
+        group_id: &str,
+        members: &[String],
+    ) -> Result<SendToken> {
         let params = serde_json::json!({
             "groupId": group_id,
             "removeMembers": members,
             "account": self.account,
         });
-        self.send_rpc("updateGroup", params).await?;
-        Ok(())
+        let id = self.send_rpc("updateGroup", params).await?;
+        Ok(SendToken::new(id))
     }
 
     /// Rename an existing group.
-    pub async fn rename_group(&self, group_id: &str, name: &str) -> Result<()> {
+    pub async fn rename_group(&self, group_id: &str, name: &str) -> Result<SendToken> {
         let params = serde_json::json!({
             "groupId": group_id,
             "name": name,
             "account": self.account,
         });
-        self.send_rpc("updateGroup", params).await?;
-        Ok(())
+        let id = self.send_rpc("updateGroup", params).await?;
+        Ok(SendToken::new(id))
     }
 
     /// Ask for our own profile. signal-cli fetches it from the server, and
@@ -605,38 +609,42 @@ impl SignalClient {
     }
 
     /// Block a contact or group.
-    pub async fn block_contact(&self, recipient: &str, is_group: bool) -> Result<()> {
+    pub async fn block_contact(&self, recipient: &str, is_group: bool) -> Result<SendToken> {
         let params = build_block_params(&self.account, recipient, is_group);
-        self.send_rpc("block", params).await?;
-        Ok(())
+        let id = self.send_rpc("block", params).await?;
+        Ok(SendToken::new(id))
     }
 
     /// Unblock a contact or group.
-    pub async fn unblock_contact(&self, recipient: &str, is_group: bool) -> Result<()> {
+    pub async fn unblock_contact(&self, recipient: &str, is_group: bool) -> Result<SendToken> {
         let params = build_block_params(&self.account, recipient, is_group);
-        self.send_rpc("unblock", params).await?;
-        Ok(())
+        let id = self.send_rpc("unblock", params).await?;
+        Ok(SendToken::new(id))
     }
 
     /// Leave (quit) a group.
-    pub async fn quit_group(&self, group_id: &str) -> Result<()> {
+    pub async fn quit_group(&self, group_id: &str) -> Result<SendToken> {
         let params = serde_json::json!({
             "groupId": group_id,
             "account": self.account,
         });
-        self.send_rpc("quitGroup", params).await?;
-        Ok(())
+        let id = self.send_rpc("quitGroup", params).await?;
+        Ok(SendToken::new(id))
     }
 
     /// Set the disappearing message timer for a group.
-    pub async fn send_update_group_expiration(&self, group_id: &str, seconds: i64) -> Result<()> {
+    pub async fn send_update_group_expiration(
+        &self,
+        group_id: &str,
+        seconds: i64,
+    ) -> Result<SendToken> {
         let params = serde_json::json!({
             "groupId": group_id,
             "expiration": seconds,
             "account": self.account,
         });
-        self.send_rpc("updateGroup", params).await?;
-        Ok(())
+        let id = self.send_rpc("updateGroup", params).await?;
+        Ok(SendToken::new(id))
     }
 
     pub async fn send_poll_create(
@@ -696,14 +704,14 @@ impl SignalClient {
         recipient: &str,
         is_group: bool,
         poll_timestamp: i64,
-    ) -> Result<()> {
+    ) -> Result<SendToken> {
         let mut params = serde_json::json!({
             "pollTimestamp": poll_timestamp,
             "account": self.account,
         });
         Self::set_target(&mut params, recipient, is_group);
-        self.send_rpc("sendPollTerminate", params).await?;
-        Ok(())
+        let id = self.send_rpc("sendPollTerminate", params).await?;
+        Ok(SendToken::new(id))
     }
 
     /// Returns accumulated stderr output from the signal-cli process.
@@ -834,7 +842,22 @@ fn build_block_params(account: &str, recipient: &str, is_group: bool) -> serde_j
 /// always ends in a `RequestFinished`, so the change made here is either kept
 /// or undone.
 fn is_undoable(method: &str) -> bool {
-    matches!(method, "sendPollVote" | "updateProfile")
+    matches!(
+        method,
+        "sendPollVote"
+            | "sendPollTerminate"
+            | "sendReaction"
+            | "sendPinMessage"
+            | "sendUnpinMessage"
+            | "remoteDelete"
+            | "updateContact"
+            | "updateGroup"
+            | "quitGroup"
+            | "block"
+            | "unblock"
+            | "sendMessageRequestResponse"
+            | "updateProfile"
+    )
 }
 
 /// Drain `pending` and turn every tracked send method (`send` / `sendPollCreate`,

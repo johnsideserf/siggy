@@ -1,76 +1,486 @@
-//! Undoing a change made here when the request that carried it fails (#912).
+//! What a request changes on this device, once its outcome is known (#912,
+//! #916).
 //!
-//! Some actions show their result at once, before signal-cli has answered.
-//! Such a request carries an [`Undo`] with the value it replaced. The
-//! backend's dispatch files it under the request's token ([`track`]), and
-//! the request's `RequestFinished` drops or applies it ([`finish`]). A
-//! request that can't go out at all is undone right away ([`undo`]).
+//! Small changes show at once and are undone if the request fails. What
+//! could lose something (a delete, a disappearing timer, leaving a group)
+//! waits until it has worked, and so do the texts that report a success.
+//! [`Undo`] lists which is which.
+//!
+//! The backend's dispatch makes a request's [`Undo`] ([`of`]) and files it
+//! under the request's token ([`settle`]); its `RequestFinished` then
+//! settles it ([`finish`]). A request that never leaves is a failure right
+//! away.
+//!
+//! Several changes of the same thing can be on their way at once, and the
+//! answers come in any order. What shows in the end is the last one that
+//! worked, or a change made elsewhere since ([`changed_elsewhere`]).
 
-use crate::app::App;
-use crate::conversation_store::db_warn;
-use crate::domain::Undo;
-use crate::signal::types::SendToken;
+use std::mem::{Discriminant, discriminant};
 
-use super::signal::{SignalCliHint, own_poll_vote, store_poll_vote};
+use chrono::Utc;
 
-/// Remember how to undo the request `token`, which is on its way.
-// No request the native engine can send carries an undo yet.
-#[cfg_attr(feature = "native-backend", allow(dead_code))]
-pub(crate) fn track(app: &mut App, token: SendToken, undo: Undo) {
-    app.pending.undos.insert(token, undo);
+use crate::app::{App, OverlayKind, SendRequest};
+use crate::conversation_store::{Conversation, ConversationStore, db_warn};
+use crate::db::RowAuthor;
+use crate::domain::{InFlight, Undo};
+use crate::input;
+use crate::signal::types::{Reaction, SendToken};
+
+use super::keys::delete_message_locally;
+use super::signal::{
+    SignalCliHint, handle_system_message, set_pinned, set_poll_closed, store_poll_vote,
+};
+
+/// What `request` means here. `None` if its outcome changes nothing, or is
+/// tracked elsewhere (`PendingState::sends`).
+pub(crate) fn of(app: &App, request: &SendRequest) -> Option<Undo> {
+    let names = |ids: &[String]| {
+        let names: Vec<&str> = ids
+            .iter()
+            .map(|id| app.store.person_name(id).unwrap_or(id))
+            .collect();
+        names.join(", ")
+    };
+    Some(match request {
+        SendRequest::PollVote { undo, .. } => undo.clone(),
+        SendRequest::Reaction {
+            conv_id,
+            target_author,
+            target_timestamp,
+            previous,
+            ..
+        } => Undo::Reaction {
+            conv_id: conv_id.clone(),
+            target_author: target_author.clone(),
+            target_timestamp: *target_timestamp,
+            previous: previous.clone(),
+        },
+        SendRequest::Pin {
+            recipient,
+            target_timestamp,
+            ..
+        } => Undo::Pin {
+            conv_id: recipient.clone(),
+            target_timestamp: *target_timestamp,
+            pinned: true,
+            previous: false,
+        },
+        SendRequest::Unpin {
+            recipient,
+            target_timestamp,
+            ..
+        } => Undo::Pin {
+            conv_id: recipient.clone(),
+            target_timestamp: *target_timestamp,
+            pinned: false,
+            previous: true,
+        },
+        SendRequest::PollTerminate {
+            recipient,
+            poll_timestamp,
+            ..
+        } => Undo::PollEnd {
+            conv_id: recipient.clone(),
+            poll_timestamp: *poll_timestamp,
+            previous: false,
+        },
+        SendRequest::Block { recipient, .. } => Undo::Block {
+            conv_id: recipient.clone(),
+            blocked: true,
+            previous: false,
+        },
+        SendRequest::Unblock { recipient, .. } => Undo::Block {
+            conv_id: recipient.clone(),
+            blocked: false,
+            previous: true,
+        },
+        SendRequest::MessageRequestResponse {
+            recipient,
+            response_type,
+            ..
+        } => match response_type.as_str() {
+            "accept" => Undo::Accept {
+                conv_id: recipient.clone(),
+            },
+            // The chat is gone, as asked. This only tells our other devices.
+            "delete" => Undo::Report {
+                waiting: None,
+                done: input::message_request_status(response_type),
+                failed: "Deleted here, but your other devices were not told".to_string(),
+            },
+            _ => return None,
+        },
+        SendRequest::RemoteDelete {
+            recipient,
+            target_timestamp,
+            ..
+        } => Undo::Delete {
+            conv_id: recipient.clone(),
+            target_timestamp: *target_timestamp,
+        },
+        SendRequest::UpdateExpiration {
+            conv_id,
+            is_group,
+            seconds,
+        } => Undo::Timer {
+            conv_id: conv_id.clone(),
+            is_group: *is_group,
+            seconds: *seconds,
+            since: Utc::now().timestamp_millis(),
+        },
+        SendRequest::RenameGroup { group_id, name } => Undo::Rename {
+            group_id: group_id.clone(),
+            name: name.clone(),
+        },
+        SendRequest::LeaveGroup { group_id } => Undo::Leave {
+            group_id: group_id.clone(),
+        },
+        SendRequest::CreateGroup { name } => Undo::Report {
+            waiting: Some(format!("Creating group \"{name}\"...")),
+            done: format!("Created group \"{name}\""),
+            failed: format!("Group \"{name}\" not created"),
+        },
+        SendRequest::AddGroupMembers { members, .. } => Undo::Report {
+            waiting: Some(format!("Adding {}...", names(members))),
+            done: format!("Added {}", names(members)),
+            failed: format!("{} not added", names(members)),
+        },
+        SendRequest::RemoveGroupMembers { members, .. } => Undo::Report {
+            waiting: Some(format!("Removing {}...", names(members))),
+            done: format!("Removed {}", names(members)),
+            failed: format!("{} not removed", names(members)),
+        },
+        _ => return None,
+    })
 }
 
-/// The request `token` was answered: keep what it changed, or undo it.
+/// File `undo` until the request it belongs to is answered. A request that
+/// could not be `sent` has failed. Returns whether it is on its way.
+// The native engine reports no outcomes: it applies a change once the
+// request is queued.
+#[cfg_attr(feature = "native-backend", allow(dead_code))]
+pub(crate) fn settle(app: &mut App, sent: anyhow::Result<SendToken>, undo: Option<Undo>) -> bool {
+    let on_its_way = sent.is_ok();
+    let Some(undo) = undo else {
+        return on_its_way;
+    };
+    match sent {
+        Ok(token) => {
+            let waiting = match &undo {
+                Undo::Delete { .. } => Some("Deleting message for everyone...".to_string()),
+                Undo::Timer { .. } => Some("Setting disappearing messages...".to_string()),
+                Undo::Rename { .. } => Some("Renaming group...".to_string()),
+                Undo::Leave { .. } => Some("Leaving group...".to_string()),
+                Undo::Report { waiting, .. } => waiting.clone(),
+                _ => None,
+            };
+            if let Some(text) = waiting {
+                app.status_message = text;
+            }
+            app.pending.undos.push(InFlight {
+                token,
+                undo,
+                superseded: false,
+            });
+        }
+        Err(e) => {
+            let text = failed_text(&undo);
+            revert(app, undo);
+            app.status_message = format!("{text}: {e}");
+        }
+    }
+    on_its_way
+}
+
+/// The request `token` was answered.
 pub(crate) fn finish(app: &mut App, token: &SendToken, error: Option<&str>) {
-    let tracked = app.pending.undos.remove(token);
-    let Some(error) = error else {
+    // The other hints are about incoming messages.
+    let error = error.map(|text| match SignalCliHint::classify(text) {
+        Some(hint @ SignalCliHint::Outdated) => hint.message(),
+        _ => text,
+    });
+    let undos = &mut app.pending.undos;
+    let Some(at) = undos.iter().position(|f| f.token == *token) else {
+        if let Some(reason) = error {
+            app.status_message = format!("error: {reason}");
+        }
         return;
     };
-    // The other hints are about incoming messages.
-    let reason = match SignalCliHint::classify(error) {
-        Some(hint @ SignalCliHint::Outdated) => hint.message(),
-        _ => error,
+    let InFlight {
+        undo, superseded, ..
+    } = undos.remove(at);
+
+    let Some(reason) = error else {
+        supersede(&mut undos[..at], &undo);
+        // Both of two pins get their line in the chat.
+        if !superseded || matches!(undo, Undo::Pin { .. }) {
+            succeed(app, undo);
+        }
+        return;
     };
-    match tracked {
-        Some(change) => undo(app, change, reason),
-        None => app.status_message = format!("error: {reason}"),
+    // signal-cli stores a block before it uses the network, and keeps it if
+    // that fails (ManagerImpl.setContactsBlocked, BlockCommand).
+    if let Undo::Block { blocked, .. } = undo
+        && reason.starts_with("Failed to sync ")
+    {
+        supersede(&mut undos[..at], &undo);
+        let done = if blocked { "Blocked" } else { "Unblocked" };
+        app.status_message = format!("{done}, but your other devices were not told: {reason}");
+        return;
+    }
+
+    let mut text = failed_text(&undo);
+    let later = undos[at..].iter_mut().find(|f| same_target(&f.undo, &undo));
+    if superseded || later.is_some() {
+        if let Undo::PollVote { .. } = undo {
+            text = "An earlier vote was not sent".to_string();
+        }
+        if let Some(later) = later {
+            hand_down(undo, &mut later.undo);
+        }
+    } else {
+        revert(app, undo);
+    }
+    app.status_message = format!("{text}: {reason}");
+}
+
+/// No answer will come any more for what is still on its way.
+pub(crate) fn fail_all(app: &mut App, reason: &str) {
+    while let Some(first) = app.pending.undos.first() {
+        let token = first.token.clone();
+        finish(app, &token, Some(reason));
     }
 }
 
-/// Put back what a failed request changed, and say so.
-pub(crate) fn undo(app: &mut App, change: Undo, reason: &str) {
-    match change {
+/// Something changed on another device, or by someone else: `update` sees
+/// every change on its way, to correct what it would put back.
+pub(super) fn changed_elsewhere(
+    app: &mut App,
+    mut update: impl FnMut(&mut Undo, &ConversationStore),
+) {
+    for in_flight in &mut app.pending.undos {
+        update(&mut in_flight.undo, &app.store);
+    }
+}
+
+/// The request worked: do what waited for that, and say so.
+pub(crate) fn succeed(app: &mut App, undo: Undo) {
+    let done = match &undo {
+        Undo::Accept { .. } => Some(input::message_request_status("accept")),
+        Undo::Delete { .. } => Some("Message deleted for everyone".to_string()),
+        Undo::Timer { seconds, .. } => Some(input::disappearing_status(*seconds)),
+        Undo::Rename { name, .. } => Some(format!("Renamed group to \"{name}\"")),
+        Undo::Leave { group_id } => {
+            let conv = app.store.conversations.get(group_id);
+            let name = conv.map_or(group_id, |c| &c.name);
+            Some(format!("Left group \"{name}\""))
+        }
+        Undo::Report { done, .. } => Some(done.clone()),
+        _ => None,
+    };
+    apply(app, undo);
+    if let Some(text) = done {
+        app.status_message = text;
+    }
+}
+
+/// Do what waited for the request to work.
+pub(crate) fn apply(app: &mut App, undo: Undo) {
+    match undo {
+        Undo::Pin {
+            conv_id, pinned, ..
+        } => {
+            let action = if pinned { "pinned" } else { "unpinned" };
+            let body = format!("you {action} a message");
+            let now = Utc::now();
+            handle_system_message(app, &conv_id, &body, now, now.timestamp_millis());
+        }
+        Undo::Delete {
+            conv_id,
+            target_timestamp,
+        } => delete_message_locally(app, &conv_id, target_timestamp, &RowAuthor::Me),
+        Undo::Timer {
+            conv_id,
+            is_group,
+            seconds,
+            since,
+        } => set_timer(app, &conv_id, is_group, seconds, since),
+        Undo::Rename { group_id, name } => {
+            if let Some(conv) = app.store.conversations.get_mut(&group_id) {
+                conv.name = name.clone();
+                db_warn(
+                    app.db.upsert_conversation(&group_id, &name, true),
+                    "upsert_conversation",
+                );
+                app.store.contact_names.insert(group_id, name);
+            }
+        }
+        Undo::Leave { group_id } => {
+            app.store.conversations.remove(&group_id);
+            app.store.conversation_order.retain(|id| id != &group_id);
+            app.store.groups.remove(&group_id);
+            if app.active_conversation.as_ref() == Some(&group_id) {
+                app.active_conversation = None;
+            }
+        }
+        Undo::PollVote { .. }
+        | Undo::Reaction { .. }
+        | Undo::PollEnd { .. }
+        | Undo::Block { .. }
+        | Undo::Accept { .. }
+        | Undo::Report { .. } => {}
+    }
+}
+
+/// Put back what the request changed here before it went out.
+pub(crate) fn revert(app: &mut App, undo: Undo) {
+    let deleted_meanwhile = |id: &str| !app.store.conversations.contains_key(id);
+    if target(&undo).is_none_or(|(_, conv_id, ..)| deleted_meanwhile(conv_id)) {
+        return;
+    }
+    match undo {
         Undo::PollVote {
             conv_id,
             poll_timestamp,
             sent,
             previous,
+        } => match previous {
+            Some(vote) => store_poll_vote(app, &conv_id, poll_timestamp, vote),
+            None => remove_poll_vote(app, &conv_id, poll_timestamp, &sent.voter),
+        },
+        Undo::Reaction {
+            conv_id,
+            target_author,
+            target_timestamp,
+            previous,
+        } => set_own_reaction(app, &conv_id, &target_author, target_timestamp, previous),
+        Undo::Pin {
+            conv_id,
+            target_timestamp,
+            previous,
+            ..
+        } => set_pinned(app, &conv_id, target_timestamp, previous),
+        Undo::PollEnd {
+            conv_id,
+            poll_timestamp,
+            previous,
         } => {
-            if own_poll_vote(app, &conv_id, poll_timestamp).as_ref() == Some(&sent) {
-                match previous {
-                    Some(vote) => store_poll_vote(app, &conv_id, poll_timestamp, vote),
-                    None => remove_poll_vote(app, &conv_id, poll_timestamp, &sent.voter),
-                }
-                app.status_message = format!("Vote not sent, so it was undone: {reason}");
+            set_poll_closed(app, &conv_id, poll_timestamp, previous);
+        }
+        Undo::Block {
+            conv_id, previous, ..
+        } => {
+            db_warn(app.db.set_blocked(&conv_id, previous), "set_blocked");
+            if previous {
+                app.blocked.conversations.insert(conv_id);
+            } else {
+                app.blocked.conversations.remove(&conv_id);
+            }
+        }
+        Undo::Accept { conv_id } => {
+            // The contact list has accepted them meanwhile.
+            if app.store.contact_names.contains_key(&conv_id) {
                 return;
             }
-            // A newer vote is showing. If it is one of ours still on its
-            // way, it must not fall back to the one that just failed.
-            for later in app.pending.undos.values_mut() {
-                let Undo::PollVote {
-                    conv_id: conv,
-                    poll_timestamp: ts,
-                    previous: fallback,
-                    ..
-                } = later;
-                if *conv == conv_id && *ts == poll_timestamp && fallback.as_ref() == Some(&sent) {
-                    *fallback = previous;
-                    break;
-                }
+            if let Some(conv) = app.store.conversations.get_mut(&conv_id) {
+                conv.accepted = false;
             }
-            app.status_message = format!("An earlier vote was not sent: {reason}");
+            db_warn(app.db.update_accepted(&conv_id, false), "update_accepted");
+            if app.active_conversation.as_ref() == Some(&conv_id) {
+                app.try_open_overlay(OverlayKind::MessageRequest);
+            }
         }
+        Undo::Delete { .. }
+        | Undo::Timer { .. }
+        | Undo::Rename { .. }
+        | Undo::Leave { .. }
+        | Undo::Report { .. } => {}
     }
+}
+
+/// What a change is about: kind, conversation, message author (where one
+/// millisecond can hold two people's messages) and timestamp.
+fn target(undo: &Undo) -> Option<(Discriminant<Undo>, &str, &str, i64)> {
+    let (conv_id, author, timestamp) = match undo {
+        Undo::PollVote {
+            conv_id,
+            poll_timestamp,
+            ..
+        }
+        | Undo::PollEnd {
+            conv_id,
+            poll_timestamp,
+            ..
+        } => (conv_id, "", *poll_timestamp),
+        Undo::Reaction {
+            conv_id,
+            target_author,
+            target_timestamp,
+            ..
+        } => (conv_id, target_author.as_str(), *target_timestamp),
+        Undo::Pin {
+            conv_id,
+            target_timestamp,
+            ..
+        }
+        | Undo::Delete {
+            conv_id,
+            target_timestamp,
+        } => (conv_id, "", *target_timestamp),
+        Undo::Block { conv_id, .. } | Undo::Accept { conv_id } | Undo::Timer { conv_id, .. } => {
+            (conv_id, "", 0)
+        }
+        Undo::Rename { group_id, .. } | Undo::Leave { group_id } => (group_id, "", 0),
+        Undo::Report { .. } => return None,
+    };
+    Some((discriminant(undo), conv_id, author, timestamp))
+}
+
+fn same_target(a: &Undo, b: &Undo) -> bool {
+    target(a).is_some_and(|t| target(b) == Some(t))
+}
+
+/// `undo` has worked, so the outcome of `earlier` ones no longer shows.
+fn supersede(earlier: &mut [InFlight], undo: &Undo) {
+    for in_flight in earlier {
+        in_flight.superseded |= same_target(&in_flight.undo, undo);
+    }
+}
+
+/// `failed` came before `later`, which replaced it here: if that fails too,
+/// it must put back what was there before both.
+fn hand_down(failed: Undo, later: &mut Undo) {
+    match (failed, later) {
+        (Undo::PollVote { previous, .. }, Undo::PollVote { previous: slot, .. }) => {
+            *slot = previous;
+        }
+        (Undo::Reaction { previous, .. }, Undo::Reaction { previous: slot, .. }) => {
+            *slot = previous;
+        }
+        (Undo::Pin { previous, .. }, Undo::Pin { previous: slot, .. })
+        | (Undo::PollEnd { previous, .. }, Undo::PollEnd { previous: slot, .. })
+        | (Undo::Block { previous, .. }, Undo::Block { previous: slot, .. }) => *slot = previous,
+        _ => {}
+    }
+}
+
+fn failed_text(undo: &Undo) -> String {
+    match undo {
+        Undo::PollVote { .. } => "Vote not sent, so it was undone",
+        Undo::Reaction { .. } => "Reaction not sent",
+        Undo::Pin { pinned: true, .. } => "Message not pinned",
+        Undo::Pin { .. } => "Message not unpinned",
+        Undo::PollEnd { .. } => "Poll not ended",
+        Undo::Block { blocked: true, .. } => "Not blocked",
+        Undo::Block { .. } => "Not unblocked",
+        Undo::Accept { .. } => "Message request not accepted",
+        Undo::Delete { .. } => "Message not deleted",
+        Undo::Timer { .. } => "Disappearing messages not changed",
+        Undo::Rename { .. } => "Group not renamed",
+        Undo::Leave { .. } => "Group not left",
+        Undo::Report { failed, .. } => failed,
+    }
+    .to_string()
 }
 
 fn remove_poll_vote(app: &mut App, conv_id: &str, poll_timestamp: i64, voter: &str) {
@@ -82,5 +492,101 @@ fn remove_poll_vote(app: &mut App, conv_id: &str, poll_timestamp: i64, voter: &s
     db_warn(
         app.db.delete_poll_vote(conv_id, poll_timestamp, voter),
         "delete_poll_vote",
+    );
+}
+
+/// Our reaction on a message is `emoji` again, or gone. A message can have
+/// several rows (text and attachments), and the user reacts on any of them.
+fn set_own_reaction(
+    app: &mut App,
+    conv_id: &str,
+    target_author: &str,
+    timestamp: i64,
+    emoji: Option<String>,
+) {
+    let mut rows: Vec<usize> = Vec::new();
+    if let Some(conv) = app.store.conversations.get(conv_id) {
+        for (i, m) in conv.messages.iter().enumerate() {
+            if m.timestamp_ms == timestamp && !m.is_system && !m.is_deleted {
+                let author = app.store.message_author_id(conv_id, m, &app.account);
+                if author.as_deref() == Some(target_author) {
+                    rows.push(i);
+                }
+            }
+        }
+    }
+    if let Some(conv) = app.store.conversations.get_mut(conv_id) {
+        let own = |i: usize, conv: &Conversation| {
+            let reactions = &conv.messages[i].reactions;
+            reactions.iter().position(|r| r.is_from_me())
+        };
+        let shown = rows.iter().find_map(|&i| Some((i, own(i, conv)?)));
+        match (shown, &emoji) {
+            (Some((row, at)), Some(emoji)) => {
+                conv.messages[row].reactions[at].emoji = emoji.clone();
+            }
+            (Some((row, at)), None) => {
+                conv.messages[row].reactions.remove(at);
+            }
+            (None, Some(emoji)) => {
+                if let Some(&row) = rows.last() {
+                    conv.messages[row].reactions.push(Reaction {
+                        emoji: emoji.clone(),
+                        sender: "you".to_string(),
+                    });
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    let stored = match &emoji {
+        Some(emoji) => app
+            .db
+            .upsert_reaction(conv_id, timestamp, target_author, "you", emoji),
+        None => app
+            .db
+            .remove_reaction(conv_id, timestamp, target_author, "you"),
+    };
+    db_warn(stored, "set_own_reaction");
+}
+
+/// The chat's disappearing timer is `seconds` now.
+///
+/// Messages sent from here since it was asked for show the old timer. In a
+/// group they went out with it: signal-cli changes a group's timer when the
+/// server has it (GroupHelper.updateGroup). A contact's it stores before it
+/// sends the change (ManagerImpl.setExpirationTimer), so those already went
+/// out with the new one.
+fn set_timer(app: &mut App, conv_id: &str, is_group: bool, seconds: i64, since: i64) {
+    let Some(conv) = app.store.conversations.get_mut(conv_id) else {
+        return;
+    };
+    let old = std::mem::replace(&mut conv.expiration_timer, seconds);
+    let mut changed = 0;
+    if !is_group && old != seconds {
+        for m in &mut conv.messages {
+            if m.timestamp_ms >= since
+                && m.is_outgoing()
+                && !m.is_system
+                && m.expires_in_seconds == old
+            {
+                m.expires_in_seconds = seconds;
+                m.expiration_start_ms = if seconds > 0 { m.timestamp_ms } else { 0 };
+                changed += 1;
+            }
+        }
+        if old == 0 {
+            app.expiring_msg_count += changed;
+        } else if seconds == 0 {
+            app.expiring_msg_count = app.expiring_msg_count.saturating_sub(changed);
+        }
+        app.db_warn_visible(
+            app.db.change_sent_timer(conv_id, since, old, seconds),
+            "change_sent_timer",
+        );
+    }
+    app.db_warn_visible(
+        app.db.update_expiration_timer(conv_id, seconds),
+        "update_expiration_timer",
     );
 }

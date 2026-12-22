@@ -1873,9 +1873,7 @@ async fn run_app<B: backend::Backend>(
                     None | Some(domain::EngineStart::First)
                 )
             {
-                app.status_message =
-                    "Sync is taking longer than expected. Run siggy --check to verify your link."
-                        .to_string();
+                app.status_message = backend::reconnect::SLOW_SYNC_HINT.to_string();
             }
             needs_redraw = true;
         }

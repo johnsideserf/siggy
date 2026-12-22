@@ -1039,19 +1039,12 @@ fn set_disappearing(app: &mut App, duration_str: String) -> Option<SendRequest> 
         .map(|c| c.is_group)
         .unwrap_or(false);
     // KTD-10 (#643 U16): a group's timer changes only through a GroupChange,
-    // which is group admin. Gate BEFORE the local write so the timer never
-    // shows something that did not happen on the wire.
+    // which is group admin.
     if is_group && app.group_menu.admin_gated {
         app.status_message = GROUP_TIMER_GATED.to_string();
         return None;
     }
-    if let Some(conv) = app.store.conversations.get_mut(&conv_id) {
-        conv.expiration_timer = seconds;
-    }
-    app.db_warn_visible(
-        app.db.update_expiration_timer(&conv_id, seconds),
-        "update_expiration_timer",
-    );
+    // The old timer stays until the request has worked (`handlers::undo`).
     Some(SendRequest::UpdateExpiration {
         conv_id,
         is_group,
