@@ -14,12 +14,13 @@ use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEven
 
 use crate::app::{
     ActionMenuHint, App, GroupMenuHint, GroupMenuState, InputMode, OverlayKind, PIN_DURATIONS,
-    PinPending, QUICK_REACTIONS, SETTINGS, SETTINGS_VISUAL_ORDER, SendRequest, floor_char_boundary,
-    is_in_rect,
+    QUICK_REACTIONS, SETTINGS, SETTINGS_VISUAL_ORDER, SendRequest, floor_char_boundary, is_in_rect,
 };
 use crate::autocomplete::AutocompleteMode;
 use crate::db::RowAuthor;
-use crate::domain::{EmojiPickerAction, EmojiPickerSource, PaletteItem, PollVotePending, Undo};
+use crate::domain::{
+    EmojiPickerAction, EmojiPickerSource, MessageTarget, PaletteItem, PollVotePending, Undo,
+};
 use crate::input::{next_char_pos, prev_char_pos};
 use crate::keybindings::{self, BindingMode, KeyAction};
 use crate::list_overlay::{ListKeyAction, classify_list_key};
@@ -42,6 +43,37 @@ use super::revisions;
 // action menu that is the intended transition; from Insert mode it is an
 // idempotent no-op, which is why one implementation serves all three sites.
 // ---------------------------------------------------------------------------
+
+/// Run `act` on `target`, whatever is focused or newest by now (#944). When
+/// that message is gone, do nothing and say so.
+fn act_on(
+    app: &mut App,
+    target: MessageTarget,
+    act: impl FnOnce(&mut App) -> Option<SendRequest>,
+) -> Option<SendRequest> {
+    app.close_overlay();
+    if app.find_target(&target).is_none() {
+        app.status_message = "nothing done: that message is gone".to_string();
+        return None;
+    }
+    app.scroll.opened_on = Some(target);
+    let request = act(app);
+    // An overlay that `act` opened is about the same message.
+    if !app.has_overlay() {
+        app.scroll.opened_on = None;
+    }
+    request
+}
+
+/// Close the overlay and run `act` on the message it was opened on.
+fn act_on_opened(
+    app: &mut App,
+    act: impl FnOnce(&mut App) -> Option<SendRequest>,
+) -> Option<SendRequest> {
+    let target = app.scroll.opened_on.take();
+    app.close_overlay();
+    act_on(app, target?, act)
+}
 
 /// Wire id of the focused message's author, for an action addressed to
 /// them; `None` when it can't be named
@@ -74,15 +106,14 @@ pub(crate) fn execute_reply(app: &mut App) -> Option<SendRequest> {
         && !msg.is_system
         && !msg.is_deleted
         && let Some(phone) = focused_author(app)
+        && let Some(target) = app.selected_target()
     {
         let snippet: String = if msg.body.chars().count() > 50 {
             format!("{}…", msg.body.chars().take(50).collect::<String>())
         } else {
             msg.body.clone()
         };
-        let conv_id = app.active_conversation.as_deref().unwrap_or_default();
-        let ts = revisions::latest(app, conv_id, msg.timestamp_ms, &RowAuthor::of_row(msg));
-        app.reply_target = Some((phone, snippet, ts));
+        app.reply_target = Some((phone, snippet, target));
         app.mode = InputMode::Insert;
     }
     None
@@ -191,7 +222,6 @@ pub(crate) fn execute_forward(app: &mut App) -> Option<SendRequest> {
         && !msg.is_system
         && !msg.is_deleted
     {
-        app.forward.body = msg.body.clone();
         app.open_forward_picker();
     }
     None
@@ -236,41 +266,44 @@ pub(crate) fn execute_pin_toggle(app: &mut App) -> Option<SendRequest> {
     if msg.is_system || msg.is_deleted {
         return None;
     }
-    let was_pinned = msg.is_pinned;
-    let target_timestamp = msg.timestamp_ms;
-    let target_author = focused_author(app)?;
-    let conv_id = app.active_conversation.clone()?;
-    let is_group = app
-        .store
-        .conversations
-        .get(&conv_id)
-        .map(|c| c.is_group)
-        .unwrap_or(false);
-
-    if was_pinned {
+    if msg.is_pinned {
         // Unpin immediately -- no duration needed.
-        super::signal::set_pinned(app, &conv_id, target_timestamp, false);
-        app.scroll.offset = 0;
-        app.scroll.focused_index = None;
-        let author = app.store.row_author(&target_author, &app.account);
-        Some(SendRequest::Unpin {
-            is_group,
-            target_author,
-            target_timestamp: revisions::latest(app, &conv_id, target_timestamp, &author),
-            recipient: conv_id,
-        })
-    } else {
-        // Open pin duration picker.
-        app.pin_duration.pending = Some(PinPending {
-            conv_id,
+        return pin_selected(app, None);
+    }
+    app.open_overlay(OverlayKind::PinDuration);
+    app.pin_duration.index = 0;
+    None
+}
+
+/// Pin the selected message for `duration`, or unpin it (`None`).
+fn pin_selected(app: &mut App, duration: Option<i64>) -> Option<SendRequest> {
+    let target_timestamp = app.selected_message()?.timestamp_ms;
+    let target_author = focused_author(app)?;
+    let recipient = app.active_conversation.clone()?;
+    let is_group = app.store.conversations.get(&recipient)?.is_group;
+
+    // Optimistically (un)pin.
+    super::signal::set_pinned(app, &recipient, target_timestamp, duration.is_some());
+    app.scroll.offset = 0;
+    app.scroll.focused_index = None;
+
+    let author = app.store.row_author(&target_author, &app.account);
+    let target_timestamp = revisions::latest(app, &recipient, target_timestamp, &author);
+    Some(match duration {
+        Some(pin_duration) => SendRequest::Pin {
+            recipient,
             is_group,
             target_author,
             target_timestamp,
-        });
-        app.open_overlay(OverlayKind::PinDuration);
-        app.pin_duration.index = 0;
-        None
-    }
+            pin_duration,
+        },
+        None => SendRequest::Unpin {
+            recipient,
+            is_group,
+            target_author,
+            target_timestamp,
+        },
+    })
 }
 
 /// Handle a key press while the pin duration picker overlay is open.
@@ -282,31 +315,10 @@ pub fn handle_pin_duration_key(app: &mut App, code: KeyCode) -> Option<SendReque
     match action {
         ListKeyAction::Select => {
             let duration = PIN_DURATIONS[app.pin_duration.index].0;
-            app.close_overlay();
-            let pending = app.pin_duration.pending.take()?;
-
-            // Optimistically pin.
-            super::signal::set_pinned(app, &pending.conv_id, pending.target_timestamp, true);
-            app.scroll.offset = 0;
-            app.scroll.focused_index = None;
-
-            let author = app.store.row_author(&pending.target_author, &app.account);
-            Some(SendRequest::Pin {
-                target_timestamp: revisions::latest(
-                    app,
-                    &pending.conv_id,
-                    pending.target_timestamp,
-                    &author,
-                ),
-                recipient: pending.conv_id,
-                is_group: pending.is_group,
-                target_author: pending.target_author,
-                pin_duration: duration,
-            })
+            act_on_opened(app, |app| pin_selected(app, Some(duration)))
         }
         ListKeyAction::Close => {
             app.close_overlay();
-            app.pin_duration.pending = None;
             None
         }
         _ => None,
@@ -353,9 +365,7 @@ pub fn handle_poll_vote_key(app: &mut App, code: KeyCode) -> Option<SendRequest>
                 return None;
             }
             let pending = app.poll_vote.pending.take()?;
-            app.close_overlay();
-
-            Some(cast_poll_vote(app, pending, selected))
+            act_on_opened(app, |app| Some(cast_poll_vote(app, pending, selected)))
         }
         KeyCode::Esc => {
             app.close_overlay();
@@ -731,8 +741,9 @@ pub fn handle_normal_key(
                 return None;
             }
             ('d', KeyCode::Char('d')) => {
-                // dd = delete message
-                return execute_delete_confirm(app);
+                // dd = delete the message selected at the first d (#944)
+                let target = app.scroll.dd_on.take()?;
+                return act_on(app, target, execute_delete_confirm);
             }
             (_, KeyCode::Esc) => {
                 // Esc cancels pending prefix
@@ -943,6 +954,7 @@ pub fn handle_normal_key(
                     .any(|&(prefix, _)| prefix == c)
             {
                 app.pending_normal_key = Some(c);
+                app.scroll.dd_on = app.selected_target();
             }
             None
         }
@@ -1142,25 +1154,27 @@ pub fn handle_overlay_key(app: &mut App, code: KeyCode) -> (bool, Option<SendReq
             EmojiPickerAction::Select(emoji) => {
                 let source = app.emoji_picker.source;
                 app.emoji_picker.close();
-                app.close_overlay();
                 match source {
                     EmojiPickerSource::Input => {
+                        app.close_overlay();
                         app.input.buffer.insert_str(app.input.cursor, &emoji);
                         app.input.cursor += emoji.len();
                         (true, None)
                     }
                     EmojiPickerSource::Reaction => {
-                        let send = app.prepare_reaction_send_emoji(&emoji);
-                        (true, send)
+                        let react = |app: &mut App| app.prepare_reaction_send_emoji(&emoji);
+                        (true, act_on_opened(app, react))
                     }
                 }
             }
             EmojiPickerAction::Close => {
                 let was_reaction = app.emoji_picker.source == EmojiPickerSource::Reaction;
                 app.emoji_picker.close();
-                app.close_overlay();
                 if was_reaction {
+                    // Not closed in between: it stays on its message (#944).
                     app.open_overlay(OverlayKind::ReactionPicker);
+                } else {
+                    app.close_overlay();
                 }
                 (true, None)
             }
@@ -1837,8 +1851,8 @@ pub fn handle_customize_key(app: &mut App, code: KeyCode) {
 pub fn handle_action_menu_key(app: &mut App, code: KeyCode) -> Option<SendRequest> {
     let item_count = app.action_menu_items().len();
     if item_count == 0 {
-        app.close_overlay();
-        return None;
+        // Its message is gone, and this says so.
+        return act_on_opened(app, |_| None);
     }
     let action = classify_list_key(code, false);
     if crate::list_overlay::apply_nav(&action, &mut app.action_menu.index, item_count) {
@@ -1849,8 +1863,7 @@ pub fn handle_action_menu_key(app: &mut App, code: KeyCode) -> Option<SendReques
             let items = app.action_menu_items();
             if let Some(action) = items.get(app.action_menu.index) {
                 let hint = action.key_hint;
-                app.close_overlay();
-                app.execute_action_by_hint(hint)
+                act_on_opened(app, |app| app.execute_action_by_hint(hint))
             } else {
                 app.close_overlay();
                 None
@@ -1868,8 +1881,7 @@ pub fn handle_action_menu_key(app: &mut App, code: KeyCode) -> Option<SendReques
             let hint = ActionMenuHint::from_char(c)?;
             let items = app.action_menu_items();
             if items.iter().any(|a| a.key_hint == hint) {
-                app.close_overlay();
-                app.execute_action_by_hint(hint)
+                act_on_opened(app, |app| app.execute_action_by_hint(hint))
             } else {
                 None
             }
@@ -2095,16 +2107,12 @@ pub fn handle_reaction_picker_key(app: &mut App, code: KeyCode) -> Option<SendRe
             let idx = (c as u8 - b'1') as usize;
             if idx < QUICK_REACTIONS.len() {
                 app.reactions.picker_index = idx;
-                app.close_overlay();
-                app.prepare_reaction_send()
+                act_on_opened(app, App::prepare_reaction_send)
             } else {
                 None
             }
         }
-        KeyCode::Enter | KeyCode::Char(' ') => {
-            app.close_overlay();
-            app.prepare_reaction_send()
-        }
+        KeyCode::Enter | KeyCode::Char(' ') => act_on_opened(app, App::prepare_reaction_send),
         KeyCode::Char('e') | KeyCode::Char('/') => {
             // Open full emoji picker from reaction context
             app.emoji_picker.open(EmojiPickerSource::Reaction, None);
@@ -2134,23 +2142,24 @@ pub fn handle_forward_key(app: &mut App, code: KeyCode) -> Option<SendRequest> {
                     .get(&conv_id)
                     .map(|c| c.is_group)
                     .unwrap_or(false);
-                let body = format!("[Forwarded]\n{}", app.forward.body);
-                let local_ts_ms = chrono::Utc::now().timestamp_millis();
-                app.close_overlay();
-                app.status_message = format!("Forwarded to {name}");
-                app.store.move_conversation_to_top(&conv_id);
-                return Some(SendRequest::Message {
-                    recipient: conv_id,
-                    body,
-                    is_group,
-                    local_ts_ms,
-                    mentions: Vec::new(),
-                    text_styles: Vec::new(),
-                    attachment: None,
-                    preview: None,
-                    quote_timestamp: None,
-                    quote_author: None,
-                    quote_body: None,
+                return act_on_opened(app, |app| {
+                    let body = format!("[Forwarded]\n{}", app.selected_message()?.body);
+                    let local_ts_ms = chrono::Utc::now().timestamp_millis();
+                    app.status_message = format!("Forwarded to {name}");
+                    app.store.move_conversation_to_top(&conv_id);
+                    Some(SendRequest::Message {
+                        recipient: conv_id,
+                        body,
+                        is_group,
+                        local_ts_ms,
+                        mentions: Vec::new(),
+                        text_styles: Vec::new(),
+                        attachment: None,
+                        preview: None,
+                        quote_timestamp: None,
+                        quote_author: None,
+                        quote_body: None,
+                    })
                 });
             }
         }
@@ -2278,57 +2287,40 @@ pub fn handle_palette_key(app: &mut App, code: KeyCode) -> Option<SendRequest> {
 /// Handle a key press in the message delete confirmation overlay.
 pub fn handle_delete_confirm_key(app: &mut App, code: KeyCode) -> Option<SendRequest> {
     match code {
-        KeyCode::Char('y') => {
-            app.close_overlay();
-            let conv_id = app.active_conversation.clone()?;
-            let conv = app.store.conversations.get(&conv_id)?;
-            let is_group = conv.is_group;
-            let index = app
-                .scroll
-                .focused_index
-                .unwrap_or_else(|| conv.messages.len().saturating_sub(1));
-            let msg = conv.messages.get(index)?;
-            let target_timestamp = msg.timestamp_ms;
-            let author = RowAuthor::of_row(msg);
-            if !msg.is_outgoing() {
-                delete_message_locally(app, &conv_id, target_timestamp, &author);
-                return None;
-            }
-            // Others know it by the timestamp it gets once it is sent.
-            if msg.status == Some(MessageStatus::Sending) {
-                app.status_message =
-                    "can't delete for everyone: this message is still being sent".to_string();
-                return None;
-            }
-            // Ours stays until the request has worked (`handlers::undo`).
-            Some(SendRequest::RemoteDelete {
-                is_group,
-                target_timestamp: revisions::latest(app, &conv_id, target_timestamp, &author),
-                recipient: conv_id,
-            })
-        }
-        KeyCode::Char('l') => {
-            // Local-only delete (for outgoing messages)
-            app.close_overlay();
-            let conv_id = app.active_conversation.clone()?;
-            let conv = app.store.conversations.get(&conv_id)?;
-            let index = app
-                .scroll
-                .focused_index
-                .unwrap_or_else(|| conv.messages.len().saturating_sub(1));
-            let msg = conv.messages.get(index)?;
-            let target_timestamp = msg.timestamp_ms;
-            let author = RowAuthor::of_row(msg);
-
-            delete_message_locally(app, &conv_id, target_timestamp, &author);
-            None
-        }
+        KeyCode::Char('y') => act_on_opened(app, |app| delete_selected(app, true)),
+        // Local-only delete (for outgoing messages)
+        KeyCode::Char('l') => act_on_opened(app, |app| delete_selected(app, false)),
         KeyCode::Char('n') | KeyCode::Esc => {
             app.close_overlay();
             None
         }
         _ => None,
     }
+}
+
+/// Delete the selected message here, or ours for everyone if asked to.
+fn delete_selected(app: &mut App, for_everyone: bool) -> Option<SendRequest> {
+    let conv_id = app.active_conversation.clone()?;
+    let is_group = app.store.conversations.get(&conv_id)?.is_group;
+    let msg = app.selected_message()?;
+    let target_timestamp = msg.timestamp_ms;
+    let author = RowAuthor::of_row(msg);
+    if !for_everyone || !msg.is_outgoing() {
+        delete_message_locally(app, &conv_id, target_timestamp, &author);
+        return None;
+    }
+    // Others know it by the timestamp it gets once it is sent.
+    if msg.status == Some(MessageStatus::Sending) {
+        app.status_message =
+            "can't delete for everyone: this message is still being sent".to_string();
+        return None;
+    }
+    // Ours stays until the request has worked (`handlers::undo`).
+    Some(SendRequest::RemoteDelete {
+        is_group,
+        target_timestamp: revisions::latest(app, &conv_id, target_timestamp, &author),
+        recipient: conv_id,
+    })
 }
 
 /// Tombstone every row of the focused message (text + attachments) in

@@ -30,6 +30,12 @@ pub struct ScrollState {
     pub focused_time: Option<DateTime<Utc>>,
     /// Index of the focused message in the active conversation (set during draw).
     pub focused_index: Option<usize>,
+    /// The message the open overlay is about (#944). While set, it is the
+    /// selected one. `App::open_overlay` sets it, `App::close_overlay`
+    /// clears it.
+    pub opened_on: Option<super::MessageTarget>,
+    /// The message selected at the first `d` of `dd` (#944).
+    pub dd_on: Option<super::MessageTarget>,
     /// Jump-back stack: saved `(offset, focused_index)` pairs from quote-jump
     /// navigation. Esc pops to restore.
     pub jump_stack: Vec<(usize, Option<usize>)>,
@@ -56,4 +62,21 @@ pub struct ScrollState {
     /// `image_lines` can be evicted to bound memory (#492); they regenerate via
     /// the background path if scrolled back into view.
     pub render_window_start: usize,
+}
+
+impl ScrollState {
+    /// Keep the focus and the saved places on their messages when those in
+    /// `conv_id` move: `moved` tells an old index's new one, `None` if its
+    /// message was removed.
+    pub fn follow(&mut self, conv_id: &str, active: bool, moved: impl Fn(usize) -> Option<usize>) {
+        if active {
+            self.focused_index = self.focused_index.and_then(&moved);
+            for (_, saved) in &mut self.jump_stack {
+                *saved = saved.and_then(&moved);
+            }
+        }
+        if let Some((_, saved)) = self.positions.get_mut(conv_id) {
+            *saved = saved.and_then(&moved);
+        }
+    }
 }

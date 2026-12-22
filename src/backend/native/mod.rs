@@ -2040,6 +2040,7 @@ mod tests {
         let acts: [(&str, bool, Act); 5] = [
             ("react", true, |app| app.prepare_reaction_send_emoji("👍")),
             ("delete", true, |app| {
+                app.open_overlay(crate::app::OverlayKind::DeleteConfirm);
                 app.handle_delete_confirm_key(KeyCode::Char('y'))
             }),
             ("timer", true, |app| {

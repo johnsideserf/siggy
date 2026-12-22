@@ -31,7 +31,7 @@ use crate::domain::{
 // (#495). Re-export them here so existing `crate::app::*` references across the
 // handlers, UI, and main loop keep resolving unchanged.
 pub use crate::domain::{
-    GroupMenuState, ImageRenderResult, PinPending, PollVotePending, SendRequest, VisibleImage,
+    GroupMenuState, ImageRenderResult, MessageTarget, PollVotePending, SendRequest, VisibleImage,
 };
 use crate::handlers::revisions;
 use crate::image_render;
@@ -281,6 +281,10 @@ impl App {
         {
             *read_idx += 1;
         }
+        let active = self.active_conversation.as_deref() == Some(conv_id);
+        self.scroll.follow(conv_id, active, |i| {
+            Some(if i >= insert_idx { i + 1 } else { i })
+        });
 
         if expires_in_seconds > 0 {
             self.expiring_msg_count += 1;
@@ -531,7 +535,7 @@ impl ActionMenuHint {
     }
 }
 
-// PinPending and PollVotePending moved to `domain::overlays` (#495);
+// PollVotePending moved to `domain::overlays` (#495);
 // re-exported below.
 
 /// Tracks the initial sync burst when the app starts.
@@ -691,8 +695,8 @@ pub struct App {
     /// Populated when a paste attachment send is dispatched; deletion deferred 10s after
     /// the backend confirms or fails the send, to avoid deleting before it reads the file.
     pub pending_paste_cleanups: HashMap<crate::signal::types::SendToken, (PathBuf, Instant)>,
-    /// Reply target: (author_phone, body_snippet, timestamp_ms)
-    pub reply_target: Option<(String, String, i64)>,
+    /// Reply target: (author_phone, body_snippet, message)
+    pub reply_target: Option<(String, String, MessageTarget)>,
     /// Message being edited. Enter sends the composer text as its new
     /// body, never as a command (#881).
     pub editing_message: Option<EditTarget>,
@@ -1959,10 +1963,7 @@ impl App {
         let conv = self.store.conversations.get(&conv_id)?;
         let is_group = conv.is_group;
 
-        let index = self
-            .scroll
-            .focused_index
-            .unwrap_or_else(|| conv.messages.len().saturating_sub(1));
+        let index = self.selected_index()?;
         let msg = conv.messages.get(index)?;
 
         let target_timestamp = msg.timestamp_ms;
@@ -3206,12 +3207,30 @@ impl App {
         if kind == OverlayKind::Help {
             self.scroll.help.offset = 0;
         }
+        match kind {
+            // These act on the message they open on (#944), also when one
+            // opens from another.
+            OverlayKind::ActionMenu
+            | OverlayKind::DeleteConfirm
+            | OverlayKind::ReactionPicker
+            | OverlayKind::PinDuration
+            | OverlayKind::PollVote
+            | OverlayKind::Forward => {
+                if self.scroll.opened_on.is_none() {
+                    self.scroll.opened_on = self.selected_target();
+                }
+            }
+            // The reaction picker's, if it opened from there.
+            OverlayKind::EmojiPicker => {}
+            _ => self.scroll.opened_on = None,
+        }
         self.current_overlay = Some(kind);
     }
 
     /// Clear `current_overlay`.
     pub fn close_overlay(&mut self) {
         self.current_overlay = None;
+        self.scroll.opened_on = None;
     }
 
     /// Open `kind` only if no other App-owned overlay is currently active
@@ -3308,26 +3327,13 @@ impl App {
                     .saturating_sub(removed_below(*read_idx))
                     .min(conv.messages.len());
             }
-            if self.active_conversation.as_deref() == Some(conv_id) {
-                if let Some(fi) = self.scroll.focused_index {
-                    self.scroll.focused_index = if removed_idxs.binary_search(&fi).is_ok() {
-                        // The focused message itself expired: drop focus
-                        // rather than silently moving it to a neighbor (the
-                        // delete-confirm overlay targets this index).
-                        None
-                    } else {
-                        Some(fi - removed_below(fi))
-                    };
-                }
-            } else if let Some(pos) = self.scroll.positions.get_mut(conv_id)
-                && let Some(fi) = pos.1
-            {
-                pos.1 = if removed_idxs.binary_search(&fi).is_ok() {
-                    None
-                } else {
-                    Some(fi - removed_below(fi))
-                };
-            }
+            // Where the focused message itself expired, drop the focus rather
+            // than silently moving it to a neighbor.
+            let active = self.active_conversation.as_deref() == Some(conv_id);
+            self.scroll.follow(conv_id, active, |i| {
+                let kept = removed_idxs.binary_search(&i).is_err();
+                kept.then(|| i - removed_below(i))
+            });
         }
 
         self.expiring_msg_count = self.expiring_msg_count.saturating_sub(removed_count);
@@ -4422,17 +4428,48 @@ impl App {
         self.status_message = format!("{AMBIENT_STATUS_PREFIX}no conversation selected");
     }
 
-    /// Get the message at the current scroll position.
-    /// Returns the message at the bottom of the visible viewport.
-    /// scroll.offset=0 means the newest message; higher values go older.
+    /// The message an action applies to: the one the open overlay is about
+    /// (`None` once that is gone, #944), else the focused one, else the
+    /// newest.
     pub fn selected_message(&self) -> Option<&DisplayMessage> {
         let conv_id = self.active_conversation.as_ref()?;
         let conv = self.store.conversations.get(conv_id)?;
-        let index = self
-            .scroll
-            .focused_index
-            .unwrap_or_else(|| conv.messages.len().saturating_sub(1));
-        conv.messages.get(index)
+        conv.messages.get(self.selected_index()?)
+    }
+
+    /// Where [`Self::selected_message`] is in the active conversation.
+    fn selected_index(&self) -> Option<usize> {
+        if let Some(target) = &self.scroll.opened_on {
+            return self.find_target(target);
+        }
+        let conv_id = self.active_conversation.as_ref()?;
+        let newest = self.store.conversations.get(conv_id)?.messages.len();
+        let newest = newest.checked_sub(1)?;
+        Some(self.scroll.focused_index.unwrap_or(newest))
+    }
+
+    /// What identifies [`Self::selected_message`], to find it again later.
+    pub(crate) fn selected_target(&self) -> Option<MessageTarget> {
+        self.target_at(self.selected_index()?)
+    }
+
+    /// The same for the focused message, whatever an overlay is about.
+    pub(crate) fn focused_target(&self) -> Option<MessageTarget> {
+        self.target_at(self.scroll.focused_index?)
+    }
+
+    fn target_at(&self, index: usize) -> Option<MessageTarget> {
+        let conv_id = self.active_conversation.as_ref()?;
+        let conv = self.store.conversations.get(conv_id)?;
+        MessageTarget::new(conv_id, &conv.messages, index)
+    }
+
+    /// Where `target` is in the active conversation. `None` when the message
+    /// is gone, or that conversation is another one by now.
+    pub(crate) fn find_target(&self, target: &MessageTarget) -> Option<usize> {
+        let conv_id = self.active_conversation.as_ref()?;
+        let conv = self.store.conversations.get(conv_id)?;
+        (target.conv_id == *conv_id).then(|| target.find(&conv.messages))?
     }
 
     /// Jump to the next or previous non-system message.

@@ -10,6 +10,7 @@ from records import (
     attachment,
     edit,
     message,
+    phone_sent,
     quote,
     reaction,
     receipt,
@@ -236,6 +237,71 @@ def reactions(t):
     t.receive(message(ALICE, t.timestamp(), **reaction("🔥", ALICE, received)))
     t.sees_line("👍", "🔥")
     t.stored([("👍",), ("🔥",)], "SELECT emoji FROM reactions WHERE target_ts_ms = ? ORDER BY emoji", received)
+
+
+def delete_box_stays_on_its_message(t):
+    """What arrives while the delete box is open is never what `y` deletes."""
+    t.start()
+    t.open_chat(ALICE)
+    spam, important = t.timestamp(), t.timestamp()
+    t.receive(message(ALICE, spam, "you won a prize"))
+    t.sees_line("<Alice>", "you won a prize")
+    t.normal_mode()
+    t.press("d", "d")
+    t.sees("Delete locally?", "“you won a prize”")
+    t.receive(phone_sent(ALICE, important, "call me back"))
+    t.sees_line("<you>", "call me back")
+    t.press("y")
+    t.sees_line("<Alice>", "[deleted]")
+    t.catch_up(ALICE)
+    t.sees_line("<you>", "call me back")
+    deleted = "SELECT is_deleted FROM messages WHERE timestamp_ms IN (?, ?) ORDER BY timestamp_ms"
+    t.stored([(1,), (0,)], deleted, spam, important)
+    assert not t.rpc("request", "remoteDelete")
+
+
+def delete_box_outlives_its_message(t):
+    """Once the message has expired, `y` deletes nothing and says so."""
+    t.start()
+    t.open_chat(ALICE)
+    kept, secret = t.timestamp(), t.timestamp()
+    t.receive(
+        phone_sent(ALICE, kept, "see you there"),
+        # Long enough to open the box first.
+        phone_sent(ALICE, secret, "burn after reading", expiresInSeconds=8),
+    )
+    t.sees_line("<you>", "burn after reading")
+    t.normal_mode()
+    t.press("d", "d")
+    t.sees("for everyone")
+    # siggy looks for expired messages every 10 s.
+    t.eventually(
+        lambda: t.query("SELECT timestamp_ms FROM messages") == [(kept,)], "the message expires", timeout=30
+    )
+    t.press("y")
+    t.sees("is gone")
+    t.catch_up(ALICE)
+    t.stored([(0,)], "SELECT is_deleted FROM messages WHERE timestamp_ms = ?", kept)
+    assert not t.rpc("request", "remoteDelete")
+
+
+def reaction_picker_stays_on_its_message(t):
+    """A reaction goes to the message the picker was opened on."""
+    t.start()
+    t.open_chat(ALICE)
+    good, bad = t.timestamp(), t.timestamp()
+    t.receive(message(ALICE, good, "good news"))
+    t.sees_line("<Alice>", "good news")
+    t.normal_mode()
+    t.press("r")
+    t.sees("React")
+    t.receive(message(ALICE, bad, "bad news"))
+    t.sees_line("<Alice>", "bad news")
+    t.press("Enter")
+    t.delivered("sendReaction", emoji="👍", targetAuthor=ALICE.number, targetTimestamp=good)
+    t.stored([(good,)], "SELECT target_ts_ms FROM reactions")
+    t.catch_up(ALICE)
+    assert len(t.rpc("request", "sendReaction")) == 1
 
 
 def reply(t):

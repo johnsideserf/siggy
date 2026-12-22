@@ -3022,11 +3022,15 @@ fn targeted_author(app: &mut App, hint: ActionMenuHint) -> Option<String> {
                 _ => None,
             }
         }
-        ActionMenuHint::PinToggle => app
-            .pin_duration
-            .pending
-            .as_ref()
-            .map(|p| p.target_author.clone()),
+        ActionMenuHint::PinToggle => {
+            if !app.has_overlay() {
+                return None;
+            }
+            match app.handle_pin_duration_key(KeyCode::Enter) {
+                Some(SendRequest::Pin { target_author, .. }) => Some(target_author),
+                _ => None,
+            }
+        }
         ActionMenuHint::Vote => app
             .poll_vote
             .pending
@@ -4044,7 +4048,7 @@ fn clears_edit_and_reply_targets_on_next_conversation(mut app: App) {
         .get_or_create_conversation("+2", "Bob", false, &app.db);
     app.active_conversation = Some("+1".to_string());
     app.editing_message = edit_target(1000, "+1");
-    app.reply_target = Some(("+1".to_string(), "hi".to_string(), 1000));
+    app.reply_target = reply_target(1000, "+1");
     app.next_conversation();
     assert!(app.editing_message.is_none());
     assert!(app.reply_target.is_none());
@@ -4058,7 +4062,7 @@ fn clears_edit_and_reply_targets_on_prev_conversation(mut app: App) {
         .get_or_create_conversation("+2", "Bob", false, &app.db);
     app.active_conversation = Some("+1".to_string());
     app.editing_message = edit_target(1000, "+1");
-    app.reply_target = Some(("+1".to_string(), "hi".to_string(), 1000));
+    app.reply_target = reply_target(1000, "+1");
     app.prev_conversation();
     assert!(app.editing_message.is_none());
     assert!(app.reply_target.is_none());
@@ -4425,7 +4429,7 @@ fn clears_edit_and_reply_targets_on_join_conversation(mut app: App) {
         .get_or_create_conversation("+2", "Bob", false, &app.db);
     app.active_conversation = Some("+1".to_string());
     app.editing_message = edit_target(1000, "+1");
-    app.reply_target = Some(("+1".to_string(), "hi".to_string(), 1000));
+    app.reply_target = reply_target(1000, "+1");
     app.join_conversation("+2");
     assert!(app.editing_message.is_none());
     assert!(app.reply_target.is_none());
@@ -8835,6 +8839,17 @@ fn edit_target(ts: i64, conv_id: &str) -> Option<crate::app::EditTarget> {
     })
 }
 
+fn reply_target(ts: i64, conv_id: &str) -> Option<(String, String, MessageTarget)> {
+    let target = MessageTarget {
+        conv_id: conv_id.to_string(),
+        author: RowAuthor::Ids(vec![conv_id.to_string()]),
+        timestamp_ms: ts,
+        row: 0,
+        was_deleted: false,
+    };
+    Some((conv_id.to_string(), "hi".to_string(), target))
+}
+
 /// The (timestamp, conversation) an edit in progress targets.
 fn edit_key(app: &App) -> Option<(i64, &str)> {
     app.editing_message
@@ -9797,6 +9812,7 @@ fn local_delete_tombstones_only_the_focused_message() {
         .position(|m| m.body == "from alice")
         .unwrap();
     app.scroll.focused_index = Some(idx);
+    app.open_overlay(OverlayKind::DeleteConfirm);
 
     assert!(app.handle_delete_confirm_key(KeyCode::Char('l')).is_none());
 
@@ -16764,6 +16780,7 @@ fn our_requests_name_the_latest_revision(
     assert_eq!(app.scroll.focused_index, Some(0));
 
     select_915(&mut app, chat);
+    app.open_overlay(OverlayKind::DeleteConfirm);
     let request = keys::handle_delete_confirm_key(&mut app, KeyCode::Char('y'));
     match &request {
         Some(SendRequest::RemoteDelete {
@@ -16827,4 +16844,443 @@ fn early_edits_are_bounded() {
     }
     THEIRS_915.message(&mut app);
     assert_text_915(&app, &db_path, THEIRS_915, "v0");
+}
+
+// --- #944: what opens on a message acts on that message ---
+
+/// Someone in our contacts whose number we haven't been told yet.
+const NO_NUMBER_YET_944: Peer913 = Peer913 {
+    number: None,
+    uuid: NUMBERED_913.uuid,
+};
+/// Our messages in the chat with them.
+const OURS_944: Chat915 = Chat915 {
+    peer: NO_NUMBER_YET_944,
+    group: false,
+    ours: true,
+};
+const THEIRS_944: Chat915 = Chat915 {
+    ours: false,
+    ..OURS_944
+};
+
+/// The keys that open something on a message, and those that then act on it.
+/// Between the two lots, something happens.
+const OPENERS_944: &[(&str, &str)] = &[
+    // Delete box, also between the two keys of `dd`
+    ("dd", "y"),
+    ("dd", "l"),
+    ("d", "dy"),
+    ("d", "dl"),
+    // Quick reactions and the full emoji picker, there and back
+    ("r", "1"),
+    ("r", "l\n"),
+    ("r", "e\n"),
+    ("re", "\n"),
+    ("re", "\x1b1"),
+    // Action menu, and what opens from it
+    ("\n", "dy"),
+    ("\n", "dl"),
+    ("\nd", "y"),
+    ("\n", "r1"),
+    ("\n", "re\n"),
+    ("\n", "p\n"),
+    ("\n", "f\n"),
+    ("\n", "qhi\n"),
+    ("\n", "e!\n"),
+    ("\n", "v \n"),
+    ("\nv", " \n"),
+    ("\n", "x"),
+    // The rest
+    ("p", "\n"),
+    ("f", "\n"),
+    ("q", "hi\n"),
+    ("e", "!\n"),
+];
+
+/// Our message (a poll, so that every action is offered) between one of
+/// theirs and nothing, in the open chat. Signal has it at `T0_913`, once
+/// `answer_944` says so.
+fn app_944() -> App {
+    let (mut app, _db_path) = app_914();
+    app.store
+        .contact_names
+        .insert(NO_NUMBER_YET_944.key().into(), "Alice".into());
+    app.store
+        .get_or_create_conversation("+2", "Bob", false, &app.db);
+    app.store.conversations.get_mut("+2").unwrap().accepted = true;
+    let theirs = serde_json::json!({ "message": "theirs" });
+    THEIRS_944.data_message(&mut app, T0_913 - 1_000, theirs);
+    let chat = OURS_944.conv();
+    app.store.conversations.get_mut(chat).unwrap().accepted = true;
+    app.join_conversation(chat);
+    app.input.buffer = "v0".to_string();
+    let Some(SendRequest::Message { local_ts_ms, .. }) = app.handle_input() else {
+        panic!("expected a message");
+    };
+    app.pending
+        .sends
+        .insert(SendToken::new("944"), (chat.to_string(), local_ts_ms));
+    let conv = app.store.conversations.get_mut(chat).unwrap();
+    conv.messages.last_mut().unwrap().poll_data = Some(PollData {
+        question: "Lunch?".to_string(),
+        options: vec![poll_opt(0, "yes"), poll_opt(1, "no")],
+        allow_multiple: false,
+        closed: false,
+    });
+    app.mode = InputMode::Normal;
+    app
+}
+
+fn answer_944(app: &mut App) {
+    confirm_915(app, "944", T0_913);
+}
+
+fn phone_sends_944(app: &mut App) {
+    let important = serde_json::json!({ "message": "important" });
+    OURS_944.data_message(app, T0_913 + 1_000, important);
+}
+
+fn older_arrives_944(app: &mut App) {
+    let late = serde_json::json!({ "message": "late" });
+    THEIRS_944.data_message(app, T0_913 - 500, late);
+}
+
+fn focus_944(app: &mut App) {
+    let index = app.store.conversations[OURS_944.conv()].find_msg_idx(T0_913);
+    assert!(index.is_some());
+    app.scroll.focused_index = index;
+}
+
+/// Press the keys (`\n` Enter, `\x1b` Escape). Returns the last request that
+/// isn't a typing indicator. Stops where siggy says the message is gone.
+fn press_944(app: &mut App, keys: &str) -> Option<SendRequest> {
+    let mut request = None;
+    for key in keys.chars() {
+        let code = match key {
+            '\n' => KeyCode::Enter,
+            '\x1b' => KeyCode::Esc,
+            c => KeyCode::Char(c),
+        };
+        match route_key_edit(app, code) {
+            None | Some(SendRequest::Typing { .. }) => {}
+            sent => request = sent,
+        }
+        if says_gone_944(app) {
+            break;
+        }
+    }
+    request
+}
+
+fn says_gone_944(app: &App) -> bool {
+    app.status_message.contains("gone") || app.status_message.contains("was deleted")
+}
+
+/// What a request does to which message.
+fn describe_944(request: Option<SendRequest>) -> String {
+    match request {
+        None => "nothing sent".to_string(),
+        Some(SendRequest::Reaction {
+            target_timestamp, ..
+        }) => format!("react to {target_timestamp}"),
+        Some(SendRequest::RemoteDelete {
+            target_timestamp, ..
+        }) => format!("delete {target_timestamp}"),
+        Some(SendRequest::Pin {
+            target_timestamp, ..
+        }) => format!("pin {target_timestamp}"),
+        Some(SendRequest::PollVote { poll_timestamp, .. }) => format!("vote on {poll_timestamp}"),
+        Some(SendRequest::PollTerminate { poll_timestamp, .. }) => format!("end {poll_timestamp}"),
+        Some(SendRequest::Edit { edit_timestamp, .. }) => format!("edit {edit_timestamp}"),
+        Some(SendRequest::Message {
+            recipient,
+            body,
+            quote_timestamp,
+            ..
+        }) => format!("send {body:?} to {recipient}, quoting {quote_timestamp:?}"),
+        Some(_) => panic!("unexpected request"),
+    }
+}
+
+/// Every message Signal has, and what was done to it: the opened one, and
+/// the others.
+fn rows_944(app: &App) -> (Vec<String>, Vec<String>) {
+    let mut chats: Vec<_> = app.store.conversations.iter().collect();
+    chats.sort_by_key(|(id, _)| *id);
+    chats
+        .into_iter()
+        .flat_map(|(_, conv)| &conv.messages)
+        .filter(|m| m.status != Some(MessageStatus::Sending))
+        .map(|m| {
+            format!(
+                "{}: deleted {}, edited {}, pinned {}, reactions {}, votes {}, closed {:?}",
+                m.timestamp_ms,
+                m.is_deleted,
+                m.is_edited,
+                m.is_pinned,
+                m.reactions.len(),
+                m.poll_votes.len(),
+                m.poll_data.as_ref().map(|p| p.closed),
+            )
+        })
+        .partition(|row| row.starts_with(&T0_913.to_string()))
+}
+
+/// The same keys do the same to the same message, whether something happens
+/// before it is opened or while it is open.
+#[rstest]
+#[case::a_message_arrives(phone_sends_944, true)]
+#[case::an_older_message_arrives(older_arrives_944, true)]
+#[case::it_is_edited(|app: &mut App| OURS_944.edit(app, T0_913, T1_915), true)]
+#[case::it_is_sent(answer_944, false)]
+fn the_opened_message_is_acted_on(
+    #[case] event: fn(&mut App),
+    #[case] sent: bool,
+    #[values(false, true)] focused: bool,
+) {
+    for &(open, act) in OPENERS_944 {
+        // The vote overlay doesn't open on a poll that is being sent.
+        if !sent && open.contains('v') {
+            continue;
+        }
+        let keys = format!("{open:?} then {act:?}");
+        let mut before = app_944();
+        let mut during = app_944();
+        if sent {
+            answer_944(&mut before);
+            answer_944(&mut during);
+        }
+        event(&mut before);
+        focus_944(&mut before);
+        let untouched = rows_944(&before);
+        assert_eq!(
+            describe_944(press_944(&mut before, open)),
+            "nothing sent",
+            "{keys}"
+        );
+        let expected = describe_944(press_944(&mut before, act));
+
+        if focused {
+            let newest = during.store.conversations[OURS_944.conv()].messages.len() - 1;
+            during.scroll.focused_index = Some(newest);
+        }
+        press_944(&mut during, open);
+        event(&mut during);
+        let got = describe_944(press_944(&mut during, act));
+
+        assert_eq!(got, expected, "{keys}");
+        assert_eq!(rows_944(&during), rows_944(&before), "{keys}");
+        assert_eq!(rows_944(&during).1, untouched.1, "{keys}: the others");
+        assert!(
+            expected != "nothing sent" || rows_944(&before) != untouched,
+            "{keys} does something"
+        );
+    }
+}
+
+/// The message is gone by the time the key comes: nothing happens to any
+/// other, and siggy says so.
+#[rstest]
+#[case::expired(|app: &mut App| {
+    let conv = app.store.conversations.get_mut(OURS_944.conv()).unwrap();
+    let index = conv.find_msg_idx(T0_913).unwrap();
+    conv.messages[index].expires_in_seconds = 1;
+    conv.messages[index].expiration_start_ms = 1;
+    app.expiring_msg_count = 1;
+    assert!(app.sweep_expired_messages());
+})]
+#[case::deleted(|app: &mut App| OURS_944.delete(app, T0_913))]
+#[case::chat_merged(|app: &mut App| {
+    app.handle_signal_event(SignalEvent::ContactList(vec![race_contact_944()]));
+    assert!(!app.store.conversations.contains_key(OURS_944.conv()));
+})]
+#[case::chat_switched(|app: &mut App| app.join_conversation("+2"))]
+#[case::chat_deleted(|app: &mut App| {
+    app.delete_active_conversation();
+    app.active_conversation = Some("+2".to_string());
+})]
+fn nothing_happens_when_the_opened_message_is_gone(
+    #[case] event: fn(&mut App),
+    #[values(false, true)] newest: bool,
+) {
+    for &(open, act) in OPENERS_944 {
+        let keys = format!("{open:?} then {act:?}");
+        let mut app = app_944();
+        answer_944(&mut app);
+        if !newest {
+            phone_sends_944(&mut app);
+        }
+        focus_944(&mut app);
+        press_944(&mut app, open);
+        let composing = app.reply_target.is_some() || app.editing_message.is_some();
+        event(&mut app);
+        // Leaving the chat drops the reply or edit with the draft (#481).
+        if composing && app.reply_target.is_none() && app.editing_message.is_none() {
+            continue;
+        }
+        app.status_message.clear();
+        let untouched = rows_944(&app);
+
+        let got = describe_944(press_944(&mut app, act));
+
+        assert_eq!(got, "nothing sent", "{keys}");
+        assert_eq!(rows_944(&app), untouched, "{keys}");
+        assert!(says_gone_944(&app), "{keys}: {:?}", app.status_message);
+        assert!(!app.has_overlay(), "{keys}");
+        if composing {
+            assert!(!app.input.buffer.is_empty(), "{keys}: the text is kept");
+        }
+    }
+}
+
+fn race_contact_944() -> Contact {
+    Contact {
+        number: NUMBERED_913.number.map(str::to_string),
+        name: Some("Alice".to_string()),
+        uuid: Some(NUMBERED_913.uuid.to_string()),
+        username: None,
+    }
+}
+
+/// The issue's first repro, by its keys: theirs is newest, the box opens on
+/// it, and our phone sends one.
+#[test]
+fn y_never_deletes_a_message_that_came_after_the_box() {
+    let (mut app, _db_path) = app_914();
+    alice_is_a_contact_910(&mut app);
+    THEIRS_915.message(&mut app);
+    app.active_conversation = Some(THEIRS_915.conv().to_string());
+    app.mode = InputMode::Normal;
+    press_944(&mut app, "dd");
+    let important = serde_json::json!({ "message": "important" });
+    OURS_915.data_message(&mut app, T1_915, important);
+
+    let request = press_944(&mut app, "y");
+
+    assert_eq!(describe_944(request), "nothing sent");
+    assert!(msg_852(&app, THEIRS_915.conv(), T0_913).is_deleted);
+    assert!(!msg_852(&app, THEIRS_915.conv(), T1_915).is_deleted);
+}
+
+/// The menu (its entries, Copy and the Open ones with them) stays on its
+/// message.
+#[test]
+fn the_action_menu_stays_on_its_message() {
+    let (mut app, _db_path) = app_914();
+    alice_is_a_contact_910(&mut app);
+    let link = serde_json::json!({ "message": "see https://example.com" });
+    THEIRS_915.data_message(&mut app, T0_913, link);
+    app.active_conversation = Some(THEIRS_915.conv().to_string());
+    app.mode = InputMode::Normal;
+    press_944(&mut app, "\n");
+    let labels =
+        |app: &App| -> Vec<&str> { app.action_menu_items().iter().map(|i| i.label).collect() };
+    let opened = labels(&app);
+    assert!(opened.contains(&"Open link"));
+
+    let important = serde_json::json!({ "message": "important" });
+    OURS_915.data_message(&mut app, T1_915, important);
+
+    assert_eq!(labels(&app), opened);
+    let body = app.selected_message().map(|m| m.body.as_str());
+    assert_eq!(body, Some("see https://example.com"));
+    // Closed, it is about the newest again.
+    press_944(&mut app, "\x1b");
+    let body = app.selected_message().map(|m| m.body.as_str());
+    assert_eq!(body, Some("important"));
+}
+
+/// A message's text and attachments are rows of one timestamp, maybe one
+/// that someone else's message has too. The menu stays on its row.
+#[rstest]
+fn the_action_menu_stays_on_its_row(mut app: App, #[values(0, 1, 2)] row: usize) {
+    let mut msg = make_msg_with_ts(ALICE_866, Some("text"), Some(GROUP_866), false, T0_913);
+    msg.attachments = vec![image_866("a.png"), image_866("b.png")];
+    app.handle_signal_event(SignalEvent::MessageReceived(msg));
+    app.active_conversation = Some(GROUP_866.to_string());
+    app.scroll.focused_index = Some(row);
+    app.open_overlay(OverlayKind::ActionMenu);
+    let body = |app: &App| app.selected_message().map(|m| m.body.clone());
+    let opened = body(&app);
+    assert!(opened.is_some());
+
+    group_text_866(&mut app, BOB_866, T0_913, "from bob");
+    group_text_866(&mut app, BOB_866, T0_913 - 1, "earlier");
+
+    assert_eq!(body(&app), opened);
+}
+
+/// The box says which message it is about, whatever arrives.
+#[test]
+fn the_delete_box_names_its_message() {
+    let mut app = app_944();
+    answer_944(&mut app);
+    press_944(&mut app, "dd");
+    phone_sends_944(&mut app);
+    let backend = ratatui::backend::TestBackend::new(100, 24);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    let screen = terminal.backend().to_string();
+    assert!(screen.contains("\u{201c}v0\u{201d}"), "{screen}");
+}
+
+/// The focus is on a message, not on a place in the list: it (and where a
+/// quote jump goes back to) follows that message when the list changes.
+#[rstest]
+#[case::an_older_message_arrives(older_arrives_944)]
+#[case::a_newer_message_arrives(phone_sends_944)]
+#[case::ours_moves_past_it(|app: &mut App| {
+    app.input.buffer = "quick".to_string();
+    let Some(SendRequest::Message { local_ts_ms, .. }) = app.handle_input() else {
+        panic!("expected a message");
+    };
+    focus_944(app);
+    let chat = OURS_944.conv().to_string();
+    app.pending.sends.insert(SendToken::new("quick"), (chat, local_ts_ms));
+    confirm_915(app, "quick", T0_913 - 10);
+})]
+#[case::chat_merged(|app: &mut App| {
+    let earlier = serde_json::json!({ "message": "earlier" });
+    NUMBERED_CHAT_944.data_message(app, T0_913 - 5_000, earlier);
+    app.handle_signal_event(SignalEvent::ContactList(vec![race_contact_944()]));
+    assert_eq!(app.active_conversation.as_deref(), Some(NUMBERED_CHAT_944.conv()));
+})]
+fn the_focus_follows_its_message(#[case] event: fn(&mut App)) {
+    let mut app = app_944();
+    answer_944(&mut app);
+    focus_944(&mut app);
+    event(&mut app);
+    let focused = app.scroll.focused_index.expect("still focused");
+    let chat = app.active_conversation.clone().unwrap();
+    let message = &app.store.conversations[&chat].messages[focused];
+    assert_eq!(message.timestamp_ms, T0_913);
+}
+
+/// The same person's chat, by number.
+const NUMBERED_CHAT_944: Chat915 = Chat915 {
+    peer: NUMBERED_913,
+    group: false,
+    ours: true,
+};
+
+/// The place a chat was left at, and where a quote jump goes back to,
+/// follow their messages too.
+#[test]
+fn saved_places_follow_their_messages() {
+    let mut app = app_944();
+    answer_944(&mut app);
+    focus_944(&mut app);
+    let index = app.scroll.focused_index;
+    app.scroll.jump_stack.push((0, index));
+    older_arrives_944(&mut app);
+    assert_eq!(app.scroll.jump_stack, [(0, index.map(|i| i + 1))]);
+
+    app.join_conversation("+2");
+    let older = serde_json::json!({ "message": "even later" });
+    THEIRS_944.data_message(&mut app, T0_913 - 400, older);
+    app.join_conversation(OURS_944.conv());
+    assert_eq!(app.scroll.focused_index, index.map(|i| i + 2));
 }

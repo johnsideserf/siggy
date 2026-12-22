@@ -239,6 +239,15 @@ fn send_text(app: &mut App, raw_text: String) -> Option<SendRequest> {
     if let Some(edit) = app.editing_message.take() {
         return try_send_edit(app, edit.timestamp_ms, edit.conv_id, &text);
     }
+    if let Some((_, _, target)) = &app.reply_target
+        && app.find_target(target).is_none()
+    {
+        app.status_message = "can't reply: that message is gone (Esc drops the reply)".to_string();
+        // As for an edit: what was typed stays.
+        app.input.cursor = raw_text.len();
+        app.input.buffer = raw_text;
+        return None;
+    }
 
     let Some(conv_id) = app.active_conversation.clone() else {
         app.status_message = "No active conversation. Use /join <name> first.".to_string();
@@ -549,10 +558,16 @@ fn raw_with_prefix(prefix: &str, wire: &WireText) -> (String, Vec<Mention>) {
 /// Why our message can't be edited (any more), if so. It may have changed
 /// since the user began to edit it.
 fn why_not_editable(app: &App, edit: &EditTarget) -> Option<&'static str> {
-    let conv = app.store.conversations.get(&edit.conv_id)?;
-    let message = conv.messages.iter().find(|m| {
-        m.timestamp_ms == edit.timestamp_ms && m.is_outgoing() && RowAuthor::Me.owns(m, true)
-    })?;
+    let conv = app.store.conversations.get(&edit.conv_id);
+    let message = conv.and_then(|conv| {
+        conv.messages.iter().find(|m| {
+            m.timestamp_ms == edit.timestamp_ms && m.is_outgoing() && RowAuthor::Me.owns(m, true)
+        })
+    });
+    // Expired, or its chat was merged into another (#944).
+    let Some(message) = message else {
+        return Some("is gone");
+    };
     if message.is_deleted {
         return Some("was deleted");
     }
@@ -729,9 +744,10 @@ fn build_outgoing_attachment_body(
 }
 
 fn build_outgoing_quote(app: &App) -> (Option<Quote>, Option<i64>, Option<String>, Option<String>) {
-    let Some((author_phone, body, ts)) = app.reply_target.as_ref() else {
+    let Some((author_phone, body, target)) = app.reply_target.as_ref() else {
         return (None, None, None, None);
     };
+    let ts = super::revisions::latest(app, &target.conv_id, target.timestamp_ms, &target.author);
     let author_display = app
         .store
         .person_name(author_phone)
@@ -746,12 +762,12 @@ fn build_outgoing_quote(app: &App) -> (Option<Quote>, Option<i64>, Option<String
     let quote = Quote {
         author: author_display,
         body: body.clone(),
-        timestamp_ms: *ts,
+        timestamp_ms: ts,
         author_id: author_phone.clone(),
     };
     (
         Some(quote),
-        Some(*ts),
+        Some(ts),
         Some(author_phone.clone()),
         Some(body.clone()),
     )
