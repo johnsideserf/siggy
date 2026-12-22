@@ -42,6 +42,10 @@ fn profile_display_name(obj: &serde_json::Value) -> Option<String> {
         .or_else(|| join_name_parts(str_field(obj, "profileName"), None))
 }
 
+/// What the `listContacts` request for our own profile is pending as, so that
+/// its answer isn't taken for the contact list (#917).
+pub const OWN_PROFILE: &str = "own profile";
+
 pub fn parse_rpc_result(
     method: &str,
     result: &serde_json::Value,
@@ -110,6 +114,20 @@ pub fn parse_rpc_result(
                 })
                 .collect();
             Some(SignalEvent::ContactList(contacts))
+        }
+        OWN_PROFILE => {
+            let profile = result.get(0)?.get("profile")?;
+            let fields = ["givenName", "familyName", "about", "aboutEmoji"]
+                .map(|key| str_field(profile, key).unwrap_or_default().to_string());
+            // signal-cli reports a profile it never managed to fetch as one
+            // with no values. A real one always has a given name.
+            if fields[0].trim().is_empty() {
+                return None;
+            }
+            Some(SignalEvent::OwnProfile {
+                token: SendToken::new(rpc_id?.to_string()),
+                fields,
+            })
         }
         "listGroups" => {
             let arr = result.as_array()?;

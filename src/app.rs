@@ -3529,7 +3529,7 @@ impl App {
 
     /// Handle keys in the profile editor overlay.
     pub fn handle_profile_key(&mut self, code: KeyCode) -> Option<SendRequest> {
-        crate::handlers::keys::handle_profile_key(self, code)
+        crate::handlers::profile::handle_key(self, code)
     }
 
     /// Handle a key press while the poll vote overlay is open.

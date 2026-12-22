@@ -677,16 +677,14 @@ mod tests {
             &mut mock,
             &mut app,
             SendRequest::UpdateProfile {
-                given_name: "A".into(),
-                family_name: "B".into(),
-                about: "".into(),
-                about_emoji: "".into(),
+                changes: [Some("A".into()), None, None, None],
             },
         )
         .await;
         assert!(matches!(
             &mock.dispatched[..],
-            [SendRequest::UpdateProfile { given_name, .. }] if given_name == "A"
+            [SendRequest::UpdateProfile { changes: [Some(given_name), None, None, None] }]
+                if given_name == "A"
         ));
     }
 
@@ -704,6 +702,24 @@ mod tests {
         assert!(!demo.drain_events(&mut app));
         assert!(!demo.supports_reconnect());
         assert!(demo.try_reconnect(&Config::default()).await.is_err());
+    }
+
+    /// The profile editor stays open until an update is confirmed, so Save
+    /// has to say why nothing happens (#917).
+    #[tokio::test]
+    async fn demo_mode_says_that_it_does_not_save_the_profile() {
+        use crossterm::event::KeyCode;
+        let mut app = test_app();
+        app.input.buffer = "/profile".to_string();
+        app.handle_input();
+        let keys = [KeyCode::Enter, KeyCode::Char('A'), KeyCode::Enter];
+        for key in keys.into_iter().chain([KeyCode::Down; 4]) {
+            assert!(app.handle_profile_key(key).is_none());
+        }
+        let save = app.handle_profile_key(KeyCode::Enter).expect("a save");
+        route(&mut DemoBackend, &mut app, save).await;
+        assert_eq!(app.status_message, "Demo mode: the profile is not saved");
+        assert!(app.is_overlay(crate::app::OverlayKind::Profile));
     }
 
     #[tokio::test]

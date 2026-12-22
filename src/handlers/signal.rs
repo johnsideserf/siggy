@@ -114,7 +114,9 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
             handle_send_failed(app, &token);
         }
         SignalEvent::RequestFinished { token, error } => {
-            super::undo::finish(app, &token, error.as_deref());
+            if !super::profile::finish_save(app, &token, error.as_deref()) {
+                super::undo::finish(app, &token, error.as_deref());
+            }
         }
         SignalEvent::TypingIndicator {
             sender,
@@ -284,6 +286,7 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
             handle_read_sync(app, read_messages);
         }
         SignalEvent::ContactList(contacts) => handle_contact_list(app, contacts),
+        SignalEvent::OwnProfile { token, fields } => super::profile::loaded(app, &token, fields),
         SignalEvent::ProfileNames(entries) => handle_profile_names(app, entries),
         SignalEvent::GroupList(groups) => handle_group_list(app, groups),
         SignalEvent::IdentityList(identities) => handle_identity_list(app, identities),

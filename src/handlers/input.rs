@@ -145,12 +145,7 @@ pub fn handle_input(app: &mut App) -> Option<SendRequest> {
             None
         }
         InputAction::Verify => verify(app),
-        InputAction::Profile => {
-            app.open_overlay(OverlayKind::Profile);
-            app.profile.index = 0;
-            app.profile.editing = false;
-            None
-        }
+        InputAction::Profile => Some(super::profile::open(app)),
         InputAction::About => {
             app.open_overlay(OverlayKind::About);
             None

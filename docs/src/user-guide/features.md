@@ -439,9 +439,25 @@ read receipts, or typing indicators.
 
 ### Profile editor
 
-Use `/profile` to edit your Signal profile. Change your given name, family
-name, about text, and about emoji. Navigate fields with `j`/`k`, press Enter
-to edit inline, and Save to push changes to Signal's servers.
+Use `/profile` to edit your Signal profile: given name, family name, about
+text, and about emoji. Navigate fields with `j`/`k` and press Enter to edit
+inline. Press `x` to clear a field, and `x` again to take that back. The given
+name can't be empty.
+
+siggy loads your current profile when the editor opens. A field shows
+`(unchanged)` while its value is loading or can't be loaded, and `(empty)` only
+if it really is empty. In an `(unchanged)` field, `x` is the only way to clear:
+leaving the input empty changes nothing.
+
+Save sends only the fields you changed. The editor closes once signal-cli
+confirms the update. If it fails, the editor keeps what you typed, so you can
+save again. Esc discards your changes.
+
+Versions before v1.18.1 sent all four fields, always starting out empty. Saving
+there cleared every field you didn't retype, so check your profile if you used
+`/profile` with an older version.
+
+The native backend preview can't read or change your profile yet.
 
 ## Privacy and security
 

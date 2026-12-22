@@ -7,5 +7,6 @@
 
 pub(crate) mod input;
 pub(crate) mod keys;
+pub(crate) mod profile;
 pub(crate) mod signal;
 pub(crate) mod undo;

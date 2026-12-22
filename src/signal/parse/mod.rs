@@ -26,7 +26,7 @@ pub(super) mod poll;
 pub(super) mod rpc;
 
 pub use envelope::parse_signal_event;
-pub use rpc::parse_rpc_result;
+pub use rpc::{OWN_PROFILE, parse_rpc_result};
 
 #[cfg(test)]
 mod tests {

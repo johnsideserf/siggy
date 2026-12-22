@@ -971,6 +971,35 @@ mod tests {
         assert!(app.status_message.contains("polls not implemented yet"));
     }
 
+    /// This engine can't read or change the profile yet. It says so when the
+    /// editor opens, and Save doesn't throw the text away (#917).
+    #[tokio::test]
+    async fn the_profile_editor_says_that_this_engine_cannot_save() {
+        use crossterm::event::KeyCode;
+        const REFUSAL: &str = "native engine: profile updates not implemented yet (#642)";
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+
+        app.input.buffer = "/profile".to_string();
+        let load = app.handle_input().expect("a request for the profile");
+        backend.dispatch(&mut app, load).await;
+        assert_eq!(app.status_message, REFUSAL);
+
+        app.status_message.clear();
+        let keys = [KeyCode::Enter, KeyCode::Char('A'), KeyCode::Enter];
+        for key in keys.into_iter().chain([KeyCode::Down; 4]) {
+            assert!(app.handle_profile_key(key).is_none());
+        }
+        for _ in 0..2 {
+            let save = app.handle_profile_key(KeyCode::Enter).expect("a save");
+            backend.dispatch(&mut app, save).await;
+            assert_eq!(app.status_message, REFUSAL);
+            assert!(app.is_overlay(crate::app::OverlayKind::Profile));
+        }
+        assert!(command_rx.try_recv().is_err());
+    }
+
     // --- U12 dispatch: send routing (KTD-4) ---
 
     #[tokio::test]

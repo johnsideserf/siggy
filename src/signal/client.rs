@@ -21,7 +21,7 @@ use uuid::Uuid;
 /// Maximum size of the stderr capture buffer (~1 MB).
 const MAX_STDERR_LEN: usize = 1_000_000;
 
-use super::parse::{parse_rpc_result, parse_signal_event};
+use super::parse::{OWN_PROFILE, parse_rpc_result, parse_signal_event};
 use crate::config::Config;
 use crate::signal::types::*;
 
@@ -574,23 +574,34 @@ impl SignalClient {
         Ok(())
     }
 
-    /// Update the user's Signal profile.
-    pub async fn update_profile(
-        &self,
-        given_name: &str,
-        family_name: &str,
-        about: &str,
-        about_emoji: &str,
-    ) -> Result<()> {
+    /// Ask for our own profile. signal-cli fetches it from the server, and
+    /// the answer becomes [`SignalEvent::OwnProfile`]. `allRecipients` is
+    /// needed because our own account may not count as a contact.
+    pub async fn load_own_profile(&self) -> Result<SendToken> {
         let params = serde_json::json!({
             "account": self.account,
-            "givenName": given_name,
-            "familyName": family_name,
-            "about": about,
-            "aboutEmoji": about_emoji,
+            "recipient": [self.account],
+            "allRecipients": true,
         });
-        self.send_rpc("updateProfile", params).await?;
-        Ok(())
+        self.send_rpc(OWN_PROFILE, params).await.map(SendToken::new)
+    }
+
+    /// Update the user's Signal profile. signal-cli keeps a field that is
+    /// left out and clears one that is "" (ProfileHelper.setProfile), so only
+    /// the `changes` go out (#917).
+    pub async fn update_profile(&self, changes: &ProfileChanges) -> Result<SendToken> {
+        let mut params = serde_json::json!({ "account": self.account });
+        for (key, change) in ["givenName", "familyName", "about", "aboutEmoji"]
+            .into_iter()
+            .zip(changes)
+        {
+            if let Some(value) = change {
+                params[key] = value.as_str().into();
+            }
+        }
+        self.send_rpc("updateProfile", params)
+            .await
+            .map(SendToken::new)
     }
 
     /// Block a contact or group.
@@ -818,11 +829,12 @@ fn build_block_params(account: &str, recipient: &str, is_group: bool) -> serde_j
     }
 }
 
-/// Methods whose dispatch registers an undo (`PendingState::undos`, #912):
-/// each one always ends in a `RequestFinished`, so the change made here is
-/// either kept or undone.
+/// Methods whose dispatch registers an undo (`PendingState::undos`, #912), or
+/// keeps the user's input until it is saved (`updateProfile`, #917): each one
+/// always ends in a `RequestFinished`, so the change made here is either kept
+/// or undone.
 fn is_undoable(method: &str) -> bool {
-    method == "sendPollVote"
+    matches!(method, "sendPollVote" | "updateProfile")
 }
 
 /// Drain `pending` and turn every tracked send method (`send` / `sendPollCreate`,
@@ -961,9 +973,15 @@ async fn send_rpc_impl(
     params: serde_json::Value,
 ) -> Result<String> {
     let id = Uuid::new_v4().to_string();
+    // Our own profile is a listContacts too, but its answer is read differently.
+    let wire_method = if method == OWN_PROFILE {
+        "listContacts"
+    } else {
+        method
+    };
     let request = JsonRpcRequest {
         jsonrpc: "2.0".to_string(),
-        method: method.to_string(),
+        method: wire_method.to_string(),
         id: id.clone(),
         params: Some(params),
     };

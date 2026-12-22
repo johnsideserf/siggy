@@ -20,8 +20,13 @@ impl Backend for DemoBackend {
 
     /// Demo mode swallows sends entirely; the composer's optimistic local
     /// echo (added by the input handlers before dispatch) is all the user
-    /// sees, exactly as with the old enum's no-op arm.
-    async fn dispatch(&mut self, _app: &mut App, _req: SendRequest) {}
+    /// sees, exactly as with the old enum's no-op arm. The profile editor has
+    /// no such echo, so it gets a message (#917).
+    async fn dispatch(&mut self, app: &mut App, req: SendRequest) {
+        if matches!(req, SendRequest::UpdateProfile { .. }) {
+            app.status_message = "Demo mode: the profile is not saved".to_string();
+        }
+    }
 
     async fn startup(&mut self, app: &mut App) {
         app.is_demo = true;

@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use crate::signal::types::{LinkPreview, PollVote, StyleType};
+use crate::signal::types::{LinkPreview, PollVote, ProfileChanges, StyleType};
 
 /// What a request changed here before it went out, with the value to put
 /// back if it fails (#912). The request carries it; the backend's dispatch
@@ -170,11 +170,10 @@ pub enum SendRequest {
         recipient: String,
         safety_number: String,
     },
+    /// Ask for our own profile, for the profile editor (#917).
+    LoadProfile,
     UpdateProfile {
-        given_name: String,
-        family_name: String,
-        about: String,
-        about_emoji: String,
+        changes: ProfileChanges,
     },
 }
 
@@ -216,7 +215,7 @@ impl SendRequest {
             SendRequest::ListIdentities => "identity listing",
             SendRequest::ResolveUsername { .. } => "username lookup",
             SendRequest::TrustIdentity { .. } => "identity trust",
-            SendRequest::UpdateProfile { .. } => "profile updates",
+            SendRequest::LoadProfile | SendRequest::UpdateProfile { .. } => "profile updates",
         }
     }
 }
