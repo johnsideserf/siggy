@@ -402,7 +402,11 @@ fn resolve_incoming(app: &App, msg: &SignalMessage) -> Option<ResolvedMessage> {
         gid.clone()
     } else if msg.is_outgoing {
         // Outgoing 1:1 — conversation is keyed by recipient
-        msg.destination.as_ref()?.clone()
+        let Some(destination) = &msg.destination else {
+            crate::debug_log::log("sent 1:1 message with no destination: dropped");
+            return None;
+        };
+        destination.clone()
     } else if msg.source.is_empty() {
         // An incoming 1:1 from nobody has no conversation (#896): the
         // parser drops these, and an empty id must never become one.

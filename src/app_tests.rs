@@ -15034,3 +15034,310 @@ fn our_own_timer_sync_leaves_a_request_a_request(mut app: App) {
     assert_eq!(conv.expiration_timer, 3600);
     assert_eq!(db_conv_892(&app, STRANGER_887), Some((false, false, 3600)));
 }
+
+// --- #913: 1:1 sync transcripts whose peer has no known number ---
+//
+// signal-cli writes `destinationNumber: null` for such a peer, never leaves
+// the key out. Each test takes the frames through the parser, the handler
+// and the DB, for a uuid-only peer, a peer with a number (the control) and
+// Note to Self.
+
+/// A person as signal-cli addresses them: number (if known) and uuid.
+#[derive(Clone, Copy)]
+struct Peer913 {
+    number: Option<&'static str>,
+    uuid: &'static str,
+}
+
+impl Peer913 {
+    /// signal-cli's `getLegacyIdentifier`, and also the conversation key.
+    fn key(self) -> &'static str {
+        self.number.unwrap_or(self.uuid)
+    }
+}
+
+const ME_913: Peer913 = Peer913 {
+    number: Some("+10000000000"),
+    uuid: "99999999-8888-7777-6666-555555555555",
+};
+const UUID_ONLY_913: Peer913 = Peer913 {
+    number: None,
+    uuid: "c0c0c0c0-1111-2222-3333-444444444444",
+};
+const NUMBERED_913: Peer913 = Peer913 {
+    number: Some("+15551234567"),
+    uuid: "abcdef12-3456-7890-abcd-ef1234567890",
+};
+
+/// The keys `JsonDataMessage` always writes, plus `extra`'s.
+fn data_913(ts: i64, extra: serde_json::Value) -> serde_json::Value {
+    let mut data = serde_json::json!({
+        "timestamp": ts, "message": null, "expiresInSeconds": 0,
+        "isExpirationUpdate": false, "viewOnce": false, "isEndSession": false,
+        "isProfileKeyUpdate": false, "hasProfileKey": true
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        data[k] = v.clone();
+    }
+    data
+}
+
+/// Feed one `receive` frame from `from` through the parser and the handler.
+fn receive_frame_913(app: &mut App, from: Peer913, ts: i64, key: &str, payload: serde_json::Value) {
+    let mut envelope = serde_json::json!({
+        "source": from.key(), "sourceNumber": from.number, "sourceUuid": from.uuid,
+        "sourceName": null, "sourceDevice": 1, "timestamp": ts,
+        "serverReceivedTimestamp": ts, "serverDeliveredTimestamp": ts
+    });
+    envelope[key] = payload;
+    let frame = serde_json::json!({
+        "jsonrpc": "2.0", "method": "receive",
+        "params": { "envelope": envelope, "account": ME_913.number }
+    });
+    let resp: crate::signal::types::JsonRpcResponse = serde_json::from_value(frame).unwrap();
+    let dir = crate::test_support::test_tempdir();
+    if let Some(event) = crate::signal::parse::parse_signal_event(&resp, &dir) {
+        app.handle_signal_event(event);
+    }
+}
+
+/// `peer` sends us `text`.
+fn incoming_913(app: &mut App, peer: Peer913, ts: i64, text: &str) {
+    let data = data_913(ts, serde_json::json!({ "message": text }));
+    receive_frame_913(app, peer, ts, "dataMessage", data);
+}
+
+/// Our phone's transcript of something sent to `peer`: `JsonSyncDataMessage`
+/// with its three destination keys always present, plus `fields`.
+fn sent_913(app: &mut App, peer: Peer913, ts: i64, fields: serde_json::Value) {
+    let mut sent = fields;
+    sent["destination"] = peer.key().into();
+    sent["destinationNumber"] = peer.number.into();
+    sent["destinationUuid"] = peer.uuid.into();
+    let sync = serde_json::json!({ "sentMessage": sent });
+    receive_frame_913(app, ME_913, ts, "syncMessage", sync);
+}
+
+fn sent_data_913(app: &mut App, peer: Peer913, ts: i64, extra: serde_json::Value) {
+    sent_913(app, peer, ts, data_913(ts, extra));
+}
+
+fn sent_text_913(app: &mut App, peer: Peer913, ts: i64, text: &str) {
+    sent_data_913(app, peer, ts, serde_json::json!({ "message": text }));
+}
+
+/// `check` holds live and after a restart, and `peer`'s chat is the only
+/// one: nothing was filed under our own number or a second key.
+fn live_and_reloaded_913(
+    app: App,
+    db_path: &std::path::Path,
+    peer: Peer913,
+    check: impl Fn(&App, &str),
+) {
+    let only_chat = |app: &App, when: &str| {
+        let ids: Vec<&String> = app.store.conversations.keys().collect();
+        assert_eq!(ids, [peer.key()], "{when}: only the peer's chat");
+        check(app, when);
+    };
+    only_chat(&app, "live");
+    drop(app);
+    only_chat(&restart_852(db_path), "after restart");
+}
+
+const T0_913: i64 = 1_700_000_000_000;
+
+#[rstest]
+#[case::uuid_only(UUID_ONLY_913)]
+#[case::numbered(NUMBERED_913)]
+#[case::note_to_self(ME_913)]
+fn phone_sent_message_lands_in_the_peers_chat(#[case] peer: Peer913) {
+    let (mut app, db_path) = app_with_file_db();
+    if peer.key() != ME_913.key() {
+        incoming_913(&mut app, peer, T0_913, "from the peer");
+    }
+    sent_text_913(&mut app, peer, T0_913 + 1, "from the phone");
+
+    live_and_reloaded_913(app, &db_path, peer, |app, when| {
+        let m = msg_852(app, peer.key(), T0_913 + 1);
+        assert_eq!(m.body, "from the phone", "{when}");
+        assert!(m.is_outgoing(), "{when}");
+        assert_eq!(m.sender_id, "+10000000000", "{when}");
+    });
+}
+
+#[rstest]
+#[case::uuid_only(UUID_ONLY_913)]
+#[case::numbered(NUMBERED_913)]
+#[case::note_to_self(ME_913)]
+fn phone_edit_applies_in_the_peers_chat(#[case] peer: Peer913) {
+    let (mut app, db_path) = app_with_file_db();
+    sent_text_913(&mut app, peer, T0_913, "typo");
+    // An edit transcript has no unwrapped dataMessage keys of its own.
+    let edit = serde_json::json!({ "editMessage": {
+        "targetSentTimestamp": T0_913,
+        "dataMessage": data_913(T0_913 + 1, serde_json::json!({ "message": "fixed" }))
+    }});
+    sent_913(&mut app, peer, T0_913 + 1, edit);
+
+    live_and_reloaded_913(app, &db_path, peer, |app, when| {
+        let m = msg_852(app, peer.key(), T0_913);
+        assert_eq!(m.body, "fixed", "{when}");
+        assert!(m.is_edited, "{when}");
+    });
+}
+
+#[rstest]
+#[case::uuid_only(UUID_ONLY_913)]
+#[case::numbered(NUMBERED_913)]
+#[case::note_to_self(ME_913)]
+fn phone_delete_applies_in_the_peers_chat(#[case] peer: Peer913) {
+    let (mut app, db_path) = app_with_file_db();
+    sent_text_913(&mut app, peer, T0_913, "oops");
+    let delete = serde_json::json!({
+        "remoteDelete": { "targetTimestamp": T0_913, "timestamp": T0_913 }
+    });
+    sent_data_913(&mut app, peer, T0_913 + 1, delete);
+
+    live_and_reloaded_913(app, &db_path, peer, |app, when| {
+        assert!(msg_852(app, peer.key(), T0_913).is_deleted, "{when}");
+    });
+}
+
+/// A message to act on: the peer's own, or ours in Note to Self.
+fn target_message_913(app: &mut App, peer: Peer913) {
+    if peer.key() == ME_913.key() {
+        sent_text_913(app, peer, T0_913, "target");
+    } else {
+        incoming_913(app, peer, T0_913, "target");
+    }
+}
+
+#[rstest]
+#[case::uuid_only(UUID_ONLY_913)]
+#[case::numbered(NUMBERED_913)]
+#[case::note_to_self(ME_913)]
+fn phone_reaction_lands_in_the_peers_chat(#[case] peer: Peer913) {
+    let (mut app, db_path) = app_with_file_db();
+    target_message_913(&mut app, peer);
+    let reaction = serde_json::json!({ "reaction": {
+        "emoji": "👍", "targetAuthor": peer.key(), "targetAuthorNumber": peer.number,
+        "targetAuthorUuid": peer.uuid, "targetSentTimestamp": T0_913, "isRemove": false
+    }});
+    sent_data_913(&mut app, peer, T0_913 + 1, reaction);
+
+    live_and_reloaded_913(app, &db_path, peer, |app, when| {
+        let got: Vec<(&str, &str)> = msg_852(app, peer.key(), T0_913)
+            .reactions
+            .iter()
+            .map(|r| (r.sender.as_str(), r.emoji.as_str()))
+            .collect();
+        assert_eq!(got, [("you", "👍")], "{when}");
+        let own = app.db.load_reactions(ME_913.key()).unwrap();
+        assert_eq!(own.is_empty(), peer.key() != ME_913.key(), "{when}");
+    });
+}
+
+#[rstest]
+#[case::uuid_only(UUID_ONLY_913)]
+#[case::numbered(NUMBERED_913)]
+#[case::note_to_self(ME_913)]
+fn phone_pin_and_unpin_apply_in_the_peers_chat(#[case] peer: Peer913) {
+    let (mut app, db_path) = app_with_file_db();
+    target_message_913(&mut app, peer);
+    let pin = serde_json::json!({ "pinMessage": {
+        "targetAuthor": peer.key(), "targetAuthorNumber": peer.number,
+        "targetAuthorUuid": peer.uuid, "targetSentTimestamp": T0_913, "pinDurationSeconds": -1
+    }});
+    sent_data_913(&mut app, peer, T0_913 + 1, pin);
+    live_and_reloaded_913(app, &db_path, peer, |app, when| {
+        assert!(msg_852(app, peer.key(), T0_913).is_pinned, "{when}");
+    });
+
+    let mut app = restart_852(&db_path);
+    let unpin = serde_json::json!({ "unpinMessage": {
+        "targetAuthor": peer.key(), "targetAuthorNumber": peer.number,
+        "targetAuthorUuid": peer.uuid, "targetSentTimestamp": T0_913
+    }});
+    sent_data_913(&mut app, peer, T0_913 + 2, unpin);
+    live_and_reloaded_913(app, &db_path, peer, |app, when| {
+        assert!(!msg_852(app, peer.key(), T0_913).is_pinned, "{when}");
+    });
+}
+
+/// Create, vote and end, all from the phone. The poll attaches to the
+/// message row at its timestamp, so one is sent first (that a lone
+/// `pollCreate` makes no row is #910).
+#[rstest]
+#[case::uuid_only(UUID_ONLY_913)]
+#[case::numbered(NUMBERED_913)]
+#[case::note_to_self(ME_913)]
+fn phone_poll_lands_in_the_peers_chat(#[case] peer: Peer913) {
+    let (mut app, db_path) = app_with_file_db();
+    sent_text_913(&mut app, peer, T0_913, "Lunch?");
+    let create = serde_json::json!({ "pollCreate": {
+        "question": "Lunch?", "allowMultiple": false, "options": ["yes", "no"]
+    }});
+    sent_data_913(&mut app, peer, T0_913, create);
+    live_and_reloaded_913(app, &db_path, peer, |app, when| {
+        let poll = msg_852(app, peer.key(), T0_913).poll_data.as_ref();
+        assert_eq!(poll.expect("poll").question, "Lunch?", "{when}");
+        assert!(!poll.unwrap().closed, "{when}");
+    });
+
+    let mut app = restart_852(&db_path);
+    let vote = serde_json::json!({ "pollVote": {
+        "author": ME_913.key(), "authorNumber": ME_913.number, "authorUuid": ME_913.uuid,
+        "targetSentTimestamp": T0_913, "optionIndexes": [1], "voteCount": 1
+    }});
+    sent_data_913(&mut app, peer, T0_913 + 1, vote);
+    live_and_reloaded_913(app, &db_path, peer, |app, when| {
+        let votes = &msg_852(app, peer.key(), T0_913).poll_votes;
+        assert_eq!(votes.len(), 1, "{when}");
+        assert_eq!(votes[0].voter, "+10000000000", "{when}");
+        assert_eq!(votes[0].option_indexes, [1], "{when}");
+    });
+
+    let mut app = restart_852(&db_path);
+    let end = serde_json::json!({ "pollTerminate": { "targetSentTimestamp": T0_913 } });
+    sent_data_913(&mut app, peer, T0_913 + 2, end);
+    live_and_reloaded_913(app, &db_path, peer, |app, when| {
+        let poll = msg_852(app, peer.key(), T0_913).poll_data.as_ref();
+        assert!(poll.expect("poll").closed, "{when}");
+    });
+}
+
+#[rstest]
+#[case::uuid_only(UUID_ONLY_913)]
+#[case::numbered(NUMBERED_913)]
+#[case::note_to_self(ME_913)]
+fn phone_timer_change_applies_to_the_peers_chat(#[case] peer: Peer913) {
+    let (mut app, db_path) = app_with_file_db();
+    let timer = serde_json::json!({ "isExpirationUpdate": true, "expiresInSeconds": 3600 });
+    sent_data_913(&mut app, peer, T0_913, timer);
+
+    live_and_reloaded_913(app, &db_path, peer, |app, when| {
+        let conv = &app.store.conversations[peer.key()];
+        assert_eq!(conv.expiration_timer, 3600, "{when}");
+    });
+}
+
+/// Before the fix a timer set on the phone for a uuid-only contact was
+/// filed under our own number. That is not migrated: `/disappearing off`
+/// in Note to Self clears it, there and on signal-cli's side.
+#[test]
+fn a_timer_misfiled_on_note_to_self_can_be_reset() {
+    let (mut app, db_path) = app_with_file_db();
+    app.handle_signal_event(timer_892(ME_913.key(), false, true, 3600, T0_913));
+    app.active_conversation = Some(ME_913.key().to_string());
+    app.input.buffer = "/disappearing off".to_string();
+    let req = app.handle_input();
+    assert!(matches!(
+        req,
+        Some(SendRequest::UpdateExpiration { ref conv_id, is_group: false, seconds: 0 })
+            if conv_id == ME_913.key()
+    ));
+    live_and_reloaded_913(app, &db_path, ME_913, |app, when| {
+        let conv = &app.store.conversations[ME_913.key()];
+        assert_eq!(conv.expiration_timer, 0, "{when}");
+    });
+}

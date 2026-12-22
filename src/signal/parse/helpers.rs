@@ -3,6 +3,16 @@
 
 use crate::signal::types::*;
 
+/// The first of `keys` in `obj` that holds a non-empty string. signal-cli
+/// writes an identifier it doesn't know as `null` rather than leaving the
+/// key out, so `get(a).or_else(|| get(b))` stops at the null and never
+/// reads `b` (#913).
+pub(super) fn first_str<'a>(obj: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .filter_map(|key| obj.get(key).and_then(|v| v.as_str()))
+        .find(|s| !s.is_empty())
+}
+
 /// Relative path of a sticker inside signal-cli's data dir, or `None` when
 /// the pack id is not plain lowercase hex. Pack ids come off the wire, so
 /// the hex check doubles as a path-traversal guard (#610).
@@ -523,11 +533,7 @@ pub(super) fn parse_mentions(data: &serde_json::Value) -> Vec<Mention> {
             .filter_map(|r| {
                 let start = r.get("start").and_then(|v| v.as_u64())? as usize;
                 let length = r.get("length").and_then(|v| v.as_u64())? as usize;
-                let uuid = r
-                    .get("uuid")
-                    .or_else(|| r.get("mentionUuid"))
-                    .and_then(|v| v.as_str())?
-                    .to_string();
+                let uuid = first_str(r, &["uuid", "mentionUuid"])?.to_string();
                 Some(Mention {
                     start,
                     length,
@@ -576,6 +582,14 @@ pub(super) fn parse_text_styles(data: &serde_json::Value) -> Vec<TextStyle> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_str_skips_null_non_string_and_empty() {
+        let obj = serde_json::json!({ "null": null, "number": 5, "empty": "", "a": "A", "b": "B" });
+        let all = ["missing", "null", "number", "empty", "b", "a"];
+        assert_eq!(first_str(&obj, &all), Some("B"));
+        assert_eq!(first_str(&obj, &all[..4]), None);
+    }
 
     #[test]
     fn sticker_relative_path_builds_hex_paths_only() {

@@ -7,7 +7,9 @@ use chrono::DateTime;
 
 use crate::signal::types::*;
 
-use super::envelope::{dropped_no_sender, envelope_source, sent_destination};
+use super::envelope::{
+    dropped_no_destination, dropped_no_sender, envelope_source, sent_destination,
+};
 use super::helpers::{
     format_expiration, parse_attachment, parse_link_previews, parse_mentions, parse_text_styles,
 };
@@ -126,25 +128,27 @@ pub(super) fn parse_sent_sync(
     sent: &serde_json::Value,
     download_dir: &std::path::Path,
 ) -> Option<SignalEvent> {
+    // Checked once for every kind below: their last resort is the envelope's
+    // source, which here is this account, so without a group or a recipient
+    // the event would be filed under your own number (#485, #913).
+    let destination = sent_destination(sent);
+    if destination.is_none() && !has_group_id(sent) {
+        return dropped_no_destination("sent 1:1 transcript");
+    }
+
     // Reaction sync has its own parser (incoming uses parse_reaction).
     if let Some(reaction) = sent.get("reaction") {
-        return parse_reaction_sync(envelope, sent, reaction);
+        return parse_reaction_sync(envelope, sent, reaction, destination);
     }
-
-    // Poll parsers need the destination: for a sync envelope the source is
-    // this account, and without the fallback a 1:1 poll event is filed
-    // under your own number (#485).
     if let Some(poll_create) = sent.get("pollCreate") {
-        return parse_poll_create(envelope, sent, poll_create, sent_destination(sent));
+        return parse_poll_create(envelope, sent, poll_create, destination);
     }
     if let Some(poll_vote) = sent.get("pollVote") {
-        return parse_poll_vote(envelope, sent, poll_vote, sent_destination(sent));
+        return parse_poll_vote(envelope, sent, poll_vote, destination);
     }
     if let Some(poll_terminate) = sent.get("pollTerminate") {
-        return parse_poll_terminate(envelope, sent, poll_terminate, sent_destination(sent));
+        return parse_poll_terminate(envelope, sent, poll_terminate, destination);
     }
-
-    let destination = sent_destination(sent);
 
     // Shared early-return events. Pass destination so conv_id falls back through
     // group_id -> destination -> sender (vs. group_id -> sender for receive).
@@ -539,6 +543,7 @@ pub(super) fn parse_reaction_sync(
     envelope: &serde_json::Value,
     sent: &serde_json::Value,
     reaction: &serde_json::Value,
+    destination: Option<String>,
 ) -> Option<SignalEvent> {
     let emoji = reaction.get("emoji").and_then(|v| v.as_str())?.to_string();
     let target_author = reaction
@@ -563,15 +568,9 @@ pub(super) fn parse_reaction_sync(
         .and_then(|g| g.get("groupId"))
         .and_then(|v| v.as_str());
 
-    let conv_id = group_id
-        .map(|g| g.to_string())
-        .or_else(|| {
-            sent.get("destinationNumber")
-                .or_else(|| sent.get("destination"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-        })
-        .unwrap_or_else(|| sender.clone());
+    let Some(conv_id) = group_id.map(|g| g.to_string()).or(destination) else {
+        return dropped_no_destination("sent reaction");
+    };
 
     Some(SignalEvent::ReactionReceived {
         conv_id,
@@ -613,14 +612,16 @@ pub(super) fn parse_edit_message(
         .and_then(|g| g.get("groupId"))
         .and_then(|v| v.as_str());
 
-    let conv_id = group_id.map(|g| g.to_string()).or_else(|| {
+    let Some(conv_id) = group_id.map(|g| g.to_string()).or_else(|| {
         if is_outgoing {
             // For outgoing sync edits, use destination (recipient) as conv_id
             destination.map(|d| d.to_string())
         } else {
             Some(sender.clone())
         }
-    })?;
+    }) else {
+        return dropped_no_destination("sent edit");
+    };
 
     Some(SignalEvent::EditReceived {
         conv_id,

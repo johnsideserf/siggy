@@ -1111,6 +1111,59 @@ mod tests {
         }
     }
 
+    /// Our own 1:1 transcript that names no usable recipient is dropped,
+    /// whatever it carries: the envelope's source is this account, so
+    /// falling back to it would file the event under our own number (#913).
+    /// A `PNI:` id alone counts as none: an incoming message is never keyed
+    /// by one, so it would open a second chat for the same person.
+    #[rstest]
+    fn sent_transcript_without_a_destination_is_dropped(
+        #[values(
+            r#""destination":null,"destinationNumber":null,"destinationUuid":null"#,
+            r#""destination":"","destinationNumber":"","destinationUuid":"""#,
+            r#""destination":"PNI:0f0f0f0f-1111-2222-3333-444444444444","destinationNumber":null,"destinationUuid":null"#
+        )]
+        destination: &str,
+        #[values(
+            r#""message":"hi""#,
+            r#""editMessage":{"targetSentTimestamp":1700000020000,"dataMessage":{"timestamp":1700000200000,"message":"edited","expiresInSeconds":0}}"#,
+            r#""message":null,"remoteDelete":{"targetTimestamp":1700000010000,"timestamp":1700000010000}"#,
+            r#""message":null,"reaction":{"emoji":"👍","targetAuthor":"+15559876543","targetAuthorNumber":"+15559876543","targetAuthorUuid":null,"targetSentTimestamp":1700000010000,"isRemove":false}"#,
+            r#""message":null,"pinMessage":{"targetAuthor":"+15559876543","targetAuthorNumber":"+15559876543","targetAuthorUuid":null,"targetSentTimestamp":1700000010000,"pinDurationSeconds":-1}"#,
+            r#""message":null,"unpinMessage":{"targetAuthor":"+15559876543","targetAuthorNumber":"+15559876543","targetAuthorUuid":null,"targetSentTimestamp":1700000010000}"#,
+            r#""message":null,"pollCreate":{"question":"Lunch?","allowMultiple":false,"options":["yes","no"]}"#,
+            r#""message":null,"pollVote":{"author":"+15559876543","authorNumber":"+15559876543","authorUuid":null,"targetSentTimestamp":1700000010000,"optionIndexes":[0],"voteCount":1}"#,
+            r#""message":null,"pollTerminate":{"targetSentTimestamp":1700000010000}"#,
+            r#""message":null,"isExpirationUpdate":true"#
+        )]
+        payload: &str,
+    ) {
+        let envelope = format!(
+            r#"{{"source":"+15550000000","sourceNumber":"+15550000000","sourceUuid":"99999999-8888-7777-6666-555555555555","sourceName":"Me","sourceDevice":1,"timestamp":1700000200000,"syncMessage":{{"sentMessage":{{{destination},"timestamp":1700000200000,"expiresInSeconds":3600,{payload}}}}}}}"#
+        );
+        let envelope: serde_json::Value = serde_json::from_str(&envelope).unwrap();
+        let resp = make_resp(json!({ "envelope": envelope }));
+        let event = parse_signal_event(&resp, std::path::Path::new("/tmp"));
+        assert!(event.is_none(), "expected no event, got {event:?}");
+    }
+
+    /// `JsonMention.uuid` is written as null when signal-cli knows no uuid:
+    /// that must not hide the legacy key.
+    #[test]
+    fn null_mention_uuid_falls_through_to_the_legacy_key() {
+        let data = json!({
+            "mentions": [
+                { "uuid": null, "mentionUuid": "abcdef12", "start": 0, "length": 1 },
+                { "name": "+15551234567", "number": "+15551234567", "uuid": null, "start": 2, "length": 1 }
+            ]
+        });
+        let uuids: Vec<String> = helpers::parse_mentions(&data)
+            .into_iter()
+            .map(|m| m.uuid)
+            .collect();
+        assert_eq!(uuids, ["abcdef12"]);
+    }
+
     #[test]
     fn parse_group_update() {
         let resp = JsonRpcResponse {

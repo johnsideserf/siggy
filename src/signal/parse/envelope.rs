@@ -6,6 +6,7 @@ use chrono::DateTime;
 
 use crate::signal::types::*;
 
+use super::helpers::first_str;
 use super::message::{parse_data_message, parse_edit_message, parse_sent_sync};
 
 pub fn parse_signal_event(
@@ -33,15 +34,7 @@ pub fn parse_signal_event(
 /// id became a conversation and a contact called "unknown" (#896). Each
 /// caller decides what an event without a sender means, and most drop it.
 pub(super) fn envelope_source(envelope: &serde_json::Value) -> Option<String> {
-    let field = |k: &str| {
-        envelope
-            .get(k)
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-    };
-    field("sourceNumber")
-        .or_else(|| field("sourceUuid"))
-        .map(str::to_string)
+    first_str(envelope, &["sourceNumber", "sourceUuid"]).map(str::to_string)
 }
 
 /// Drop an event that needs a sender the envelope does not name, with one
@@ -51,17 +44,22 @@ pub(super) fn dropped_no_sender<T>(kind: &str) -> Option<T> {
     None
 }
 
-/// Extract the canonical destination identifier from a sent (sync) message.
-/// Prefers `destinationNumber`, falls back to `destination`, then
-/// `destinationUuid`. Returns None for group sends or messages with no
-/// resolvable recipient.
+/// Extract the canonical destination identifier from a sent (sync) message:
+/// the number, else the uuid, exactly as [`envelope_source`] keys the same
+/// person's incoming messages, so both land in one conversation (#913).
+/// The deprecated `destination` is not read: it repeats one of the two, or
+/// holds an id no incoming message is keyed by (`PNI:...`). Returns None
+/// for group sends or messages with no resolvable recipient.
 pub(super) fn sent_destination(sent: &serde_json::Value) -> Option<String> {
-    sent.get("destinationNumber")
-        .or_else(|| sent.get("destination"))
-        .or_else(|| sent.get("destinationUuid"))
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
+    first_str(sent, &["destinationNumber", "destinationUuid"]).map(str::to_string)
+}
+
+/// Drop our own 1:1 transcript that names no recipient, with one PII-free
+/// log line. The envelope's source is this account, so it must never stand
+/// in for the recipient (#913).
+pub(super) fn dropped_no_destination<T>(kind: &str) -> Option<T> {
+    crate::debug_log::logf(format_args!("{kind} with no destination: dropped"));
+    None
 }
 
 fn parse_receive_event(
