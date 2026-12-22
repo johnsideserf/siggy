@@ -15341,3 +15341,314 @@ fn a_timer_misfiled_on_note_to_self_can_be_reset() {
         assert_eq!(conv.expiration_timer, 0, "{when}");
     });
 }
+
+// --- #914: a read sync marks the chat that holds the message ---
+//
+// A read sync names only (sender, timestamp), so the same person writing in
+// a 1:1 and in a group must not be mixed up.
+
+const ALICE_914: &str = "+15551234567";
+const ALICE_UUID_914: &str = "abcdef12-3456-7890-abcd-ef1234567890";
+const BOB_914: &str = "+15559876543";
+const G1_914: &str = "g1";
+const G2_914: &str = "g2";
+
+/// A connected app past its sync burst, over a DB file.
+fn app_914() -> (App, std::path::PathBuf) {
+    let (mut app, db_path) = app_with_file_db();
+    app.sync.active = false;
+    app.send_read_receipts = true;
+    app.notifications.desktop_notifications = true;
+    shown_887();
+    (app, db_path)
+}
+
+fn says_914(app: &mut App, source: &str, group: Option<&str>, ts: i64) {
+    let m = make_msg_with_ts(source, Some("hello"), group, false, ts);
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+}
+
+fn phone_read_914(app: &mut App, reads: &[(&str, i64)]) {
+    app.handle_signal_event(SignalEvent::ReadSyncReceived {
+        read_messages: reads.iter().map(|(s, ts)| (s.to_string(), *ts)).collect(),
+    });
+}
+
+/// An incoming row stored before the `sender_id` column (schema v6).
+fn legacy_row_914(app: &App, conv_id: &str, sender: &str, ts: i64) {
+    app.db
+        .insert_message(
+            conv_id,
+            sender,
+            "2023-01-01T00:00:00Z",
+            "old",
+            false,
+            None,
+            ts,
+        )
+        .unwrap();
+}
+
+/// The unread badges are `expected` live and after a restart, and nothing
+/// was queued for anyone: a read sync is not our reading.
+fn assert_unread_914(app: &App, db_path: &std::path::Path, expected: &[(&str, usize)]) {
+    let restarted = restart_852(db_path);
+    for (conv, unread) in expected {
+        assert_eq!(
+            app.store.conversations[*conv].unread, *unread,
+            "live {conv}"
+        );
+        assert_eq!(
+            restarted.store.conversations[*conv].unread, *unread,
+            "after restart {conv}"
+        );
+    }
+    assert!(app.pending.read_receipts.is_empty(), "no receipts");
+    assert!(app.pending.read_syncs.is_empty(), "no echo");
+}
+
+#[rstest]
+#[case::group_read(2_000, 1, 0)]
+#[case::one_to_one_read(1_000, 0, 1)]
+fn a_read_sync_marks_only_the_chat_that_was_read(
+    #[case] read_ts: i64,
+    #[case] dm_unread: usize,
+    #[case] group_unread: usize,
+    #[values(ALICE_914, ALICE_UUID_914)] sender: &str,
+) {
+    let (mut app, db_path) = app_914();
+    says_914(&mut app, sender, None, 1_000);
+    says_914(&mut app, sender, Some(G1_914), 2_000);
+    phone_read_914(&mut app, &[(sender, read_ts)]);
+    assert_unread_914(
+        &app,
+        &db_path,
+        &[(sender, dm_unread), (G1_914, group_unread)],
+    );
+}
+
+#[test]
+fn a_read_sync_picks_the_right_one_of_two_groups() {
+    let (mut app, db_path) = app_914();
+    says_914(&mut app, ALICE_914, Some(G1_914), 1_000);
+    says_914(&mut app, ALICE_914, Some(G2_914), 2_000);
+    // Someone else's message in the same millisecond is no candidate.
+    says_914(&mut app, BOB_914, Some(G1_914), 2_000);
+    phone_read_914(&mut app, &[(ALICE_914, 2_000)]);
+    assert_unread_914(&app, &db_path, &[(G1_914, 2), (G2_914, 0)]);
+}
+
+/// The message is only in the DB: older than the page a start loads.
+#[rstest]
+#[case::one_to_one(None, ALICE_914)]
+#[case::group(Some(G1_914), G1_914)]
+fn a_read_sync_reaches_a_message_older_than_the_loaded_page(
+    #[case] group: Option<&str>,
+    #[case] conv: &str,
+) {
+    let (mut app, db_path) = app_914();
+    let total = App::PAGE_SIZE + 20;
+    for i in 1..=total as i64 {
+        says_914(&mut app, ALICE_914, group, i * 1_000);
+    }
+    // The same person's other chat must stay unread.
+    let (other_group, other) = match group {
+        Some(_) => (None, ALICE_914),
+        None => (Some(G1_914), G1_914),
+    };
+    says_914(&mut app, ALICE_914, other_group, 500);
+    drop(app);
+
+    let mut app = restart_852(&db_path);
+    assert_eq!(
+        app.store.conversations[conv].messages.len(),
+        App::PAGE_SIZE,
+        "the target is not loaded"
+    );
+    phone_read_914(&mut app, &[(ALICE_914, 5_000)]);
+    assert_unread_914(&app, &db_path, &[(conv, total - 5), (other, 1)]);
+}
+
+/// A person is known by number and uuid; the stored row may carry either.
+#[rstest]
+#[case::stored_by_uuid(ALICE_UUID_914, ALICE_914)]
+#[case::stored_by_number(ALICE_914, ALICE_UUID_914)]
+fn a_read_sync_matches_either_id_of_the_sender(#[case] stored: &str, #[case] synced: &str) {
+    let (mut app, db_path) = app_914();
+    app.store
+        .number_to_uuid
+        .insert(ALICE_914.into(), ALICE_UUID_914.into());
+    says_914(&mut app, stored, None, 1_000);
+    says_914(&mut app, stored, Some(G1_914), 2_000);
+    phone_read_914(&mut app, &[(synced, 2_000)]);
+    assert_unread_914(&app, &db_path, &[(stored, 1), (G1_914, 0)]);
+}
+
+/// The pairing of the two ids may come with the contact list, after the
+/// read sync (both are in a startup backlog).
+#[test]
+fn a_read_sync_applies_once_the_contact_list_pairs_the_ids() {
+    let (mut app, db_path) = app_914();
+    says_914(&mut app, ALICE_UUID_914, Some(G1_914), 2_000);
+    phone_read_914(&mut app, &[(ALICE_914, 2_000)]);
+    assert_unread_914(&app, &db_path, &[(G1_914, 1)]);
+
+    app.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some(ALICE_914.to_string()),
+        name: Some("Alice".to_string()),
+        uuid: Some(ALICE_UUID_914.to_string()),
+        username: None,
+    }]));
+    assert_unread_914(&app, &db_path, &[(G1_914, 0)]);
+}
+
+/// Out of order: the read sync is kept until its message arrives, which
+/// then is read and announces nothing. Nothing else is touched.
+#[rstest]
+#[case::one_to_one(None, ALICE_914, 0)]
+#[case::group(Some(G1_914), G1_914, 1)]
+fn a_read_sync_before_its_message_applies_when_it_arrives(
+    #[case] group: Option<&str>,
+    #[case] conv: &str,
+    #[case] dm_unread: usize,
+) {
+    let (mut app, db_path) = app_914();
+    app.store
+        .contact_names
+        .insert(ALICE_914.into(), "Alice".into());
+    says_914(&mut app, ALICE_914, None, 1_000);
+    phone_read_914(&mut app, &[(ALICE_914, 2_000)]);
+    assert_unread_914(&app, &db_path, &[(ALICE_914, 1)]);
+
+    app.notifications.pending_bell = false;
+    shown_887();
+    says_914(&mut app, ALICE_914, group, 2_000);
+    assert_unread_914(&app, &db_path, &[(conv, 0), (ALICE_914, dm_unread)]);
+    assert!(!app.notifications.pending_bell, "read on the phone");
+    assert!(shown_887().is_empty(), "read on the phone");
+
+    // Used up: the next message is a normal one.
+    says_914(&mut app, ALICE_914, group, 3_000);
+    assert_eq!(app.store.conversations[conv].unread, 1);
+    assert!(app.notifications.pending_bell);
+}
+
+/// A sync for a message siggy never stored says nothing about the 1:1.
+#[test]
+fn an_unknown_timestamp_leaves_the_unread_dm_alone() {
+    let (mut app, db_path) = app_914();
+    says_914(&mut app, ALICE_914, None, 1_000);
+    phone_read_914(&mut app, &[(ALICE_914, 9_000)]);
+    // Same millisecond, other sender: not the message the sync names.
+    says_914(&mut app, BOB_914, None, 9_000);
+    assert_unread_914(&app, &db_path, &[(ALICE_914, 1), (BOB_914, 1)]);
+}
+
+#[rstest]
+#[case::one_to_one(&[(ALICE_914, false)], &[0])]
+#[case::only_group(&[(G1_914, true)], &[0])]
+#[case::two_groups(&[(G1_914, true), (G2_914, true)], &[1, 1])]
+#[case::one_to_one_and_group(&[(ALICE_914, false), (G1_914, true)], &[0, 1])]
+#[case::someone_elses_one_to_one(&[(BOB_914, false)], &[1])]
+fn a_read_sync_on_rows_without_a_sender_id(
+    #[case] chats: &[(&str, bool)],
+    #[case] unread: &[usize],
+) {
+    let (app, db_path) = app_914();
+    for (conv, is_group) in chats {
+        app.db.upsert_conversation(conv, conv, *is_group).unwrap();
+        legacy_row_914(&app, conv, "Alice", 1_000);
+    }
+    drop(app);
+    let mut app = restart_852(&db_path);
+    phone_read_914(&mut app, &[(ALICE_914, 1_000)]);
+    let expected: Vec<(&str, usize)> = chats
+        .iter()
+        .zip(unread)
+        .map(|((conv, _), n)| (*conv, *n))
+        .collect();
+    assert_unread_914(&app, &db_path, &expected);
+}
+
+/// A legacy group row at the same time is no rival to a named one.
+#[test]
+fn a_named_row_wins_over_a_legacy_group_row() {
+    let (mut app, db_path) = app_914();
+    app.db.upsert_conversation(G1_914, G1_914, true).unwrap();
+    legacy_row_914(&app, G1_914, "Alice", 1_000);
+    app.load_from_db().unwrap();
+    says_914(&mut app, ALICE_914, Some(G2_914), 1_000);
+    phone_read_914(&mut app, &[(ALICE_914, 1_000)]);
+    assert_unread_914(&app, &db_path, &[(G1_914, 1), (G2_914, 0)]);
+}
+
+/// Two chats hold the sender's message at that time: neither is marked,
+/// unless only one is stored under the very id the sync names.
+#[rstest]
+#[case::tied(ALICE_914, 1)]
+#[case::one_exact(ALICE_UUID_914, 0)]
+fn an_ambiguous_read_sync_marks_neither_chat(#[case] group_sender: &str, #[case] dm_unread: usize) {
+    let (mut app, db_path) = app_914();
+    app.store
+        .number_to_uuid
+        .insert(ALICE_914.into(), ALICE_UUID_914.into());
+    says_914(&mut app, ALICE_914, None, 1_000);
+    says_914(&mut app, group_sender, Some(G1_914), 1_000);
+    phone_read_914(&mut app, &[(ALICE_914, 1_000)]);
+    assert_unread_914(&app, &db_path, &[(ALICE_914, dm_unread), (G1_914, 1)]);
+}
+
+#[test]
+fn a_stale_read_sync_never_moves_a_marker_back() {
+    let (mut app, db_path) = app_914();
+    for ts in [1_000, 2_000, 3_000] {
+        says_914(&mut app, ALICE_914, None, ts);
+    }
+    phone_read_914(&mut app, &[(ALICE_914, 2_000)]);
+    assert_unread_914(&app, &db_path, &[(ALICE_914, 1)]);
+    phone_read_914(&mut app, &[(ALICE_914, 1_000)]);
+    assert_unread_914(&app, &db_path, &[(ALICE_914, 1)]);
+    assert_eq!(app.store.last_read_index[ALICE_914], 2);
+}
+
+/// The stored marker is a row id, in arrival order. A newer message that
+/// arrived before the one read must not come back as read after a restart.
+#[test]
+fn a_read_sync_keeps_a_newer_message_stored_earlier_unread() {
+    let (mut app, db_path) = app_914();
+    says_914(&mut app, ALICE_914, None, 1_000);
+    says_914(&mut app, ALICE_914, None, 3_000);
+    says_914(&mut app, ALICE_914, None, 2_000);
+    phone_read_914(&mut app, &[(ALICE_914, 2_000)]);
+    let live = app.store.conversations[ALICE_914].unread;
+    assert!(live >= 1, "the message at 3000 is unread");
+    assert_unread_914(&app, &db_path, &[(ALICE_914, live)]);
+    phone_read_914(&mut app, &[(ALICE_914, 3_000)]);
+    assert_unread_914(&app, &db_path, &[(ALICE_914, 0)]);
+}
+
+/// The open chat never grows a badge, even mid-burst when its messages are
+/// not marked read yet.
+#[test]
+fn a_read_sync_gives_the_open_chat_no_badge() {
+    let (mut app, _db_path) = app_914();
+    says_914(&mut app, ALICE_914, None, 1_000);
+    app.join_conversation(ALICE_914);
+    app.sync.active = true;
+    says_914(&mut app, ALICE_914, None, 2_000);
+    says_914(&mut app, ALICE_914, None, 3_000);
+    phone_read_914(&mut app, &[(ALICE_914, 2_000)]);
+    assert_eq!(app.store.conversations[ALICE_914].unread, 0);
+}
+
+/// Read syncs that never find a message can't pile up: the oldest go.
+#[test]
+fn unmatched_read_syncs_are_bounded() {
+    let (mut app, _db_path) = app_914();
+    let max = crate::domain::PendingState::MAX_UNMATCHED_READS as i64;
+    let reads: Vec<(&str, i64)> = (1..=max + 10).map(|ts| (ALICE_914, ts)).collect();
+    phone_read_914(&mut app, &reads);
+    phone_read_914(&mut app, &reads[reads.len() - 5..]);
+    assert_eq!(app.pending.unmatched_reads.len(), max as usize);
+    assert_eq!(app.pending.unmatched_reads[0].1, 11, "oldest dropped");
+}
