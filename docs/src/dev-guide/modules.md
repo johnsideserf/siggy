@@ -70,6 +70,14 @@ group ID), the ordered `Vec` for sidebar display, contact/UUID name lookups,
 and read markers. `get_or_create_conversation()` is the single point for
 ensuring a conversation exists -- it upserts to both memory and SQLite.
 
+### `attachment_path.rs`
+
+Which file a message row names, and whether siggy uses it. Only attachment
+rows name files. Received ones are used from the download directory and
+signal-cli's attachment and sticker directories, our own from anywhere on this
+computer. Loading, rendering, opening and cleanup all ask this module, and it
+decides from the path's text before the file system is touched.
+
 ### `handlers/`
 
 Event and key handling extracted from `app.rs`:

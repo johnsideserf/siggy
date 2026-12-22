@@ -26,10 +26,11 @@ use ratatui::{
 };
 
 use super::composer::draw_input;
-use super::links::{split_spans_by_newline, styled_uri_spans};
+use super::links::{link_style, split_spans_by_newline, styled_uri_spans};
 use super::welcome::draw_welcome;
 use super::{MSG_WINDOW_MULTIPLIER, build_separator, sender_color, status_symbol, truncate};
 use crate::app::{App, InputMode, VisibleImage};
+use crate::attachment_path::{ReceivedDirs, label_and_link};
 use crate::image_render::{self, ImageProtocol};
 use crate::input::format_compact_duration;
 use crate::signal::types::{PollData, PollVote, Reaction, TrustLevel};
@@ -308,8 +309,10 @@ fn draw_messages(frame: &mut Frame, app: &mut App, area: Rect) {
             0 => None,
             1 => {
                 let m = pinned[0];
-                // Collapse newlines to spaces for the single-line banner.
-                let body: String = m.body.replace('\n', " ").chars().take(80).collect();
+                // Collapse newlines to spaces for the single-line banner. A
+                // file goes by its name.
+                let body = crate::attachment_path::quote_text(&m.body);
+                let body: String = body.replace('\n', " ").chars().take(80).collect();
                 Some(format!("\u{1f4cc} {}: {body}", m.sender))
             }
             n => Some(format!("\u{1f4cc} {n} pinned messages")),
@@ -420,6 +423,8 @@ fn draw_messages(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     };
 
+    let received_dirs = ReceivedDirs::new(&app.media.download_dir);
+
     for (i, msg) in visible.iter().enumerate() {
         let msg_index = start + i;
 
@@ -489,7 +494,11 @@ fn draw_messages(frame: &mut Frame, app: &mut App, area: Rect) {
                     Span::styled(
                         format!("<{}>", quote.author),
                         Style::default()
-                            .fg(sender_color(&quote.author, theme))
+                            .fg(sender_color(
+                                &quote.author,
+                                quote.author_id == app.account,
+                                theme,
+                            ))
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(format!(" {quote_body}"), Style::default().fg(theme.quote)),
@@ -527,7 +536,7 @@ fn draw_messages(frame: &mut Frame, app: &mut App, area: Rect) {
             spans.push(Span::styled(
                 format!("<{}>", msg.sender),
                 Style::default()
-                    .fg(sender_color(&msg.sender, theme))
+                    .fg(sender_color(&msg.sender, msg.is_outgoing(), theme))
                     .add_modifier(Modifier::BOLD),
             ));
 
@@ -566,19 +575,21 @@ fn draw_messages(frame: &mut Frame, app: &mut App, area: Rect) {
                 // is explicitly focused via J/K in Normal mode (#616).
                 let reveal_spoilers =
                     app.mode == InputMode::Normal && app.scroll.focused_index == Some(msg_index);
-                let (body_spans, hidden_url) = styled_uri_spans(
-                    &msg.body,
-                    &msg.mention_ranges,
-                    &msg.style_ranges,
-                    theme,
-                    reveal_spoilers,
-                );
-                if let Some(url) = hidden_url {
-                    // Collect display text for link_url_map lookup
-                    let display_text: String =
-                        body_spans.iter().map(|s| s.content.as_ref()).collect();
-                    app.image.link_url_map.insert(display_text, url);
-                }
+                let body_spans = match label_and_link(msg, &app.account, &received_dirs) {
+                    // An attachment row shows its label, linked to the file.
+                    Some((label, Some(link))) => {
+                        app.image.link_url_map.insert(label.to_string(), link);
+                        vec![Span::styled(label.to_string(), link_style(theme))]
+                    }
+                    Some((label, None)) => vec![Span::raw(label.to_string())],
+                    None => styled_uri_spans(
+                        &msg.body,
+                        &msg.mention_ranges,
+                        &msg.style_ranges,
+                        theme,
+                        reveal_spoilers,
+                    ),
+                };
                 let body_spans: Vec<Span<'static>> = if app.reactions.emoji_to_text {
                     body_spans
                         .into_iter()
@@ -1533,10 +1544,12 @@ mod tests {
             Reaction {
                 emoji: "\u{1f44d}".to_string(),
                 sender: "Alice".to_string(),
+                sender_id: "+1".to_string(),
             },
             Reaction {
                 emoji: "\u{1f44d}".to_string(),
                 sender: "Bob".to_string(),
+                sender_id: "+2".to_string(),
             },
         ];
         let line = build_reaction_summary(&reactions, false, false, &theme);
@@ -1550,6 +1563,7 @@ mod tests {
         let reactions = vec![Reaction {
             emoji: "\u{2764}".to_string(),
             sender: "Alice".to_string(),
+            sender_id: "+1".to_string(),
         }];
         let line = build_reaction_summary(&reactions, true, false, &theme);
         let text: String = line.spans.iter().map(|s| s.content.to_string()).collect();

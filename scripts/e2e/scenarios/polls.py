@@ -1,6 +1,6 @@
 """Polls."""
 
-from records import ALICE, CLUB, message, poll_create
+from records import ALICE, BOB, CAROL, CLUB, message, phone_sent, poll_create, poll_terminate
 
 
 def create_poll(t):
@@ -20,6 +20,47 @@ def poll_received(t):
     t.receive(message(ALICE, asked, group=CLUB, **poll_create("Pizza night?", "Friday", "Saturday")))
     t.sees("Pizza night?", "Friday", "Saturday")
     t.stored([(CLUB.id,)], "SELECT conversation_id FROM messages WHERE timestamp_ms = ?", asked)
+
+
+CLOSED = "SELECT json_extract(poll_data, '$.closed') FROM messages WHERE timestamp_ms = ?"
+
+
+def poll_ended_by_its_author(t):
+    """A poll ends when its author ends it, also from the phone."""
+    t.start()
+    t.open_chat(CLUB)
+    for author in (ALICE, CAROL):
+        asked = t.timestamp()
+        t.receive(message(author, asked, group=CLUB, **poll_create("Pizza night?", "Friday", "Saturday")))
+        t.stored([(0,)], CLOSED, asked)
+        t.receive(message(author, t.timestamp(), group=CLUB, **poll_terminate(asked)))
+        t.stored([(1,)], CLOSED, asked)
+    t.submit('/poll "Snacks?" "Yes" "No"')
+    ours = t.delivered("sendPollCreate")["timestamp"]
+    t.stored([(0,)], CLOSED, ours)
+    t.receive(phone_sent(CLUB, t.timestamp(), **poll_terminate(ours)))
+    t.stored([(1,)], CLOSED, ours)
+
+
+def poll_end_from_another_member(t):
+    """A poll stays open when another member's end for it arrives."""
+    t.start()
+    t.open_chat(CLUB)
+    t.submit('/poll "Snacks?" "Yes" "No"')
+    ours = t.delivered("sendPollCreate")["timestamp"]
+    t.stored([(0,)], CLOSED, ours)
+    theirs = t.timestamp()
+    end = [message(BOB, t.timestamp(), group=CLUB, **poll_terminate(asked)) for asked in (theirs, ours)]
+    # The first one comes before its poll.
+    t.receive(end[0])
+    t.receive(message(ALICE, theirs, group=CLUB, **poll_create("Pizza night?", "Friday", "Saturday")))
+    t.receive(*end)
+    t.catch_up(CLUB)
+    t.stored([(0,)], CLOSED, ours)
+    t.stored([(0,)], CLOSED, theirs)
+    t.restart()
+    t.stored([(0,)], CLOSED, ours)
+    t.stored([(0,)], CLOSED, theirs)
 
 
 def vote_in_poll(t):

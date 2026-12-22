@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
+use chrono::Utc;
 use crossterm::event::KeyCode;
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -18,6 +19,7 @@ use crate::app::{ActionMenuHint, App, GroupMenuState, OverlayKind, SendRequest};
 use crate::conversation_store::DisplayMessage;
 use crate::db::Database;
 use crate::signal::client::SignalClient;
+use crate::signal::parse::parse_rpc_result;
 use crate::signal::types::{
     Attachment, Contact, Group, LinkPreview, MessageStatus, PollData, PollOption, SignalEvent,
     SignalMessage,
@@ -199,6 +201,7 @@ impl Rig {
             name: "Climbing Club".to_string(),
             members: vec![ME.to_string(), ALICE.to_string()],
             member_uuids: Vec::new(),
+            expiration_timer: None,
         }]));
         app.handle_signal_event(SignalEvent::MessageReceived(message(
             if conv_id == GROUP { ALICE } else { conv_id },
@@ -365,7 +368,11 @@ impl Rig {
 
     fn open_editor(&mut self, conv_id: &str) {
         self.app.active_conversation = Some(conv_id.to_string());
-        self.app.scroll.focused_index = self.app.store.conversations[conv_id].find_msg_idx(RICH);
+        // Its text: the picture has a row of its own, which can't be edited.
+        let messages = &self.app.store.conversations[conv_id].messages;
+        self.app.scroll.focused_index = messages
+            .iter()
+            .position(|m| m.timestamp_ms == RICH && !m.is_attachment);
         self.app.execute_action_by_hint(ActionMenuHint::Edit);
         assert!(self.app.editing_message.is_some());
     }
@@ -676,6 +683,116 @@ async fn success_is_reported_when_it_is_known(#[case] act: Act, #[case] status: 
     }
 }
 
+/// signal-cli answers in any order. A group list asked for before our own
+/// change of a group was done may be from before it. So it doesn't count if
+/// it comes after, and siggy asks for a new one.
+#[rstest]
+#[case::timer(Act::Timer("5m"), "Climbing Club", 300)]
+#[case::rename(Act::Rename("New Crew"), "New Crew", 0)]
+#[case::add(Act::AddMember, "Climbing Club", 0)]
+#[case::remove(Act::RemoveMember, "Climbing Club", 0)]
+#[tokio::test]
+async fn an_older_group_list_leaves_our_change_alone(
+    #[case] act: Act,
+    #[case] name: &str,
+    #[case] timer: i64,
+    #[values(false, true)] list_first: bool,
+) {
+    let mut rig = Rig::new(GROUP);
+    let id = rig.client.list_groups().await.unwrap();
+    let _ = rig.wire.try_recv();
+    let listed = |id: &str, name: &str, timer: i64| {
+        let group = json!({
+            "id": GROUP, "name": name, "members": [], "messageExpirationTime": timer,
+        });
+        json!({ "jsonrpc": "2.0", "id": id, "result": [group] }).to_string()
+    };
+    let request = rig.act(act, GROUP).await;
+    // One asked for now could be from before the change.
+    assert!(rig.wire.try_recv().is_err(), "no list yet");
+    assert!(!rig.app.pending.groups_refresh_now);
+    let old = listed(&id, "Climbing Club", 0);
+    if list_first {
+        let event = rig.client.read_line_for_test(&old).unwrap();
+        rig.event(event);
+        rig.answer(&request, None);
+    } else {
+        rig.answer(&request, None);
+        assert!(rig.client.read_line_for_test(&old).is_none());
+    }
+    assert!(rig.app.pending.groups_refresh_now);
+    rig.both(|app, when| {
+        let conv = &app.store.conversations[GROUP];
+        assert_eq!(
+            (conv.name.as_str(), conv.expiration_timer),
+            (name, timer),
+            "{when}"
+        );
+    });
+
+    // The next list counts again.
+    let id = rig.client.list_groups().await.unwrap();
+    let event = rig
+        .client
+        .read_line_for_test(&listed(&id, "Third Name", 60));
+    rig.event(event.unwrap());
+    rig.both(|app, when| {
+        let conv = &app.store.conversations[GROUP];
+        assert_eq!(
+            (conv.name.as_str(), conv.expiration_timer),
+            ("Third Name", 60),
+            "{when}"
+        );
+    });
+}
+
+/// A group list still counts if our change failed.
+#[tokio::test]
+async fn a_failed_group_change_leaves_the_group_list_alone() {
+    let mut rig = Rig::new(GROUP);
+    let id = rig.client.list_groups().await.unwrap();
+    let _ = rig.wire.try_recv();
+    let request = rig.act(Act::Rename("New Crew"), GROUP).await;
+    rig.answer(&request, Some(FAILED));
+    let group = json!({ "id": GROUP, "name": "Book Club", "members": [] });
+    let list = json!({ "jsonrpc": "2.0", "id": id, "result": [group] }).to_string();
+    let event = rig.client.read_line_for_test(&list).unwrap();
+    rig.event(event);
+    assert_eq!(rig.app.store.conversations[GROUP].name, "Book Club");
+}
+
+/// signal-cli lists a group that we have left, and one whose chat was
+/// deleted here. Neither comes back with a list, but with a message.
+#[rstest]
+#[tokio::test]
+async fn a_group_list_does_not_reopen_a_closed_chat(#[values(false, true)] leave: bool) {
+    let mut rig = Rig::new(GROUP);
+    let group = json!({ "id": GROUP, "name": "Climbing Club", "members": [] });
+    let list = SignalEvent::GroupList;
+    let groups = || match parse_rpc_result("listGroups", &json!([group]), None) {
+        Some(SignalEvent::GroupList(groups)) => groups,
+        other => panic!("no group list: {other:?}"),
+    };
+    rig.event(list(groups()));
+    if leave {
+        let request = rig.act(Act::Leave, GROUP).await;
+        rig.answer(&request, None);
+    } else {
+        rig.app.active_conversation = Some(GROUP.to_string());
+        rig.app.delete_active_conversation();
+    }
+    rig.event(list(groups()));
+    assert!(!app_has(&rig.app, GROUP));
+    rig.event(SignalEvent::SystemMessage {
+        conv_id: GROUP.to_string(),
+        is_group: true,
+        body: "Group updated".to_string(),
+        timestamp: Utc::now(),
+        timestamp_ms: 1,
+    });
+    assert!(app_has(&rig.app, GROUP));
+}
+
 fn app_has(app: &App, conv_id: &str) -> bool {
     app.store.conversations.contains_key(conv_id)
 }
@@ -792,33 +909,41 @@ async fn a_failed_reaction_keeps_the_phones(
     });
 }
 
-/// Someone else's pin, unpin or poll end that says the same as ours.
+/// Someone else's pin or unpin that says the same as ours.
 #[rstest]
 #[case::pin(Act::Pin)]
 #[case::unpin(Act::Unpin)]
-#[case::end_poll(Act::EndPoll)]
 #[tokio::test]
 async fn a_failed_change_keeps_the_same_one_from_elsewhere(#[case] act: Act) {
     let mut rig = Rig::new(GROUP);
     rig.prepare(act, GROUP);
     let request = rig.act(act, GROUP).await;
-    rig.event(match act {
-        Act::EndPoll => SignalEvent::PollTerminated {
-            conv_id: GROUP.to_string(),
-            target_timestamp: POLL,
-        },
-        _ => pinned_by(ALICE, GROUP, act == Act::Pin),
+    rig.event(pinned_by(ALICE, GROUP, act == Act::Pin));
+    rig.answer(&request, Some(FAILED));
+    rig.both(|app, when| {
+        let pinned = rows(app, GROUP, RICH).iter().any(|m| m.is_pinned);
+        assert_eq!(pinned, act == Act::Pin, "{when}");
+    });
+}
+
+/// Our poll stays ended if our phone ended it too. Another member's end
+/// says nothing about it.
+#[rstest]
+#[case::our_phone(ME, true)]
+#[case::another_member(ALICE, false)]
+#[tokio::test]
+async fn a_failed_poll_end_keeps_the_phones(#[case] sender: &str, #[case] ended: bool) {
+    let mut rig = Rig::new(GROUP);
+    let request = rig.act(Act::EndPoll, GROUP).await;
+    rig.event(SignalEvent::PollTerminated {
+        conv_id: GROUP.to_string(),
+        sender: sender.to_string(),
+        target_timestamp: POLL,
     });
     rig.answer(&request, Some(FAILED));
-    rig.both(|app, when| match act {
-        Act::EndPoll => {
-            let closed = rows(app, GROUP, POLL)[0].poll_data.as_ref().unwrap().closed;
-            assert!(closed, "{when}");
-        }
-        _ => {
-            let pinned = rows(app, GROUP, RICH).iter().any(|m| m.is_pinned);
-            assert_eq!(pinned, act == Act::Pin, "{when}");
-        }
+    rig.both(|app, when| {
+        let closed = rows(app, GROUP, POLL)[0].poll_data.as_ref().unwrap().closed;
+        assert_eq!(closed, ended, "{when}");
     });
 }
 
@@ -1166,6 +1291,7 @@ async fn a_poll_end_from_elsewhere_may_name_a_revision() {
     let request = rig.act(Act::EndPoll, GROUP).await;
     let end = SignalEvent::PollTerminated {
         conv_id: GROUP.to_string(),
+        sender: ME.to_string(),
         target_timestamp: POLL,
     };
     rig.event(naming(end, POLL + 10));

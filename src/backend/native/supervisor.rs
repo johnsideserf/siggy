@@ -395,11 +395,11 @@ async fn run_session(
             // Dropped (blocked): no profile fetch for them either.
             Ok(false) => {}
             Ok(true) => {
-                if is_storage_manifest_fetch(&item, &own_aci) {
-                    // presage synced from the storage service before it
-                    // yielded this item: re-read the contacts it wrote.
-                    // Whether that sync worked, presage only logs, so a
-                    // pending #878 repair stays pending.
+                if is_storage_manifest_fetch(&item, &own_aci) || is_group_change(&item) {
+                    // presage synced from the storage service, or fetched the
+                    // changed group, before it yielded this item: re-read
+                    // what it wrote. Whether that sync worked, presage only
+                    // logs, so a pending #878 repair stays pending.
                     resolver = reload_directory(&store_handle, &own_aci, &own_e164, event_tx).await;
                     queue_profile_backfill(&mut planner, &mut resolver, &own_aci, &profile_jobs);
                 }
@@ -480,9 +480,31 @@ fn is_storage_manifest_fetch(item: &Received, own_aci: &str) -> bool {
         )
 }
 
+/// Whether a stream item says that a group changed: a member's update, or
+/// our own from another device.
+fn is_group_change(item: &Received) -> bool {
+    use presage::libsignal_service::content::ContentBody;
+    use presage::libsignal_service::proto::sync_message::Content as SyncContent;
+    let Received::Content(content) = item else {
+        return false;
+    };
+    let message = match &content.body {
+        ContentBody::DataMessage(message) => Some(message),
+        ContentBody::SynchronizeMessage(sync) => match &sync.content {
+            Some(SyncContent::Sent(sent)) => sent.message.as_ref(),
+            _ => None,
+        },
+        _ => None,
+    };
+    message
+        .and_then(|m| m.group_v2.as_ref())
+        .and_then(|group| group.group_change.as_ref())
+        .is_some_and(|change| !change.is_empty())
+}
+
 /// Re-read contacts, groups and cached profiles from the store and send
-/// the app the directory. Runs at session start and after every storage
-/// sync, which rewrites contacts in the store.
+/// the app the directory. Runs at session start, after every storage sync,
+/// which rewrites contacts in the store, and after a group changed.
 async fn reload_directory(
     store: &SqliteStore,
     own_aci: &str,
@@ -907,6 +929,14 @@ async fn emit_directory(
                     name: group.title.clone(),
                     members,
                     member_uuids,
+                    // presage takes it from the group's state on the server,
+                    // never from a message.
+                    expiration_timer: Some(
+                        group
+                            .disappearing_messages_timer
+                            .as_ref()
+                            .map_or(0, |timer| i64::from(timer.duration)),
+                    ),
                 });
             }
         }
@@ -1597,6 +1627,46 @@ mod tests {
         assert_eq!(uuids, expected, "Bob's first-sight row is not a contact");
         assert_eq!(groups[0].member_uuids.len(), 3);
         assert_eq!(names.len(), 3);
+    }
+
+    /// A group's timer is the one presage has from the server. A member's
+    /// message keeps its own.
+    #[tokio::test]
+    async fn a_groups_timer_comes_from_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = profile_store(dir.path()).await;
+        let resolver = load_resolver(&store, OWN, OWN_NUMBER).await;
+        let mut app = app_on(dir.path());
+        deliver(&mut app, directory_events(&store, &resolver).await);
+        let mut message = in_group(text(1_000));
+        message.expire_timer = Some(5);
+        let timer = |app: &App| app.store.conversations[&group_id()].expiration_timer;
+        assert_eq!(timer(&app), 300);
+        let events = receive::map_received(&item(ALICE, 1_000, message), OWN, &resolver);
+        deliver(&mut app, events);
+        assert_eq!(timer(&app), 300);
+        let row = app.store.conversations[&group_id()]
+            .messages
+            .last()
+            .unwrap();
+        assert_eq!(row.expires_in_seconds, 5);
+    }
+
+    /// presage has fetched a changed group by the time it yields the
+    /// message that says so, and the supervisor reloads the directory.
+    #[test]
+    fn a_group_change_triggers_a_reload() {
+        let changed = |ts| {
+            let mut message = in_group(text(ts));
+            message.group_v2.as_mut().unwrap().group_change = Some(vec![1]);
+            message
+        };
+        assert!(is_group_change(&item(ALICE, 1, changed(1))));
+        let ours = own_transcript(ALICE, changed(1));
+        assert!(is_group_change(&item(OWN, 1, ours)));
+        assert!(!is_group_change(&item(ALICE, 1, in_group(text(1)))));
+        assert!(!is_group_change(&item(ALICE, 1, text(1))));
+        assert!(!is_group_change(&Received::QueueEmpty));
     }
 
     /// #873's regression risk, end to end: a stranger's message request

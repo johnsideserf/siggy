@@ -20,7 +20,7 @@ use std::mem::{Discriminant, discriminant};
 use chrono::Utc;
 
 use crate::app::{App, OverlayKind, SendRequest};
-use crate::conversation_store::{Conversation, ConversationStore, db_warn};
+use crate::conversation_store::{Conversation, ConversationStore, OUTGOING_SENDER, db_warn};
 use crate::db::RowAuthor;
 use crate::domain::{InFlight, Undo};
 use crate::input;
@@ -116,6 +116,7 @@ pub(crate) fn of(app: &App, request: &SendRequest) -> Option<Undo> {
                 waiting: None,
                 done: input::message_request_status(response_type),
                 failed: "Deleted here, but your other devices were not told".to_string(),
+                changes_group: false,
             },
             _ => return None,
         },
@@ -148,16 +149,19 @@ pub(crate) fn of(app: &App, request: &SendRequest) -> Option<Undo> {
             waiting: Some(format!("Creating group \"{name}\"...")),
             done: format!("Created group \"{name}\""),
             failed: format!("Group \"{name}\" not created"),
+            changes_group: true,
         },
         SendRequest::AddGroupMembers { members, .. } => Undo::Report {
             waiting: Some(format!("Adding {}...", names(members))),
             done: format!("Added {}", names(members)),
             failed: format!("{} not added", names(members)),
+            changes_group: true,
         },
         SendRequest::RemoveGroupMembers { members, .. } => Undo::Report {
             waiting: Some(format!("Removing {}...", names(members))),
             done: format!("Removed {}", names(members)),
             failed: format!("{} not removed", names(members)),
+            changes_group: true,
         },
         _ => return None,
     })
@@ -221,6 +225,17 @@ pub(crate) fn finish(app: &mut App, token: &SendToken, error: Option<&str>) {
 
     let Some(reason) = error else {
         supersede(&mut undos[..at], &undo);
+        // A group list still on its way is dropped (see `signal::client`),
+        // as it may be from before the change. So ask for a new one.
+        app.pending.groups_refresh_now |= matches!(
+            undo,
+            Undo::Rename { .. }
+                | Undo::Timer { is_group: true, .. }
+                | Undo::Report {
+                    changes_group: true,
+                    ..
+                }
+        );
         // Both of two pins get their line in the chat.
         if !superseded || matches!(undo, Undo::Pin { .. }) {
             succeed(app, undo);
@@ -328,6 +343,7 @@ pub(crate) fn apply(app: &mut App, undo: Undo) {
             app.store.conversations.remove(&group_id);
             app.store.conversation_order.retain(|id| id != &group_id);
             app.store.groups.remove(&group_id);
+            app.store.closed_groups.insert(group_id.clone());
             if app.active_conversation.as_ref() == Some(&group_id) {
                 app.active_conversation = None;
             }
@@ -374,7 +390,7 @@ pub(crate) fn revert(app: &mut App, undo: Undo) {
             poll_timestamp,
             previous,
         } => {
-            set_poll_closed(app, &conv_id, poll_timestamp, previous);
+            set_poll_closed(app, &conv_id, poll_timestamp, &RowAuthor::Me, previous);
         }
         Undo::Block {
             conv_id, previous, ..
@@ -541,7 +557,8 @@ fn set_own_reaction(
                 if let Some(&row) = rows.last() {
                     conv.messages[row].reactions.push(Reaction {
                         emoji: emoji.clone(),
-                        sender: "you".to_string(),
+                        sender: OUTGOING_SENDER.to_string(),
+                        sender_id: OUTGOING_SENDER.to_string(),
                     });
                 }
             }

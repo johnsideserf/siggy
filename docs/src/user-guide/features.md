@@ -96,7 +96,8 @@ Reactions sync across devices and persist in the database.
 In Normal mode, act on the focused message:
 
 - **`q` -- Quote reply** -- reply with a quoted block showing the original
-  message. A reply indicator appears above your input while composing.
+  message. A reply indicator appears above your input while composing. An
+  attachment is quoted by its file name.
 - **`e` -- Edit** -- edit your own outgoing messages. The original text is
   loaded into the input buffer with its style markers and mentions. For a
   message with an attachment, only the caption is loaded and the
@@ -123,10 +124,19 @@ very old message whose sender name matches more than one person. On such a
 message, reply, react, pin and vote are refused with a note in the status
 bar, so nothing is sent to the wrong person.
 
+Your own messages are shown as "you". Someone whose name is "You" is shown with
+part of their number or id, as in "You (+1***0123)". So is anyone called
+"Unknown sender".
+
 ### Forward messages
 
 Press `f` in Normal mode on a focused message to forward it to another
 conversation. A filterable picker overlay lets you choose the destination.
+
+Forwarding a photo or another attachment sends the file itself, with its
+caption if it has one. If the file is no longer on this computer, siggy says so
+in the status bar and sends nothing. The same goes for a file you sent from
+siggy before its last restart, because siggy doesn't keep where it was.
 
 ### Message action menu
 
@@ -174,6 +184,8 @@ the poll author's. From v1.18.0, votes on polls you create in siggy go to the
 person who cast them. A poll that got votes before the upgrade can keep one
 stale vote, filed under you. It holds the choices of the last person who
 voted back then, and it still counts.
+
+A poll ends when the person who created it ends it.
 
 ### Sticker messages
 
@@ -335,6 +347,10 @@ Received attachments are saved to the `download_dir` configured in your config f
 (default: `~/signal-downloads/`). If a different file of the same name is already
 there, the new one is saved as `name-<id>.ext` (e.g. `photo-a1b2c3d4.jpg`) and shown
 under that name.
+
+siggy shows received files from the current `download_dir` and from signal-cli's own
+storage. If you point the setting at another directory, files you received before
+stay where they are, and after a restart siggy shows only their names.
 
 #### Image thumbnail cache
 
@@ -510,7 +526,9 @@ with `/disappearing <duration>` (alias `/dm`):
 - `off` -- disable disappearing messages
 
 The timer changes once Signal has confirmed it; the status bar says so, or why
-it failed. Timer changes from other devices sync automatically.
+it failed. Timer changes from other devices sync automatically. A group has one
+timer for everybody: siggy takes it from the group itself, and shows "Group
+updated" when a member changes it.
 
 ### Identity verification
 

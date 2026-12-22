@@ -8,6 +8,7 @@
 //! calls are now internal to `handlers::keys` rather than crossing the
 //! `app.rs` boundary.
 
+use std::path::PathBuf;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -16,11 +17,14 @@ use crate::app::{
     ActionMenuHint, App, GroupMenuHint, GroupMenuState, InputMode, OverlayKind, PIN_DURATIONS,
     QUICK_REACTIONS, SETTINGS, SETTINGS_VISUAL_ORDER, SendRequest, floor_char_boundary, is_in_rect,
 };
+use crate::attachment_path::{self, ReceivedDirs};
 use crate::autocomplete::AutocompleteMode;
+use crate::conversation_store::DisplayMessage;
 use crate::db::RowAuthor;
 use crate::domain::{
     EmojiPickerAction, EmojiPickerSource, MessageTarget, PaletteItem, PollVotePending, Undo,
 };
+use crate::handlers::input::{outgoing_attachment_prefix, outgoing_caption};
 use crate::input::{next_char_pos, prev_char_pos};
 use crate::keybindings::{self, BindingMode, KeyAction};
 use crate::list_overlay::{ListKeyAction, classify_list_key};
@@ -89,7 +93,6 @@ pub(crate) fn focused_author(app: &App) -> Option<String> {
 /// group row whose display name matches nobody or several people (#904
 /// follow-up). Says so on the status line. True when refused.
 pub(crate) fn refuse_unknown_sender(app: &mut App, action: &str) -> bool {
-    use crate::conversation_store::DisplayMessage;
     if app.selected_message().is_some() && focused_author(app).is_none() {
         app.status_message = DisplayMessage::unknown_sender_refusal(action);
         return true;
@@ -108,10 +111,12 @@ pub(crate) fn execute_reply(app: &mut App) -> Option<SendRequest> {
         && let Some(phone) = focused_author(app)
         && let Some(target) = app.selected_target()
     {
-        let snippet: String = if msg.body.chars().count() > 50 {
-            format!("{}…", msg.body.chars().take(50).collect::<String>())
+        // A file is quoted by its name.
+        let text = crate::attachment_path::quote_text(&msg.body);
+        let snippet: String = if text.chars().count() > 50 {
+            format!("{}…", text.chars().take(50).collect::<String>())
         } else {
-            msg.body.clone()
+            text.to_string()
         };
         app.reply_target = Some((phone, snippet, target));
         app.mode = InputMode::Insert;
@@ -128,6 +133,14 @@ pub(crate) fn execute_reply(app: &mut App) -> Option<SendRequest> {
 pub(crate) fn execute_edit(app: &mut App) -> Option<SendRequest> {
     // Already impossible (only our own messages are editable), but said.
     if refuse_unknown_sender(app, "edit") {
+        return None;
+    }
+    // A file sent from another device has a row of its own, without text.
+    if app
+        .selected_message()
+        .is_some_and(|m| m.is_outgoing() && attachment_path::is_file(m) && !m.is_deleted)
+    {
+        app.status_message = "A file can't be edited, only text".to_string();
         return None;
     }
     if let Some(msg) = app.selected_message()
@@ -216,12 +229,54 @@ pub(crate) fn execute_react(app: &mut App) -> Option<SendRequest> {
     None
 }
 
-/// Open the forward-to-conversation picker for the focused message.
-pub(crate) fn execute_forward(app: &mut App) -> Option<SendRequest> {
-    if let Some(msg) = app.selected_message()
-        && !msg.is_system
-        && !msg.is_deleted
+/// The text and the file a forward of `msg` sends, or the name of its file
+/// if that isn't here. The text never has a path in it: that means nothing
+/// on another device.
+fn forwarded(app: &App, msg: &DisplayMessage) -> Result<(String, Option<PathBuf>), String> {
+    let image = msg.image_path.as_deref();
+    if msg.is_attachment {
+        let dirs = ReceivedDirs::new(&app.media.download_dir);
+        return match attachment_path::file_to_send(msg, &app.account, &dirs) {
+            Some(file) => Ok((String::new(), Some(file))),
+            None => Err(attachment_path::quote_text(&msg.body).to_string()),
+        };
+    }
+    if attachment_path::is_unmarked_file(msg) {
+        return Err(attachment_path::quote_text(&msg.body).to_string());
+    }
+    // Sent from here: the caption follows the file's label. Only an image's
+    // path is known, and only until siggy is closed.
+    if msg.is_outgoing()
+        && let Some(label) = outgoing_attachment_prefix(&msg.body, image)
     {
+        return match image.map(PathBuf::from).filter(|path| path.is_file()) {
+            Some(file) => Ok((outgoing_caption(&msg.body, image).to_string(), Some(file))),
+            None => Err(label.to_string()),
+        };
+    }
+    Ok((msg.body.clone(), None))
+}
+
+/// What a forward of the selected message sends now ([`forwarded`]). Says so
+/// if its file isn't here.
+fn forward_selected(app: &mut App) -> Option<(String, Option<PathBuf>)> {
+    match forwarded(app, app.selected_message()?) {
+        Ok(content) => Some(content),
+        Err(name) => {
+            app.status_message = format!("Can't forward {name}: the file isn't available here");
+            None
+        }
+    }
+}
+
+/// Open the forward-to-conversation picker for the focused message. What is
+/// sent is looked up again once a chat is picked.
+pub(crate) fn execute_forward(app: &mut App) -> Option<SendRequest> {
+    if app
+        .selected_message()
+        .is_some_and(|m| !m.is_system && !m.is_deleted)
+    {
+        forward_selected(app)?;
         app.open_forward_picker();
     }
     None
@@ -2143,7 +2198,8 @@ pub fn handle_forward_key(app: &mut App, code: KeyCode) -> Option<SendRequest> {
                     .map(|c| c.is_group)
                     .unwrap_or(false);
                 return act_on_opened(app, |app| {
-                    let body = format!("[Forwarded]\n{}", app.selected_message()?.body);
+                    let (text, attachment) = forward_selected(app)?;
+                    let body = format!("[Forwarded]\n{text}").trim_end().to_string();
                     let local_ts_ms = chrono::Utc::now().timestamp_millis();
                     app.status_message = format!("Forwarded to {name}");
                     app.store.move_conversation_to_top(&conv_id);
@@ -2154,7 +2210,7 @@ pub fn handle_forward_key(app: &mut App, code: KeyCode) -> Option<SendRequest> {
                         local_ts_ms,
                         mentions: Vec::new(),
                         text_styles: Vec::new(),
-                        attachment: None,
+                        attachment,
                         preview: None,
                         quote_timestamp: None,
                         quote_author: None,

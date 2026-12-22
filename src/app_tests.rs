@@ -52,12 +52,14 @@ fn group_list_creates_conversations(mut app: App) {
             name: "Family".to_string(),
             members: vec![],
             member_uuids: vec![],
+            expiration_timer: None,
         },
         Group {
             id: "g2".to_string(),
             name: "Work".to_string(),
             members: vec![],
             member_uuids: vec![],
+            expiration_timer: None,
         },
     ]));
 
@@ -75,6 +77,7 @@ fn listed_group(id: &str, name: &str) -> Group {
         name: name.to_string(),
         members: vec![],
         member_uuids: vec![],
+        expiration_timer: None,
     }
 }
 
@@ -262,6 +265,7 @@ fn message_in_known_group_uses_name_lookup(mut app: App) {
         name: "Family".to_string(),
         members: vec![],
         member_uuids: vec![],
+        expiration_timer: None,
     }]));
     assert_eq!(app.store.conversations.len(), 1);
 
@@ -392,6 +396,7 @@ fn join_autocomplete_shows_groups(mut app: App) {
             name: "Family".to_string(),
             members: vec![],
             member_uuids: vec![],
+            expiration_timer: None,
         },
     );
     app.input.buffer = "/join ".to_string();
@@ -477,6 +482,7 @@ fn apply_join_autocomplete_group(mut app: App) {
             name: "Family".to_string(),
             members: vec![],
             member_uuids: vec![],
+            expiration_timer: None,
         },
     );
     app.input.buffer = "/join fam".to_string();
@@ -3101,6 +3107,7 @@ fn legacy_row_in_group_with_unique_name_targets_that_contact(
         name: "Alice".to_string(),
         members: vec![],
         member_uuids: vec![],
+        expiration_timer: None,
     }]));
     focus_legacy_row(&mut app, GROUP_854, true, "Alice");
 
@@ -3511,14 +3518,17 @@ fn contact_list_resolves_reactions_and_quotes(mut app: App) {
             Reaction {
                 emoji: "\u{1f44d}".to_string(),
                 sender: "+2".to_string(),
+                sender_id: "+2".to_string(),
             }, // contact
             Reaction {
                 emoji: "\u{2764}".to_string(),
                 sender: "+10000000000".to_string(),
+                sender_id: "+10000000000".to_string(),
             }, // own account
             Reaction {
                 emoji: "\u{1f602}".to_string(),
                 sender: "+3".to_string(),
+                sender_id: "+3".to_string(),
             }, // non-contact
         ],
         mention_ranges: Vec::new(),
@@ -3733,6 +3743,7 @@ fn mention_autocomplete_in_group(mut app: App) {
             name: "Test Group".to_string(),
             members: vec!["+1".to_string(), "+2".to_string()],
             member_uuids: vec![],
+            expiration_timer: None,
         },
     );
     app.store
@@ -3765,6 +3776,7 @@ fn apply_mention_autocomplete(mut app: App) {
             name: "Test Group".to_string(),
             members: vec!["+1".to_string()],
             member_uuids: vec![],
+            expiration_timer: None,
         },
     );
     app.store
@@ -3952,6 +3964,7 @@ fn group_list_stores_groups(mut app: App) {
         name: "Test".to_string(),
         members: vec!["+1".to_string(), "+2".to_string()],
         member_uuids: vec![],
+        expiration_timer: None,
     }]));
 
     assert!(app.store.groups.contains_key("g1"));
@@ -4120,6 +4133,7 @@ fn join_group_id_in_contact_names_does_not_create_1to1(mut app: App) {
         name: "Family".to_string(),
         members: vec![],
         member_uuids: vec![],
+        expiration_timer: None,
     }]));
     app.store.conversations.remove("g1");
     app.store.conversation_order.retain(|c| c != "g1");
@@ -5228,6 +5242,7 @@ fn group_add_filter_excludes_existing_members(mut app: App) {
             name: "Family".to_string(),
             members: vec!["+1".to_string(), "+2".to_string()],
             member_uuids: vec![],
+            expiration_timer: None,
         },
     );
     app.store
@@ -5263,6 +5278,7 @@ fn group_remove_filter_excludes_self(mut app: App) {
                 "+2".to_string(),
             ],
             member_uuids: vec![],
+            expiration_timer: None,
         },
     );
     app.store
@@ -5299,6 +5315,7 @@ fn group_menu_state_transitions(mut app: App) {
             name: "Family".to_string(),
             members: vec!["+1".to_string()],
             member_uuids: vec![],
+            expiration_timer: None,
         },
     );
 
@@ -5341,6 +5358,7 @@ fn group_leave_produces_send_request(mut app: App) {
             name: "Family".to_string(),
             members: vec![],
             member_uuids: vec![],
+            expiration_timer: None,
         },
     );
 
@@ -6937,6 +6955,7 @@ fn bell_for_group_respects_setting(mut app: App) {
         name: "Team".to_string(),
         members: vec![],
         member_uuids: vec![],
+        expiration_timer: None,
     }]));
     app.store
         .get_or_create_conversation("+other", "Other", false, &app.db);
@@ -7240,29 +7259,6 @@ fn is_stale_filters_correctly() {
         uuid_contact.is_stale(),
         "contact with UUID-only name is stale"
     );
-}
-
-#[test]
-fn extract_file_uri_from_image_body() {
-    let body = "[image: photo.jpg](file:///home/user/photo.jpg)";
-    assert_eq!(
-        extract_file_uri(body),
-        Some("file:///home/user/photo.jpg".to_string())
-    );
-}
-
-#[test]
-fn extract_file_uri_from_attachment_body() {
-    let body = "[attachment: doc.pdf](file:///home/user/doc.pdf)";
-    assert_eq!(
-        extract_file_uri(body),
-        Some("file:///home/user/doc.pdf".to_string())
-    );
-}
-
-#[test]
-fn extract_file_uri_none_for_plain_text() {
-    assert_eq!(extract_file_uri("hello world"), None);
 }
 
 #[test]
@@ -8348,6 +8344,7 @@ fn poll_terminated_marks_closed(mut app: App) {
 
     app.handle_signal_event(SignalEvent::PollTerminated {
         conv_id: conv_id.clone(),
+        sender: "+1".to_string(),
         target_timestamp: ts,
     });
 
@@ -15166,6 +15163,19 @@ fn data_913(ts: i64, extra: serde_json::Value) -> serde_json::Value {
 
 /// Feed one `receive` frame from `from` through the parser and the handler.
 fn receive_frame_913(app: &mut App, from: Peer913, ts: i64, key: &str, payload: serde_json::Value) {
+    let dir = crate::test_support::test_tempdir();
+    receive_frame_into(app, &dir, from, ts, key, payload);
+}
+
+/// [`receive_frame_913`] with `dir` as the download directory.
+fn receive_frame_into(
+    app: &mut App,
+    dir: &Path,
+    from: Peer913,
+    ts: i64,
+    key: &str,
+    payload: serde_json::Value,
+) {
     let mut envelope = serde_json::json!({
         "source": from.key(), "sourceNumber": from.number, "sourceUuid": from.uuid,
         "sourceName": null, "sourceDevice": 1, "timestamp": ts,
@@ -15177,8 +15187,7 @@ fn receive_frame_913(app: &mut App, from: Peer913, ts: i64, key: &str, payload: 
         "params": { "envelope": envelope, "account": ME_913.number }
     });
     let resp: crate::signal::types::JsonRpcResponse = serde_json::from_value(frame).unwrap();
-    let dir = crate::test_support::test_tempdir();
-    if let Some(event) = crate::signal::parse::parse_signal_event(&resp, &dir) {
+    if let Some(event) = crate::signal::parse::parse_signal_event(&resp, dir) {
         app.handle_signal_event(event);
     }
 }
@@ -16004,12 +16013,13 @@ fn unmatched_poll_ends_are_bounded() {
     for ts in (1..=max + 5).chain([max]) {
         app.handle_signal_event(SignalEvent::PollTerminated {
             conv_id: G1_914.to_string(),
+            sender: NUMBERED_913.key().to_string(),
             target_timestamp: ts,
         });
     }
     let kept = &app.pending.unmatched_poll_ends;
     assert_eq!(kept.len(), max as usize);
-    assert_eq!(kept[0].1, 6, "oldest dropped");
+    assert_eq!(kept[0].2, 6, "oldest dropped");
 }
 
 /// A vote taken back is an empty choice.
@@ -16597,6 +16607,34 @@ fn a_vote_and_a_poll_end_may_name_a_revision() {
     check_poll_910(&app, &db_path, NUMBERED_913.key(), |_, m, when| {
         assert_eq!(m.poll_votes.len(), 1, "{when}");
         assert!(m.poll_data.as_ref().unwrap().closed, "{when}");
+    });
+}
+
+/// An end that names an edit of the poll waits for that edit. It still
+/// ends the poll only if the poll's author sent it.
+#[rstest]
+fn an_early_poll_end_may_name_a_revision(
+    #[values(NUMBERED_913, UUID_ONLY_913)] ender: Peer913,
+    #[values(false, true)] poll_first: bool,
+) {
+    let (mut app, db_path) = app_914();
+    let poll = |app: &mut App| receive_910(app, NUMBERED_913, true, T0_913, poll_910());
+    if poll_first {
+        poll(&mut app);
+    }
+    let end = serde_json::json!({ "pollTerminate": { "targetSentTimestamp": T1_915 } });
+    receive_910(&mut app, ender, true, T1_915 + 1, end);
+    if !poll_first {
+        poll(&mut app);
+    }
+    check_poll_910(&app, &db_path, G1_914, |_, m, when| {
+        assert!(!m.poll_data.as_ref().unwrap().closed, "{when}");
+    });
+    THEIRS_GROUP_915.edit(&mut app, T0_913, T1_915);
+    let by_author = ender.key() == NUMBERED_913.key();
+    check_poll_910(&app, &db_path, G1_914, |_, m, when| {
+        let closed = m.poll_data.as_ref().unwrap().closed;
+        assert_eq!(closed, by_author, "{when}");
     });
 }
 
@@ -17283,4 +17321,550 @@ fn saved_places_follow_their_messages() {
     THEIRS_944.data_message(&mut app, T0_913 - 400, older);
     app.join_conversation(OURS_944.conv());
     assert_eq!(app.scroll.focused_index, index.map(|i| i + 2));
+}
+
+// --- A poll ends when its author ends it ---
+
+/// `fields` from `from`: a data message, or our phone's transcript.
+fn receive_or_sync_910(
+    app: &mut App,
+    from: Peer913,
+    group: bool,
+    ts: i64,
+    fields: serde_json::Value,
+) {
+    if from.key() != ME_913.key() {
+        return receive_910(app, from, group, ts, fields);
+    }
+    let mut data = data_913(ts, fields);
+    if !group {
+        return sent_913(app, NUMBERED_913, ts, data);
+    }
+    data["groupInfo"] = serde_json::json!({
+        "groupId": G1_914, "groupName": "Test Group", "revision": 7, "type": "DELIVER"
+    });
+    for key in ["destination", "destinationNumber", "destinationUuid"] {
+        data[key] = serde_json::Value::Null;
+    }
+    let sync = serde_json::json!({ "sentMessage": data });
+    receive_frame_913(app, ME_913, ts, "syncMessage", sync);
+}
+
+#[rstest]
+fn a_group_poll_ends_with_its_authors_end(
+    #[values(NUMBERED_913, UUID_ONLY_913, ME_913)] author: Peer913,
+    #[values(NUMBERED_913, UUID_ONLY_913, ME_913)] ender: Peer913,
+    #[values(false, true)] end_first: bool,
+) {
+    let (mut app, db_path) = app_914();
+    let end = |app: &mut App| receive_or_sync_910(app, ender, true, T0_913 + 1, poll_end_910());
+    if end_first {
+        end(&mut app);
+    }
+    receive_or_sync_910(&mut app, author, true, T0_913, poll_910());
+    if !end_first {
+        end(&mut app);
+    }
+    check_poll_910(&app, &db_path, G1_914, |_, m, when| {
+        let closed = m.poll_data.as_ref().unwrap().closed;
+        assert_eq!(closed, author.key() == ender.key(), "{when}");
+    });
+}
+
+#[rstest]
+fn a_one_to_one_poll_ends_with_its_authors_end(
+    #[values(NUMBERED_913, ME_913)] author: Peer913,
+    #[values(NUMBERED_913, ME_913)] ender: Peer913,
+) {
+    let (mut app, db_path) = app_914();
+    receive_or_sync_910(&mut app, author, false, T0_913, poll_910());
+    receive_or_sync_910(&mut app, ender, false, T0_913 + 1, poll_end_910());
+    check_poll_910(&app, &db_path, NUMBERED_913.key(), |_, m, when| {
+        let closed = m.poll_data.as_ref().unwrap().closed;
+        assert_eq!(closed, author.key() == ender.key(), "{when}");
+    });
+}
+
+/// Two ends wait for the same poll: the author's counts, in any order.
+#[rstest]
+fn the_authors_early_end_counts_among_others(#[values(false, true)] author_last: bool) {
+    let (mut app, db_path) = app_914();
+    let mut senders = [NUMBERED_913, UUID_ONLY_913];
+    if author_last {
+        senders.reverse();
+    }
+    for (i, from) in (1..).zip(senders) {
+        receive_910(&mut app, from, true, T0_913 + i, poll_end_910());
+    }
+    receive_910(&mut app, NUMBERED_913, true, T0_913, poll_910());
+    check_poll_910(&app, &db_path, G1_914, |_, m, when| {
+        assert!(m.poll_data.as_ref().unwrap().closed, "{when}");
+    });
+    assert!(app.pending.unmatched_poll_ends.is_empty());
+}
+
+/// Someone who wrote in the poll's millisecond is not its author.
+#[test]
+fn a_same_millisecond_message_does_not_make_a_poll_author() {
+    let (mut app, db_path) = app_914();
+    receive_910(&mut app, NUMBERED_913, true, T0_913, poll_910());
+    says_914(&mut app, UUID_ONLY_913.key(), Some(G1_914), T0_913);
+    receive_910(&mut app, UUID_ONLY_913, true, T0_913 + 1, poll_end_910());
+    for (when, app) in [("live", &app), ("after restart", &restart_852(&db_path))] {
+        let messages = &app.store.conversations[G1_914].messages;
+        assert_eq!(messages.len(), 2, "{when}");
+        let mut polls = messages.iter().filter_map(|m| m.poll_data.as_ref());
+        assert!(!polls.next().unwrap().closed, "{when}");
+    }
+}
+
+/// Two polls of the same millisecond end on their own.
+#[test]
+fn an_end_leaves_the_other_poll_of_the_millisecond_open() {
+    let (mut app, db_path) = app_914();
+    for author in [NUMBERED_913, UUID_ONLY_913] {
+        receive_910(&mut app, author, true, T0_913, poll_910());
+    }
+    receive_910(&mut app, UUID_ONLY_913, true, T0_913 + 1, poll_end_910());
+    for (when, app) in [("live", &app), ("after restart", &restart_852(&db_path))] {
+        let messages = &app.store.conversations[G1_914].messages;
+        assert_eq!(messages.len(), 2, "{when}");
+        for m in messages {
+            let closed = m.poll_data.as_ref().unwrap().closed;
+            assert_eq!(closed, m.sender_id == UUID_ONLY_913.key(), "{when}");
+        }
+    }
+}
+
+/// The poll may be stored under its author's other id.
+#[test]
+fn a_poll_end_matches_either_id_of_the_author() {
+    let (mut app, db_path) = app_914();
+    let by_uuid = Peer913 {
+        number: None,
+        ..NUMBERED_913
+    };
+    receive_910(&mut app, by_uuid, true, T0_913, poll_910());
+    app.store
+        .number_to_uuid
+        .insert(NUMBERED_913.key().into(), NUMBERED_913.uuid.into());
+    receive_910(&mut app, NUMBERED_913, true, T0_913 + 1, poll_end_910());
+    check_poll_910(&app, &db_path, G1_914, |_, m, when| {
+        assert!(m.poll_data.as_ref().unwrap().closed, "{when}");
+    });
+}
+
+/// A poll stored without a sender id ends by its author's name, the way
+/// such a message is edited.
+#[rstest]
+#[case::author("Alice", true)]
+#[case::someone_else("Bob", false)]
+fn a_poll_without_sender_id_ends_by_name(#[case] name: &str, #[case] ends: bool) {
+    let (mut app, db_path) = app_914();
+    app.db
+        .upsert_conversation(G1_914, "Test Group", true)
+        .unwrap();
+    legacy_row_914(&app, G1_914, "Alice", T0_913);
+    let poll = PollData {
+        question: "Lunch?".to_string(),
+        options: vec![],
+        allow_multiple: false,
+        closed: false,
+    };
+    let any = crate::db::RowAuthor::Ids(vec![]);
+    app.db
+        .upsert_poll_data(G1_914, T0_913, &any, &poll)
+        .unwrap();
+    app.load_from_db().unwrap();
+    app.store
+        .contact_names
+        .insert(NUMBERED_913.key().into(), name.into());
+    receive_910(&mut app, NUMBERED_913, true, T0_913 + 1, poll_end_910());
+    check_poll_910(&app, &db_path, G1_914, |_, m, when| {
+        assert_eq!(m.poll_data.as_ref().unwrap().closed, ends, "{when}");
+    });
+}
+
+// --- Files come from attachment rows ---
+//
+// A row names a local file only if siggy wrote it as an attachment row. A
+// message's text is text, whatever it looks like, live and after a restart.
+
+mod attachment_rows {
+    use super::attachment_cleanup_787::{image_body, path_str, put_file};
+    use super::*;
+    use crate::test_support::test_tempdir;
+
+    const CHAT: &str = "+15551234567";
+
+    /// Where the message under test is in the history when it is loaded.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Page {
+        First,
+        Older,
+    }
+
+    /// An app that saves files in the returned directory.
+    fn app_with_downloads() -> (App, PathBuf, PathBuf) {
+        let (mut app, db_path) = app_914();
+        let downloads = test_tempdir();
+        app.media.download_dir = downloads.clone();
+        app.image.image_mode = crate::domain::ImageMode::Halfblock;
+        (app, db_path, downloads)
+    }
+
+    fn png(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        image::RgbImage::from_pixel(8, 8, image::Rgb([200, 30, 30]))
+            .save(&path)
+            .unwrap();
+        path
+    }
+
+    fn restart(db_path: &Path, downloads: &Path) -> App {
+        let config_path = db_path.parent().unwrap().join("config.toml");
+        let db = Database::open(db_path).unwrap();
+        let mut app = App::new("+10000000000".to_string(), db, &config_path);
+        app.media.download_dir = downloads.to_path_buf();
+        app.image.image_mode = crate::domain::ImageMode::Halfblock;
+        app.load_from_db().unwrap();
+        app
+    }
+
+    /// Fill the chat so that everything before is on the second page.
+    fn push_to_older_page(app: &App) {
+        app.db.begin_batch();
+        for i in 1..=App::PAGE_SIZE as i64 {
+            legacy_row_914(app, CHAT, "Alice", T0_913 + 1_000 + i);
+        }
+        app.db.commit_batch();
+    }
+
+    /// `check` the rows at [`T0_913`] after a restart, on either page.
+    fn check_reloaded(
+        app: App,
+        db_path: &Path,
+        downloads: &Path,
+        page: Page,
+        check: impl Fn(&App, &[&DisplayMessage]),
+    ) {
+        if page == Page::Older {
+            push_to_older_page(&app);
+        }
+        drop(app);
+        let mut app = restart(db_path, downloads);
+        app.active_conversation = Some(CHAT.to_string());
+        if page == Page::Older {
+            assert!(rows(&app).is_empty(), "not on the first page");
+            app.load_more_messages();
+        }
+        check(&app, &rows(&app));
+    }
+
+    fn rows(app: &App) -> Vec<&DisplayMessage> {
+        app.store.conversations[CHAT]
+            .messages
+            .iter()
+            .filter(|m| m.timestamp_ms == T0_913)
+            .collect()
+    }
+
+    /// The labels of the action menu with the message at [`T0_913`] selected.
+    fn menu(app: &mut App) -> Vec<&'static str> {
+        app.active_conversation = Some(CHAT.to_string());
+        let conv = &app.store.conversations[CHAT];
+        app.scroll.focused_index = conv.find_msg_idx(T0_913);
+        app.action_menu_items().iter().map(|i| i.label).collect()
+    }
+
+    /// Draw the chat; the screen's text and the links on it.
+    fn drawn(app: &mut App) -> (String, Vec<String>) {
+        app.active_conversation = Some(CHAT.to_string());
+        app.scroll.focused_index = None;
+        app.scroll.offset = 0;
+        let backend = ratatui::backend::TestBackend::new(200, 30);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let text = buf.content().iter().map(|c| c.symbol()).collect();
+        let links = app.image.link_regions.iter();
+        (text, links.map(|l| l.url.clone()).collect())
+    }
+
+    fn data_with_text(from: Peer913, text: &str) -> (&'static str, serde_json::Value) {
+        let mut data = data_913(T0_913, serde_json::json!({ "message": text }));
+        if from.key() != ME_913.key() {
+            return ("dataMessage", data);
+        }
+        data["destination"] = NUMBERED_913.key().into();
+        data["destinationNumber"] = NUMBERED_913.number.into();
+        data["destinationUuid"] = NUMBERED_913.uuid.into();
+        ("syncMessage", serde_json::json!({ "sentMessage": data }))
+    }
+
+    #[rstest]
+    fn text_is_text_whatever_it_looks_like(
+        #[values(NUMBERED_913, ME_913)] from: Peer913,
+        #[values(false, true)] in_downloads: bool,
+        #[values(Page::First, Page::Older)] page: Page,
+        #[values("(", " -> ", "] ", "voice")] form: &str,
+    ) {
+        let (mut app, db_path, downloads) = app_with_downloads();
+        let elsewhere = test_tempdir();
+        let dir = if in_downloads { &downloads } else { &elsewhere };
+        let file = png(dir, "look.png");
+        let as_row = image_body(&file);
+        let body = match form {
+            "(" => as_row,
+            " -> " => format!("[image: look.png -> {}]", path_str(&file)),
+            "] " => as_row.replace("](", "] ").replace(')', ""),
+            _ => as_row.replace("[image: ", "[voice \u{25b6} "),
+        };
+        let (key, data) = data_with_text(from, &body);
+        receive_frame_into(&mut app, &downloads, from, T0_913, key, data);
+
+        let check = |app: &App, rows: &[&DisplayMessage], when: &str| {
+            assert_eq!(rows.len(), 1, "{when}");
+            assert_eq!(rows[0].body, body, "{when}");
+            assert_eq!(rows[0].image_path, None, "{when}");
+            assert!(app.media.download_dir.is_dir(), "{when}");
+        };
+        check(&app, &rows(&app), "live");
+        assert!(!menu(&mut app).contains(&"Open attachment"));
+        let (screen, links) = drawn(&mut app);
+        assert!(screen.contains("look.png"), "{screen}");
+        assert!(links.is_empty(), "{links:?}");
+        check_reloaded(app, &db_path, &downloads, page, |app, rows| {
+            check(app, rows, "after a restart");
+        });
+    }
+
+    /// An edit replaces text with text.
+    #[test]
+    fn edited_text_is_text() {
+        let (mut app, db_path, downloads) = app_with_downloads();
+        let body = image_body(&png(&downloads, "look.png"));
+        incoming_913(&mut app, NUMBERED_913, T0_913, "look at this");
+        let edit = serde_json::json!({
+            "targetSentTimestamp": T0_913,
+            "dataMessage": data_913(T0_913 + 1, serde_json::json!({ "message": body }))
+        });
+        receive_frame_913(&mut app, NUMBERED_913, T0_913 + 1, "editMessage", edit);
+        check_reloaded(app, &db_path, &downloads, Page::First, |_, rows| {
+            assert_eq!(rows[0].body, body);
+            assert!(rows[0].is_edited);
+            assert_eq!(rows[0].image_path, None);
+        });
+    }
+
+    /// A file a person sends, or that we send from the phone, is saved in
+    /// the download directory and stays the message's file.
+    #[rstest]
+    fn a_saved_file_is_found_again(
+        #[values(NUMBERED_913, ME_913)] from: Peer913,
+        #[values("my look.png", "a](b) -> c.png", "plan (1).pdf")] name: &str,
+        #[values(Page::First, Page::Older)] page: Page,
+    ) {
+        let (mut app, db_path, downloads) = app_with_downloads();
+        let source = png(&test_tempdir(), "source.png");
+        let is_image = name.ends_with(".png");
+        let kind = if is_image {
+            "image/png"
+        } else {
+            "application/pdf"
+        };
+        let (key, mut data) = data_with_text(from, "look");
+        let message = if key == "syncMessage" {
+            &mut data["sentMessage"]
+        } else {
+            &mut data
+        };
+        message["attachments"] = serde_json::json!([{
+            "contentType": kind, "filename": name, "id": "fictional-id.png", "size": 100,
+            "width": null, "height": null, "caption": null, "uploadTimestamp": T0_913,
+            "isVoiceNote": false, "file": path_str(&source)
+        }]);
+        receive_frame_into(&mut app, &downloads, from, T0_913, key, data);
+        let saved = path_str(&downloads.join(name));
+
+        let (_, links) = drawn(&mut app);
+        assert!(links.iter().all(|l| l.starts_with("file:///")), "{links:?}");
+        assert_eq!(links.len(), 1, "{links:?}");
+        let check = |rows: &[&DisplayMessage], when: &str| {
+            assert_eq!(rows.len(), 2, "{when}");
+            assert_eq!(rows[0].image_path, None, "{when}: the text row");
+            let shown = is_image.then(|| saved.replace('\\', "/"));
+            let path = rows[1].image_path.as_ref().map(|p| p.replace('\\', "/"));
+            assert_eq!(path, shown, "{when}");
+        };
+        check(&rows(&app), "live");
+        check_reloaded(app, &db_path, &downloads, page, |_, rows| {
+            check(rows, "after a restart");
+        });
+    }
+
+    /// Store an attachment row as an earlier version left it.
+    fn store_row(app: &App, sender: (&str, &str), status: Option<MessageStatus>, body: &str) {
+        app.db.upsert_conversation(CHAT, "Alice", false).unwrap();
+        app.db
+            .insert_message_full(
+                CHAT,
+                sender.0,
+                "2023-11-14T22:13:20Z",
+                body,
+                false,
+                status,
+                T0_913,
+                sender.1,
+                None,
+                None,
+                None,
+                0,
+                0,
+                0,
+                &[],
+                true,
+            )
+            .unwrap();
+    }
+
+    /// A stored row's file is used from the download directory, and ours
+    /// from anywhere. Our messages carry our id or, before ids were stored,
+    /// a delivery status; a name says nothing.
+    #[rstest]
+    #[case::theirs(("Alice", CHAT), None, false)]
+    #[case::theirs_without_id(("Alice", ""), None, false)]
+    #[case::someone_called_you(("you", CHAT), None, false)]
+    #[case::someone_called_you_with_status(("you", CHAT), Some(MessageStatus::Read), false)]
+    #[case::ours(("you", "+10000000000"), Some(MessageStatus::Sent), true)]
+    #[case::ours_without_id(("you", ""), Some(MessageStatus::Sent), true)]
+    fn where_a_stored_rows_file_may_be(
+        #[case] sender: (&str, &str),
+        #[case] status: Option<MessageStatus>,
+        #[case] anywhere: bool,
+        #[values(false, true)] in_downloads: bool,
+        #[values(false, true)] arrow: bool,
+        #[values(Page::First, Page::Older)] page: Page,
+    ) {
+        let (app, db_path, downloads) = app_with_downloads();
+        let elsewhere = test_tempdir();
+        let dir = if in_downloads { &downloads } else { &elsewhere };
+        let file = png(dir, "look.png");
+        let body = if arrow {
+            format!("[image: look.png -> {}]", path_str(&file))
+        } else {
+            image_body(&file)
+        };
+        store_row(&app, sender, status, &body);
+        check_reloaded(app, &db_path, &downloads, page, |_, rows| {
+            let used = rows[0].image_path.is_some();
+            assert_eq!(used, in_downloads || anywhere);
+        });
+    }
+
+    #[rstest]
+    fn a_stored_previews_image_is_in_the_download_directory(
+        #[values(false, true)] in_downloads: bool,
+        #[values(false, true)] ours: bool,
+    ) {
+        let (app, db_path, downloads) = app_with_downloads();
+        let elsewhere = test_tempdir();
+        let dir = if in_downloads { &downloads } else { &elsewhere };
+        let file = path_str(&png(dir, "preview.png"));
+        let (sender, status) = if ours {
+            (("you", "+10000000000"), Some(MessageStatus::Sent))
+        } else {
+            (("Alice", CHAT), None)
+        };
+        store_row(&app, sender, status, "https://example.com");
+        let preview = crate::signal::types::LinkPreview {
+            url: "https://example.com".to_string(),
+            title: Some("Example".to_string()),
+            description: None,
+            image_path: Some(file.clone()),
+            image_created_by_siggy: false,
+        };
+        app.db.upsert_link_preview(CHAT, T0_913, &preview).unwrap();
+        check_reloaded(app, &db_path, &downloads, Page::First, |_, rows| {
+            let preview = rows[0].preview.as_ref().unwrap();
+            assert_eq!(preview.title.as_deref(), Some("Example"));
+            let expected = (in_downloads || ours).then_some(file.clone());
+            assert_eq!(preview.image_path, expected);
+        });
+    }
+
+    /// A row that names a file elsewhere shows its label, without a link,
+    /// and does not open it.
+    #[test]
+    fn a_file_elsewhere_is_neither_linked_nor_opened() {
+        let (app, db_path, downloads) = app_with_downloads();
+        let elsewhere = test_tempdir();
+        store_row(
+            &app,
+            ("Alice", CHAT),
+            None,
+            &image_body(&elsewhere.join("gone.png")),
+        );
+        drop(app);
+        let mut app = restart(&db_path, &downloads);
+        let (screen, links) = drawn(&mut app);
+        assert!(screen.contains("[image: gone.png]"), "{screen}");
+        assert!(!screen.contains("file://"), "{screen}");
+        assert!(links.is_empty(), "{links:?}");
+        assert!(menu(&mut app).contains(&"Open attachment"));
+        app.execute_action_by_hint(ActionMenuHint::OpenAttachment);
+        assert_eq!(
+            app.status_message,
+            "Refusing to open a file outside the download directory"
+        );
+    }
+
+    /// A path is judged before the file system is asked about it.
+    #[test]
+    fn a_path_elsewhere_is_refused_whether_or_not_it_exists() {
+        let downloads = test_tempdir();
+        let elsewhere = test_tempdir();
+        let there = path_str(&put_file(&elsewhere, "there.png"));
+        let dotted = path_str(&downloads.join("..").join("missing.png"));
+        for path in [
+            there.as_str(),
+            &path_str(&elsewhere.join("missing.png")),
+            &dotted,
+            "missing.png",
+        ] {
+            assert_eq!(
+                classify_file_open(path, &downloads),
+                OpenFileDecision::OutsideDownloadDir,
+                "{path}"
+            );
+        }
+    }
+
+    /// Only web addresses in a text are links.
+    #[rstest]
+    #[case("see file:///tmp/notes.txt", &[])]
+    #[case("https://example.com/?next=file:///tmp/a", &["https://example.com/?next=file:///tmp/a"])]
+    fn links_in_a_text(#[case] body: &str, #[case] expected: &[&str]) {
+        let (mut app, _db_path, _downloads) = app_with_downloads();
+        incoming_913(&mut app, NUMBERED_913, T0_913, body);
+        let (screen, links) = drawn(&mut app);
+        assert!(screen.contains(body), "{screen}");
+        assert_eq!(links, expected);
+    }
+
+    /// A preview's address is a link only on the web.
+    #[test]
+    fn a_previews_address_is_a_web_link() {
+        let (mut app, _db_path, _downloads) = app_with_downloads();
+        app.image.show_link_previews = true;
+        let fields = serde_json::json!({ "message": "look", "previews": [{
+            "url": "file:///tmp/notes.txt", "title": "Notes", "description": "",
+            "image": null
+        }]});
+        let data = data_913(T0_913, fields);
+        receive_frame_913(&mut app, NUMBERED_913, T0_913, "dataMessage", data);
+        let (screen, links) = drawn(&mut app);
+        assert!(screen.contains("Notes"), "{screen}");
+        assert!(links.is_empty(), "{links:?}");
+    }
 }

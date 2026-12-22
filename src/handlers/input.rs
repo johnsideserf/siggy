@@ -748,19 +748,8 @@ fn build_outgoing_quote(app: &App) -> (Option<Quote>, Option<i64>, Option<String
         return (None, None, None, None);
     };
     let ts = super::revisions::latest(app, &target.conv_id, target.timestamp_ms, &target.author);
-    let author_display = app
-        .store
-        .person_name(author_phone)
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            if *author_phone == app.account {
-                "you".to_string()
-            } else {
-                author_phone.clone()
-            }
-        });
     let quote = Quote {
-        author: author_display,
+        author: app.store.quote_author(author_phone, &app.account),
         body: body.clone(),
         timestamp_ms: ts,
         author_id: author_phone.clone(),
@@ -1110,12 +1099,9 @@ fn create_poll(
         app.status_message = "No active conversation".to_string();
         return None;
     };
-    let is_group = app
-        .store
-        .conversations
-        .get(&conv_id)
-        .map(|c| c.is_group)
-        .unwrap_or(false);
+    let conv = app.store.conversations.get(&conv_id);
+    let is_group = conv.is_some_and(|c| c.is_group);
+    let expires = conv.map_or(0, |c| c.expiration_timer);
     let now = Utc::now();
     let local_ts_ms = now.timestamp_millis();
 
@@ -1156,8 +1142,8 @@ fn create_poll(
         is_pinned: false,
         sender_id: app.account.clone(),
         is_attachment: false,
-        expires_in_seconds: 0,
-        expiration_start_ms: 0,
+        expires_in_seconds: expires,
+        expiration_start_ms: if expires > 0 { local_ts_ms } else { 0 },
         poll_data: Some(poll_data),
         poll_votes: Vec::new(),
         preview: None,

@@ -46,6 +46,12 @@ fn profile_display_name(obj: &serde_json::Value) -> Option<String> {
 /// its answer isn't taken for the contact list (#917).
 pub const OWN_PROFILE: &str = "own profile";
 
+/// What a `listGroups` request is pending as once we have changed a group
+/// after it was sent. signal-cli answers in any order, so the list may have
+/// been read before the change. It is dropped, and `handlers::undo` asks for
+/// a new one.
+pub const OLDER_GROUPS: &str = "listGroups before a change";
+
 pub fn parse_rpc_result(
     method: &str,
     result: &serde_json::Value,
@@ -129,6 +135,7 @@ pub fn parse_rpc_result(
                 fields,
             })
         }
+        OLDER_GROUPS => None,
         "listGroups" => {
             let arr = result.as_array()?;
             let groups: Vec<Group> = arr
@@ -163,6 +170,7 @@ pub fn parse_rpc_result(
                         name,
                         members,
                         member_uuids,
+                        expiration_timer: obj.get("messageExpirationTime").and_then(|v| v.as_i64()),
                     })
                 })
                 .collect();

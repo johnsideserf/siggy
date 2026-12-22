@@ -74,6 +74,8 @@ def edit_received(t):
 - `t.rules(...)` makes the fake delay, fail or never answer a method.
   `t.kill_signal_cli()` ends it, and `t.signal_cli_exits_on_start(...)` makes
   its next starts fail before it answers anything.
+- `t.group_changes(group, by=ALICE, expiration=3600)` changes a group on the
+  server as one of its members and sends the update signal-cli would.
 - `CAROL` has no phone number, only a uuid, like many real contacts. Cover her
   as well as `ALICE`.
 - Use only the people in `records.py`, or other numbers from the fictional

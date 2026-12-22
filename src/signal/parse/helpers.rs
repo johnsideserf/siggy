@@ -13,9 +13,28 @@ pub(super) fn first_str<'a>(obj: &'a serde_json::Value, keys: &[&str]) -> Option
         .find(|s| !s.is_empty())
 }
 
-/// Relative path of a sticker inside signal-cli's data dir, or `None` when
-/// the pack id is not plain lowercase hex. Pack ids come off the wire, so
-/// the hex check doubles as a path-traversal guard (#610).
+/// signal-cli's data directories, most likely first: `signal-cli` in
+/// `XDG_DATA_HOME`, in the platform's data dir, and in the POSIX-style
+/// `~/.local/share`, which it also uses on macOS and MSYS/WSL.
+pub(crate) fn signal_cli_dirs() -> Vec<std::path::PathBuf> {
+    let xdg = std::env::var_os("XDG_DATA_HOME").filter(|x| !x.is_empty());
+    let bases = [
+        xdg.map(std::path::PathBuf::from),
+        dirs::data_dir(),
+        dirs::home_dir().map(|home| home.join(".local").join("share")),
+    ];
+    let mut found: Vec<std::path::PathBuf> = Vec::new();
+    for dir in bases.into_iter().flatten().map(|b| b.join("signal-cli")) {
+        if !found.contains(&dir) {
+            found.push(dir);
+        }
+    }
+    found
+}
+
+/// Path of a sticker inside signal-cli's data dir, or `None` when the pack id
+/// is not plain lowercase hex. Pack ids come off the wire, so the hex check
+/// doubles as a path-traversal guard (#610).
 pub(super) fn sticker_relative_path(pack_id: &str, sticker_id: i64) -> Option<std::path::PathBuf> {
     if pack_id.is_empty()
         || sticker_id < 0
@@ -26,8 +45,7 @@ pub(super) fn sticker_relative_path(pack_id: &str, sticker_id: i64) -> Option<st
         return None;
     }
     Some(
-        std::path::PathBuf::from("signal-cli")
-            .join("stickers")
+        std::path::PathBuf::from("stickers")
             .join(pack_id)
             .join(sticker_id.to_string()),
     )
@@ -35,22 +53,10 @@ pub(super) fn sticker_relative_path(pack_id: &str, sticker_id: i64) -> Option<st
 
 /// Absolute path of a locally cached sticker file, or `None` when it is not
 /// on disk. signal-cli caches sticker packs as WebP files under
-/// `{data_dir}/signal-cli/stickers/<packId>/<stickerId>`; like
-/// `find_signal_cli_attachment`, both the platform-native data dir and the
-/// POSIX-style `~/.local/share` are checked (plus `XDG_DATA_HOME`).
+/// `stickers/<packId>/<stickerId>` in one of [`signal_cli_dirs`].
 pub(super) fn sticker_local_path(pack_id: &str, sticker_id: i64) -> Option<String> {
     let relative = sticker_relative_path(pack_id, sticker_id)?;
-    let mut bases = Vec::new();
-    if let Some(x) = std::env::var_os("XDG_DATA_HOME").filter(|x| !x.is_empty()) {
-        bases.push(std::path::PathBuf::from(x));
-    }
-    if let Some(data_dir) = dirs::data_dir() {
-        bases.push(data_dir);
-    }
-    if let Some(home) = dirs::home_dir() {
-        bases.push(home.join(".local").join("share"));
-    }
-    bases
+    signal_cli_dirs()
         .into_iter()
         .map(|base| base.join(&relative))
         .find(|path| path.is_file())
@@ -367,29 +373,22 @@ pub(super) fn parse_link_previews(
         .collect()
 }
 
-/// Look for an attachment file in signal-cli's data directory by attachment ID.
-/// signal-cli stores attachments as `{data_dir}/attachments/{id}.{ext}`.
-///
-/// Checks multiple locations since signal-cli may use platform-native data dirs
-/// or POSIX-style ~/.local/share depending on how it was installed.
-fn find_signal_cli_attachment(id: &str, content_type: &str) -> Option<std::path::PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(data_dir) = dirs::data_dir() {
-        candidates.push(data_dir.join("signal-cli").join("attachments"));
-    }
-    // Also check ~/.local/share (POSIX-style, common on MSYS/WSL)
-    if let Some(home) = dirs::home_dir() {
-        candidates.push(
-            home.join(".local")
-                .join("share")
-                .join("signal-cli")
-                .join("attachments"),
-        );
-    }
+/// Whether `id` can be (the start of) a file name, on any platform.
+/// signal-cli's attachment ids are the names of its files.
+fn is_file_name(id: &str) -> bool {
+    !id.is_empty() && !id.starts_with('.') && !id.contains(['/', '\\', ':'])
+}
 
+/// Look for an attachment file in signal-cli's data directory by attachment ID.
+/// signal-cli stores attachments as `attachments/{id}.{ext}` in one of
+/// [`signal_cli_dirs`].
+fn find_signal_cli_attachment(id: &str, content_type: &str) -> Option<std::path::PathBuf> {
+    if !is_file_name(id) {
+        return None;
+    }
     let ext = mime_to_ext(content_type);
 
-    for attachments_dir in &candidates {
+    for attachments_dir in signal_cli_dirs().iter().map(|d| d.join("attachments")) {
         // Try with MIME-derived extension first
         let with_ext = attachments_dir.join(format!("{id}.{ext}"));
         if with_ext.exists() {
@@ -397,7 +396,7 @@ fn find_signal_cli_attachment(id: &str, content_type: &str) -> Option<std::path:
         }
 
         // Scan directory for files matching the attachment ID
-        if let Ok(entries) = std::fs::read_dir(attachments_dir) {
+        if let Ok(entries) = std::fs::read_dir(&attachments_dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
@@ -596,7 +595,7 @@ mod tests {
         assert_eq!(
             sticker_relative_path("3044281a51307306e5442f2e9070953a", 5),
             Some(std::path::PathBuf::from(
-                "signal-cli/stickers/3044281a51307306e5442f2e9070953a/5"
+                "stickers/3044281a51307306e5442f2e9070953a/5"
             ))
         );
         // Wire-controlled pack ids must not escape the stickers directory.
@@ -605,6 +604,17 @@ mod tests {
         assert_eq!(sticker_relative_path("ABCDEF", 0), None); // uppercase
         assert_eq!(sticker_relative_path("", 0), None);
         assert_eq!(sticker_relative_path("abcdef", -1), None);
+    }
+
+    #[test]
+    fn attachment_ids_are_file_names() {
+        for id in ["fictional-id.png", "5000000000000000001", "a_b-C..d"] {
+            assert!(is_file_name(id), "{id}");
+        }
+        for id in ["", "..", ".x", "/a", "a/b", r"a\b", r"\\a\b", "C:a", "C:"] {
+            assert!(!is_file_name(id), "{id}");
+            assert_eq!(find_signal_cli_attachment(id, "image/png"), None);
+        }
     }
 
     // #787 provenance: `created_by_siggy` is true only for a fresh copy.

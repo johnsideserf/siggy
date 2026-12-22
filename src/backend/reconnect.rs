@@ -590,6 +590,7 @@ mod tests {
                 waiting: None,
                 done: format!("{id} done"),
                 failed: format!("{id} not done"),
+                changes_group: false,
             };
             assert!(undo::settle(
                 &mut l.app,

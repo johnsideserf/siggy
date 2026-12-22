@@ -29,7 +29,7 @@ use chat_pane::draw_chat_area;
 // LinkRegion now lives in `domain` (#495); keep `crate::ui::LinkRegion` working
 // for existing callers by re-exporting it here.
 pub use crate::domain::LinkRegion;
-use links::collect_link_regions;
+use links::{collect_link_regions, resolve_link_regions};
 use overlays::about::draw_about;
 use overlays::action_menu::{draw_action_menu, draw_delete_confirm};
 use overlays::contacts::draw_contacts;
@@ -109,9 +109,9 @@ pub(crate) fn status_symbol(
     (sym, fg)
 }
 
-/// Hash a sender name to one of ~8 distinct colors. "you" always gets sender_self.
-pub(crate) fn sender_color(name: &str, theme: &Theme) -> Color {
-    if name == "you" {
+/// Hash a sender name to one of ~8 distinct colors. We always get sender_self.
+pub(crate) fn sender_color(name: &str, is_us: bool, theme: &Theme) -> Color {
+    if is_us {
         return theme.sender_self;
     }
     let hash: u32 = name
@@ -398,14 +398,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     app.image.link_regions = collect_link_regions(frame.buffer_mut(), area, app.theme.link);
 
-    // Resolve hidden URLs for attachment links (display text has no URI scheme)
-    for link in &mut app.image.link_regions {
-        if !link.url.contains("://")
-            && let Some(url) = app.image.link_url_map.get(&link.text)
-        {
-            link.url = url.clone();
-        }
-    }
+    resolve_link_regions(&mut app.image.link_regions, &app.image.link_url_map);
 }
 
 #[cfg(test)]
@@ -418,23 +411,25 @@ mod tests {
     // --- sender_color ---
 
     #[test]
-    fn sender_color_you_returns_self() {
+    fn sender_color_is_ours_whatever_the_name() {
         let theme = default_theme();
-        assert_eq!(sender_color("you", &theme), theme.sender_self);
+        assert_eq!(sender_color("you", true, &theme), theme.sender_self);
+        let theirs = sender_color("you", false, &theme);
+        assert!(theme.sender_palette.contains(&theirs));
     }
 
     #[test]
     fn sender_color_deterministic() {
         let theme = default_theme();
-        let c1 = sender_color("Alice", &theme);
-        let c2 = sender_color("Alice", &theme);
+        let c1 = sender_color("Alice", false, &theme);
+        let c2 = sender_color("Alice", false, &theme);
         assert_eq!(c1, c2);
     }
 
     #[test]
     fn sender_color_in_palette() {
         let theme = default_theme();
-        let c = sender_color("Bob", &theme);
+        let c = sender_color("Bob", false, &theme);
         assert!(theme.sender_palette.contains(&c));
     }
 

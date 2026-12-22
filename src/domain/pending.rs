@@ -72,11 +72,13 @@ pub struct PendingState {
     /// for it, oldest first. In memory only, at most
     /// [`Self::MAX_UNMATCHED_READS`]; see [`PendingState::keep_unmatched_read`].
     pub unmatched_reads: VecDeque<(String, i64)>,
-    /// Ends of polls that are not stored, `(conv_id, poll_timestamp)`,
-    /// waiting for the poll like [`Self::unmatched_reads`], at most
-    /// [`Self::MAX_UNMATCHED_POLL_ENDS`]. Early votes need no such place:
+    /// Ends of polls that are not stored, `(conv_id, sender,
+    /// poll_timestamp)`, waiting for the poll like
+    /// [`Self::unmatched_reads`], at most
+    /// [`Self::MAX_UNMATCHED_POLL_ENDS`]. Whether the sender is the poll's
+    /// author shows only when it is there. Early votes need no such place:
     /// they are stored by the poll's timestamp.
-    pub unmatched_poll_ends: VecDeque<(String, i64)>,
+    pub unmatched_poll_ends: VecDeque<(String, String, i64)>,
     /// Edits and deletes that name no stored message or revision (#915),
     /// waiting for it like [`Self::unmatched_reads`], at most
     /// [`Self::MAX_EARLY_CHANGES`].
@@ -100,6 +102,13 @@ pub struct PendingState {
     /// list (signal-cli, debounced) or drops it; `handle_contact_list`
     /// then accepts any request whose sender turned out to be a contact.
     pub contacts_refresh: bool,
+    /// A group changed, or siggy met one it has not listed: re-read the
+    /// group list, which has each group's name, members and disappearing
+    /// timer. The main loop hands it to `Backend::refresh_groups_if_wanted`.
+    pub groups_refresh: bool,
+    /// The same after our own change of a group. It doesn't wait for an
+    /// earlier list, which may be from before the change and is dropped.
+    pub groups_refresh_now: bool,
     /// Username awaiting getUserStatus resolution from `/join @handle`
     /// (lowercased, no `@`). Cleared when the `UserStatusList` response
     /// arrives (#612).
@@ -144,10 +153,10 @@ impl PendingState {
     /// Most entries [`Self::unmatched_poll_ends`] holds.
     pub const MAX_UNMATCHED_POLL_ENDS: usize = 100;
 
-    /// Keep the end of a poll that is not stored yet, dropping the oldest
-    /// one when full.
-    pub fn keep_poll_end(&mut self, conv_id: &str, poll_timestamp: i64) {
-        let entry = (conv_id.to_string(), poll_timestamp);
+    /// Keep `sender`'s end of a poll that is not stored yet, dropping the
+    /// oldest one when full.
+    pub fn keep_poll_end(&mut self, conv_id: &str, sender: &str, poll_timestamp: i64) {
+        let entry = (conv_id.to_string(), sender.to_string(), poll_timestamp);
         if self.unmatched_poll_ends.contains(&entry) {
             return;
         }
@@ -158,12 +167,17 @@ impl PendingState {
         self.unmatched_poll_ends.push_back(entry);
     }
 
-    /// Take the kept end of this poll; whether there was one.
-    pub fn take_poll_end(&mut self, conv_id: &str, poll_timestamp: i64) -> bool {
-        let before = self.unmatched_poll_ends.len();
-        self.unmatched_poll_ends
-            .retain(|(conv, ts)| conv != conv_id || *ts != poll_timestamp);
-        self.unmatched_poll_ends.len() < before
+    /// Take the kept ends of this poll: who sent them.
+    pub fn take_poll_ends(&mut self, conv_id: &str, poll_timestamp: i64) -> Vec<String> {
+        let mut senders = Vec::new();
+        self.unmatched_poll_ends.retain(|(conv, sender, ts)| {
+            let keep = conv != conv_id || *ts != poll_timestamp;
+            if !keep {
+                senders.push(sender.clone());
+            }
+            keep
+        });
+        senders
     }
 
     /// Most entries [`Self::early_changes`] holds.

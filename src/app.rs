@@ -14,10 +14,11 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Instant;
 
+use crate::attachment_path::{self, ReceivedDirs};
 pub use crate::autocomplete::AutocompleteMode;
 use crate::autocomplete::AutocompleteState;
 pub use crate::conversation_store::{Conversation, DisplayMessage, Quote};
-use crate::conversation_store::{ConversationStore, db_warn};
+use crate::conversation_store::{ConversationStore, OUTGOING_SENDER, db_warn};
 use crate::db::{Database, RowAuthor};
 use crate::domain::{
     ActionMenuState, BlockState, ContactsOverlayState, EmojiPickerState, FilePickerState,
@@ -202,10 +203,10 @@ impl App {
         }
 
         // Outgoing sync-transcript replay check (#640 U6). Only sync echoes
-        // carry a pre-confirmed status AND the 'you' sender. A message
-        // composed here is new, even in the same millisecond as another.
+        // are ours with a pre-confirmed status. A message composed here is
+        // new, even in the same millisecond as another.
         if !is_system
-            && sender == "you"
+            && msg.is_outgoing()
             && status != Some(MessageStatus::Sending)
             && self
                 .db
@@ -1988,7 +1989,8 @@ impl App {
                 } else {
                     msg.reactions.push(Reaction {
                         emoji: emoji.to_string(),
-                        sender: "you".to_string(),
+                        sender: OUTGOING_SENDER.to_string(),
+                        sender_id: OUTGOING_SENDER.to_string(),
                     });
                 }
             }
@@ -2043,7 +2045,8 @@ impl App {
                 nerd_icon: "\u{f045a}",
             });
         }
-        if msg.is_outgoing() && !msg.is_system && !msg.is_deleted {
+        let is_file = crate::attachment_path::is_file(msg);
+        if msg.is_outgoing() && !msg.is_system && !msg.is_deleted && !is_file {
             items.push(ActionMenuItem {
                 label: "Edit",
                 key_hint: ActionMenuHint::Edit,
@@ -2100,7 +2103,7 @@ impl App {
             }
         }
         if !msg.is_deleted {
-            if extract_file_uri(&msg.body).is_some() {
+            if attachment_path::named_file(msg).is_some() {
                 items.push(ActionMenuItem {
                     label: "Open attachment",
                     key_hint: ActionMenuHint::OpenAttachment,
@@ -2199,7 +2202,13 @@ impl App {
                         .unwrap_or(false);
                     let poll_timestamp = msg.timestamp_ms;
                     // Optimistic close
-                    crate::handlers::signal::set_poll_closed(self, &conv_id, poll_timestamp, true);
+                    crate::handlers::signal::set_poll_closed(
+                        self,
+                        &conv_id,
+                        poll_timestamp,
+                        &crate::db::RowAuthor::Me,
+                        true,
+                    );
                     return Some(SendRequest::PollTerminate {
                         recipient: conv_id,
                         is_group,
@@ -2210,10 +2219,11 @@ impl App {
             }
             ActionMenuHint::OpenAttachment => {
                 // Open attachment
-                if let Some(msg) = self.selected_message()
-                    && let Some(uri) = extract_file_uri(&msg.body)
+                if let Some(path) = self
+                    .selected_message()
+                    .and_then(attachment_path::named_file)
                 {
-                    self.open_file(&uri);
+                    self.open_file(&path);
                 }
                 None
             }
@@ -2537,6 +2547,7 @@ impl App {
         self.purge_expired_rows(Utc::now().timestamp_millis());
         let conv_data = self.db.load_conversations(Self::PAGE_SIZE)?;
         let order = self.db.load_conversation_order()?;
+        let received_dirs = ReceivedDirs::new(&self.media.download_dir);
 
         for mut conv in conv_data {
             let id = conv.id.clone();
@@ -2555,23 +2566,10 @@ impl App {
                 }
             }
 
-            // Resolve image paths from stored messages (rendering is deferred to main loop)
+            // Image paths come from attachment rows (rendering is deferred
+            // to the main loop).
             for msg in &mut conv.messages {
-                if msg.body.starts_with("[image:") {
-                    let path_str = if let Some(uri_pos) = msg.body.find("file:///") {
-                        let uri_slice = msg.body[uri_pos..].trim_end_matches(')');
-                        Some(file_uri_to_path(uri_slice))
-                    } else if let Some(arrow_pos) = msg.body.find(" -> ") {
-                        Some(msg.body[arrow_pos + 4..].trim_end_matches(']').to_string())
-                    } else {
-                        None
-                    };
-                    if let Some(p) = path_str
-                        && Path::new(&p).exists()
-                    {
-                        msg.image_path = Some(p);
-                    }
-                }
+                attachment_path::resolve_loaded(msg, &self.account, &received_dirs);
             }
 
             // Mark conversations that may have more messages in DB
@@ -2691,27 +2689,14 @@ impl App {
 
         // Post-process: demote stale Sending → Failed (see load_from_db, #486),
         // resolve image paths
+        let received_dirs = ReceivedDirs::new(&self.media.download_dir);
         let mut processed: Vec<DisplayMessage> = new_msgs
             .into_iter()
             .map(|mut msg| {
                 if msg.status == Some(MessageStatus::Sending) {
                     msg.status = Some(MessageStatus::Failed);
                 }
-                if msg.body.starts_with("[image:") {
-                    let path_str = if let Some(uri_pos) = msg.body.find("file:///") {
-                        let uri_slice = msg.body[uri_pos..].trim_end_matches(')');
-                        Some(file_uri_to_path(uri_slice))
-                    } else if let Some(arrow_pos) = msg.body.find(" -> ") {
-                        Some(msg.body[arrow_pos + 4..].trim_end_matches(']').to_string())
-                    } else {
-                        None
-                    };
-                    if let Some(p) = path_str
-                        && Path::new(&p).exists()
-                    {
-                        msg.image_path = Some(p);
-                    }
-                }
+                attachment_path::resolve_loaded(&mut msg, &self.account, &received_dirs);
                 msg
             })
             .collect();
@@ -3510,7 +3495,9 @@ impl App {
         self.store.conversation_order.retain(|id| id != &conv_id);
         self.store.last_read_index.remove(&conv_id);
         self.store.has_more_messages.remove(&conv_id);
-        self.store.groups.remove(&conv_id);
+        if self.store.groups.remove(&conv_id).is_some() {
+            self.store.closed_groups.insert(conv_id.clone());
+        }
         self.scroll.positions.remove(&conv_id);
         self.muted_conversations.remove(&conv_id);
         self.blocked.conversations.remove(&conv_id);
@@ -4614,9 +4601,8 @@ impl App {
         }
     }
 
-    fn open_file(&mut self, uri: &str) {
-        let path = file_uri_to_path(uri);
-        match classify_file_open(&path, &self.media.download_dir) {
+    fn open_file(&mut self, path: &str) {
+        match classify_file_open(path, &self.media.download_dir) {
             OpenFileDecision::NotFound => {
                 self.status_message = format!("File not found: {path}");
             }
@@ -4633,7 +4619,7 @@ impl App {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .map(str::to_string)
-                    .unwrap_or_else(|| path.clone());
+                    .unwrap_or_else(|| path.to_string());
                 // Voice/audio: play inline via a detected CLI player (#199)
                 // instead of handing off to the OS default app. Falls back to
                 // open::that when no player is installed. Pressing `o` on the
@@ -4761,26 +4747,6 @@ pub(crate) fn is_in_rect(col: u16, row: u16, rect: Rect) -> bool {
     col >= rect.x && col < rect.x + rect.width && row >= rect.y && row < rect.y + rect.height
 }
 
-/// Extract a local file path from a file:/// URI. On Unix the third slash is the
-/// root path separator, so it must be preserved; on Windows it's just the scheme.
-pub(crate) fn file_uri_to_path(uri: &str) -> String {
-    let uri = uri.trim();
-    if let Some(rest) = uri.strip_prefix("file:///") {
-        #[cfg(windows)]
-        {
-            rest.to_string()
-        }
-        #[cfg(not(windows))]
-        {
-            format!("/{rest}")
-        }
-    } else if let Some(rest) = uri.strip_prefix("file://") {
-        rest.to_string()
-    } else {
-        uri.to_string()
-    }
-}
-
 /// File extensions safe to hand to the OS shell-open handler. Anything not on
 /// this list (executables, scripts, shortcuts, unknown types) is shown but not
 /// opened, because attachment filenames are chosen by the remote sender.
@@ -4805,8 +4771,12 @@ enum OpenFileDecision {
 /// Vet a file path before shell-opening it. Message bodies are remote-
 /// controlled text, so the path must canonicalize inside `download_dir` and
 /// carry an allowlisted extension; the OS open handler would otherwise
-/// execute attacker-named files (.hta, .lnk, .desktop) on a keypress.
+/// execute attacker-named files (.hta, .lnk, .desktop) on a keypress. A path
+/// that doesn't even read as inside `download_dir` is not looked up.
 fn classify_file_open(path: &str, download_dir: &Path) -> OpenFileDecision {
+    if !attachment_path::is_inside(path, download_dir) {
+        return OpenFileDecision::OutsideDownloadDir;
+    }
     let Ok(canon) = Path::new(path).canonicalize() else {
         return OpenFileDecision::NotFound;
     };
@@ -4825,19 +4795,6 @@ fn classify_file_open(path: &str, download_dir: &Path) -> OpenFileDecision {
         Some(e) if SAFE_OPEN_EXTENSIONS.contains(&e) => OpenFileDecision::Allow(canon),
         _ => OpenFileDecision::UnsafeType,
     }
-}
-
-/// Extract the first `file:///` URI from a message body.
-/// Stops at whitespace or `)` to handle `[image: name](file:///path)` format.
-/// Anything extracted here is untrusted; `open_file` vets it via
-/// `classify_file_open` before handing it to the OS.
-fn extract_file_uri(body: &str) -> Option<String> {
-    let pos = body.find("file:///")?;
-    let rest = &body[pos..];
-    let end = rest
-        .find(|c: char| c.is_whitespace() || c == ')')
-        .unwrap_or(rest.len());
-    Some(rest[..end].to_string())
 }
 
 /// Extract the first `https://` or `http://` URL from a message body.

@@ -20,6 +20,7 @@ use ratatui::{
 
 use super::super::{centered_popup, truncate};
 use crate::app::App;
+use crate::attachment_path::quote_text;
 
 pub(in crate::ui) fn draw_action_menu(frame: &mut Frame, app: &App, area: Rect) {
     let theme = &app.theme;
@@ -107,8 +108,12 @@ pub(in crate::ui) fn draw_delete_confirm(frame: &mut Frame, app: &App, area: Rec
     };
 
     // Which message it is (#944), on one line: borders, indent and quotes.
+    // A file goes by its name, as in a reply.
     let body = msg.and_then(|m| m.body.lines().next()).unwrap_or_default();
-    let body = truncate(body, popup_area.width.saturating_sub(6) as usize);
+    let body = truncate(
+        quote_text(body),
+        popup_area.width.saturating_sub(6) as usize,
+    );
 
     let lines = vec![
         Line::from(Span::styled(

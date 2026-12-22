@@ -714,21 +714,25 @@ fn golden_sent_sync_poll_vote_is_ours() {
     );
 }
 
-// Pins: a poll end names only its target; it is filed under the
-// conversation, incoming or from our own other device.
+// Pins: a poll end names only its target; its sender is the envelope's, and
+// it is filed under the conversation, incoming or from our own other device.
 #[test]
 fn golden_poll_terminate_both_directions() {
     let incoming = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15551234567","sourceNumber":"+15551234567","sourceUuid":"abcdef12-3456-7890-abcd-ef1234567890","sourceName":"Alice","sourceDevice":1,"timestamp":1700000305000,"serverReceivedTimestamp":1700000305050,"serverDeliveredTimestamp":1700000305100,"dataMessage":{"timestamp":1700000305000,"message":null,"expiresInSeconds":0,"isExpirationUpdate":false,"viewOnce":false,"isEndSession":false,"isProfileKeyUpdate":false,"hasProfileKey":true,"pollTerminate":{"targetSentTimestamp":1700000300000},"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":7,"type":"DELIVER"}}},"account":"+15550000000","subscription":0}}"#;
     let sync = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15550000000","sourceNumber":"+15550000000","sourceUuid":"99999999-8888-7777-6666-555555555555","sourceName":"Me","sourceDevice":2,"timestamp":1700000306000,"serverReceivedTimestamp":1700000306050,"serverDeliveredTimestamp":1700000306100,"syncMessage":{"sentMessage":{"destination":"+15559876543","destinationNumber":"+15559876543","destinationUuid":"0f0f0f0f-1111-2222-3333-444444444444","timestamp":1700000306000,"message":null,"expiresInSeconds":0,"isExpirationUpdate":false,"viewOnce":false,"isEndSession":false,"isProfileKeyUpdate":false,"hasProfileKey":true,"pollTerminate":{"targetSentTimestamp":1700000301500}}}},"account":"+15550000000","subscription":0}}"#;
-    for (frame, conv, target) in [
-        (incoming, GROUP_ID, 1700000300000),
-        (sync, BOB_NUMBER, 1700000301500),
+    for (frame, conv, from, target) in [
+        (incoming, GROUP_ID, "+15551234567", 1700000300000),
+        (sync, BOB_NUMBER, ACCOUNT, 1700000301500),
     ] {
         match parse_notification(frame) {
             SignalEvent::PollTerminated {
                 conv_id,
+                sender,
                 target_timestamp,
-            } => assert_eq!((conv_id.as_str(), target_timestamp), (conv, target)),
+            } => assert_eq!(
+                (conv_id.as_str(), sender.as_str(), target_timestamp),
+                (conv, from, target)
+            ),
             other => panic!("Expected PollTerminated, got {other:?}"),
         }
     }
