@@ -15,7 +15,8 @@ use crate::app::{
     App, OverlayKind, PASTE_CLEANUP_DELAY_SECS, WireQuote, show_desktop_notification,
 };
 use crate::conversation_store::{
-    Conversation, DisplayMessage, OUTGOING_SENDER, Quote, db_warn, short_name,
+    Conversation, DisplayMessage, OUTGOING_SENDER, PRE_904_UNKNOWN_SENDER_ID, Quote, db_warn,
+    short_name,
 };
 use crate::db::{Database, RowAuthor};
 use crate::signal::types::{
@@ -1077,7 +1078,11 @@ fn handle_message(app: &mut App, msg: SignalMessage) {
     // A fully-replayed message (every row already persisted, #640 U6) fires
     // no notification and no triggers: its side effects ran the first time.
     if any_new {
-        apply_notification_policy(app, &resolved, is_active, conv_accepted);
+        let read_elsewhere =
+            !resolved.is_outgoing && apply_kept_reads(app, &resolved.conv_id, resolved.msg_ts_ms);
+        if !read_elsewhere {
+            apply_notification_policy(app, &resolved, is_active, conv_accepted);
+        }
         evaluate_triggers(app, &msg, &resolved);
     }
 }
@@ -1622,73 +1627,150 @@ fn handle_poll_terminated(app: &mut App, conv_id: &str, target_timestamp: i64) {
     app.db_warn_visible(app.db.close_poll(conv_id, target_timestamp), "close_poll");
 }
 
-fn handle_read_sync(app: &mut App, read_messages: Vec<(String, i64)>) {
-    // Group entries by conversation: for 1:1, the sender phone IS the conv_id.
-    // For groups, we need to scan existing conversations to find which group
-    // contains a message with that timestamp from that sender.
-    let mut max_ts_per_conv: HashMap<String, i64> = HashMap::new();
+/// Where the message a read sync names is stored (#914).
+enum ReadTarget {
+    /// The one conversation that holds it.
+    Conversation(String),
+    /// Several conversations hold a message it could be.
+    Ambiguous,
+    /// No conversation does.
+    NotStored,
+}
 
-    for (sender, timestamp) in &read_messages {
-        // First try direct match: sender is a 1:1 conversation
-        if app.store.conversations.contains_key(sender.as_str()) {
-            let entry = max_ts_per_conv.entry(sender.clone()).or_insert(0);
-            *entry = (*entry).max(*timestamp);
-            continue;
+/// The conversation holding `sender`'s incoming message of `timestamp`. A
+/// read sync names no conversation, and one person writes in several, so
+/// only a stored message says which was read.
+///
+/// The DB holds every message, the loaded pages only the newest, so it
+/// alone is asked: a rival in either would make the answer ambiguous.
+fn find_read_target(app: &App, sender: &str, timestamp: i64) -> ReadTarget {
+    let rows = match app.db.incoming_messages_at(timestamp) {
+        Ok(rows) => rows,
+        Err(e) => {
+            crate::debug_log::logf(format_args!("read_sync: incoming_messages_at: {e}"));
+            return ReadTarget::NotStored;
         }
-        // Otherwise, scan group conversations for a message matching this timestamp
-        let mut found = false;
-        for (conv_id, conv) in &app.store.conversations {
-            if !conv.is_group {
+    };
+    // Best evidence first: the row's stored id is the very one synced; it
+    // is the person's other id, or the row has none and is in their 1:1;
+    // the row has none and is in a group, where it could be anyone's.
+    let mut tiers: [Vec<String>; 3] = Default::default();
+    for (conv_id, is_group, sender_id) in rows {
+        let unnamed = sender_id.is_empty() || sender_id == PRE_904_UNKNOWN_SENDER_ID;
+        let tier = if unnamed && is_group {
+            2
+        } else if unnamed {
+            if !app.store.same_account(&conv_id, sender) {
                 continue;
             }
-            if conv.messages.iter().any(|m| m.timestamp_ms == *timestamp) {
-                let entry = max_ts_per_conv.entry(conv_id.clone()).or_insert(0);
-                *entry = (*entry).max(*timestamp);
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            crate::debug_log::logf(format_args!(
-                "read_sync: no conversation found for sender={} ts={timestamp}",
-                crate::debug_log::mask_phone(sender)
-            ));
-        }
-    }
-
-    // For each conversation, advance the read marker
-    for (conv_id, max_ts) in &max_ts_per_conv {
-        let new_read_idx = if let Some(conv) = app.store.conversations.get(conv_id) {
-            // partition_point gives the index of the first message with ts > max_ts
-            conv.messages.partition_point(|m| m.timestamp_ms <= *max_ts)
+            1
+        } else if sender_id == sender {
+            0
+        } else if app.store.same_account(&sender_id, sender) {
+            1
         } else {
             continue;
         };
+        if !tiers[tier].contains(&conv_id) {
+            tiers[tier].push(conv_id);
+        }
+    }
+    match tiers.into_iter().find(|t| !t.is_empty()) {
+        None => ReadTarget::NotStored,
+        Some(mut found) if found.len() == 1 => ReadTarget::Conversation(found.remove(0)),
+        Some(_) => ReadTarget::Ambiguous,
+    }
+}
 
-        // Only advance, never retreat
-        let current = app.store.last_read_index.get(conv_id).copied().unwrap_or(0);
-        if new_read_idx > current {
-            app.store
-                .last_read_index
-                .insert(conv_id.clone(), new_read_idx);
-
-            // Recompute unread from remaining messages after the read marker
-            if let Some(conv) = app.store.conversations.get_mut(conv_id) {
-                let unread = conv.messages[new_read_idx..]
-                    .iter()
-                    .filter(|m| !m.is_system && m.status.is_none())
-                    .count();
-                conv.unread = unread;
+/// Messages read on another of our devices, `(sender, timestamp)`: mark the
+/// conversation holding each one read up to it. A read whose message is not
+/// stored marks nothing, least of all the sender's 1:1 (#914): it is kept
+/// for when the message arrives ([`apply_kept_reads`]).
+///
+/// Returns the conversations that hold one of the messages.
+fn handle_read_sync(app: &mut App, read_messages: Vec<(String, i64)>) -> HashSet<String> {
+    let mut max_ts_per_conv: HashMap<String, i64> = HashMap::new();
+    for (sender, timestamp) in read_messages {
+        // Not a real time; rows from before the column (schema v3) hold 0.
+        if timestamp <= 0 {
+            continue;
+        }
+        match find_read_target(app, &sender, timestamp) {
+            ReadTarget::Conversation(conv_id) => {
+                let max_ts = max_ts_per_conv.entry(conv_id).or_insert(timestamp);
+                *max_ts = (*max_ts).max(timestamp);
             }
-
-            // Persist to DB
-            if let Ok(Some(rowid)) = app.db.max_rowid_up_to_timestamp(conv_id, *max_ts) {
-                db_warn(
-                    app.db.save_read_marker(conv_id, rowid),
-                    "save_read_marker (read_sync)",
-                );
+            ReadTarget::Ambiguous => crate::debug_log::logf(format_args!(
+                "read_sync: several chats match, none marked: ts={timestamp}"
+            )),
+            ReadTarget::NotStored => {
+                crate::debug_log::logf(format_args!(
+                    "read_sync: message not stored, kept for later: ts={timestamp}"
+                ));
+                app.pending.keep_unmatched_read(sender, timestamp);
             }
         }
+    }
+
+    for (conv_id, max_ts) in &max_ts_per_conv {
+        // The stored marker decides: it covers messages outside the loaded
+        // page, and a restart shows what it says.
+        let advanced = app.db.advance_read_marker(conv_id, *max_ts);
+        let moved = matches!(advanced, Ok(true));
+        db_warn(advanced, "advance_read_marker");
+        if !moved {
+            continue;
+        }
+        if let Some(conv) = app.store.conversations.get(conv_id) {
+            // The first loaded message newer than the last one read.
+            let read_to = conv.messages.partition_point(|m| m.timestamp_ms <= *max_ts);
+            let index = app
+                .store
+                .last_read_index
+                .entry(conv_id.clone())
+                .or_insert(0);
+            *index = (*index).max(read_to);
+        }
+        refresh_unread(app, conv_id);
+    }
+    max_ts_per_conv.into_keys().collect()
+}
+
+/// Set a conversation's unread badge to what its stored read marker says.
+/// The open conversation has none.
+fn refresh_unread(app: &mut App, conv_id: &str) {
+    if app.active_conversation.as_deref() == Some(conv_id) {
+        return;
+    }
+    match app.db.unread_count(conv_id) {
+        Ok(unread) => {
+            if let Some(conv) = app.store.conversations.get_mut(conv_id) {
+                conv.unread = unread;
+            }
+        }
+        Err(e) => crate::debug_log::logf(format_args!("read_sync: unread_count: {e}")),
+    }
+}
+
+/// Apply the reads kept for a message sent at `timestamp`, now that one is
+/// stored in `conv_id` (#914). Returns whether that message was one of
+/// them: then its badge is already up to date, and it was seen on another
+/// device, so it announces nothing.
+fn apply_kept_reads(app: &mut App, conv_id: &str, timestamp: i64) -> bool {
+    let reads = app.pending.take_unmatched_reads_at(timestamp);
+    if reads.is_empty() || !handle_read_sync(app, reads).contains(conv_id) {
+        return false;
+    }
+    refresh_unread(app, conv_id);
+    true
+}
+
+/// Try every kept read again: a contact or group list may just have paired
+/// the number a read names with the uuid its message is stored under.
+fn retry_kept_reads(app: &mut App) {
+    let reads = std::mem::take(&mut app.pending.unmatched_reads);
+    if !reads.is_empty() {
+        handle_read_sync(app, reads.into());
     }
 }
 
@@ -1882,6 +1964,8 @@ fn handle_contact_list(app: &mut App, contacts: Vec<Contact>) {
             );
         }
     }
+    // Before a promoted request announces its unread messages below.
+    retry_kept_reads(app);
     // Auto-accept unaccepted 1:1 conversations whose sender is now a known contact
     let to_accept: Vec<String> = app
         .store
@@ -2027,6 +2111,7 @@ fn handle_group_list(app: &mut App, groups: Vec<Group>) {
             }
         }
     }
+    retry_kept_reads(app);
     // Re-resolve reaction senders with any new names from group members.
     app.store.resolve_stored_names(&app.account);
 

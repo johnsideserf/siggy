@@ -7,7 +7,7 @@
 //! own devices (`read_syncs`, #861). The queues are drained by the main
 //! event loop.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use super::send::SendRequest;
 use crate::signal::types::{ReceiptKind, SendToken};
@@ -52,6 +52,11 @@ pub struct PendingState {
     /// `(author, timestamp)`. Not gated by `send_read_receipts`. Drained by
     /// the main loop through [`PendingState::take_read_sync_batches`].
     pub read_syncs: Vec<(String, i64)>,
+    /// Reads from our other devices, `(author, timestamp)`, whose message
+    /// is not stored (#914): it may still be on its way, so they wait here
+    /// for it, oldest first. In memory only, at most
+    /// [`Self::MAX_UNMATCHED_READS`]; see [`PendingState::keep_unmatched_read`].
+    pub unmatched_reads: VecDeque<(String, i64)>,
     /// Auto-replies queued by message triggers (#615), drained by the main
     /// loop into `Backend::dispatch` like any composer send.
     pub trigger_sends: Vec<SendRequest>,
@@ -72,6 +77,37 @@ pub struct PendingState {
 pub const READ_SYNC_BATCH: usize = 500;
 
 impl PendingState {
+    /// Most entries [`Self::unmatched_reads`] holds (#914).
+    pub const MAX_UNMATCHED_READS: usize = 500;
+
+    /// Keep a read whose message is not stored yet, dropping the oldest
+    /// one when full.
+    pub fn keep_unmatched_read(&mut self, author: String, timestamp: i64) {
+        let entry = (author, timestamp);
+        if self.unmatched_reads.contains(&entry) {
+            return;
+        }
+        if self.unmatched_reads.len() >= Self::MAX_UNMATCHED_READS {
+            self.unmatched_reads.pop_front();
+            crate::debug_log::log("read_sync: too many reads without a message, oldest dropped");
+        }
+        self.unmatched_reads.push_back(entry);
+    }
+
+    /// Take the kept reads of messages sent at `timestamp`, whoever sent
+    /// them.
+    pub fn take_unmatched_reads_at(&mut self, timestamp: i64) -> Vec<(String, i64)> {
+        let mut taken = Vec::new();
+        self.unmatched_reads.retain(|entry| {
+            let keep = entry.1 != timestamp;
+            if !keep {
+                taken.push(entry.clone());
+            }
+            keep
+        });
+        taken
+    }
+
     /// Drain the queued read syncs into `ReadSync` requests of at most
     /// [`READ_SYNC_BATCH`] messages each, in queue order.
     pub fn take_read_sync_batches(&mut self) -> Vec<SendRequest> {

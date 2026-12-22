@@ -398,6 +398,11 @@ pub enum RowAuthor {
 /// status of 0 is `None`.
 const OUTGOING_ROW_SQL: &str = "(status <> 0 OR sender = 'you' OR sender_id = 'you')";
 
+/// The messages rows that count as unread while past the read marker:
+/// incoming (status 0, plus the sender check for legacy and demo rows) and
+/// not a system row.
+const UNREAD_ROW_SQL: &str = "(is_system = 0 AND status = 0 AND sender != 'you')";
+
 impl RowAuthor {
     /// The author of the message `m` belongs to, for an update aimed at
     /// that message.
@@ -1235,6 +1240,70 @@ impl Database {
         Ok(())
     }
 
+    /// Mark a conversation read up to `timestamp_ms`, as another of our
+    /// devices reported (#914). Returns whether the marker moved; it never
+    /// moves back.
+    ///
+    /// The marker is a rowid, so it follows arrival order. An unread
+    /// message newer than `timestamp_ms` that arrived first stops it: what
+    /// was not read must not turn read, so a message stored after that one
+    /// stays unread too until the newer one is read.
+    pub fn advance_read_marker(&self, conv_id: &str, timestamp_ms: i64) -> Result<bool> {
+        let Some(up_to) = self.max_rowid_up_to_timestamp(conv_id, timestamp_ms)? else {
+            return Ok(false);
+        };
+        let current = self.read_marker(conv_id)?;
+        let first_newer: Option<i64> = self.conn.query_row(
+            &format!(
+                "SELECT MIN(rowid) FROM messages
+                 WHERE conversation_id = ?1 AND timestamp_ms > ?2 AND rowid > ?3
+                   AND {UNREAD_ROW_SQL}"
+            ),
+            params![conv_id, timestamp_ms, current],
+            |row| row.get(0),
+        )?;
+        let marker = first_newer.map_or(up_to, |newer| up_to.min(newer - 1));
+        if marker <= current {
+            return Ok(false);
+        }
+        self.save_read_marker(conv_id, marker)?;
+        Ok(true)
+    }
+
+    /// The incoming messages sent at `timestamp_ms`, in every conversation:
+    /// `(conversation id, is group, sender_id)`, one per author and
+    /// conversation. A read sync names no conversation, so this is how its
+    /// message is found (#914).
+    ///
+    /// CROSS JOIN fixes the join order: one index lookup per conversation
+    /// (idx_messages_conv_ts_ms) instead of a scan of every message.
+    pub fn incoming_messages_at(&self, timestamp_ms: i64) -> Result<Vec<(String, bool, String)>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT DISTINCT c.id, c.is_group, m.sender_id
+             FROM conversations c CROSS JOIN messages m
+               ON m.conversation_id = c.id AND m.timestamp_ms = ?1
+             WHERE {UNREAD_ROW_SQL}"
+        ))?;
+        let rows = stmt
+            .query_map(params![timestamp_ms], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// The last read rowid of a conversation; 0 when nothing was read.
+    fn read_marker(&self, conv_id: &str) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(
+                    (SELECT last_read_rowid FROM read_markers WHERE conversation_id = ?1),
+                    0
+                 )",
+            params![conv_id],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn last_message_rowid(&self, conv_id: &str) -> Result<Option<i64>> {
         let result = self.conn.query_row(
             "SELECT MAX(rowid) FROM messages WHERE conversation_id = ?1",
@@ -1245,24 +1314,16 @@ impl Database {
     }
 
     pub fn unread_count(&self, conv_id: &str) -> Result<usize> {
-        let last_read: i64 = self.conn.query_row(
-            "SELECT COALESCE(
-                    (SELECT last_read_rowid FROM read_markers WHERE conversation_id = ?1),
-                    0
-                 )",
-            params![conv_id],
-            |row| row.get(0),
-        )?;
+        let last_read = self.read_marker(conv_id)?;
 
-        // Incoming only (status = 0, sender filter for legacy/demo rows):
-        // your own sent messages are never "unread". Mirrors the in-memory
-        // recompute in handle_read_sync, which filters status.is_none();
-        // without this, sending N messages and restarting showed an unread
+        // Incoming only: your own sent messages are never "unread".
+        // Without this, sending N messages and restarting showed an unread
         // badge of N with the divider above your own messages (#484).
         let count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM messages
-             WHERE conversation_id = ?1 AND rowid > ?2 AND is_system = 0
-               AND status = 0 AND sender != 'you'",
+            &format!(
+                "SELECT COUNT(*) FROM messages
+                 WHERE conversation_id = ?1 AND rowid > ?2 AND {UNREAD_ROW_SQL}"
+            ),
             params![conv_id, last_read],
             |row| row.get(0),
         )?;
@@ -2693,6 +2754,49 @@ mod tests {
             .unwrap();
 
         assert_eq!(db.last_message_rowid("+1").unwrap(), Some(r2));
+    }
+
+    /// One row at 1000 per kind; only other people's messages are listed.
+    #[rstest]
+    fn incoming_messages_at_lists_only_incoming_messages(db: Database) {
+        let add = |conv: &str, sender: &str, sender_id: &str, system: bool, status, ts: i64| {
+            db.insert_message_full(
+                conv,
+                sender,
+                "2025-01-01T00:00:00Z",
+                "hi",
+                system,
+                status,
+                ts,
+                sender_id,
+                None,
+                None,
+                None,
+                0,
+                0,
+                0,
+                &[],
+                false,
+            )
+            .unwrap();
+        };
+        db.upsert_conversation("+1", "Alice", false).unwrap();
+        db.upsert_conversation("g", "Group", true).unwrap();
+        add("+1", "Alice", "+1", false, None, 1000);
+        add("+1", "you", "+9", false, Some(MessageStatus::Sent), 1000);
+        add("g", "", "", true, None, 1000);
+        add("g", "Bob", "+2", false, None, 1000);
+        add("g", "Alice", "+1", false, None, 1001);
+
+        let mut rows = db.incoming_messages_at(1000).unwrap();
+        rows.sort();
+        assert_eq!(
+            rows,
+            [
+                ("+1".to_string(), false, "+1".to_string()),
+                ("g".to_string(), true, "+2".to_string()),
+            ]
+        );
     }
 
     #[rstest]
