@@ -25,6 +25,8 @@ use crate::signal::types::{
     ProfileNameEntry, Reaction, ReceiptKind, SignalEvent, SignalMessage, StyleType, TextStyle,
 };
 
+use super::revisions;
+
 /// Convert a local file path to a file:/// URI (forward slashes, for terminal Ctrl+Click).
 fn path_to_file_uri(path: &str) -> String {
     let normalized = path.replace('\\', "/");
@@ -162,29 +164,7 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
                 is_remove,
             );
         }
-        SignalEvent::EditReceived {
-            conv_id,
-            sender,
-            sender_name,
-            target_timestamp,
-            new_body,
-            mentions,
-            text_styles,
-            new_timestamp: _,
-            is_outgoing: _,
-        } => {
-            app.store
-                .remember_envelope_name(&sender, sender_name.as_deref());
-            handle_edit_received(
-                app,
-                &conv_id,
-                &sender,
-                target_timestamp,
-                &new_body,
-                &mentions,
-                &text_styles,
-            );
-        }
+        edit @ SignalEvent::EditReceived { .. } => handle_edit_received(app, edit),
         SignalEvent::RemoteDeleteReceived {
             conv_id,
             sender,
@@ -203,23 +183,27 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
             conv_id,
             sender,
             sender_name,
-            target_author: _,
+            target_author,
             target_timestamp,
         } => {
             app.store
                 .remember_envelope_name(&sender, sender_name.as_deref());
-            handle_pin_received(app, &conv_id, &sender, target_timestamp, true);
+            let author = app.store.row_author(&target_author, &app.account);
+            let target = revisions::original(app, Some(&conv_id), target_timestamp, Some(&author));
+            handle_pin_received(app, &conv_id, &sender, target, true);
         }
         SignalEvent::UnpinReceived {
             conv_id,
             sender,
             sender_name,
-            target_author: _,
+            target_author,
             target_timestamp,
         } => {
             app.store
                 .remember_envelope_name(&sender, sender_name.as_deref());
-            handle_pin_received(app, &conv_id, &sender, target_timestamp, false);
+            let author = app.store.row_author(&target_author, &app.account);
+            let target = revisions::original(app, Some(&conv_id), target_timestamp, Some(&author));
+            handle_pin_received(app, &conv_id, &sender, target, false);
         }
         SignalEvent::PollCreated { message, poll_data } => {
             handle_message(app, message, Some(poll_data));
@@ -240,13 +224,15 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
                 option_indexes,
                 vote_count,
             };
-            handle_poll_vote(app, &conv_id, target_timestamp, vote);
+            let poll = revisions::original(app, Some(&conv_id), target_timestamp, None);
+            handle_poll_vote(app, &conv_id, poll, vote);
         }
         SignalEvent::PollTerminated {
             conv_id,
             target_timestamp,
         } => {
-            handle_poll_terminated(app, &conv_id, target_timestamp);
+            let poll = revisions::original(app, Some(&conv_id), target_timestamp, None);
+            handle_poll_terminated(app, &conv_id, poll);
         }
         SignalEvent::SystemMessage {
             conv_id,
@@ -1098,6 +1084,7 @@ fn handle_message(app: &mut App, msg: SignalMessage, poll_data: Option<PollData>
             apply_notification_policy(app, &resolved, is_active, conv_accepted);
         }
         evaluate_triggers(app, &msg, &resolved);
+        revisions::apply_early_changes(app, &resolved.conv_id, resolved.msg_ts_ms);
     }
 }
 
@@ -1252,6 +1239,8 @@ fn handle_reaction(
     target_timestamp: i64,
     is_remove: bool,
 ) {
+    let author = app.store.row_author(target_author, &app.account);
+    let target_timestamp = revisions::original(app, Some(conv_id), target_timestamp, Some(&author));
     // Find the message in memory and update reactions.
     // Pre-resolve names to avoid borrow conflict with app.store.conversations.
     let account = &app.account;
@@ -1396,22 +1385,120 @@ fn sender_may_mutate(app: &App, conv_id: &str, target_timestamp: i64, sender: &s
             .any(|(s, id, outgoing)| authored_by_sender(s, id, *outgoing))
 }
 
-fn handle_edit_received(
+/// What an edit or remote delete is aimed at.
+enum MutationTarget {
+    /// The sender's own message, under this timestamp.
+    Own(i64),
+    /// A message by someone else.
+    NotTheirs,
+    /// No stored message, nor a known edit of one.
+    NotStored,
+}
+
+/// The message an edit or remote delete from `sender` changes (#915), if
+/// they may ([`sender_may_mutate`]).
+fn mutation_target(app: &App, conv_id: &str, timestamp: i64, sender: &str) -> MutationTarget {
+    let author = app.store.row_author(sender, &app.account);
+    let original = revisions::original(app, Some(conv_id), timestamp, Some(&author));
+    if sender_may_mutate(app, conv_id, original, sender) {
+        return MutationTarget::Own(original);
+    }
+    let anyones = revisions::original(app, Some(conv_id), timestamp, None);
+    let loaded = app.store.conversations.get(conv_id).is_some_and(|conv| {
+        conv.messages
+            .iter()
+            .any(|m| m.timestamp_ms == anyones && !m.is_system)
+    });
+    if loaded
+        || app
+            .db
+            .message_authors(conv_id, anyones)
+            .is_ok_and(|authors| !authors.is_empty())
+    {
+        MutationTarget::NotTheirs
+    } else {
+        MutationTarget::NotStored
+    }
+}
+
+fn handle_edit_received(app: &mut App, edit: SignalEvent) {
+    let SignalEvent::EditReceived {
+        conv_id,
+        sender,
+        sender_name,
+        target_timestamp,
+        new_body,
+        mentions,
+        text_styles,
+        new_timestamp,
+        is_outgoing: _,
+    } = &edit
+    else {
+        return;
+    };
+    app.store
+        .remember_envelope_name(sender, sender_name.as_deref());
+    let target_timestamp = match mutation_target(app, conv_id, *target_timestamp, sender) {
+        MutationTarget::Own(original) => original,
+        MutationTarget::NotTheirs => {
+            crate::debug_log::logf(format_args!(
+                "edit ignored: its sender did not write the message: ts={target_timestamp}"
+            ));
+            return;
+        }
+        MutationTarget::NotStored => {
+            crate::debug_log::logf(format_args!(
+                "edit: no such message, kept for later: ts={target_timestamp}"
+            ));
+            app.pending.keep_early_change(edit);
+            return;
+        }
+    };
+    let author = app.store.row_author(sender, &app.account);
+    let row = app.db.revised_row(conv_id, target_timestamp, &author);
+    let row = row.unwrap_or_else(|e| {
+        crate::debug_log::logf(format_args!("revised_row: {e}"));
+        None
+    });
+    // Our own edit on its way counts from when it was made here.
+    let is_newest = row.is_none_or(|row| {
+        app.db
+            .is_newest_revision(row, *new_timestamp)
+            .unwrap_or(true)
+            && app.pending.newest_edit_of(row) < Some(*new_timestamp)
+    });
+    if is_newest {
+        show_edit(
+            app,
+            conv_id,
+            target_timestamp,
+            &author,
+            new_body,
+            mentions,
+            text_styles,
+        );
+    } else {
+        crate::debug_log::logf(format_args!(
+            "edit: message deleted, or already at this revision or a newer one: ts={target_timestamp}"
+        ));
+    }
+    // After the text: if siggy stops in between, a redelivered edit must
+    // not count as applied.
+    if let Some(row) = row {
+        revisions::record(app, conv_id, row, *new_timestamp);
+    }
+}
+
+/// Replace the text of `author`'s message with an edit's.
+fn show_edit(
     app: &mut App,
     conv_id: &str,
-    sender: &str,
     target_timestamp: i64,
+    author: &RowAuthor,
     new_body: &str,
     mentions: &[Mention],
     text_styles: &[TextStyle],
 ) {
-    if !sender_may_mutate(app, conv_id, target_timestamp, sender) {
-        crate::debug_log::logf(format_args!(
-            "rejected edit from non-author: conv={} ts={target_timestamp}",
-            crate::debug_log::mask_phone(conv_id)
-        ));
-        return;
-    }
     // The new body's mentions and styles resolve exactly as a new
     // message's do (#868). Its styles replace the old ones, which must not
     // land on the new text (#852); its raw body + mentions replace the old
@@ -1422,9 +1509,8 @@ fn handle_edit_received(
     let raw = (!mentions.is_empty()).then_some((new_body, mentions));
     // Only the text row of the sender's message changes: not its attachment
     // rows, nor another member's message in the same millisecond (#866).
-    let author = app.store.row_author(sender, &app.account);
     if let Some(conv) = app.store.conversations.get_mut(conv_id) {
-        for m in conv.message_rows_mut(target_timestamp, &author, true) {
+        for m in conv.message_rows_mut(target_timestamp, author, true) {
             m.body = body.clone();
             m.mention_ranges = mention_ranges.clone();
             m.style_ranges = style_ranges.clone();
@@ -1434,26 +1520,34 @@ fn handle_edit_received(
         }
     }
     app.db_warn_visible(
-        app.db.update_message_body(
-            conv_id,
-            target_timestamp,
-            &author,
-            &body,
-            &style_ranges,
-            raw,
-        ),
+        app.db
+            .update_message_body(conv_id, target_timestamp, author, &body, &style_ranges, raw),
         "update_message_body",
     );
 }
 
 fn handle_remote_delete(app: &mut App, conv_id: &str, sender: &str, target_timestamp: i64) {
-    if !sender_may_mutate(app, conv_id, target_timestamp, sender) {
-        crate::debug_log::logf(format_args!(
-            "rejected remote-delete from non-author: conv={} ts={target_timestamp}",
-            crate::debug_log::mask_phone(conv_id)
-        ));
-        return;
-    }
+    let target_timestamp = match mutation_target(app, conv_id, target_timestamp, sender) {
+        MutationTarget::Own(original) => original,
+        MutationTarget::NotTheirs => {
+            crate::debug_log::logf(format_args!(
+                "delete ignored: its sender did not write the message: ts={target_timestamp}"
+            ));
+            return;
+        }
+        MutationTarget::NotStored => {
+            crate::debug_log::logf(format_args!(
+                "delete: no such message, kept for later: ts={target_timestamp}"
+            ));
+            app.pending
+                .keep_early_change(SignalEvent::RemoteDeleteReceived {
+                    conv_id: conv_id.to_string(),
+                    sender: sender.to_string(),
+                    target_timestamp,
+                });
+            return;
+        }
+    };
     // The sender's message only: another member's message in the same
     // millisecond stays (#866).
     let author = app.store.row_author(sender, &app.account);
@@ -1504,6 +1598,7 @@ fn handle_remote_delete(app: &mut App, conv_id: &str, sender: &str, target_times
 /// has a message at `target_timestamp` in `conv_id`.
 fn handle_delete_for_me(app: &mut App, conv_id: &str, target_author: &str, target_timestamp: i64) {
     let author = app.store.row_author(target_author, &app.account);
+    let target_timestamp = revisions::original(app, Some(conv_id), target_timestamp, Some(&author));
     if !delete_for_me_matches_exactly(app, conv_id, target_timestamp, &author) {
         crate::debug_log::logf(format_args!(
             "delete-for-me: no exact match, nothing deleted: conv={} ts={target_timestamp}",
@@ -1794,10 +1889,12 @@ fn handle_read_sync(app: &mut App, read_messages: Vec<(String, i64)>) -> HashSet
         if timestamp <= 0 {
             continue;
         }
-        match find_read_target(app, &sender, timestamp) {
+        let author = app.store.row_author(&sender, &app.account);
+        let original = revisions::original(app, None, timestamp, Some(&author));
+        match find_read_target(app, &sender, original) {
             ReadTarget::Conversation(conv_id) => {
-                let max_ts = max_ts_per_conv.entry(conv_id).or_insert(timestamp);
-                *max_ts = (*max_ts).max(timestamp);
+                let max_ts = max_ts_per_conv.entry(conv_id).or_insert(original);
+                *max_ts = (*max_ts).max(original);
             }
             ReadTarget::Ambiguous => crate::debug_log::logf(format_args!(
                 "read_sync: several chats match, none marked: ts={timestamp}"
@@ -1855,7 +1952,7 @@ fn refresh_unread(app: &mut App, conv_id: &str) {
 /// stored in `conv_id` (#914). Returns whether that message was one of
 /// them: then its badge is already up to date, and it was seen on another
 /// device, so it announces nothing.
-fn apply_kept_reads(app: &mut App, conv_id: &str, timestamp: i64) -> bool {
+pub(super) fn apply_kept_reads(app: &mut App, conv_id: &str, timestamp: i64) -> bool {
     let reads = app.pending.take_unmatched_reads_at(timestamp);
     if reads.is_empty() || !handle_read_sync(app, reads).contains(conv_id) {
         return false;
@@ -2282,8 +2379,15 @@ fn handle_send_timestamp(app: &mut App, token: &crate::signal::types::SendToken,
             crate::debug_log::mask_phone(&conv_id)
         ));
         let effective_ts = if server_ts != 0 { server_ts } else { local_ts };
+        // An edit of ours changes no row's timestamp; it adds a revision.
+        let edited_row = app.pending.edits.remove(&(conv_id.clone(), local_ts));
+        if let Some(row) = edited_row {
+            revisions::record(app, &conv_id, row, server_ts);
+        }
         let mut found = false;
-        if let Some(conv) = app.store.conversations.get_mut(&conv_id) {
+        if edited_row.is_none()
+            && let Some(conv) = app.store.conversations.get_mut(&conv_id)
+        {
             // Find the outgoing message with matching local timestamp
             if let Some(idx) = conv
                 .find_msg_idx(local_ts)
@@ -2305,6 +2409,13 @@ fn handle_send_timestamp(app: &mut App, token: &crate::signal::types::SendToken,
             }
         }
         if found {
+            // An edit of it that is being typed goes to the same message.
+            if let Some(edit) = &mut app.editing_message
+                && edit.conv_id == conv_id
+                && edit.timestamp_ms == local_ts
+            {
+                edit.timestamp_ms = effective_ts;
+            }
             // Update the DB row's timestamp_ms from local → server
             app.db_warn_visible(
                 app.db.update_message_timestamp_ms(
@@ -2324,6 +2435,7 @@ fn handle_send_timestamp(app: &mut App, token: &crate::signal::types::SendToken,
             if is_poll {
                 apply_early_poll_events(app, &conv_id, effective_ts);
             }
+            revisions::apply_early_changes(app, &conv_id, effective_ts);
         }
 
         // Replay any buffered receipts that may have arrived before this
@@ -2360,8 +2472,10 @@ fn handle_send_failed(app: &mut App, token: &crate::signal::types::SendToken) {
             ),
         );
     }
-    if let Some((conv_id, local_ts)) = app.pending.sends.remove(token) {
-        mark_send_failed(app, &conv_id, local_ts);
+    if let Some(send) = app.pending.sends.remove(token)
+        && app.pending.edits.remove(&send).is_none()
+    {
+        mark_send_failed(app, &send.0, send.1);
     }
 }
 
@@ -2435,7 +2549,8 @@ fn apply_receipt(
 ) -> Vec<i64> {
     let mut unmatched = Vec::new();
     let sender_conv = sender.to_string();
-    for &ts in timestamps {
+    for &named in timestamps {
+        let ts = revisions::original(app, None, named, Some(&RowAuthor::Me));
         let mut matched = false;
         if let Some(conv) = app.store.conversations.get_mut(&sender_conv) {
             matched = try_upgrade_receipt(&app.db, &sender_conv, conv, ts, new_status);
@@ -2449,17 +2564,35 @@ fn apply_receipt(
             }
         }
         if !matched {
-            unmatched.push(ts);
+            unmatched.push(named);
         }
     }
     unmatched
+}
+
+/// Apply the buffered receipts for our edit sent at `timestamp`, now that
+/// the message it belongs to is known (#915).
+pub(super) fn apply_kept_receipts(app: &mut App, timestamp: i64) {
+    let mut kept = std::mem::take(&mut app.pending.receipts);
+    for receipt in &mut kept {
+        if receipt.timestamps.contains(&timestamp) {
+            let status = receipt.receipt_type.status();
+            let unmatched = apply_receipt(app, &receipt.sender, status, &[timestamp]);
+            if unmatched.is_empty() {
+                receipt.timestamps.retain(|&ts| ts != timestamp);
+            }
+        }
+    }
+    kept.retain(|receipt| !receipt.timestamps.is_empty());
+    app.pending.receipts = kept;
 }
 
 /// Resolve a receipt that will never match in memory directly against the
 /// DB: the target may simply be outside the loaded message page (#484).
 /// The monotonic guard in the UPDATE keeps this upgrade-only.
 fn resolve_receipt_against_db(app: &App, new_status: MessageStatus, timestamps: &[i64]) {
-    for &ts in timestamps {
+    for &named in timestamps {
+        let ts = revisions::original(app, None, named, Some(&RowAuthor::Me));
         db_warn(
             app.db
                 .update_outgoing_status_any_conv(ts, new_status.to_i32()),

@@ -99,6 +99,73 @@ def edit_own_message(t):
     t.stored([("see you at 7pm", 1)], "SELECT body, is_edited FROM messages")
 
 
+def _edit_twice(t):
+    """Send a message and edit it twice. Returns the last edit's timestamp."""
+    t.open_chat(ALICE)
+    t.submit("count: 1")
+    revision = t.delivered("send", message="count: 1")["timestamp"]
+    t.sees_line("○", "count: 1")
+    text = "count: 1"
+    for more in (" 2", " 3"):
+        t.normal_mode()
+        t.press("e")
+        t.no_longer_sees("Press i to type")
+        t.type(more)
+        t.press("Enter")
+        text += more
+        # An edit names the revision it replaces, not the first message.
+        revision = t.delivered("send", message=text, editTimestamp=revision)["timestamp"]
+        t.sees_line("<you>", "(edited)", text)
+    return revision
+
+
+def edit_own_message_twice(t):
+    """A second edit names the first one, and both apply."""
+    t.start()
+    _edit_twice(t)
+    t.stored([("count: 1 2 3", 1)], "SELECT body, is_edited FROM messages")
+
+
+def delete_edited_message(t):
+    """Deleting an edited message names its latest revision."""
+    t.start()
+    latest = _edit_twice(t)
+    t.normal_mode()
+    t.press("d", "d")
+    t.sees("for everyone")
+    t.press("y")
+    t.delivered("remoteDelete", recipient=[ALICE.number], targetTimestamp=latest)
+    t.sees_line("[deleted]")
+    t.stored([(1,)], "SELECT is_deleted FROM messages")
+
+
+def receipts_for_edited_message(t):
+    """Receipts name the edit that was delivered and read, not the original."""
+    status = "SELECT status FROM messages"
+    t.start()
+    latest = _edit_twice(t)
+    t.stored([(SENT,)], status)
+    t.receive(receipt(ALICE, t.timestamp(), "delivery", latest))
+    t.stored([(DELIVERED,)], status)
+    t.receive(receipt(ALICE, t.timestamp(), "read", latest))
+    t.stored([(READ,)], status)
+
+
+def delete_received_for_edited_message(t):
+    """So does the other side's delete, also after a restart."""
+    t.start()
+    t.open_chat(ALICE)
+    original, latest = t.timestamp(), t.timestamp()
+    t.receive(message(ALICE, original, "meet at the pier"), edit(ALICE, latest, original, "meet at the park"))
+    t.sees_line("<Alice>", "(edited)", "meet at the park")
+    t.restart()
+    t.open_chat(ALICE)
+    t.sees("meet at the park")
+    t.receive(message(ALICE, t.timestamp(), **remote_delete(latest)))
+    t.sees_line("[deleted]")
+    t.stored([(1,)], "SELECT is_deleted FROM messages")
+
+
 def edit_received(t):
     """An edit from the other side replaces the message."""
     t.start()
@@ -119,7 +186,6 @@ def second_edit_received(t):
     t.receive(message(ALICE, original, "draft one"), edit(ALICE, first, original, "draft two"))
     t.sees_line("<Alice>", "(edited)", "draft two")
     t.receive(edit(ALICE, t.timestamp(), first, "draft three"))
-    t.xfail(915)
     t.sees_line("<Alice>", "(edited)", "draft three")
     t.stored([("draft three",)], "SELECT body FROM messages")
 

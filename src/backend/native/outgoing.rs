@@ -248,9 +248,9 @@ pub fn reaction_message(
     }
 }
 
-/// An edit of the message sent at `target_sent_timestamp` (U15 PR 3).
-/// Edits always name the ORIGINAL message's timestamp, however many times
-/// it was edited before. `data_message` is the replacement body from
+/// An edit of the revision sent at `target_sent_timestamp` (U15 PR 3):
+/// the message itself, or its latest edit, as Signal Desktop does (#915).
+/// `data_message` is the replacement body from
 /// [`data_message`] (wire-stamped, rich fields resolved); for groups the
 /// caller applies [`with_group_context`] to it first, because Signal
 /// clients read `group_v2` from inside the edit's data message.
@@ -1302,7 +1302,7 @@ mod tests {
         assert_eq!(
             edit.target_sent_timestamp,
             Some(MY_MSG_TS),
-            "targets the ORIGINAL message"
+            "targets the revision it was given"
         );
         let dm = edit.data_message.expect("replacement body set");
         assert_eq!(dm, inner);

@@ -9,7 +9,7 @@ use std::collections::HashSet;
 
 use chrono::Utc;
 
-use crate::app::{App, GroupMenuState, OverlayKind, SendRequest, WireQuote};
+use crate::app::{App, EditTarget, GroupMenuState, OverlayKind, SendRequest, WireQuote};
 use crate::conversation_store::{DisplayMessage, Quote, db_warn};
 use crate::db::RowAuthor;
 use crate::domain::EmojiPickerSource;
@@ -226,6 +226,16 @@ fn send_text(app: &mut App, raw_text: String) -> Option<SendRequest> {
         return None;
     }
 
+    if let Some(edit) = &app.editing_message
+        && !text.is_empty()
+        && let Some(why) = why_not_editable(app, edit)
+    {
+        app.status_message = format!("can't edit: this message {why}");
+        // The edit stays open, with what was typed.
+        app.input.cursor = raw_text.len();
+        app.input.buffer = raw_text;
+        return None;
+    }
     if let Some(edit) = app.editing_message.take() {
         return try_send_edit(app, edit.timestamp_ms, edit.conv_id, &text);
     }
@@ -536,6 +546,24 @@ fn raw_with_prefix(prefix: &str, wire: &WireText) -> (String, Vec<Mention>) {
     (format!("{prefix}{}", wire.body), mentions)
 }
 
+/// Why our message can't be edited (any more), if so. It may have changed
+/// since the user began to edit it.
+fn why_not_editable(app: &App, edit: &EditTarget) -> Option<&'static str> {
+    let conv = app.store.conversations.get(&edit.conv_id)?;
+    let message = conv.messages.iter().find(|m| {
+        m.timestamp_ms == edit.timestamp_ms && m.is_outgoing() && RowAuthor::Me.owns(m, true)
+    })?;
+    if message.is_deleted {
+        return Some("was deleted");
+    }
+    // An edit names the message by the timestamp the server gives it.
+    match message.status {
+        Some(MessageStatus::Sending) => Some("is still being sent"),
+        Some(MessageStatus::Failed) => Some("was never sent"),
+        _ => None,
+    }
+}
+
 fn try_send_edit(
     app: &mut App,
     edit_ts: i64,
@@ -609,13 +637,17 @@ fn try_send_edit(
         ),
         "update_message_body",
     );
-    let now = Utc::now();
+    let local_ts_ms = Utc::now().timestamp_millis();
+    if let Ok(Some(row)) = app.db.revised_row(&edit_conv_id, edit_ts, &RowAuthor::Me) {
+        app.pending.track_edit(&edit_conv_id, local_ts_ms, row);
+    }
+    let edit_timestamp = super::revisions::latest(app, &edit_conv_id, edit_ts, &RowAuthor::Me);
     Some(SendRequest::Edit {
         recipient: edit_conv_id,
         body: wire.body,
         is_group,
-        edit_timestamp: edit_ts,
-        local_ts_ms: now.timestamp_millis(),
+        edit_timestamp,
+        local_ts_ms,
         mentions: wire.mentions,
         text_styles: wire.styles,
         quote_timestamp: original_quote.as_ref().map(|(ts, _, _)| *ts),

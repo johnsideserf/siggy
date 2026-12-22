@@ -18,7 +18,7 @@ pub use crate::autocomplete::AutocompleteMode;
 use crate::autocomplete::AutocompleteState;
 pub use crate::conversation_store::{Conversation, DisplayMessage, Quote};
 use crate::conversation_store::{ConversationStore, db_warn};
-use crate::db::Database;
+use crate::db::{Database, RowAuthor};
 use crate::domain::{
     ActionMenuState, BlockState, ContactsOverlayState, EmojiPickerState, FilePickerState,
     ForwardOverlayState, GroupMenuOverlayState, ImageState, InputState, KeybindingsOverlayState,
@@ -33,6 +33,7 @@ use crate::domain::{
 pub use crate::domain::{
     GroupMenuState, ImageRenderResult, PinPending, PollVotePending, SendRequest, VisibleImage,
 };
+use crate::handlers::revisions;
 use crate::image_render;
 use crate::image_render::ImageProtocol;
 use crate::input::COMMANDS;
@@ -201,13 +202,14 @@ impl App {
         }
 
         // Outgoing sync-transcript replay check (#640 U6). Only sync echoes
-        // carry a pre-confirmed status AND the 'you' sender; locally composed
-        // echoes have a fresh unique local timestamp and never match.
+        // carry a pre-confirmed status AND the 'you' sender. A message
+        // composed here is new, even in the same millisecond as another.
         if !is_system
             && sender == "you"
+            && status != Some(MessageStatus::Sending)
             && self
                 .db
-                .outgoing_message_exists(conv_id, timestamp_ms, &body)
+                .outgoing_message_exists(conv_id, timestamp_ms, entry_seq, &body)
         {
             return None;
         }
@@ -2014,12 +2016,13 @@ impl App {
             "remove_reaction",
         );
 
+        let author = self.store.row_author(&target_author, &self.account);
         Some(SendRequest::Reaction {
-            conv_id,
             emoji: emoji.to_string(),
             is_group,
             target_author,
-            target_timestamp,
+            target_timestamp: revisions::latest(self, &conv_id, target_timestamp, &author),
+            conv_id,
             remove: is_remove,
             previous,
         })
@@ -2340,8 +2343,13 @@ impl App {
             Some(m) => m,
             None => return,
         };
+        // The quote may name any revision of the message (#915).
         let quote_ts = match &msg.quote {
-            Some(q) => q.timestamp_ms,
+            Some(q) => {
+                let conv_id = self.active_conversation.as_deref();
+                let author = self.store.row_author(&q.author_id, &self.account);
+                revisions::original(self, conv_id, q.timestamp_ms, Some(&author))
+            }
             None => {
                 self.status_message = "No quote on this message".to_string();
                 return;
@@ -2904,7 +2912,8 @@ impl App {
     }
 
     /// `(sender, timestamp)` of the incoming messages at `range` (clamped)
-    /// in a conversation: status is None, not system, a real sender_id,
+    /// in a conversation, an edited one by its latest revision (#915):
+    /// status is None, not system, a real sender_id,
     /// and not from ourselves (shouldn't happen for incoming, but guard).
     fn incoming_read_targets(
         &self,
@@ -2924,7 +2933,14 @@ impl App {
                     && !msg.sender_id.is_empty()
                     && msg.sender_id != self.account
             })
-            .map(|msg| (msg.sender_id.clone(), msg.timestamp_ms))
+            .map(|msg| {
+                let read = if msg.is_edited {
+                    revisions::latest(self, conv_id, msg.timestamp_ms, &RowAuthor::of_row(msg))
+                } else {
+                    msg.timestamp_ms
+                };
+                (msg.sender_id.clone(), read)
+            })
             .collect()
     }
 

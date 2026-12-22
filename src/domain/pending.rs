@@ -10,7 +10,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use super::send::{InFlight, SendRequest};
-use crate::signal::types::{ReceiptKind, SendToken};
+use crate::signal::types::{ReceiptKind, SendToken, SignalEvent};
 
 /// A receipt that arrived before the message it targets was matchable
 /// (typically before the `SendTimestamp` that rewrites the local timestamp
@@ -77,6 +77,15 @@ pub struct PendingState {
     /// [`Self::MAX_UNMATCHED_POLL_ENDS`]. Early votes need no such place:
     /// they are stored by the poll's timestamp.
     pub unmatched_poll_ends: VecDeque<(String, i64)>,
+    /// Edits and deletes that name no stored message or revision (#915),
+    /// waiting for it like [`Self::unmatched_reads`], at most
+    /// [`Self::MAX_EARLY_CHANGES`].
+    pub early_changes: VecDeque<SignalEvent>,
+    /// Our edits that are on their way (#915): their entry in
+    /// [`Self::sends`] -> the row of the edited message. The answer brings
+    /// the edit's timestamp. Read it through [`Self::newest_edit_of`], as an
+    /// edit that never went out leaves its entry here.
+    pub edits: HashMap<(String, i64), i64>,
     /// Each request on its way whose outcome changes something here (#912),
     /// in the order they were sent. Filed by the backend's dispatch,
     /// removed by the request's `RequestFinished`.
@@ -155,6 +164,61 @@ impl PendingState {
         self.unmatched_poll_ends
             .retain(|(conv, ts)| conv != conv_id || *ts != poll_timestamp);
         self.unmatched_poll_ends.len() < before
+    }
+
+    /// Most entries [`Self::early_changes`] holds.
+    pub const MAX_EARLY_CHANGES: usize = 100;
+
+    /// Keep an edit or delete until what it names arrives, dropping the
+    /// oldest one when full.
+    pub fn keep_early_change(&mut self, change: SignalEvent) {
+        if self.early_changes.len() >= Self::MAX_EARLY_CHANGES {
+            self.early_changes.pop_front();
+            crate::debug_log::log("edits and deletes: too many without a message, oldest dropped");
+        }
+        self.early_changes.push_back(change);
+    }
+
+    /// Take the kept edits and deletes that name `timestamp` in this
+    /// conversation, in the order they came.
+    pub fn take_early_changes(&mut self, conv_id: &str, timestamp: i64) -> Vec<SignalEvent> {
+        let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.early_changes)
+            .into_iter()
+            .partition(|change| match change {
+                SignalEvent::EditReceived {
+                    conv_id: conv,
+                    target_timestamp,
+                    ..
+                }
+                | SignalEvent::RemoteDeleteReceived {
+                    conv_id: conv,
+                    target_timestamp,
+                    ..
+                } => conv == conv_id && *target_timestamp == timestamp,
+                _ => false,
+            });
+        self.early_changes = kept.into();
+        taken
+    }
+
+    /// Our edit sent at `local_ts_ms` changes the message in row
+    /// `message_rowid`.
+    pub fn track_edit(&mut self, conv_id: &str, local_ts_ms: i64, message_rowid: i64) {
+        let sends = &self.sends;
+        self.edits
+            .retain(|edit, _| sends.values().any(|send| send == edit));
+        self.edits
+            .insert((conv_id.to_string(), local_ts_ms), message_rowid);
+    }
+
+    /// When the newest edit of a message that is still on its way was made
+    /// here.
+    pub fn newest_edit_of(&self, message_rowid: i64) -> Option<i64> {
+        self.sends
+            .values()
+            .filter(|send| self.edits.get(*send) == Some(&message_rowid))
+            .map(|(_, local_ts_ms)| *local_ts_ms)
+            .max()
     }
 
     /// Drain the queued read syncs into `ReadSync` requests of at most

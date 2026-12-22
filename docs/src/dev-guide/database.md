@@ -86,6 +86,32 @@ flow rewrites their `timestamp_ms`.
 System messages (`is_system = 1`) are used for join/leave notifications and
 are excluded from unread counts.
 
+### `message_revisions`
+
+The timestamps of a message's edits (v22, #915).
+
+```sql
+CREATE TABLE message_revisions (
+    message_rowid  INTEGER NOT NULL REFERENCES messages(rowid) ON DELETE CASCADE,
+    revision_ts_ms INTEGER NOT NULL,       -- the edit's own timestamp
+    PRIMARY KEY (message_rowid, revision_ts_ms)
+) WITHOUT ROWID;
+
+CREATE INDEX idx_message_revisions_ts ON message_revisions(revision_ts_ms);
+```
+
+An edited message keeps its original `timestamp_ms`, but later edits, deletes,
+receipts, reactions, quotes, pins, votes and reads may name any revision of
+it. `Database::original_timestamp()` turns such a timestamp into the message's
+own, and `latest_timestamp()` gives the one to name it by in a request. Code
+should reach both through `handlers/revisions.rs`.
+
+- The author and conversation come from the message's row (its text row, if it
+  has several), so they are never stored twice.
+- Revisions are deleted with their message by the foreign key.
+- A message edited before v22 has no revisions stored. Only its original
+  timestamp names it until it is edited again.
+
 ### `reactions`
 
 Emoji reactions on messages. One reaction per sender per message, with
@@ -224,6 +250,7 @@ Migrations are version-based and run sequentially in `Database::migrate()`:
 | 19 | Create `image_thumbs` table and its `src_path` index (image thumbnail cache index) |
 | 20 | Add `style_ranges` column to `messages` (text styles kept across restarts, [#852](https://github.com/johnsideserf/siggy/issues/852)) |
 | 21 | Add `is_attachment` column to `messages`, backfilled from the body shape of existing attachment rows, and clear `body_raw`/`mentions_json` on those rows ([#866](https://github.com/johnsideserf/siggy/issues/866)) |
+| 22 | Create `message_revisions` table and its `revision_ts_ms` index (timestamps of a message's edits, [#915](https://github.com/johnsideserf/siggy/issues/915)) |
 
 Each migration is wrapped in a transaction. The `schema_version` table tracks
 the current version.

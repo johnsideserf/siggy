@@ -83,6 +83,9 @@ Event and key handling extracted from `app.rs`:
   handlers.
 - `handlers/profile.rs` -- the `/profile` editor: keys, loading, and saving
   only what changed.
+- `handlers/revisions.rs` -- which message a timestamp names once messages are
+  edited. Every timestamp from the wire goes through `original()`, every one
+  in a request through `latest()`.
 
 ### `domain/`
 

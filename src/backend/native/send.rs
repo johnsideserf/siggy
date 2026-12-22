@@ -201,7 +201,8 @@ pub struct OutgoingEdit {
     /// group id.
     pub recipient: String,
     pub is_group: bool,
-    /// Wire timestamp of the ORIGINAL message being edited.
+    /// Wire timestamp of the message being edited: its latest revision's
+    /// (#915).
     pub target_timestamp: u64,
     /// Replacement body (composer wire form: mention placeholders, markup
     /// stripped).
