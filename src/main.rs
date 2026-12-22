@@ -1084,8 +1084,7 @@ async fn run_with_engine(
     // Registration gating goes through the adapter's link-state sniff
     // (#640 U5, flow gap G1): the 500ms child-exit window and stderr read
     // live in backend::signal_cli now, so main no longer interprets process
-    // behavior. Anything short of Linked falls back to the linking flow,
-    // exactly as the old inline wait_for_ready check did.
+    // behavior. Anything short of Linked falls back to the linking flow.
     if !setup_handled_linking
         && backend::signal_cli::SignalCliBackend::startup_link_state(&mut signal_client).await
             != LinkState::Linked
@@ -1585,65 +1584,6 @@ fn emit_native_images(backend: &mut CrosstermBackend<io::Stdout>, app: &mut App)
     Ok(())
 }
 
-/// One pass of the supervised-reconnect state machine (#497; routed through
-/// the [`backend::Backend`] trait with an adapter-supplied retry policy in
-/// #640 U5, flow gaps G2/G7). Runs only while disconnected, only for
-/// backends that support reconnecting, and only up to the policy's attempt
-/// cap; the first attempt fires immediately, later ones wait out the
-/// policy's backoff. Status copy renders the engine via `display_name()`,
-/// which keeps the strings byte-identical for signal-cli ("Reconnecting to
-/// signal-cli (attempt 1/6)..."). Returns true when it did anything (the
-/// caller schedules a redraw).
-async fn reconnect_tick<B: backend::Backend>(
-    backend: &mut B,
-    app: &mut App,
-    config: &Config,
-    attempts: &mut u32,
-    next_attempt_at: &mut Option<Instant>,
-) -> bool {
-    let policy = backend.reconnect_policy();
-    if app.connection_error.is_none()
-        || !backend.supports_reconnect()
-        || *attempts >= policy.max_attempts
-    {
-        return false;
-    }
-    let now = Instant::now();
-    let due = next_attempt_at.map(|t| now >= t).unwrap_or(true);
-    if !due {
-        return false;
-    }
-    *attempts += 1;
-    app.status_message = format!(
-        "Reconnecting to {} (attempt {}/{})...",
-        backend.display_name(),
-        attempts,
-        policy.max_attempts
-    );
-    if backend.try_reconnect(config).await {
-        *attempts = 0;
-        *next_attempt_at = None;
-        app.connection_error = None;
-        app.set_connected();
-        // Re-run the startup sync against the fresh connection (best-effort).
-        backend.resync_after_reconnect().await;
-    } else if *attempts >= policy.max_attempts {
-        app.status_message = format!(
-            "{} disconnected; reconnect failed. Restart siggy.",
-            backend.display_name()
-        );
-    } else {
-        let delay = policy.backoff(*attempts);
-        *next_attempt_at = Some(now + delay);
-        app.status_message = format!(
-            "{} reconnect failed; retrying in {}s",
-            backend.display_name(),
-            delay.as_secs()
-        );
-    }
-    true
-}
-
 async fn run_app<B: backend::Backend>(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     mut backend: B,
@@ -1755,11 +1695,7 @@ async fn run_app<B: backend::Backend>(
         .unwrap_or_else(Instant::now);
     let mut needs_redraw = true;
     let mut last_title: Option<String> = None;
-    // Supervised reconnect state (#497, adapter policy per #640 U5).
-    // `next_reconnect_at` is the earliest time the next attempt may run;
-    // None means "try now".
-    let mut reconnect_attempts: u32 = 0;
-    let mut next_reconnect_at: Option<Instant> = None;
+    let mut reconnect = backend::reconnect::Supervisor::default();
     // Auto-lock idle tracking (#438): reset on every keypress (not mouse).
     let mut last_activity = Instant::now();
     let mut last_privacy_scrambled = false;
@@ -1929,9 +1865,18 @@ async fn run_app<B: backend::Backend>(
         if startup_sync_timed_out(app.loading, loop_started.elapsed()) {
             app.loading = false;
             app.startup_status.clear();
-            app.status_message =
-                "Sync is taking longer than expected. Run siggy --check to verify your link."
-                    .to_string();
+            // While signal-cli is down or being restarted, the status bar
+            // already says more (#918).
+            if app.connection_error.is_none()
+                && matches!(
+                    app.pending.engine_start,
+                    None | Some(domain::EngineStart::First)
+                )
+            {
+                app.status_message =
+                    "Sync is taking longer than expected. Run siggy --check to verify your link."
+                        .to_string();
+            }
             needs_redraw = true;
         }
 
@@ -2039,17 +1984,11 @@ async fn run_app<B: backend::Backend>(
             }
         }
 
-        // Supervised reconnect (#497), one tick per loop iteration. The
-        // attempt cap, backoff, and engine naming all come from the backend
-        // (#640 U5, flow gaps G2/G7).
-        if reconnect_tick(
-            &mut backend,
-            &mut app,
-            config,
-            &mut reconnect_attempts,
-            &mut next_reconnect_at,
-        )
-        .await
+        // Supervised reconnect (#497, #918), one tick per loop iteration.
+        // Also marks the app connected once the engine has answered.
+        if reconnect
+            .tick(&mut backend, &mut app, config, Instant::now())
+            .await
         {
             needs_redraw = true;
         }
@@ -2477,95 +2416,5 @@ mod tests {
         // Probe skipped (missing binary or no account): not ready, as before.
         assert_eq!(check_verdict(false, true, None).0, 1);
         assert_eq!(check_verdict(true, false, None).0, 1);
-    }
-
-    // --- Reconnect supervisor through the trait (plan U5, flow gap G2) ---
-
-    fn test_app() -> App {
-        let config_path = crate::test_support::test_tempdir().join("config.toml");
-        let db = db::Database::open_in_memory().unwrap();
-        App::new("+10000000000".to_string(), db, &config_path)
-    }
-
-    #[tokio::test]
-    async fn reconnect_supervisor_counts_attempts_through_the_trait() {
-        use backend::Backend as _;
-        let mut app = test_app();
-        let mut mock = backend::mock::MockBackend {
-            reconnectable: true,
-            ..Default::default()
-        };
-        let cap = mock.reconnect_policy().max_attempts;
-        let config = Config::default();
-        let mut attempts = 0u32;
-        let mut next_at: Option<Instant> = None;
-
-        // Connected: the supervisor must not fire at all.
-        assert!(!reconnect_tick(&mut mock, &mut app, &config, &mut attempts, &mut next_at).await);
-        assert_eq!(mock.reconnect_calls, 0);
-
-        // Disconnected: every attempt goes through Backend::try_reconnect,
-        // with the backoff schedule applied between failures.
-        app.connection_error = Some("gone".to_string());
-        for expected in 1..=cap {
-            assert!(
-                reconnect_tick(&mut mock, &mut app, &config, &mut attempts, &mut next_at).await
-            );
-            assert_eq!(mock.reconnect_calls, expected);
-            if expected < cap {
-                assert!(next_at.is_some(), "a failed attempt schedules a backoff");
-                assert_eq!(
-                    app.status_message,
-                    format!(
-                        "mock reconnect failed; retrying in {}s",
-                        mock.reconnect_policy().backoff(expected).as_secs()
-                    )
-                );
-                next_at = None; // simulate the backoff having elapsed
-            }
-        }
-        assert_eq!(
-            app.status_message,
-            "mock disconnected; reconnect failed. Restart siggy."
-        );
-
-        // Cap reached: no further attempts reach the trait.
-        assert!(!reconnect_tick(&mut mock, &mut app, &config, &mut attempts, &mut next_at).await);
-        assert_eq!(mock.reconnect_calls, cap);
-    }
-
-    #[tokio::test]
-    async fn reconnect_success_resets_supervisor_and_resyncs() {
-        let mut app = test_app();
-        let mut mock = backend::mock::MockBackend {
-            reconnectable: true,
-            reconnect_ok: true,
-            ..Default::default()
-        };
-        let config = Config::default();
-        let mut attempts = 0u32;
-        let mut next_at: Option<Instant> = None;
-        app.connection_error = Some("gone".to_string());
-
-        assert!(reconnect_tick(&mut mock, &mut app, &config, &mut attempts, &mut next_at).await);
-        assert_eq!(mock.reconnect_calls, 1);
-        assert_eq!(mock.resync_calls, 1, "success re-runs the startup sync");
-        assert_eq!(attempts, 0, "attempt counter resets on success");
-        assert!(next_at.is_none());
-        assert!(app.connection_error.is_none());
-        assert!(app.connected);
-    }
-
-    #[tokio::test]
-    async fn reconnect_supervisor_skips_backends_without_reconnect() {
-        let mut app = test_app();
-        let mut mock = backend::mock::MockBackend::default(); // reconnectable: false
-        let config = Config::default();
-        let mut attempts = 0u32;
-        let mut next_at: Option<Instant> = None;
-        app.connection_error = Some("gone".to_string());
-
-        assert!(!reconnect_tick(&mut mock, &mut app, &config, &mut attempts, &mut next_at).await);
-        assert_eq!(mock.reconnect_calls, 0);
     }
 }

@@ -26,9 +26,24 @@ pub struct BufferedReceipt {
     pub attempts: u8,
 }
 
+/// An engine process that was started but hasn't answered yet (#918). Until it
+/// does, siggy is neither connected nor in an error state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineStart {
+    /// The first start of this session.
+    First,
+    /// One of the `max` quick restarts after the engine stopped.
+    Retry { attempt: u32, max: u32 },
+    /// One of the restarts after those, which go on for as long as it takes.
+    SlowRetry,
+}
+
 /// State for in-flight signal-cli work awaiting confirmation or dispatch.
 #[derive(Default)]
 pub struct PendingState {
+    /// The engine start waiting for its first answer. Set by
+    /// `Backend::startup` and the reconnect supervisor, which also clears it.
+    pub engine_start: Option<EngineStart>,
     /// Pending sends: `SendToken -> (conv_id, local_timestamp_ms)`.
     ///
     /// Populated by `Backend::dispatch` on message send. Entries removed on

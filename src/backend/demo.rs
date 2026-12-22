@@ -39,8 +39,8 @@ impl Backend for DemoBackend {
         false
     }
 
-    async fn try_reconnect(&mut self, _config: &Config) -> bool {
-        false
+    async fn try_reconnect(&mut self, _config: &Config) -> Result<(), String> {
+        Err("demo mode".to_string())
     }
 
     async fn resync_after_reconnect(&mut self) {}

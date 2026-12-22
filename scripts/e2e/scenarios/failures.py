@@ -1,6 +1,6 @@
 """When signal-cli says no, is slow, or dies."""
 
-from records import ALICE, CLUB, message
+from records import ALICE, CLUB, ME, message
 
 FAILED = 1  # siggy's MessageStatus
 
@@ -128,14 +128,89 @@ def reconnect(t):
     t.sees_line("○", "<you>", "I am")
 
 
-def signal_cli_keeps_exiting(t):
-    """siggy backs off and says why when signal-cli can't stay up."""
-    reason = "Error while checking account: Connection closed!"
-    # Longer than siggy's own check for a process that dies at once.
-    t.signal_cli_exits_on_start(after=0.8, stderr=reason)
+ACCOUNT_CHECK = f"Error while checking account {ME.number}: Connection closed!"
+
+
+def _start_gaps(t):
+    """Seconds between the starts of signal-cli so far."""
+    starts = [entry["at"] for entry in t.rpc("start")]
+    return [later - earlier for earlier, later in zip(starts, starts[1:])]
+
+
+# The backoff goes up to 30 s, and after that siggy tries every minute. The
+# unit tests in src/backend/reconnect.rs cover that with a fake clock.
+
+
+def start_offline(t):
+    """Without a network signal-cli exits at once. siggy starts anyway, instead
+    of asking to link again, and connects when the network is back."""
+    offline = f"Error while checking account {ME.number}: chat.signal.org"
+    t.signal_cli_exits_on_start(stderr=offline, times=2)
     t.start(wait=False)
-    t.eventually(lambda: len(t.rpc("start")) >= 2, "a second signal-cli process")
-    t.xfail(918)
-    t.never(lambda: len(t.rpc("start")) >= 7, "7 starts of signal-cli in 12 s", seconds=12)
-    t.sees("Connection closed!")
+    t.sees("chat.signal.org", "retrying in 2s (2/6)")
+    t.sees("retrying in 4s (3/6)")
+    t.sees("● connected")
+    t.open_chat(ALICE)
+    t.receive(message(ALICE, t.timestamp(), "online again?"))
+    t.sees_line("<Alice>", "online again?")
+
+
+def signal_cli_keeps_exiting(t):
+    """siggy backs off, says why, and never calls itself connected."""
+    # 0.8 s: longer than siggy's own check for a process that dies at once.
+    t.signal_cli_exits_on_start(after=0.8, stderr=f"{ACCOUNT_CHECK}\n")
+    t.start(wait=False)
+    t.sees("● connecting")
+    for delay, attempt in ((2, 2), (4, 3)):
+        # The number of the account is masked.
+        t.sees("Connection closed!", "account +1***...100", f"retrying in {delay}s ({attempt}/6)")
+        t.sees(f"● reconnecting ({attempt}/6)")
+    t.sees("retrying in 8s (4/6)")
     t.no_longer_sees("● connected")
+    first, second = _start_gaps(t)
+    assert 2.8 <= first < 4.5 and 4.8 <= second < 6.5, (first, second)
+
+
+def signal_cli_recovers(t):
+    """After a few failed starts everything works again, and nothing typed
+    meanwhile is lost silently."""
+    t.start()
+    t.open_chat(ALICE)
+    t.signal_cli_exits_on_start(after=1.5, stderr=ACCOUNT_CHECK, times=2)
+    t.kill_signal_cli(stderr="Connection closed unexpectedly")
+    t.sees("● reconnecting (1/6)")
+    t.submit("while it starts")
+    t.sees_line("◌", "<you>", "while it starts")
+    t.sees("retrying in 2s (2/6)")
+    t.sees_line("✗", "<you>", "while it starts")
+    t.sees("retrying in 4s (3/6)")
+    t.submit("while it is down")
+    t.sees_line("✗", "<you>", "while it is down")
+
+    t.sees("● connected")
+    started = t.rpc("start")[-1]["at"]
+    for method in ("listContacts", "listGroups", "listIdentities"):
+        assert any(entry["at"] > started for entry in t.rpc("reply", method)), f"no new {method}"
+    t.receive(message(ALICE, t.timestamp(), "you're back"))
+    t.sees_line("<Alice>", "you're back")
+    t.submit("I am")
+    t.delivered("send", message="I am")
+    t.sees_line("○", "<you>", "I am")
+    # The failed ones were not sent behind the user's back.
+    assert len(t.rpc("request", "send")) == 1
+
+
+def signal_cli_keeps_dying(t):
+    """A signal-cli that answers and dies, again and again, is restarted at
+    once only the first time."""
+    t.start()
+    t.kill_signal_cli(stderr="Connection closed unexpectedly")
+    for delay, attempt in ((2, 2), (4, 3)):
+        t.eventually(lambda: len(t.rpc("start")) == attempt, f"start {attempt} of signal-cli")
+        t.sees("● connected")
+        t.kill_signal_cli(stderr="Connection closed unexpectedly")
+        t.sees("Connection closed unexpectedly", f"retrying in {delay}s ({attempt}/6)")
+    t.eventually(lambda: len(t.rpc("start")) == 4, "another start of signal-cli")
+    t.sees("● connected")
+    first, second, third = _start_gaps(t)
+    assert first < 2 <= second < 4 <= third, (first, second, third)
