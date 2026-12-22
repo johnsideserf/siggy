@@ -4,7 +4,7 @@
 //! and voting in polls. They sit alongside `handlers/input.rs` (composer text
 //! dispatch) and `handlers/signal.rs` (signal-cli event dispatch). Splitting
 //! them out lets `handlers::signal::handle_system_message` and
-//! `handlers::signal::handle_poll_vote` return to private visibility -- those
+//! `handlers::signal::store_poll_vote` stay inside `handlers` -- those
 //! calls are now internal to `handlers::keys` rather than crossing the
 //! `app.rs` boundary.
 
@@ -20,10 +20,11 @@ use crate::app::{
 };
 use crate::autocomplete::AutocompleteMode;
 use crate::db::RowAuthor;
-use crate::domain::{EmojiPickerAction, EmojiPickerSource, PaletteItem};
+use crate::domain::{EmojiPickerAction, EmojiPickerSource, PaletteItem, PollVotePending, Undo};
 use crate::input::{next_char_pos, prev_char_pos};
 use crate::keybindings::{self, BindingMode, KeyAction};
 use crate::list_overlay::{ListKeyAction, classify_list_key};
+use crate::signal::types::PollVote;
 
 // ---------------------------------------------------------------------------
 // Shared message actions (#493)
@@ -370,26 +371,7 @@ pub fn handle_poll_vote_key(app: &mut App, code: KeyCode) -> Option<SendRequest>
             let pending = app.poll_vote.pending.take()?;
             app.close_overlay();
 
-            // Optimistic local vote.
-            let voter = app.account.clone();
-            super::signal::handle_poll_vote(
-                app,
-                &pending.conv_id,
-                pending.poll_timestamp,
-                &voter,
-                None,
-                &selected,
-                1,
-            );
-
-            Some(SendRequest::PollVote {
-                recipient: pending.conv_id,
-                is_group: pending.is_group,
-                poll_author: pending.poll_author,
-                poll_timestamp: pending.poll_timestamp,
-                option_indexes: selected,
-                vote_count: 1,
-            })
+            Some(cast_poll_vote(app, pending, selected))
         }
         KeyCode::Esc => {
             app.close_overlay();
@@ -397,6 +379,44 @@ pub fn handle_poll_vote_key(app: &mut App, code: KeyCode) -> Option<SendRequest>
             None
         }
         _ => None,
+    }
+}
+
+/// Show our vote at once and build its request, which undoes it if it fails
+/// (#912). Its count is above that of every vote of ours on this poll seen
+/// so far, here or from the phone: other clients drop a vote whose count is
+/// not.
+fn cast_poll_vote(app: &mut App, poll: PollVotePending, option_indexes: Vec<i64>) -> SendRequest {
+    use super::signal::{own_poll_vote, store_poll_vote};
+
+    let previous = own_poll_vote(app, &poll.conv_id, poll.poll_timestamp);
+    let spent = app
+        .poll_vote
+        .spent_counts
+        .entry((poll.conv_id.clone(), poll.poll_timestamp))
+        .or_insert(0);
+    *spent = previous.as_ref().map_or(0, |v| v.vote_count).max(*spent) + 1;
+    let sent = PollVote {
+        voter: app.account.clone(),
+        voter_name: None,
+        option_indexes: option_indexes.clone(),
+        vote_count: *spent,
+    };
+    store_poll_vote(app, &poll.conv_id, poll.poll_timestamp, sent.clone());
+
+    SendRequest::PollVote {
+        recipient: poll.conv_id.clone(),
+        is_group: poll.is_group,
+        poll_author: poll.poll_author,
+        poll_timestamp: poll.poll_timestamp,
+        option_indexes,
+        vote_count: sent.vote_count,
+        undo: Undo::PollVote {
+            conv_id: poll.conv_id,
+            poll_timestamp: poll.poll_timestamp,
+            sent,
+            previous,
+        },
     }
 }
 

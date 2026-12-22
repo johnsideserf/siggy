@@ -2137,6 +2137,16 @@ impl App {
                 if keys::refuse_unknown_sender(self, "vote") {
                     return None;
                 }
+                // A vote names the poll by the timestamp the server gives it.
+                let unsent = match self.selected_message().and_then(|m| m.status) {
+                    Some(MessageStatus::Sending) => Some("is still being sent"),
+                    Some(MessageStatus::Failed) => Some("was never sent"),
+                    _ => None,
+                };
+                if let Some(why) = unsent {
+                    self.status_message = format!("can't vote: this poll {why}");
+                    return None;
+                }
                 if let Some(msg) = self.selected_message()
                     && let Some(ref poll) = msg.poll_data
                     && !poll.closed

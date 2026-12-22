@@ -646,8 +646,9 @@ impl Backend for SignalCliBackend<'_> {
                 poll_timestamp,
                 option_indexes,
                 vote_count,
+                undo,
             } => {
-                if let Err(e) = self
+                match self
                     .client
                     .send_poll_vote(
                         &recipient,
@@ -659,7 +660,8 @@ impl Backend for SignalCliBackend<'_> {
                     )
                     .await
                 {
-                    app.status_message = format!("vote error: {e}");
+                    Ok(token) => handlers::undo::track(app, token, undo),
+                    Err(e) => handlers::undo::undo(app, undo, &e.to_string()),
                 }
             }
             SendRequest::PollTerminate {
@@ -810,8 +812,10 @@ impl Backend for SignalCliBackend<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::Database;
-    use crate::signal::types::SignalMessage;
+    use crate::db::{Database, RowAuthor};
+    use crate::signal::types::{MessageStatus, PollData, PollOption, SignalMessage};
+    use crossterm::event::KeyCode;
+    use rstest::rstest;
     use tokio::sync::mpsc;
 
     fn test_app() -> App {
@@ -1140,6 +1144,341 @@ mod tests {
         backend.refresh_contacts_if_wanted(&mut app).await;
         assert!(methods(&mut wire).is_empty());
         assert!(!app.pending.contacts_refresh);
+    }
+
+    // --- #912: poll votes, from the vote overlay to signal-cli's answer ---
+
+    const ME_912: &str = "+10000000000";
+    const ALICE_912: &str = "+15551234567";
+    const CAROL_UUID_912: &str = "c0c0c0c0-1111-2222-3333-444444444444";
+    const GROUP_912: &str = "dGVzdGdyb3VwaWQ=";
+    const POLL_912: i64 = 1_700_000_000_000;
+
+    /// An app over the DB file at `path`, as a (re)start loads it.
+    fn app_at_912(path: &std::path::Path) -> App {
+        let db = Database::open(path).unwrap();
+        let mut app = App::new(ME_912.to_string(), db, &path.with_file_name("config.toml"));
+        app.load_from_db().unwrap();
+        app.set_connected();
+        app
+    }
+
+    fn db_path_912() -> std::path::PathBuf {
+        crate::test_support::test_tempdir().join("siggy-test.db")
+    }
+
+    /// `author`'s poll at [`POLL_912`] in the chat `conv_id`, stored.
+    fn seed_poll_912(app: &mut App, author: &str, conv_id: &str) {
+        let is_outgoing = author == ME_912;
+        let is_group = conv_id == GROUP_912;
+        app.handle_signal_event(SignalEvent::MessageReceived(SignalMessage {
+            source: author.to_string(),
+            timestamp: chrono::DateTime::from_timestamp_millis(POLL_912).unwrap(),
+            body: Some("Lunch?".to_string()),
+            group_id: is_group.then(|| conv_id.to_string()),
+            is_outgoing,
+            destination: (is_outgoing && !is_group).then(|| conv_id.to_string()),
+            ..Default::default()
+        }));
+        let option = |id: i64, text: &str| PollOption {
+            id,
+            text: text.to_string(),
+        };
+        let poll = PollData {
+            question: "Lunch?".to_string(),
+            options: vec![option(0, "Pizza"), option(1, "Sushi"), option(2, "Tacos")],
+            allow_multiple: true,
+            closed: false,
+        };
+        let author = if is_outgoing {
+            RowAuthor::Me
+        } else {
+            RowAuthor::Ids(vec![author.to_string()])
+        };
+        app.db
+            .upsert_poll_data(conv_id, POLL_912, &author, &poll)
+            .unwrap();
+        let conv = app.store.conversations.get_mut(conv_id).unwrap();
+        conv.messages.last_mut().unwrap().poll_data = Some(poll);
+    }
+
+    /// Vote for `options` through the action menu and the overlay.
+    fn pick_912(app: &mut App, conv_id: &str, options: &[usize]) -> Option<SendRequest> {
+        app.active_conversation = Some(conv_id.to_string());
+        app.scroll.focused_index = app.store.conversations[conv_id].find_msg_idx(POLL_912);
+        let menu = app.execute_action_by_hint(crate::app::ActionMenuHint::Vote);
+        assert!(menu.is_none());
+        for &option in options {
+            app.poll_vote.index = option;
+            app.handle_poll_vote_key(KeyCode::Char(' '));
+        }
+        app.handle_poll_vote_key(KeyCode::Enter)
+    }
+
+    /// Vote and dispatch it. Returns the request line written to signal-cli.
+    async fn vote_912(
+        backend: &mut SignalCliBackend<'_>,
+        wire: &mut mpsc::Receiver<String>,
+        app: &mut App,
+        conv_id: &str,
+        options: &[usize],
+    ) -> serde_json::Value {
+        let req = pick_912(app, conv_id, options).expect("a vote to send");
+        backend.dispatch(app, req).await;
+        let line = serde_json::from_str(&wire.try_recv().expect("RPC written")).unwrap();
+        assert!(wire.try_recv().is_err(), "one RPC per vote");
+        line
+    }
+
+    /// signal-cli answers `request`: with `error`, or with a send result.
+    fn answer_912(
+        backend: &SignalCliBackend<'_>,
+        app: &mut App,
+        request: &serde_json::Value,
+        error: Option<&str>,
+    ) {
+        let mut reply = serde_json::json!({ "jsonrpc": "2.0", "id": request["id"] });
+        match error {
+            Some(message) => {
+                reply["error"] =
+                    serde_json::json!({ "code": -32603, "message": message, "data": null });
+            }
+            None => reply["result"] = serde_json::json!({ "timestamp": 1, "results": [] }),
+        }
+        if let Some(event) = backend.client.read_line_for_test(&reply.to_string()) {
+            app.handle_signal_event(event);
+        }
+    }
+
+    /// Our vote made on the phone, as its transcript arrives.
+    fn phone_votes_912(app: &mut App, conv_id: &str, options: &[i64], count: i64) {
+        app.handle_signal_event(SignalEvent::PollVoteReceived {
+            conv_id: conv_id.to_string(),
+            target_timestamp: POLL_912,
+            voter: ME_912.to_string(),
+            voter_name: Some("Me".to_string()),
+            option_indexes: options.to_vec(),
+            vote_count: count,
+        });
+    }
+
+    /// Our vote on the poll is `expected`, live and after a restart.
+    fn assert_own_vote_912(
+        app: &App,
+        path: &std::path::Path,
+        conv_id: &str,
+        expected: Option<&[i64]>,
+    ) {
+        for (when, app) in [("live", app), ("after restart", &app_at_912(path))] {
+            let conv = &app.store.conversations[conv_id];
+            let votes = &conv.messages[conv.find_msg_idx(POLL_912).unwrap()].poll_votes;
+            let own: Vec<&[i64]> = votes.iter().map(|v| v.option_indexes.as_slice()).collect();
+            assert_eq!(own, Vec::from_iter(expected), "{when}");
+        }
+    }
+
+    /// The whole request, so nothing signal-cli requires can go missing: it
+    /// throws without a `voteCount` (SendPollVoteCommand).
+    #[rstest]
+    #[case::their_poll(ALICE_912, ALICE_912)]
+    #[case::own_poll(ME_912, ALICE_912)]
+    #[case::group_member(ALICE_912, GROUP_912)]
+    #[case::own_poll_in_group(ME_912, GROUP_912)]
+    #[case::uuid_only(CAROL_UUID_912, CAROL_UUID_912)]
+    #[case::uuid_only_in_group(CAROL_UUID_912, GROUP_912)]
+    #[tokio::test]
+    async fn a_vote_sends_every_param(#[case] author: &str, #[case] conv_id: &str) {
+        let mut app = app_at_912(&db_path_912());
+        seed_poll_912(&mut app, author, conv_id);
+        let (mut client, mut wire) = SignalClient::for_test(ME_912);
+        let mut backend = SignalCliBackend::new(&mut client);
+
+        let line = vote_912(&mut backend, &mut wire, &mut app, conv_id, &[0, 2]).await;
+
+        assert_eq!(line["method"], "sendPollVote");
+        let mut expected = serde_json::json!({
+            "account": ME_912, "pollAuthor": author, "pollTimestamp": POLL_912,
+            "option": [0, 2], "voteCount": 1,
+        });
+        if conv_id == GROUP_912 {
+            expected["groupId"] = conv_id.into();
+        } else {
+            expected["recipient"] = serde_json::json!([conv_id]);
+        }
+        assert_eq!(line["params"], expected);
+    }
+
+    /// Other clients drop a vote whose count is not above the last one.
+    #[tokio::test]
+    async fn every_new_vote_raises_the_count() {
+        let path = db_path_912();
+        let mut app = app_at_912(&path);
+        seed_poll_912(&mut app, ALICE_912, ALICE_912);
+        let (mut client, mut wire) = SignalClient::for_test(ME_912);
+        let mut backend = SignalCliBackend::new(&mut client);
+        let mut counts = Vec::new();
+
+        for option in [0, 1] {
+            let line = vote_912(&mut backend, &mut wire, &mut app, ALICE_912, &[option]).await;
+            counts.push(line["params"]["voteCount"].clone());
+            answer_912(&backend, &mut app, &line, None);
+        }
+        assert_own_vote_912(&app, &path, ALICE_912, Some(&[1]));
+        assert!(app.pending.undos.is_empty(), "answered, nothing to undo");
+
+        let mut app = app_at_912(&path);
+        let line = vote_912(&mut backend, &mut wire, &mut app, ALICE_912, &[2]).await;
+        counts.push(line["params"]["voteCount"].clone());
+
+        // The phone voted too; an older one of its votes arrives late.
+        phone_votes_912(&mut app, ALICE_912, &[0], 7);
+        phone_votes_912(&mut app, ALICE_912, &[1], 5);
+        assert_own_vote_912(&app, &path, ALICE_912, Some(&[0]));
+        let mut app = app_at_912(&path);
+        let line = vote_912(&mut backend, &mut wire, &mut app, ALICE_912, &[2]).await;
+        counts.push(line["params"]["voteCount"].clone());
+
+        assert_eq!(counts, [1, 2, 3, 8]);
+    }
+
+    /// A failed vote puts the previous one back and says so. Its count is
+    /// spent: the request may have reached someone before it failed.
+    #[rstest]
+    #[tokio::test]
+    async fn a_failed_vote_is_undone(
+        #[values(ALICE_912, GROUP_912)] conv_id: &str,
+        #[values(false, true)] voted_before: bool,
+    ) {
+        let path = db_path_912();
+        let mut app = app_at_912(&path);
+        seed_poll_912(&mut app, ALICE_912, conv_id);
+        let (mut client, mut wire) = SignalClient::for_test(ME_912);
+        let mut backend = SignalCliBackend::new(&mut client);
+        let before: Option<&[i64]> = voted_before.then_some(&[0]);
+        if voted_before {
+            let line = vote_912(&mut backend, &mut wire, &mut app, conv_id, &[0]).await;
+            answer_912(&backend, &mut app, &line, None);
+        }
+
+        let line = vote_912(&mut backend, &mut wire, &mut app, conv_id, &[1]).await;
+        assert_own_vote_912(&app, &path, conv_id, Some(&[1]));
+        answer_912(&backend, &mut app, &line, Some("Failed to send message"));
+
+        assert_own_vote_912(&app, &path, conv_id, before);
+        assert_eq!(
+            app.status_message,
+            "Vote not sent, so it was undone: Failed to send message"
+        );
+        let failed = line["params"]["voteCount"].as_i64().unwrap();
+        let line = vote_912(&mut backend, &mut wire, &mut app, conv_id, &[1]).await;
+        assert_eq!(line["params"]["voteCount"], failed + 1);
+    }
+
+    /// Two votes on the way at once; signal-cli answers in any order.
+    #[rstest]
+    #[case::first_fails([(0, false), (1, true)], Some(2))]
+    #[case::first_fails_last([(1, true), (0, false)], Some(2))]
+    #[case::second_fails([(0, true), (1, false)], Some(1))]
+    #[case::second_fails_first([(1, false), (0, true)], Some(1))]
+    #[case::both_fail([(0, false), (1, false)], None)]
+    #[case::both_fail_reversed([(1, false), (0, false)], None)]
+    #[tokio::test]
+    async fn overlapping_votes_undo_only_what_failed(
+        #[case] answers: [(usize, bool); 2],
+        #[case] expected: Option<i64>,
+    ) {
+        let path = db_path_912();
+        let mut app = app_at_912(&path);
+        seed_poll_912(&mut app, ALICE_912, ALICE_912);
+        let (mut client, mut wire) = SignalClient::for_test(ME_912);
+        let mut backend = SignalCliBackend::new(&mut client);
+        let mut lines = Vec::new();
+        for option in [1, 2] {
+            lines.push(vote_912(&mut backend, &mut wire, &mut app, ALICE_912, &[option]).await);
+        }
+        for (vote, ok) in answers {
+            answer_912(&backend, &mut app, &lines[vote], (!ok).then_some("boom"));
+        }
+        let expected = expected.as_ref().map(std::slice::from_ref);
+        assert_own_vote_912(&app, &path, ALICE_912, expected);
+    }
+
+    /// A vote from the phone that arrives while ours is on its way is not
+    /// lost when ours fails, whichever of the two is newer.
+    #[rstest]
+    #[case::newer(3)]
+    #[case::older(2)]
+    #[tokio::test]
+    async fn a_failed_vote_keeps_the_phones(#[case] phone_count: i64) {
+        let path = db_path_912();
+        let mut app = app_at_912(&path);
+        seed_poll_912(&mut app, ALICE_912, ALICE_912);
+        let (mut client, mut wire) = SignalClient::for_test(ME_912);
+        let mut backend = SignalCliBackend::new(&mut client);
+        // Counts 1 and 2 are spent here, so the vote on its way has 3.
+        phone_votes_912(&mut app, ALICE_912, &[0], 1);
+        let line = vote_912(&mut backend, &mut wire, &mut app, ALICE_912, &[1]).await;
+        answer_912(&backend, &mut app, &line, Some("boom"));
+        let line = vote_912(&mut backend, &mut wire, &mut app, ALICE_912, &[1]).await;
+        assert_eq!(line["params"]["voteCount"], 3);
+
+        phone_votes_912(&mut app, ALICE_912, &[2], phone_count);
+        answer_912(&backend, &mut app, &line, Some("boom"));
+
+        assert_own_vote_912(&app, &path, ALICE_912, Some(&[2]));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_vote_is_undone_when_signal_cli_is_gone(#[values(false, true)] before_send: bool) {
+        let path = db_path_912();
+        let mut app = app_at_912(&path);
+        seed_poll_912(&mut app, ALICE_912, ALICE_912);
+        let (mut client, mut wire) = SignalClient::for_test(ME_912);
+        let mut backend = SignalCliBackend::new(&mut client);
+        if before_send {
+            drop(wire);
+            let req = pick_912(&mut app, ALICE_912, &[1]).unwrap();
+            backend.dispatch(&mut app, req).await;
+        } else {
+            vote_912(&mut backend, &mut wire, &mut app, ALICE_912, &[1]).await;
+            for event in backend.client.exit_for_test() {
+                app.handle_signal_event(event);
+            }
+        }
+        assert_own_vote_912(&app, &path, ALICE_912, None);
+        assert!(
+            app.status_message
+                .starts_with("Vote not sent, so it was undone: "),
+            "got {:?}",
+            app.status_message
+        );
+    }
+
+    /// Until the server has a poll it has no timestamp to vote on.
+    #[rstest]
+    #[case::sending(MessageStatus::Sending, "can't vote: this poll is still being sent")]
+    #[case::failed(MessageStatus::Failed, "can't vote: this poll was never sent")]
+    fn a_poll_that_was_not_sent_takes_no_vote(
+        #[case] status: MessageStatus,
+        #[case] refusal: &str,
+    ) {
+        let mut app = app_at_912(&db_path_912());
+        seed_poll_912(&mut app, ME_912, ALICE_912);
+        let conv = app.store.conversations.get_mut(ALICE_912).unwrap();
+        conv.messages[0].status = Some(status);
+        assert!(pick_912(&mut app, ALICE_912, &[0]).is_none());
+        assert_eq!(app.status_message, refusal);
+        assert!(!app.has_overlay());
+    }
+
+    #[test]
+    fn submitting_no_choice_sends_nothing() {
+        let mut app = app_at_912(&db_path_912());
+        seed_poll_912(&mut app, ALICE_912, ALICE_912);
+        assert!(pick_912(&mut app, ALICE_912, &[]).is_none());
+        let conv = &app.store.conversations[ALICE_912];
+        assert!(conv.messages[0].poll_votes.is_empty());
     }
 
     fn line_count(wire: &mut mpsc::Receiver<String>) -> usize {

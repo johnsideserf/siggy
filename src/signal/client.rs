@@ -617,24 +617,20 @@ impl SignalClient {
         poll_timestamp: i64,
         options: &[i64],
         vote_count: i64,
-    ) -> Result<()> {
-        let option_arr: Vec<serde_json::Value> =
-            options.iter().map(|&o| serde_json::json!(o)).collect();
-
+    ) -> Result<SendToken> {
+        // signal-cli has no default for voteCount: it throws without one
+        // (#912).
         let mut params = serde_json::json!({
             "pollAuthor": poll_author,
             "pollTimestamp": poll_timestamp,
-            "option": option_arr,
+            "option": options,
+            "voteCount": vote_count,
             "account": self.account,
         });
         Self::set_target(&mut params, recipient, is_group);
 
-        if vote_count != 1 {
-            params["voteCount"] = serde_json::json!(vote_count);
-        }
-
-        self.send_rpc("sendPollVote", params).await?;
-        Ok(())
+        let id = self.send_rpc("sendPollVote", params).await?;
+        Ok(SendToken::new(id))
     }
 
     pub async fn send_poll_terminate(
@@ -770,8 +766,16 @@ fn build_block_params(account: &str, recipient: &str, is_group: bool) -> serde_j
     }
 }
 
+/// Methods whose dispatch registers an undo (`PendingState::undos`, #912):
+/// each one always ends in a `RequestFinished`, so the change made here is
+/// either kept or undone.
+fn is_undoable(method: &str) -> bool {
+    method == "sendPollVote"
+}
+
 /// Drain `pending` and turn every tracked send method (`send` / `sendPollCreate`,
-/// the ones dispatch_send registers) into a `SendFailed` event. Called when the
+/// the ones dispatch_send registers) into a `SendFailed` event, and every
+/// undoable one into a failed `RequestFinished`. Called when the
 /// stdout reader exits so in-flight sends do not hang in the Sending state
 /// forever after the child dies (#497). Recovers from a poisoned lock (REL-002).
 fn drain_pending_as_failures(
@@ -779,9 +783,18 @@ fn drain_pending_as_failures(
 ) -> Vec<SignalEvent> {
     let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
     map.drain()
-        .filter(|(_, (method, _))| method == "send" || method == "sendPollCreate")
-        .map(|(id, _)| SignalEvent::SendFailed {
-            token: SendToken::new(id),
+        .filter_map(|(id, (method, _))| {
+            let token = SendToken::new(id);
+            if method == "send" || method == "sendPollCreate" {
+                Some(SignalEvent::SendFailed { token })
+            } else if is_undoable(&method) {
+                Some(SignalEvent::RequestFinished {
+                    token,
+                    error: Some("signal-cli stopped".to_string()),
+                })
+            } else {
+                None
+            }
         })
         .collect()
 }
@@ -795,7 +808,8 @@ fn drain_pending_as_failures(
 /// - the correlated or parsed event otherwise.
 ///
 /// A correlated RPC error on a tracked send method (`send` / `sendPollCreate`)
-/// becomes `SendFailed` so the local message can leave the Sending state; other
+/// becomes `SendFailed` so the local message can leave the Sending state; any
+/// reply to an [`is_undoable`] method becomes `RequestFinished`; other
 /// RPC errors surface to the status bar (#486). Correlation recovers from a
 /// poisoned `pending` lock instead of dropping the match, mirroring the
 /// send-side REL-002 fix so a panic elsewhere can't strand in-flight sends.
@@ -822,14 +836,23 @@ fn handle_stdout_line(
     let pending_method = rpc_id.as_ref().and_then(|id| {
         let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
         let method = map.remove(id).map(|(m, _)| m);
-        // Sweep stale entries (signal-cli never responded).
-        map.retain(|_, (_, ts)| ts.elapsed() < PENDING_REQUEST_TTL);
+        // Sweep stale entries (signal-cli never responded). An undoable one
+        // stays: dropping it would leave a change here that failed.
+        map.retain(|_, (method, ts)| is_undoable(method) || ts.elapsed() < PENDING_REQUEST_TTL);
         method
     });
 
     if let Some(method) = pending_method {
         if let Some(ref err) = resp.error {
             crate::debug_log::logf(format_args!("rpc error: method={method} error={err:?}"));
+        }
+        if is_undoable(&method) {
+            return rpc_id.map(|id| SignalEvent::RequestFinished {
+                token: SendToken::new(id),
+                error: resp.error.map(|err| err.message),
+            });
+        }
+        if let Some(ref err) = resp.error {
             // Routing a tracked send method to the generic Error arm would leak
             // the pending entry and leave the local message in Sending forever.
             if method == "send" || method == "sendPollCreate" {
@@ -908,6 +931,14 @@ impl SignalClient {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
+    }
+    /// Test seam: the event the stdout reader makes of signal-cli's `line`.
+    pub(crate) fn read_line_for_test(&self, line: &str) -> Option<SignalEvent> {
+        handle_stdout_line(line, &self.pending_requests, Path::new("."))
+    }
+    /// Test seam: the events the stdout reader sends when signal-cli exits.
+    pub(crate) fn exit_for_test(&self) -> Vec<SignalEvent> {
+        drain_pending_as_failures(&self.pending_requests)
     }
     /// Test seam: a client whose JSON-RPC lines land on the returned
     /// receiver instead of a signal-cli stdin, so adapter tests can assert
@@ -1176,6 +1207,25 @@ mod tests {
         let map = pending.lock().unwrap();
         assert!(!map.contains_key("stale"), "stale entry must be swept");
         assert!(!map.contains_key("fresh"), "correlated id consumed");
+    }
+
+    /// A vote answered after more than the TTL must still be undone or
+    /// kept, so its entry outlives the sweep (#912).
+    #[test]
+    fn the_sweep_keeps_a_request_whose_outcome_matters() {
+        let pending = pending_map();
+        let old = Instant::now() - PENDING_REQUEST_TTL - Duration::from_secs(1);
+        for (id, method) in [("vote", "sendPollVote"), ("typing", "sendTyping")] {
+            pending
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), (method.to_string(), old));
+        }
+        let line = r#"{"jsonrpc":"2.0","id":"other","result":[]}"#;
+        let _ = handle_stdout_line(line, &pending, Path::new("."));
+        let map = pending.lock().unwrap();
+        assert!(map.contains_key("vote"));
+        assert!(!map.contains_key("typing"));
     }
 
     #[test]

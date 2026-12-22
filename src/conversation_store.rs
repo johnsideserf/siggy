@@ -715,6 +715,16 @@ impl Conversation {
         }
     }
 
+    /// The poll sent at `ts`, if it is loaded. Another message may share
+    /// its millisecond.
+    pub fn poll_at_mut(&mut self, ts: i64) -> Option<&mut DisplayMessage> {
+        let start = self.messages.partition_point(|m| m.timestamp_ms < ts);
+        self.messages[start..]
+            .iter_mut()
+            .take_while(|m| m.timestamp_ms == ts)
+            .find(|m| m.poll_data.is_some())
+    }
+
     /// The in-memory rows at `ts` that a DB update for `author` touches
     /// (see `RowAuthor`, #866): the same rows, so memory and SQLite agree.
     pub fn message_rows_mut(

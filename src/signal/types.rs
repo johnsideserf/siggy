@@ -140,6 +140,14 @@ pub struct PollData {
     pub closed: bool,
 }
 
+impl PollData {
+    /// The body of the message row that shows the poll: a poll has no text
+    /// of its own on the wire.
+    pub fn message_body(&self) -> String {
+        format!("\u{1F4CA} {}", self.question)
+    }
+}
+
 /// A single option in a poll.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PollOption {
@@ -148,11 +156,14 @@ pub struct PollOption {
 }
 
 /// A vote on a poll from a specific user.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PollVote {
     pub voter: String,
     pub voter_name: Option<String>,
+    /// The choices; empty for a vote taken back.
     pub option_indexes: Vec<i64>,
+    /// Goes up with each vote the person casts on this poll, from 1; the
+    /// vote with the highest count is the one that holds.
     pub vote_count: i64,
 }
 
@@ -227,6 +238,12 @@ pub enum SignalEvent {
     SendFailed {
         token: SendToken,
     },
+    /// The outcome of a request that changed something here before it went
+    /// out (`PendingState::undos`, #912): `error` says why it failed.
+    RequestFinished {
+        token: SendToken,
+        error: Option<String>,
+    },
     TypingIndicator {
         sender: String,
         sender_name: Option<String>,
@@ -290,9 +307,11 @@ pub enum SignalEvent {
         target_author: String,
         target_timestamp: i64,
     },
+    /// A poll someone sent, or one of ours from another device. It is a
+    /// message like any other (#910): `message` is the row that shows it,
+    /// with [`PollData::message_body`] as its body.
     PollCreated {
-        conv_id: String,
-        timestamp: i64,
+        message: SignalMessage,
         poll_data: PollData,
     },
     PollVoteReceived {
@@ -383,6 +402,9 @@ impl SignalEvent {
                 format!("SendTimestamp(token={token}, ts={server_ts})",)
             }
             Self::SendFailed { token } => format!("SendFailed(token={token})"),
+            Self::RequestFinished { token, error } => {
+                format!("RequestFinished(token={token}, ok={})", error.is_none())
+            }
             Self::TypingIndicator {
                 sender, is_typing, ..
             } => format!(
@@ -444,9 +466,12 @@ impl SignalEvent {
                 "UnpinReceived(conv={}, target_ts={target_timestamp})",
                 mask_phone(conv_id),
             ),
-            Self::PollCreated {
-                conv_id, timestamp, ..
-            } => format!("PollCreated(conv={}, ts={timestamp})", mask_phone(conv_id),),
+            Self::PollCreated { message, .. } => format!(
+                "PollCreated(from={}, group={}, ts={})",
+                mask_phone(&message.source),
+                message.group_id.is_some(),
+                message.timestamp.timestamp_millis(),
+            ),
             Self::PollVoteReceived {
                 conv_id,
                 target_timestamp,

@@ -47,5 +47,5 @@ pub use pending::{BufferedReceipt, PendingState, READ_SYNC_BATCH};
 pub use reaction::ReactionState;
 pub use scroll::ScrollState;
 pub use search::{SearchAction, SearchState};
-pub use send::SendRequest;
+pub use send::{SendRequest, Undo};
 pub use typing::TypingState;

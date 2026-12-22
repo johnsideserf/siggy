@@ -67,18 +67,22 @@ pub(super) fn parse_data_message(
         return parse_reaction(envelope, reaction, group_id);
     }
 
-    if let Some(poll_create) = data.get("pollCreate") {
-        return parse_poll_create(envelope, data, poll_create, None);
-    }
     if let Some(poll_vote) = data.get("pollVote") {
         return parse_poll_vote(envelope, data, poll_vote, None);
     }
     if let Some(poll_terminate) = data.get("pollTerminate") {
         return parse_poll_terminate(envelope, data, poll_terminate, None);
     }
+    // A poll is a message (#910): it takes the message path below.
+    let poll_data = match data.get("pollCreate") {
+        Some(poll_create) => Some(parse_poll_create(poll_create)?),
+        None => None,
+    };
 
     // Shared early-return events (pin, unpin, remoteDelete, expirationUpdate, group UPDATE).
-    if let Some(handled) = parse_data_payload_event(envelope, data, None, false) {
+    if poll_data.is_none()
+        && let Some(handled) = parse_data_payload_event(envelope, data, None, false)
+    {
         return handled;
     }
 
@@ -104,7 +108,7 @@ pub(super) fn parse_data_message(
     };
     let common = parse_common_message_fields(data, download_dir);
 
-    Some(SignalEvent::MessageReceived(SignalMessage {
+    let message = SignalMessage {
         source,
         source_name,
         source_uuid,
@@ -120,7 +124,21 @@ pub(super) fn parse_data_message(
         quote: common.quote,
         expires_in_seconds: common.expires_in_seconds,
         previews: common.previews,
-    }))
+    };
+    Some(message_event(message, poll_data))
+}
+
+/// The event for `message`: a poll if it carries one, whose question then
+/// is its text.
+fn message_event(mut message: SignalMessage, poll_data: Option<PollData>) -> SignalEvent {
+    let Some(poll_data) = poll_data else {
+        return SignalEvent::MessageReceived(message);
+    };
+    message.body = Some(poll_data.message_body());
+    // Offsets into the text just replaced.
+    message.mentions.clear();
+    message.text_styles.clear();
+    SignalEvent::PollCreated { message, poll_data }
 }
 
 pub(super) fn parse_sent_sync(
@@ -140,19 +158,22 @@ pub(super) fn parse_sent_sync(
     if let Some(reaction) = sent.get("reaction") {
         return parse_reaction_sync(envelope, sent, reaction, destination);
     }
-    if let Some(poll_create) = sent.get("pollCreate") {
-        return parse_poll_create(envelope, sent, poll_create, destination);
-    }
     if let Some(poll_vote) = sent.get("pollVote") {
         return parse_poll_vote(envelope, sent, poll_vote, destination);
     }
     if let Some(poll_terminate) = sent.get("pollTerminate") {
         return parse_poll_terminate(envelope, sent, poll_terminate, destination);
     }
+    let poll_data = match sent.get("pollCreate") {
+        Some(poll_create) => Some(parse_poll_create(poll_create)?),
+        None => None,
+    };
 
     // Shared early-return events. Pass destination so conv_id falls back through
     // group_id -> destination -> sender (vs. group_id -> sender for receive).
-    if let Some(handled) = parse_data_payload_event(envelope, sent, destination.clone(), true) {
+    if poll_data.is_none()
+        && let Some(handled) = parse_data_payload_event(envelope, sent, destination.clone(), true)
+    {
         return handled;
     }
 
@@ -162,7 +183,7 @@ pub(super) fn parse_sent_sync(
     let source = envelope_source(envelope).unwrap_or_default();
     let common = parse_common_message_fields(sent, download_dir);
 
-    Some(SignalEvent::MessageReceived(SignalMessage {
+    let message = SignalMessage {
         source,
         source_name: None,
         source_uuid: None,
@@ -178,7 +199,8 @@ pub(super) fn parse_sent_sync(
         quote: common.quote,
         expires_in_seconds: common.expires_in_seconds,
         previews: common.previews,
-    }))
+    };
+    Some(message_event(message, poll_data))
 }
 
 /// Whether a `dataMessage` / `sentMessage` payload names its group. The

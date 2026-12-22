@@ -5,12 +5,9 @@ use crate::signal::types::*;
 
 use super::envelope::{dropped_no_sender, envelope_source};
 
-pub(super) fn parse_poll_create(
-    envelope: &serde_json::Value,
-    data: &serde_json::Value,
-    poll_create: &serde_json::Value,
-    destination: Option<String>,
-) -> Option<SignalEvent> {
+/// The poll of a `pollCreate`; `None` when it has no question. The message
+/// around it is parsed like any other (#910).
+pub(super) fn parse_poll_create(poll_create: &serde_json::Value) -> Option<PollData> {
     let question = poll_create
         .get("question")
         .and_then(|v| v.as_str())?
@@ -21,13 +18,13 @@ pub(super) fn parse_poll_create(
         .unwrap_or(false);
     // signal-cli writes the options as plain strings (#902). A vote's
     // optionIndexes index into this list, so every entry keeps its place.
-    let options: Vec<crate::signal::types::PollOption> = poll_create
+    let options: Vec<PollOption> = poll_create
         .get("options")
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
                 .enumerate()
-                .map(|(i, opt)| crate::signal::types::PollOption {
+                .map(|(i, opt)| PollOption {
                     id: i as i64,
                     text: opt.as_str().unwrap_or_default().to_string(),
                 })
@@ -35,37 +32,11 @@ pub(super) fn parse_poll_create(
         })
         .unwrap_or_default();
 
-    let group_id = data
-        .get("groupInfo")
-        .and_then(|g| g.get("groupId"))
-        .and_then(|v| v.as_str());
-    // Conversation fallback chain: group_id -> destination -> sender. For a
-    // sync envelope the source is this account, so without the destination
-    // a 1:1 poll event would be filed under your own number (#485).
-    // A creation names no author (it is keyed by conversation and
-    // timestamp), so like a timer change it needs the sender only for a
-    // 1:1 conversation: a group's is kept without one (KTD-2).
-    let Some(conv_id) = group_id
-        .map(|g| g.to_string())
-        .or(destination)
-        .or_else(|| envelope_source(envelope))
-    else {
-        return dropped_no_sender("1:1 poll");
-    };
-    let timestamp = data.get("timestamp").and_then(|v| v.as_i64()).unwrap_or(0);
-
-    let poll_data = crate::signal::types::PollData {
+    Some(PollData {
         question,
         options,
         allow_multiple,
         closed: false,
-    };
-
-    // Also emit the message itself (with body = question) so it appears in chat
-    Some(SignalEvent::PollCreated {
-        conv_id,
-        timestamp,
-        poll_data,
     })
 }
 

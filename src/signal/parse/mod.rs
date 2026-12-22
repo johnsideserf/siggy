@@ -993,11 +993,10 @@ mod tests {
         }
     }
 
-    /// A poll's creation names no author either (it is keyed by
-    /// conversation and timestamp), so like the timer change it is kept
-    /// wherever its conversation is known without the sender: in a group,
-    /// or on our own transcript to a destination. Dropping it would lose
-    /// the question and options (KTD-2).
+    /// A poll from nobody is kept like a message from nobody, wherever its
+    /// conversation is known without the sender: in a group (the source
+    /// stays empty), or on our own transcript to a destination. Dropping
+    /// it would lose the question and options (KTD-2).
     #[rstest]
     #[case::group(
         r#""dataMessage":{"timestamp":1700000200000,"expiresInSeconds":0,"viewOnce":false,"pollCreate":{"question":"Lunch?","allowMultiple":false,"options":["yes","no"]},"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":7,"type":"DELIVER"}}"#,
@@ -1012,13 +1011,10 @@ mod tests {
         #[case] conv: &str,
     ) {
         match parse_signal_event(&no_sender_frame(payload), std::path::Path::new("/tmp")) {
-            Some(SignalEvent::PollCreated {
-                conv_id,
-                timestamp,
-                poll_data,
-            }) => {
-                assert_eq!(conv_id, conv);
-                assert_eq!(timestamp, 1700000200000);
+            Some(SignalEvent::PollCreated { message, poll_data }) => {
+                assert_eq!(message.source, "");
+                assert_eq!(message.group_id.or(message.destination).unwrap(), conv);
+                assert_eq!(message.timestamp.timestamp_millis(), 1700000200000);
                 assert_eq!(poll_data.question, "Lunch?");
             }
             other => panic!("Expected PollCreated, got {other:?}"),
@@ -1546,13 +1542,12 @@ mod tests {
         }));
         let event = parse_signal_event(&resp, std::path::Path::new("/tmp")).unwrap();
         match event {
-            SignalEvent::PollCreated {
-                conv_id,
-                timestamp,
-                poll_data,
-            } => {
-                assert_eq!(conv_id, "+15551234567");
-                assert_eq!(timestamp, 1700000000000);
+            SignalEvent::PollCreated { message, poll_data } => {
+                assert_eq!(message.source, "+15551234567");
+                assert_eq!(message.source_name.as_deref(), Some("Alice"));
+                assert_eq!(message.group_id, None);
+                assert!(!message.is_outgoing);
+                assert_eq!(message.timestamp.timestamp_millis(), 1700000000000);
                 assert_eq!(poll_data.question, "What for lunch?");
                 assert!(poll_data.allow_multiple);
                 assert_eq!(poll_data.options.len(), 3);
@@ -1588,8 +1583,9 @@ mod tests {
         }));
         let event = parse_signal_event(&resp, std::path::Path::new("/tmp")).unwrap();
         match event {
-            SignalEvent::PollCreated { conv_id, .. } => {
-                assert_eq!(conv_id, "+15559876543");
+            SignalEvent::PollCreated { message, .. } => {
+                assert!(message.is_outgoing);
+                assert_eq!(message.destination.as_deref(), Some("+15559876543"));
             }
             _ => panic!("Expected PollCreated, got {event:?}"),
         }

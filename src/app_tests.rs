@@ -8254,104 +8254,21 @@ fn sample_poll() -> PollData {
     }
 }
 
-#[rstest]
-fn poll_created_attaches_to_existing_message(mut app: App) {
-    let ts = 1_700_000_010_000;
-    let conv_id = seed_conv_with_msg(&mut app, "+1", "vote!", ts);
-
+/// `source`'s [`sample_poll`] at `ts`, received. Returns the conversation.
+fn seed_poll(app: &mut App, source: &str, ts: i64) -> String {
+    let poll_data = sample_poll();
+    let body = poll_data.message_body();
     app.handle_signal_event(SignalEvent::PollCreated {
-        conv_id: conv_id.clone(),
-        timestamp: ts,
-        poll_data: sample_poll(),
+        message: make_msg_with_ts(source, Some(&body), None, false, ts),
+        poll_data,
     });
-
-    let conv = &app.store.conversations[&conv_id];
-    let idx = conv.find_msg_idx(ts).expect("message present");
-    let poll = conv.messages[idx]
-        .poll_data
-        .as_ref()
-        .expect("poll attached");
-    assert_eq!(poll.question, "tabs or spaces?");
-}
-
-#[rstest]
-fn poll_created_before_message_buffers_then_attaches_on_arrival(mut app: App) {
-    let ts = 1_700_000_011_000;
-    // Conversation must exist so the buffer-insert branch runs (the
-    // handle_poll_created code looks up conversations.get_mut).
-    seed_conv_with_msg(&mut app, "+1", "ignore", ts - 1000);
-
-    app.handle_signal_event(SignalEvent::PollCreated {
-        conv_id: "+1".to_string(),
-        timestamp: ts,
-        poll_data: sample_poll(),
-    });
-
-    // The poll arrived before the message that carries it. The poll should
-    // be parked in pending_polls until the message lands.
-    assert!(
-        app.poll_vote
-            .pending_polls
-            .contains_key(&("+1".to_string(), ts))
-    );
-
-    // Now the message arrives via the normal MessageReceived path.
-    let m = make_msg_with_ts("+1", Some("vote!"), None, false, ts);
-    app.handle_signal_event(SignalEvent::MessageReceived(m));
-
-    let conv = &app.store.conversations["+1"];
-    let idx = conv.find_msg_idx(ts).expect("message present");
-    let poll = conv.messages[idx]
-        .poll_data
-        .as_ref()
-        .expect("poll attached on arrival");
-    assert_eq!(poll.question, "tabs or spaces?");
-    assert!(
-        !app.poll_vote
-            .pending_polls
-            .contains_key(&("+1".to_string(), ts))
-    );
-}
-
-// #485: the buffer-insert used to sit inside the conversation lookup,
-// so a poll event arriving before its conversation even existed
-// (first-ever contact, poll event ordered before its companion
-// message) was dropped and the poll rendered as bare text until
-// restart.
-#[rstest]
-fn poll_created_before_conversation_exists_still_buffers(mut app: App) {
-    let ts = 1_700_000_013_000;
-    app.handle_signal_event(SignalEvent::PollCreated {
-        conv_id: "+brandnew".to_string(),
-        timestamp: ts,
-        poll_data: sample_poll(),
-    });
-    assert!(
-        app.poll_vote
-            .pending_polls
-            .contains_key(&("+brandnew".to_string(), ts))
-    );
-
-    let m = make_msg_with_ts("+brandnew", Some("vote!"), None, false, ts);
-    app.handle_signal_event(SignalEvent::MessageReceived(m));
-
-    let conv = &app.store.conversations["+brandnew"];
-    let idx = conv.find_msg_idx(ts).expect("message present");
-    assert!(
-        conv.messages[idx].poll_data.is_some(),
-        "poll must attach when the conversation and message arrive"
-    );
+    source.to_string()
 }
 
 #[rstest]
 fn poll_vote_received_upserts_vote(mut app: App) {
     let ts = 1_700_000_012_000;
-    let conv_id = seed_conv_with_msg(&mut app, "+1", "vote!", ts);
-    app.handle_signal_event(SignalEvent::PollCreated {
-        conv_id: conv_id.clone(),
-        timestamp: ts,
-        poll_data: sample_poll(),
-    });
+    let conv_id = seed_poll(&mut app, "+1", ts);
 
     app.handle_signal_event(SignalEvent::PollVoteReceived {
         conv_id: conv_id.clone(),
@@ -8387,12 +8304,7 @@ fn poll_vote_received_upserts_vote(mut app: App) {
 #[rstest]
 fn poll_terminated_marks_closed(mut app: App) {
     let ts = 1_700_000_013_000;
-    let conv_id = seed_conv_with_msg(&mut app, "+1", "vote!", ts);
-    app.handle_signal_event(SignalEvent::PollCreated {
-        conv_id: conv_id.clone(),
-        timestamp: ts,
-        poll_data: sample_poll(),
-    });
+    let conv_id = seed_poll(&mut app, "+1", ts);
 
     app.handle_signal_event(SignalEvent::PollTerminated {
         conv_id: conv_id.clone(),
@@ -15264,16 +15176,13 @@ fn phone_pin_and_unpin_apply_in_the_peers_chat(#[case] peer: Peer913) {
     });
 }
 
-/// Create, vote and end, all from the phone. The poll attaches to the
-/// message row at its timestamp, so one is sent first (that a lone
-/// `pollCreate` makes no row is #910).
+/// Create, vote and end, all from the phone.
 #[rstest]
 #[case::uuid_only(UUID_ONLY_913)]
 #[case::numbered(NUMBERED_913)]
 #[case::note_to_self(ME_913)]
 fn phone_poll_lands_in_the_peers_chat(#[case] peer: Peer913) {
     let (mut app, db_path) = app_with_file_db();
-    sent_text_913(&mut app, peer, T0_913, "Lunch?");
     let create = serde_json::json!({ "pollCreate": {
         "question": "Lunch?", "allowMultiple": false, "options": ["yes", "no"]
     }});
@@ -15651,4 +15560,348 @@ fn unmatched_read_syncs_are_bounded() {
     phone_read_914(&mut app, &reads[reads.len() - 5..]);
     assert_eq!(app.pending.unmatched_reads.len(), max as usize);
     assert_eq!(app.pending.unmatched_reads[0].1, 11, "oldest dropped");
+}
+
+// --- #910: a received poll is a message ---
+//
+// signal-cli 0.14.10 writes a poll as one envelope with `"message": null`
+// and a `pollCreate`; no second message carries it.
+
+const POLL_BODY_910: &str = "\u{1F4CA} Lunch?";
+
+fn poll_910() -> serde_json::Value {
+    serde_json::json!({ "pollCreate": {
+        "question": "Lunch?", "allowMultiple": false, "options": ["Pizza", "Sushi"]
+    }})
+}
+
+fn poll_vote_910(options: &[i64], count: i64) -> serde_json::Value {
+    serde_json::json!({ "pollVote": {
+        "author": NUMBERED_913.key(), "authorNumber": NUMBERED_913.number,
+        "authorUuid": NUMBERED_913.uuid, "targetSentTimestamp": T0_913,
+        "optionIndexes": options, "voteCount": count
+    }})
+}
+
+fn poll_end_910() -> serde_json::Value {
+    serde_json::json!({ "pollTerminate": { "targetSentTimestamp": T0_913 } })
+}
+
+/// `fields` as a data message from `from`, in the test group or 1:1.
+fn receive_910(app: &mut App, from: Peer913, group: bool, ts: i64, fields: serde_json::Value) {
+    let mut data = data_913(ts, fields);
+    if group {
+        data["groupInfo"] = serde_json::json!({
+            "groupId": G1_914, "groupName": "Test Group", "revision": 7, "type": "DELIVER"
+        });
+    }
+    receive_frame_913(app, from, ts, "dataMessage", data);
+}
+
+/// `check` the message at [`T0_913`] in `conv_id`, live and after a restart.
+fn check_poll_910(
+    app: &App,
+    db_path: &std::path::Path,
+    conv_id: &str,
+    check: impl Fn(&App, &DisplayMessage, &str),
+) {
+    for (when, app) in [("live", app), ("after restart", &restart_852(db_path))] {
+        let conv = app.store.conversations.get(conv_id);
+        let conv = conv.unwrap_or_else(|| panic!("{when}: no chat {conv_id}"));
+        assert_eq!(conv.messages.len(), 1, "{when}: one row");
+        check(app, msg_852(app, conv_id, T0_913), when);
+    }
+}
+
+#[rstest]
+fn a_received_poll_is_an_incoming_message(
+    #[values(NUMBERED_913, UUID_ONLY_913)] from: Peer913,
+    #[values(false, true)] group: bool,
+) {
+    let (mut app, db_path) = app_914();
+    app.notifications.notification_preview = crate::domain::NotificationPreview::Full;
+    app.store
+        .contact_names
+        .insert(from.key().into(), "Alice".into());
+    let conv_id = if group { G1_914 } else { from.key() };
+    receive_910(&mut app, from, group, T0_913, poll_910());
+
+    check_poll_910(&app, &db_path, conv_id, |app, m, when| {
+        let poll = m.poll_data.as_ref().expect("poll");
+        assert_eq!(poll.question, "Lunch?", "{when}");
+        let options: Vec<&str> = poll.options.iter().map(|o| o.text.as_str()).collect();
+        assert_eq!(options, ["Pizza", "Sushi"], "{when}");
+        assert!(!poll.allow_multiple && !poll.closed, "{when}");
+        assert_eq!(m.body, POLL_BODY_910, "{when}");
+        assert_eq!(m.sender_id, from.key(), "{when}");
+        assert!(!m.is_outgoing(), "{when}");
+        let conv = &app.store.conversations[conv_id];
+        assert_eq!((conv.unread, conv.is_group), (1, group), "{when}");
+        assert!(conv.accepted, "{when}");
+    });
+    assert!(app.notifications.pending_bell);
+    let shown = shown_887();
+    assert_eq!(shown.len(), 1, "one notification");
+    assert!(shown[0].1.contains(POLL_BODY_910), "got {shown:?}");
+}
+
+#[test]
+fn a_strangers_poll_opens_a_request() {
+    let (mut app, db_path) = app_914();
+    receive_910(&mut app, NUMBERED_913, false, T0_913, poll_910());
+
+    check_poll_910(&app, &db_path, NUMBERED_913.key(), |app, m, when| {
+        assert!(m.poll_data.is_some(), "{when}");
+        assert!(
+            !app.store.conversations[NUMBERED_913.key()].accepted,
+            "{when}"
+        );
+    });
+    assert!(!app.notifications.pending_bell, "a request rings nothing");
+    assert!(shown_887().is_empty());
+}
+
+/// A group poll whose envelope names nobody keeps an unknown sender.
+#[test]
+fn a_group_poll_from_nobody_is_kept() {
+    let (mut app, db_path) = app_914();
+    let mut data = data_913(T0_913, poll_910());
+    data["groupInfo"] = serde_json::json!({
+        "groupId": G1_914, "groupName": "Test Group", "revision": 7, "type": "DELIVER"
+    });
+    let frame = serde_json::json!({ "jsonrpc": "2.0", "method": "receive", "params": { "envelope": {
+        "source": null, "sourceNumber": null, "sourceUuid": null, "sourceName": null,
+        "sourceDevice": null, "timestamp": T0_913, "dataMessage": data
+    }}});
+    let resp: crate::signal::types::JsonRpcResponse = serde_json::from_value(frame).unwrap();
+    let event = crate::signal::parse::parse_signal_event(&resp, std::path::Path::new(".")).unwrap();
+    app.handle_signal_event(event);
+    check_poll_910(&app, &db_path, G1_914, |_, m, when| {
+        assert!(m.poll_data.is_some(), "{when}");
+        assert!(m.has_unknown_sender(), "{when}");
+    });
+}
+
+#[rstest]
+#[case::one_to_one(false)]
+#[case::group(true)]
+fn a_poll_made_on_the_phone_is_ours(#[case] group: bool) {
+    let (mut app, db_path) = app_914();
+    let conv_id = if group { G1_914 } else { NUMBERED_913.key() };
+    let mut data = data_913(T0_913, poll_910());
+    if group {
+        data["groupInfo"] = serde_json::json!({
+            "groupId": G1_914, "groupName": "Test Group", "revision": 7, "type": "DELIVER"
+        });
+        for key in ["destination", "destinationNumber", "destinationUuid"] {
+            data[key] = serde_json::Value::Null;
+        }
+        let sync = serde_json::json!({ "sentMessage": data });
+        receive_frame_913(&mut app, ME_913, T0_913, "syncMessage", sync);
+    } else {
+        sent_913(&mut app, NUMBERED_913, T0_913, data);
+    }
+
+    check_poll_910(&app, &db_path, conv_id, |app, m, when| {
+        assert!(m.poll_data.is_some(), "{when}");
+        assert!(m.is_outgoing(), "{when}");
+        assert_eq!(m.sender_id, ME_913.key(), "{when}");
+        assert_eq!(m.status, Some(MessageStatus::Sent), "{when}");
+        let conv = &app.store.conversations[conv_id];
+        assert_eq!((conv.unread, conv.accepted), (0, true), "{when}");
+    });
+    assert!(!app.notifications.pending_bell);
+    assert!(shown_887().is_empty());
+}
+
+#[test]
+fn a_replayed_poll_changes_nothing() {
+    let (mut app, db_path) = app_914();
+    alice_is_a_contact_910(&mut app);
+    receive_910(&mut app, NUMBERED_913, false, T0_913, poll_910());
+    receive_910(&mut app, NUMBERED_913, false, T0_913 + 1, poll_end_910());
+    app.notifications.pending_bell = false;
+    shown_887();
+    receive_910(&mut app, NUMBERED_913, false, T0_913, poll_910());
+
+    check_poll_910(&app, &db_path, NUMBERED_913.key(), |app, m, when| {
+        assert!(m.poll_data.as_ref().unwrap().closed, "{when}: still closed");
+        let conv = &app.store.conversations[NUMBERED_913.key()];
+        assert_eq!(conv.unread, 1, "{when}");
+    });
+    assert!(!app.notifications.pending_bell);
+    assert!(shown_887().is_empty());
+}
+
+fn alice_is_a_contact_910(app: &mut App) {
+    app.store
+        .contact_names
+        .insert(NUMBERED_913.key().into(), "Alice".into());
+}
+
+#[test]
+fn a_poll_follows_the_chats_timer() {
+    let (mut app, db_path) = app_914();
+    let mut poll = poll_910();
+    poll["expiresInSeconds"] = 3600.into();
+    receive_910(&mut app, NUMBERED_913, false, T0_913, poll);
+    check_poll_910(&app, &db_path, NUMBERED_913.key(), |app, m, when| {
+        assert_eq!(m.expires_in_seconds, 3600, "{when}");
+        assert!(m.expiration_start_ms > 0, "{when}");
+        let conv = &app.store.conversations[NUMBERED_913.key()];
+        assert_eq!(conv.expiration_timer, 3600, "{when}");
+    });
+}
+
+#[test]
+fn a_poll_fires_triggers() {
+    let (mut app, _db_path) = app_914();
+    app.triggers = crate::trigger::TriggerEngine::from_toml_str(
+        "[[trigger]]\nmatch = \"Lunch?\"\nreply = \"yes\"\n",
+        0,
+    );
+    assert_eq!(app.triggers.rule_count(), 1, "{:?}", app.triggers.warnings);
+    receive_910(&mut app, NUMBERED_913, false, T0_913, poll_910());
+    assert_eq!(app.pending.trigger_sends.len(), 1);
+}
+
+/// Our phone read the poll before it arrived here (#914).
+#[rstest]
+fn a_read_that_beat_its_poll_applies(#[values(false, true)] group: bool) {
+    let (mut app, db_path) = app_914();
+    alice_is_a_contact_910(&mut app);
+    phone_read_914(&mut app, &[(NUMBERED_913.key(), T0_913)]);
+    receive_910(&mut app, NUMBERED_913, group, T0_913, poll_910());
+    let conv_id = if group { G1_914 } else { NUMBERED_913.key() };
+    assert_unread_914(&app, &db_path, &[(conv_id, 0)]);
+    assert!(!app.notifications.pending_bell);
+}
+
+/// Votes and the end may arrive in any order around the poll.
+#[rstest]
+fn votes_and_ends_attach_in_any_order(
+    #[values(false, true)] group: bool,
+    #[values("poll first", "poll last", "restart before poll")] order: &str,
+) {
+    let (mut app, db_path) = app_914();
+    alice_is_a_contact_910(&mut app);
+    let conv_id = if group { G1_914 } else { NUMBERED_913.key() };
+    let poll = |app: &mut App| receive_910(app, NUMBERED_913, group, T0_913, poll_910());
+    if order == "poll first" {
+        poll(&mut app);
+    }
+    // Alice votes on her own poll and changes it; the old one comes last.
+    receive_910(
+        &mut app,
+        NUMBERED_913,
+        group,
+        T0_913 + 2,
+        poll_vote_910(&[1], 2),
+    );
+    receive_910(
+        &mut app,
+        NUMBERED_913,
+        group,
+        T0_913 + 1,
+        poll_vote_910(&[0], 1),
+    );
+    if order == "restart before poll" {
+        app = restart_852(&db_path);
+    }
+    receive_910(&mut app, NUMBERED_913, group, T0_913 + 3, poll_end_910());
+    if order != "poll first" {
+        poll(&mut app);
+    }
+
+    check_poll_910(&app, &db_path, conv_id, |_, m, when| {
+        let votes: Vec<(&str, &[i64])> = m
+            .poll_votes
+            .iter()
+            .map(|v| (v.voter.as_str(), v.option_indexes.as_slice()))
+            .collect();
+        assert_eq!(votes, [(NUMBERED_913.key(), [1].as_slice())], "{when}");
+        assert!(m.poll_data.as_ref().unwrap().closed, "{when}");
+    });
+}
+
+/// Ends of polls siggy never gets can't pile up: the oldest go.
+#[test]
+fn unmatched_poll_ends_are_bounded() {
+    let (mut app, _db_path) = app_914();
+    let max = crate::domain::PendingState::MAX_UNMATCHED_POLL_ENDS as i64;
+    for ts in (1..=max + 5).chain([max]) {
+        app.handle_signal_event(SignalEvent::PollTerminated {
+            conv_id: G1_914.to_string(),
+            target_timestamp: ts,
+        });
+    }
+    let kept = &app.pending.unmatched_poll_ends;
+    assert_eq!(kept.len(), max as usize);
+    assert_eq!(kept[0].1, 6, "oldest dropped");
+}
+
+/// A vote taken back is an empty choice.
+#[test]
+fn a_cleared_vote_counts_for_nothing() {
+    let (mut app, db_path) = app_914();
+    receive_910(&mut app, NUMBERED_913, false, T0_913, poll_910());
+    for (count, options) in [(1, &[0][..]), (2, &[][..])] {
+        let vote = poll_vote_910(options, count);
+        receive_910(&mut app, NUMBERED_913, false, T0_913 + count, vote);
+    }
+    check_poll_910(&app, &db_path, NUMBERED_913.key(), |_, m, when| {
+        let chosen = m.poll_votes.iter().flat_map(|v| &v.option_indexes);
+        assert_eq!(chosen.count(), 0, "{when}");
+    });
+}
+
+/// Someone can vote on a poll made here before signal-cli's answer gives
+/// it its real timestamp.
+#[test]
+fn a_vote_that_beats_our_polls_confirmation_attaches() {
+    let (mut app, db_path) = app_914();
+    alice_is_a_contact_910(&mut app);
+    app.join_conversation(NUMBERED_913.key());
+    app.input.buffer = "/poll \"Lunch?\" \"Pizza\" \"Sushi\"".to_string();
+    let Some(SendRequest::PollCreate { local_ts_ms, .. }) = app.handle_input() else {
+        panic!("expected a poll");
+    };
+    let token = crate::signal::types::SendToken::new("poll");
+    app.pending
+        .sends
+        .insert(token.clone(), (NUMBERED_913.key().into(), local_ts_ms));
+    receive_910(
+        &mut app,
+        NUMBERED_913,
+        false,
+        T0_913 + 1,
+        poll_vote_910(&[1], 1),
+    );
+    app.handle_signal_event(SignalEvent::SendTimestamp {
+        token,
+        server_ts: T0_913,
+    });
+    check_poll_910(&app, &db_path, NUMBERED_913.key(), |_, m, when| {
+        assert_eq!(m.poll_votes.len(), 1, "{when}");
+    });
+}
+
+/// Two people write in the same millisecond: only the poll's row is one.
+#[test]
+fn a_poll_leaves_a_same_millisecond_message_alone() {
+    let (mut app, db_path) = app_914();
+    says_914(&mut app, BOB_914, Some(G1_914), T0_913);
+    receive_910(&mut app, NUMBERED_913, true, T0_913, poll_910());
+    says_914(&mut app, "+15550000009", Some(G1_914), T0_913);
+    let vote = poll_vote_910(&[0], 1);
+    receive_910(&mut app, NUMBERED_913, true, T0_913 + 1, vote);
+    receive_910(&mut app, NUMBERED_913, true, T0_913 + 2, poll_end_910());
+    for (when, app) in [("live", &app), ("after restart", &restart_852(&db_path))] {
+        for m in &app.store.conversations[G1_914].messages {
+            let is_poll = m.sender_id == NUMBERED_913.key();
+            let poll = m.poll_data.as_ref();
+            assert_eq!(poll.is_some_and(|p| p.closed), is_poll, "{when}");
+            assert_eq!(m.poll_votes.len(), usize::from(is_poll), "{when}");
+        }
+    }
 }

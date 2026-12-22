@@ -1099,7 +1099,7 @@ fn create_poll(
     };
 
     let poll_data_for_db = poll_data.clone();
-    let body = format!("\u{1F4CA} {question}");
+    let body = poll_data.message_body();
     let poll_msg = DisplayMessage {
         sender: "you".to_string(),
         timestamp: now,
@@ -1133,7 +1133,7 @@ fn create_poll(
     app.on_message_added(&conv_id, poll_msg, WireQuote::default(), false, 0);
     app.db_warn_visible(
         app.db
-            .upsert_poll_data(&conv_id, local_ts_ms, &poll_data_for_db),
+            .upsert_poll_data(&conv_id, local_ts_ms, &RowAuthor::Me, &poll_data_for_db),
         "upsert_poll_data",
     );
 
