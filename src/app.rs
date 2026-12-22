@@ -2868,12 +2868,13 @@ impl App {
         }
         self.mark_read();
 
-        // Update status
-        self.status_message = if self.connected {
-            "connected".to_string()
-        } else {
-            "disconnected".to_string()
-        };
+        // Update status. While the engine is down or being (re)started, the
+        // status bar already says so (#918).
+        if self.connected {
+            self.status_message = "connected".to_string();
+        } else if self.connection_error.is_none() && self.pending.engine_start.is_none() {
+            self.status_message = "disconnected".to_string();
+        }
     }
 
     /// Queue read receipts and read syncs for unread incoming messages in a

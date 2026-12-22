@@ -8,7 +8,9 @@ DIR is how the test talks to it:
   inbox.jsonl  orders appended by the test, one JSON object per line:
                  {"frame": {...}}          write this notification
                  {"rules": [...]}          replace the scripted behaviour
-                 {"exit_on_start": {...}}  die like this after every start
+                 {"exit_on_start": {...}}  fail the account check like this at
+                                           every start, or at the next N with
+                                           "times": N
                  {"exit": {...}}           die like this now
   rpc.jsonl    everything that happened, for the test to check
 
@@ -160,14 +162,25 @@ class Fake:
             self.read_inbox()
             time.sleep(INBOX_POLL)
 
+    def check_account(self):
+        """The real one does this first, and reads no request if it fails."""
+        failure = self.stored["exit_on_start"]
+        if not failure:
+            return
+        details = dict(failure)
+        times = details.pop("times", None)
+        if times is not None:
+            self.stored["exit_on_start"] = {**details, "times": times - 1} if times > 1 else None
+            self.save()
+        self.exit(**details)
+
     def run(self, arguments):
         me = self.stored["account"]["people"][self.stored["account"]["me"]]
         self.record("start", arguments=arguments)
         if arguments != ["-a", me["number"], "jsonRpc"]:
             self.exit(1, f"unexpected arguments: {arguments}")
         self.read_inbox()  # what the server queued while nobody was connected
-        if self.stored["exit_on_start"]:
-            threading.Thread(target=self.exit, kwargs=self.stored["exit_on_start"], daemon=True).start()
+        self.check_account()
         threading.Thread(target=self.watch_inbox, daemon=True).start()
         self.read_requests()
         # The real one finishes running requests first; a test has no use for that.

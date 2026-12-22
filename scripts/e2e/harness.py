@@ -224,8 +224,12 @@ class Session:
     def kill_signal_cli(self, code=3, stderr=""):
         self._order(exit={"code": code, "stderr": stderr})
 
-    def signal_cli_exits_on_start(self, code=3, stderr="", after=0):
-        self._order(exit_on_start={"code": code, "stderr": stderr, "after": after})
+    def signal_cli_exits_on_start(self, code=3, stderr="", after=0, times=None):
+        """Fail its account check: it exits without having read a request."""
+        failure = {"code": code, "stderr": stderr, "after": after}
+        if times:
+            failure["times"] = times
+        self._order(exit_on_start=failure)
 
     def _fake_state(self):
         with open(os.path.join(self.fake_dir, "state.json"), encoding="utf-8") as file:

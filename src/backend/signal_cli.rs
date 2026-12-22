@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use crate::app::{self, App, SendRequest};
 use crate::config::Config;
 use crate::debug_log;
+use crate::domain::EngineStart;
 use crate::handlers;
 use crate::input;
 use crate::link;
@@ -109,11 +110,38 @@ pub(crate) fn drain_budgeted(
     outcome
 }
 
-/// User-facing reason for a signal-cli disconnect: its last stderr line if
-/// any, else its exit status, else a generic message.
+/// Whether a stderr line can be the reason for an exit. signal-cli prints the
+/// reason as plain text or as an ERROR log line. Java's warnings, less severe
+/// log lines and stack traces also go to stderr, some of them after it.
+fn is_exit_reason(line: &str) -> bool {
+    const NOISE: [&str; 8] = [
+        "at ",
+        "... ",
+        "Caused by:",
+        "Suppressed:",
+        "WARN",
+        "INFO",
+        "DEBUG",
+        "TRACE",
+    ];
+    !line.is_empty() && !NOISE.iter().any(|start| line.starts_with(start))
+}
+
+/// User-facing reason for a signal-cli disconnect: the last stderr line that
+/// gives one, else its exit status, else a generic message. Without control
+/// characters, and with phone numbers masked: signal-cli names the account.
 fn disconnect_message(stderr: &str, exit_info: Option<Option<i32>>) -> String {
-    if let Some(last_line) = stderr.lines().last().filter(|l| !l.is_empty()) {
-        format!("signal-cli: {last_line}")
+    let reason = stderr
+        .lines()
+        .rev()
+        .map(|line| {
+            debug_log::strip_control_chars(line, false)
+                .trim()
+                .to_string()
+        })
+        .find(|line| is_exit_reason(line));
+    if let Some(reason) = reason {
+        format!("signal-cli: {}", debug_log::mask_phones_in(&reason))
     } else if let Some(code) = exit_info {
         match code {
             Some(c) => format!("signal-cli exited with code {c}"),
@@ -124,7 +152,8 @@ fn disconnect_message(stderr: &str, exit_info: Option<Option<i32>>) -> String {
     }
 }
 
-/// Record a disconnect on `app`. Only the first reason sticks.
+/// Record a disconnect on `app`. Only the first reason of each process
+/// sticks: a restart clears it (`backend::reconnect`).
 fn apply_disconnect(app: &mut App, msg: String) {
     if app.connection_error.is_some() {
         return;
@@ -245,11 +274,9 @@ impl<'a> SignalCliBackend<'a> {
     /// Registration sniff on a freshly spawned jsonRpc child (plan U5, flow
     /// gap G1, #640): signal-cli exits within milliseconds when the account
     /// is not registered, so a child still alive after 500ms is treated as
-    /// linked. Byte-identical relocation of `run_main_flow`'s old inline
-    /// `wait_for_ready` + stderr debug log; only the *inference* moved here -
-    /// the raw process plumbing (`wait_for_ready`, stderr capture) stays on
-    /// [`SignalClient`]. This sniff can only distinguish "exited early" from
-    /// "still running", so it never reports [`LinkState::Corrupt`].
+    /// linked. [`early_exit_link_state`] judges one that exited. The raw
+    /// process plumbing (`wait_for_ready`, stderr capture) stays on
+    /// [`SignalClient`]. Never reports [`LinkState::Corrupt`].
     pub async fn startup_link_state(client: &mut SignalClient) -> LinkState {
         if client.wait_for_ready(Duration::from_millis(500)).await {
             LinkState::Linked
@@ -258,8 +285,28 @@ impl<'a> SignalCliBackend<'a> {
             debug_log::logf(format_args!(
                 "signal-cli exited early during startup, stderr: {stderr}"
             ));
-            LinkState::Unlinked
+            early_exit_link_state(&stderr)
         }
+    }
+}
+
+/// What it means that signal-cli exited right after its start, by its stderr.
+///
+/// Its account check needs the network, so offline it fails at once. It only
+/// runs for an account that is registered here, so that is no reason to link
+/// again: the app starts, and the reconnect supervisor takes over (#918).
+/// The check also fails when the phone has unlinked this device.
+fn early_exit_link_state(stderr: &str) -> LinkState {
+    const NEEDS_LINKING: [&str; 3] = [
+        "Authorization failed",
+        "relinking required",
+        "Account without ACI",
+    ];
+    let check_failed = stderr.contains("Error while checking account");
+    if check_failed && !NEEDS_LINKING.iter().any(|text| stderr.contains(text)) {
+        LinkState::Linked
+    } else {
+        LinkState::Unlinked
     }
 }
 
@@ -745,7 +792,11 @@ impl Backend for SignalCliBackend<'_> {
     }
 
     async fn startup(&mut self, app: &mut App) {
-        app.set_connected();
+        // signal-cli was started, but takes seconds to load the account and
+        // may exit at that. The reconnect supervisor marks it connected once
+        // it answers (#918).
+        app.pending.engine_start = Some(EngineStart::First);
+        app.status_message.clear();
 
         // Purge messages that expired while the app was closed
         app.sweep_expired_messages();
@@ -778,19 +829,26 @@ impl Backend for SignalCliBackend<'_> {
     }
 
     /// Attempt to respawn signal-cli and swap it in behind the existing `&mut`
-    /// borrow. Returns true on success. The previous client's child is already
-    /// dead (that is why we are reconnecting), so dropping it here is safe (#497).
-    async fn try_reconnect(&mut self, config: &Config) -> bool {
+    /// borrow. The previous client's child is already dead (that is why we are
+    /// reconnecting), so dropping it here is safe (#497).
+    async fn try_reconnect(&mut self, config: &Config) -> Result<(), String> {
         match SignalClient::spawn(config).await {
             Ok(client) => {
                 *self.client = client;
-                true
+                Ok(())
             }
             Err(e) => {
-                debug_log::logf(format_args!("reconnect spawn failed: {e}"));
-                false
+                debug_log::logf(format_args!("reconnect spawn failed: {e:#}"));
+                Err(format!(
+                    "{ENGINE_NAME} can't be started: {}",
+                    e.root_cause()
+                ))
             }
         }
+    }
+
+    fn has_answered(&self) -> bool {
+        self.client.has_answered()
     }
 
     async fn resync_after_reconnect(&mut self) {
@@ -960,6 +1018,125 @@ mod tests {
             "signal-cli killed by signal"
         );
         assert_eq!(disconnect_message("", None), "signal-cli disconnected");
+    }
+
+    /// #918: the reason is shown on screen, so it is the last line that says
+    /// something, without control characters or phone numbers.
+    #[test]
+    fn disconnect_message_shows_a_clean_meaningful_line() {
+        for (stderr, expected) in [
+            (
+                "Error while checking account +12025550100: Connection closed!\n\n",
+                "signal-cli: Error while checking account +1***...100: Connection closed!",
+            ),
+            (
+                "WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning\n\
+                 Config file is in use by another instance\n\
+                 INFO  Shutdown - bye\n",
+                "signal-cli: Config file is in use by another instance",
+            ),
+            (
+                "java.lang.IllegalStateException: broken store\n\
+                 \tat org.asamk.signal.App.init(App.java:1)\n\
+                 \t... 12 more\n",
+                "signal-cli: java.lang.IllegalStateException: broken store",
+            ),
+            ("\u{1b}]0;title\u{7}bad\r\n", "signal-cli: ]0;titlebad"),
+            // Nothing meaningful: the exit code says more.
+            (
+                "WARNING: A restricted method in java.lang.System has been called\n",
+                "signal-cli exited with code 3",
+            ),
+        ] {
+            assert_eq!(disconnect_message(stderr, Some(Some(3))), expected);
+        }
+    }
+
+    /// #918: the process was started, but may still exit at its account check.
+    #[tokio::test]
+    async fn startup_waits_for_an_answer_before_calling_it_connected() {
+        let config_path = crate::test_support::test_tempdir().join("config.toml");
+        let db = Database::open_in_memory().unwrap();
+        let mut app = App::new("+10000000000".to_string(), db, &config_path);
+        let (mut client, mut wire) = SignalClient::for_test("+10000000000");
+        let mut backend = SignalCliBackend::new(&mut client);
+
+        backend.startup(&mut app).await;
+
+        assert!(!app.connected);
+        assert_eq!(app.pending.engine_start, Some(EngineStart::First));
+        assert_eq!(app.connection_error, None);
+        assert_eq!(app.status_message, "", "no notice either");
+        assert!(methods(&mut wire).contains(&"listContacts".to_string()));
+    }
+
+    /// #918: typed while signal-cli is down. The in-flight sends were failed
+    /// when it exited; nothing would ever fail one that is added later.
+    #[tokio::test]
+    async fn a_message_sent_while_signal_cli_is_down_fails_at_once() {
+        let mut app = test_app();
+        let alice = "+15550001111";
+        app.store
+            .get_or_create_conversation(alice, "Alice", false, &app.db);
+        app.active_conversation = Some(alice.to_string());
+        app.input.buffer = "hello?".to_string();
+        let req = app.handle_input().expect("a send");
+        let (mut client, _wire) = SignalClient::for_test("+10000000000");
+        client.end_for_test();
+        let mut backend = SignalCliBackend::new(&mut client);
+
+        backend.dispatch(&mut app, req).await;
+
+        let message = &app.store.conversations[alice].messages[0];
+        assert_eq!(message.status, Some(MessageStatus::Failed));
+        assert!(app.pending.sends.is_empty());
+        assert_eq!(app.status_message, "send error: signal-cli is not running");
+    }
+
+    /// #918: why it can't be started, short enough for the status bar.
+    #[tokio::test]
+    async fn a_missing_signal_cli_is_named_as_the_reason() {
+        let missing = crate::test_support::test_tempdir().join("signal-cli");
+        let config = Config {
+            signal_cli_path: missing.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let (mut client, _wire) = SignalClient::for_test("+10000000000");
+        let mut backend = SignalCliBackend::new(&mut client);
+        let reason = backend.try_reconnect(&config).await.unwrap_err();
+        assert!(
+            reason.starts_with("signal-cli can't be started: "),
+            "{reason}"
+        );
+        assert!(!reason.contains(&config.signal_cli_path), "{reason}");
+    }
+
+    /// #918: the account check needs the network, and only runs for an account
+    /// that is linked here. So offline is no reason to link again.
+    #[test]
+    fn an_early_exit_means_unlinked_unless_only_the_account_check_failed() {
+        for (stderr, expected) in [
+            (
+                "Error while checking account +12025550100: chat.signal.org",
+                LinkState::Linked,
+            ),
+            (
+                "Error while checking account +12025550100: [401] Authorization failed!",
+                LinkState::Unlinked,
+            ),
+            (
+                "Error while checking account +12025550100: Missing PNI identity key, relinking required",
+                LinkState::Unlinked,
+            ),
+            (
+                "Error while checking account +12025550100: Account without ACI",
+                LinkState::Unlinked,
+            ),
+            ("User +12025550100 is not registered.", LinkState::Unlinked),
+            ("", LinkState::Unlinked),
+        ] {
+            assert_eq!(early_exit_link_state(stderr), expected, "{stderr}");
+        }
     }
 
     /// Mocked-probe mapping (plan U5 test scenarios): `link_state()`
@@ -1426,6 +1603,107 @@ mod tests {
         answer_912(&backend, &mut app, &line, Some("boom"));
 
         assert_own_vote_912(&app, &path, ALICE_912, Some(&[2]));
+    }
+
+    /// #918: signal-cli has exited, but its stdin still takes lines. With a
+    /// vote `in_flight`, neither may stay.
+    #[rstest]
+    #[tokio::test]
+    async fn a_vote_cast_while_signal_cli_is_down_is_undone(
+        #[values(false, true)] in_flight: bool,
+    ) {
+        let path = db_path_912();
+        let mut app = app_at_912(&path);
+        seed_poll_912(&mut app, ALICE_912, ALICE_912);
+        let (mut client, mut wire) = SignalClient::for_test(ME_912);
+        let mut backend = SignalCliBackend::new(&mut client);
+        if in_flight {
+            vote_912(&mut backend, &mut wire, &mut app, ALICE_912, &[1]).await;
+        }
+        backend.client.end_for_test();
+
+        let req = pick_912(&mut app, ALICE_912, &[2]).unwrap();
+        backend.dispatch(&mut app, req).await;
+        assert_eq!(
+            app.status_message,
+            "Vote not sent, so it was undone: signal-cli is not running"
+        );
+        let shown: Option<&[i64]> = in_flight.then_some(&[1]);
+        assert_own_vote_912(&app, &path, ALICE_912, shown);
+
+        for event in backend.client.exit_for_test() {
+            app.handle_signal_event(event);
+        }
+        assert_own_vote_912(&app, &path, ALICE_912, None);
+        assert!(app.pending.undos.is_empty());
+    }
+
+    /// An executable that stands in for signal-cli.
+    #[cfg(unix)]
+    fn script(body: &str) -> Config {
+        use std::os::unix::fs::PermissionsExt;
+        let path = crate::test_support::test_tempdir().join("signal-cli");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Config {
+            signal_cli_path: path.to_string_lossy().into_owned(),
+            ..Default::default()
+        }
+    }
+
+    /// `try_reconnect`, again if another test is just starting a process: that
+    /// one can briefly hold our script open for writing ("text file busy").
+    #[cfg(unix)]
+    async fn reconnect_to(backend: &mut SignalCliBackend<'_>, config: &Config) {
+        for _ in 0..100 {
+            match backend.try_reconnect(config).await {
+                Ok(()) => return,
+                Err(e) if e.contains("busy") => tokio::time::sleep(Duration::from_millis(20)).await,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        panic!("still busy");
+    }
+
+    /// #918: a vote for the restarted signal-cli, which takes the request and
+    /// then answers it or exits.
+    #[cfg(unix)]
+    #[rstest]
+    #[case::answers(
+        r#"read -r line
+        id=${line#*'"id":"'}
+        echo "{\"jsonrpc\":\"2.0\",\"result\":{},\"id\":\"${id%%'"'*}\"}"
+        read -r line"#,
+        Some(1)
+    )]
+    #[case::exits("read -r line; exit 3", None)]
+    #[tokio::test]
+    async fn a_vote_cast_while_signal_cli_restarts_is_sent_or_undone(
+        #[case] signal_cli: &str,
+        #[case] expected: Option<i64>,
+    ) {
+        let path = db_path_912();
+        let mut app = app_at_912(&path);
+        seed_poll_912(&mut app, ALICE_912, ALICE_912);
+        let (mut client, _wire) = SignalClient::for_test(ME_912);
+        client.end_for_test();
+        let mut backend = SignalCliBackend::new(&mut client);
+        reconnect_to(&mut backend, &script(signal_cli)).await;
+
+        assert!(!backend.has_answered());
+        let req = pick_912(&mut app, ALICE_912, &[1]).unwrap();
+        backend.dispatch(&mut app, req).await;
+        assert_own_vote_912(&app, &path, ALICE_912, Some(&[1]));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !app.pending.undos.is_empty() {
+            assert!(Instant::now() < deadline, "the vote was never settled");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            backend.drain_events(&mut app);
+        }
+        assert_eq!(backend.has_answered(), expected.is_some());
+        let expected = expected.as_ref().map(std::slice::from_ref);
+        assert_own_vote_912(&app, &path, ALICE_912, expected);
     }
 
     #[rstest]

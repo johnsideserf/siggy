@@ -92,6 +92,33 @@ pub fn mask_phone(phone: &str) -> String {
     }
 }
 
+/// Mask every phone number inside `text`, in the same form as [`mask_phone`]
+/// but in any log mode: for text that is shown on screen.
+pub fn mask_phones_in(text: &str) -> String {
+    // Shorter runs of digits are something else, e.g. a "+0200" time zone.
+    const MIN_DIGITS: usize = 7;
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(plus) = rest.find('+') {
+        let (before, from_plus) = rest.split_at(plus);
+        out.push_str(before);
+        let digits = from_plus[1..]
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(from_plus.len() - 1);
+        let (candidate, after) = from_plus.split_at(1 + digits);
+        if digits >= MIN_DIGITS {
+            out.push_str(&candidate[..2]);
+            out.push_str("***...");
+            out.push_str(&candidate[candidate.len() - 3..]);
+        } else {
+            out.push_str(candidate);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Summarize a message body for redacted logging: "hello world" → "[msg: 11 chars]"
 pub fn mask_body(body: &str) -> String {
     if !redact() {
@@ -156,7 +183,28 @@ pub fn warnf(args: std::fmt::Arguments<'_>) {
 
 #[cfg(test)]
 mod tests {
-    use super::strip_control_chars;
+    use super::{mask_phones_in, strip_control_chars};
+
+    #[test]
+    fn masks_phone_numbers_inside_text() {
+        for (text, masked) in [
+            (
+                "User +12025550100 is not registered.",
+                "User +1***...100 is not registered.",
+            ),
+            ("+12025550100", "+1***...100"),
+            ("é+12025550100/+12025550101é", "é+1***...100/+1***...101é"),
+            // Not phone numbers.
+            (
+                "retry in +100 ms, 2025-01-01T10:00+0200",
+                "retry in +100 ms, 2025-01-01T10:00+0200",
+            ),
+            ("1 + 1 = 2 +", "1 + 1 = 2 +"),
+            ("", ""),
+        ] {
+            assert_eq!(mask_phones_in(text), masked);
+        }
+    }
 
     #[test]
     fn strips_escape_and_control_chars() {

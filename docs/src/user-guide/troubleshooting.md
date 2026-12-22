@@ -54,6 +54,27 @@ the install script uses the native signal-cli build which does not require Java.
    signal-cli -a +15551234567 receive
    ```
 
+## Status bar says "reconnecting" or "signal-cli stopped"
+
+**Symptom:** the status bar shows `error:` with a reason and
+`signal-cli stopped; retrying in 8s (4/6)` or `retrying every minute`.
+
+**Why:** signal-cli has exited. It needs the network to start, so this is normal
+while you are offline. siggy starts it again by itself: a few times quickly,
+then every minute for as long as siggy runs. It shows `connected` again once
+signal-cli answers, and then reloads your contacts and groups.
+
+**Fix:**
+
+1. If you are offline, just wait. There is no need to restart siggy.
+2. Otherwise the reason after `error:` says what is wrong. If signal-cli can't
+   be started at all, check `signal_cli_path` in your config.
+3. If the reason says the account is not registered or the authorization
+   failed, the device was unlinked. Run `siggy --setup` to link it again.
+
+Messages and votes that signal-cli did not take are marked as failed or undone.
+siggy does not send them later by itself.
+
 ## Messages from other devices aren't syncing
 
 **Symptom:** messages you send or receive on your phone (or another linked

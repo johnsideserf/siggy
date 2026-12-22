@@ -7695,6 +7695,20 @@ fn end_sync_respects_user_scroll(mut app: App) {
     assert_eq!(app.scroll.offset, 15);
 }
 
+/// #918: a sync that ends while signal-cli is being restarted keeps the
+/// notice that says so.
+#[rstest]
+fn end_sync_keeps_the_reconnect_notice(mut app: App) {
+    let notice = "signal-cli stopped; retrying in 8s (4/6)";
+    app.sync.active = true;
+    app.connected = false;
+    app.connection_error = Some("signal-cli: no network".to_string());
+    app.status_message = notice.to_string();
+    app.end_sync();
+    assert!(!app.sync.active);
+    assert_eq!(app.status_message, notice);
+}
+
 #[rstest]
 fn end_sync_no_bell_when_no_suppressed(mut app: App) {
     app.sync.active = true;

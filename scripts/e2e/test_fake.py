@@ -251,6 +251,28 @@ class Fake(unittest.TestCase):
         self.assertEqual(fake.process.stderr.read(), "Connection closed!\n")
         fake.close()
 
+    def test_fails_its_account_check_a_number_of_times(self):
+        failure = {"code": 3, "stderr": "Connection closed!", "after": 0.1, "times": 2}
+        fake = self.start(exit_on_start=failure)
+        fake.process.stdin.write('{"jsonrpc":"2.0","method":"listGroups","id":"1"}\n')
+        fake.process.stdin.flush()
+        self.assertEqual(fake.process.wait(WAIT), 3)
+        fake.close()
+        for code in (3, 0):
+            again = Process(fake.directory)
+            if code == 0:
+                self.assertIn("result", again.call("listGroups"))
+            else:
+                again.process.wait(WAIT)
+            again.close()
+            self.assertEqual(again.process.returncode, code)
+        with open(os.path.join(fake.directory, "rpc.jsonl"), encoding="utf-8") as file:
+            events = [json.loads(line)["event"] for line in file]
+        # The first two starts read nothing, although a request was waiting.
+        self.assertEqual(
+            events, ["start", "exit", "start", "exit", "start", "request", "reply", "exit"]
+        )
+
     def test_exits_with_siggy(self):
         fake = self.start()
         fake.call("listGroups")

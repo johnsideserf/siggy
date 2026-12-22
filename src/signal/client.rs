@@ -10,6 +10,7 @@
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -27,6 +28,10 @@ use crate::signal::types::*;
 /// Maximum age for pending RPC entries before they are considered stale.
 const PENDING_REQUEST_TTL: Duration = Duration::from_secs(60);
 
+/// Longest wait for the end of stderr after stdout has ended. Both end with
+/// the process, unless a child of signal-cli keeps stderr open.
+const STDERR_GRACE: Duration = Duration::from_millis(500);
+
 // Compiled but unused under the native feature: see the impl note below.
 #[cfg_attr(feature = "native-backend", allow(dead_code))]
 pub struct SignalClient {
@@ -36,6 +41,10 @@ pub struct SignalClient {
     account: String,
     pending_requests: Arc<Mutex<HashMap<String, (String, Instant)>>>,
     stderr_buffer: Arc<Mutex<String>>,
+    /// signal-cli has answered a request or delivered an event (#918).
+    answered: Arc<AtomicBool>,
+    /// signal-cli's stdout has ended: nothing sent from now on is answered.
+    ended: Arc<AtomicBool>,
 }
 
 // Under the native feature the signal-cli adapter and the signal-cli
@@ -73,13 +82,40 @@ impl SignalClient {
         let pending_requests: Arc<Mutex<HashMap<String, (String, Instant)>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let pending_clone = Arc::clone(&pending_requests);
+        let answered = Arc::new(AtomicBool::new(false));
+        let ended = Arc::new(AtomicBool::new(false));
+
+        // Stderr reader task — capture signal-cli error output
+        let stderr_buffer: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let stderr_clone = Arc::clone(&stderr_buffer);
+        let stderr_task = tokio::spawn(async move {
+            let reader = BufReader::new(stderr);
+            let mut lines = reader.lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                crate::debug_log::logf(format_args!("signal-cli stderr: {line}"));
+                if let Ok(mut buf) = stderr_clone.lock() {
+                    if !buf.is_empty() {
+                        buf.push('\n');
+                    }
+                    buf.push_str(&line);
+                    if buf.len() > MAX_STDERR_LEN {
+                        let drain_to = buf.len() - MAX_STDERR_LEN / 2;
+                        buf.drain(..drain_to);
+                    }
+                }
+            }
+        });
 
         // Stdout reader task — parse JSON-RPC messages from signal-cli
+        let (answered_flag, ended_flag) = (Arc::clone(&answered), Arc::clone(&ended));
         tokio::spawn(async move {
             let reader = BufReader::new(stdout);
             let mut lines = reader.lines();
 
             while let Ok(Some(line)) = lines.next_line().await {
+                if !answered_flag.load(Ordering::SeqCst) && shows_running(&line, &pending_clone) {
+                    answered_flag.store(true, Ordering::SeqCst);
+                }
                 let Some(event) = handle_stdout_line(&line, &pending_clone, &download_dir) else {
                     continue;
                 };
@@ -97,12 +133,17 @@ impl SignalClient {
 
             // stdout hit EOF: signal-cli exited. Fail any in-flight sends so their
             // local messages leave the Sending state, then emit an explicit
-            // Disconnected before the channel closes (#497).
+            // Disconnected before the channel closes (#497). `ended` comes
+            // first: a request registered after the drain is refused by
+            // send_rpc instead of waiting forever (#918).
+            ended_flag.store(true, Ordering::SeqCst);
             for event in drain_pending_as_failures(&pending_clone) {
                 if event_tx.send(event).await.is_err() {
                     return;
                 }
             }
+            // The reason for the exit is on stderr; give it time to be read.
+            let _ = tokio::time::timeout(STDERR_GRACE, stderr_task).await;
             let _ = event_tx.send(SignalEvent::Disconnected).await;
         });
 
@@ -122,27 +163,6 @@ impl SignalClient {
             }
         });
 
-        // Stderr reader task — capture signal-cli error output
-        let stderr_buffer: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
-        let stderr_clone = Arc::clone(&stderr_buffer);
-        tokio::spawn(async move {
-            let reader = BufReader::new(stderr);
-            let mut lines = reader.lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                crate::debug_log::logf(format_args!("signal-cli stderr: {line}"));
-                if let Ok(mut buf) = stderr_clone.lock() {
-                    if !buf.is_empty() {
-                        buf.push('\n');
-                    }
-                    buf.push_str(&line);
-                    if buf.len() > MAX_STDERR_LEN {
-                        let drain_to = buf.len() - MAX_STDERR_LEN / 2;
-                        buf.drain(..drain_to);
-                    }
-                }
-            }
-        });
-
         Ok(Self {
             child,
             stdin_tx,
@@ -150,7 +170,17 @@ impl SignalClient {
             account: config.account.clone(),
             pending_requests,
             stderr_buffer,
+            answered,
+            ended,
         })
+    }
+
+    /// Whether this process has shown that it works. signal-cli checks the
+    /// account, over the network, before it reads requests or receives
+    /// messages, and exits if that fails. So a started process proves
+    /// nothing, but any reply or notification does (#918).
+    pub fn has_answered(&self) -> bool {
+        self.answered.load(Ordering::SeqCst)
     }
 
     /// Set the target field on params for recipient/groupId based on is_group.
@@ -170,8 +200,25 @@ impl SignalClient {
     /// rpc id with `method` so the stdout reader can correlate the response.
     /// Returns the rpc id so callers that need to track the send (send_message,
     /// send_edit_message) can correlate the result.
+    ///
+    /// Fails if signal-cli has exited. The check comes after registering, so
+    /// a request is either refused here or settled by the reader: answered,
+    /// or failed by its last drain. Never both.
     async fn send_rpc(&self, method: &str, params: serde_json::Value) -> Result<String> {
-        send_rpc_impl(&self.stdin_tx, &self.pending_requests, method, params).await
+        let id = send_rpc_impl(&self.stdin_tx, &self.pending_requests, method, params).await;
+        if self.ended.load(Ordering::SeqCst) {
+            let settled = id.as_ref().is_ok_and(|id| {
+                self.pending_requests
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(id)
+                    .is_none()
+            });
+            if !settled {
+                anyhow::bail!("signal-cli is not running");
+            }
+        }
+        id
     }
 
     /// Whether the RPC `id` still awaits signal-cli's reply. False once the
@@ -666,11 +713,16 @@ impl SignalClient {
 
     /// Wait up to `timeout` for signal-cli to either stay alive (ready) or exit early
     /// (likely unregistered). Returns `true` if the process is still running, `false`
-    /// if it exited during the window.
+    /// if it exited during the window; its stderr has then been read.
     pub async fn wait_for_ready(&mut self, timeout: Duration) -> bool {
         let start = Instant::now();
         while start.elapsed() < timeout {
             if self.try_child_exit().is_some() {
+                // The reader ends the channel once stderr has been read.
+                let exited = Instant::now();
+                while !self.event_rx.is_closed() && exited.elapsed() < 2 * STDERR_GRACE {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
                 return false;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -797,6 +849,21 @@ fn drain_pending_as_failures(
             }
         })
         .collect()
+}
+
+/// Whether a stdout line shows that signal-cli is up: a notification, or a
+/// reply (an error reply too) to one of the `pending` requests.
+fn shows_running(line: &str, pending: &Mutex<HashMap<String, (String, Instant)>>) -> bool {
+    let Ok(resp) = serde_json::from_str::<JsonRpcResponse>(line) else {
+        return false;
+    };
+    resp.method.is_some()
+        || resp.id.is_some_and(|id| {
+            pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&id)
+        })
 }
 
 /// Parse one JSON-RPC line from signal-cli's stdout into an optional event.
@@ -940,6 +1007,12 @@ impl SignalClient {
     pub(crate) fn exit_for_test(&self) -> Vec<SignalEvent> {
         drain_pending_as_failures(&self.pending_requests)
     }
+
+    /// Test seam: signal-cli has exited.
+    pub(crate) fn end_for_test(&self) {
+        self.ended.store(true, Ordering::SeqCst);
+    }
+
     /// Test seam: a client whose JSON-RPC lines land on the returned
     /// receiver instead of a signal-cli stdin, so adapter tests can assert
     /// what goes on the wire. The child is a copy of the test binary that
@@ -962,6 +1035,8 @@ impl SignalClient {
             account: account.to_string(),
             pending_requests: Arc::new(Mutex::new(HashMap::new())),
             stderr_buffer: Arc::new(Mutex::new(String::new())),
+            answered: Arc::default(),
+            ended: Arc::default(),
         };
         (client, stdin_rx)
     }
@@ -1065,6 +1140,29 @@ mod tests {
         );
     }
 
+    /// #918: signal-cli exits while a request is on its way to stdin. If the
+    /// reader has settled it by then, an event says how it ended, and
+    /// refusing it as well would report it twice.
+    #[cfg(feature = "signal-cli-backend")]
+    #[tokio::test]
+    async fn a_request_is_settled_once_when_signal_cli_exits() {
+        let (client, mut wire) = SignalClient::for_test("+10000000000");
+        for _ in 0..64 {
+            client.stdin_tx.send(String::new()).await.unwrap(); // stdin is full
+        }
+        let exit = async {
+            tokio::task::yield_now().await;
+            client.end_for_test();
+            let events = client.exit_for_test();
+            wire.recv().await.unwrap(); // the request fits now
+            events
+        };
+        let vote = client.send_poll_vote("+12025550101", false, "+12025550101", 1, &[0], 1);
+        let (sent, events) = tokio::join!(vote, exit);
+        assert_eq!(events.len(), 1, "the reader settled it");
+        assert!(sent.is_ok(), "{sent:?}");
+    }
+
     /// REL-002 regression: a poisoned mutex used to silently drop the
     /// pending-requests insert (the `if let Ok(...)` arm just skipped on Err),
     /// orphaning the in-flight request. We now recover from the poison and
@@ -1100,6 +1198,40 @@ mod tests {
 
     fn pending_map() -> Mutex<HashMap<String, (String, Instant)>> {
         Mutex::new(HashMap::new())
+    }
+
+    /// #918: what counts as proof that signal-cli is up.
+    #[test]
+    fn a_reply_to_us_or_a_notification_shows_that_signal_cli_runs() {
+        let pending = pending_map();
+        pending.lock().unwrap().insert(
+            "ours".to_string(),
+            ("listContacts".to_string(), Instant::now()),
+        );
+        for (line, expected) in [
+            (r#"{"jsonrpc":"2.0","result":[],"id":"ours"}"#, true),
+            (
+                r#"{"jsonrpc":"2.0","error":{"code":-3,"message":"no net","data":null},"id":"ours"}"#,
+                true,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{}}}"#,
+                true,
+            ),
+            (r#"{"jsonrpc":"2.0","result":[],"id":"other"}"#, false),
+            (
+                r#"{"jsonrpc":"2.0","error":{"code":-32700,"message":"parse","data":null},"id":null}"#,
+                false,
+            ),
+            ("Picked up JAVA_TOOL_OPTIONS: -Xmx256m", false),
+            ("", false),
+        ] {
+            assert_eq!(shows_running(line, &pending), expected, "{line}");
+        }
+        assert!(
+            pending.lock().unwrap().contains_key("ours"),
+            "only looks, the reply is still to be handled"
+        );
     }
 
     #[test]

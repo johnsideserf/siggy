@@ -16,12 +16,15 @@ use ratatui::{
 };
 
 use crate::app::{App, InputMode};
+use crate::domain::EngineStart;
 
 pub(super) fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect, sidebar_auto_hidden: bool) {
     let theme = &app.theme;
 
-    // Sync progress indicator (overrides normal status bar)
-    if app.sync.active && app.sync.message_count > 0 {
+    // Sync progress indicator (overrides normal status bar, except when the
+    // engine is down or not up again yet, #918)
+    let stopped = app.connection_error.is_some() || app.pending.engine_start.is_some();
+    if app.sync.active && app.sync.message_count > 0 && !stopped {
         let bar = Line::from(vec![
             Span::styled(
                 " Syncing... ",
@@ -69,20 +72,40 @@ pub(super) fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect, sidebar_
     }
     segments.push(Span::styled("│ ", Style::default().fg(theme.fg_muted)));
 
+    // Transient notice (#643 Tier-3 finding): status_message stopped
+    // rendering when this bar became composed segments (b1a120a), making
+    // every capability/error copy write-only. Ambient lines (the
+    // AMBIENT_STATUS_PREFIX family update_status writes) stay hidden -
+    // the bar already renders that content via its own segments; anything
+    // else is a notice.
+    let notice = Some(app.status_message.as_str())
+        .filter(|s| !s.is_empty() && !s.starts_with(crate::app::AMBIENT_STATUS_PREFIX));
+
     // Connection status dot
     if let Some(ref err) = app.connection_error {
-        segments.push(Span::styled(" ● ", Style::default().fg(theme.error)));
-        let display: String = err.chars().take(60).collect();
+        segments.push(Span::styled(" ● error: ", Style::default().fg(theme.error)));
+        // The notice after it says what happens next or what to do, so a
+        // long reason makes room for it (#918).
+        let notice_width = notice.map_or(0, |n| n.chars().count() + 3);
+        let used: usize = segments.iter().map(Span::width).sum();
+        let room = usize::from(area.width).saturating_sub(used + notice_width);
         segments.push(Span::styled(
-            format!("error: {display}"),
+            super::truncate(err, room.clamp(10, 60)),
             Style::default().fg(theme.error),
         ));
-    } else if app.connected {
-        segments.push(Span::styled(" ● ", Style::default().fg(theme.success)));
-        segments.push(Span::styled(
-            "connected",
-            Style::default().fg(theme.statusbar_fg),
-        ));
+    } else if app.connected || app.pending.engine_start.is_some() {
+        // Started but not answered yet is not an error, and not a connection
+        // either (#918).
+        let (color, label) = match app.pending.engine_start {
+            Some(EngineStart::First) => (theme.warning, "connecting".to_string()),
+            Some(EngineStart::Retry { attempt, max }) => {
+                (theme.warning, format!("reconnecting ({attempt}/{max})"))
+            }
+            Some(EngineStart::SlowRetry) => (theme.warning, "reconnecting".to_string()),
+            None => (theme.success, "connected".to_string()),
+        };
+        segments.push(Span::styled(" ● ", Style::default().fg(color)));
+        segments.push(Span::styled(label, Style::default().fg(theme.statusbar_fg)));
         if app.incognito {
             segments.push(Span::styled(" │ ", Style::default().fg(theme.fg_muted)));
             segments.push(Span::styled(
@@ -100,20 +123,10 @@ pub(super) fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect, sidebar_
         ));
     }
 
-    // Transient notice (#643 Tier-3 finding): status_message stopped
-    // rendering when this bar became composed segments (b1a120a), making
-    // every capability/error copy write-only. Ambient lines (the
-    // AMBIENT_STATUS_PREFIX family update_status writes) stay hidden -
-    // the bar already renders that content via its own segments; anything
-    // else is a notice.
-    if !app.status_message.is_empty()
-        && !app
-            .status_message
-            .starts_with(crate::app::AMBIENT_STATUS_PREFIX)
-    {
+    if let Some(notice) = notice {
         segments.push(Span::styled(" │ ", Style::default().fg(theme.fg_muted)));
         segments.push(Span::styled(
-            app.status_message.clone(),
+            notice,
             Style::default()
                 .fg(theme.warning)
                 .add_modifier(Modifier::BOLD),

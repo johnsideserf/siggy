@@ -492,7 +492,7 @@ mod snapshot_tests {
     use super::*;
     use crate::app::{App, InputMode, PinPending};
     use crate::db::Database;
-    use crate::domain::EmojiPickerSource;
+    use crate::domain::{EmojiPickerSource, EngineStart};
     use crate::image_render::ImageProtocol;
     use chrono::NaiveDate;
     use ratatui::{Terminal, backend::TestBackend};
@@ -582,6 +582,64 @@ mod snapshot_tests {
             !output.contains("connected | "),
             "ambient status must not render as a notice"
         );
+    }
+
+    /// #918: a started signal-cli that hasn't answered is neither connected
+    /// nor an error.
+    #[rstest]
+    #[case(EngineStart::First, "● connecting │")]
+    #[case(EngineStart::Retry { attempt: 2, max: 6 }, "● reconnecting (2/6) │")]
+    #[case(EngineStart::SlowRetry, "● reconnecting │")]
+    fn status_bar_shows_an_engine_start(#[case] start: EngineStart, #[case] expected: &str) {
+        let mut app = demo_app();
+        app.connected = false;
+        app.pending.engine_start = Some(start);
+        app.update_status();
+        let output = render_to_string(&mut app, 100, 30);
+        assert!(output.contains(expected), "{output}");
+        assert!(!output.contains("connected") && !output.contains("error"));
+    }
+
+    /// #918: signal-cli can stop during the initial sync.
+    #[rstest]
+    #[case(None, None, "Syncing... ")]
+    #[case(
+        Some("signal-cli: no network"),
+        None,
+        "● error: signal-cli: no network"
+    )]
+    #[case(None, Some(EngineStart::SlowRetry), "● reconnecting │")]
+    fn status_bar_shows_a_stop_during_sync(
+        #[case] error: Option<&str>,
+        #[case] start: Option<EngineStart>,
+        #[case] expected: &str,
+    ) {
+        let mut app = demo_app();
+        app.sync.active = true;
+        app.sync.message_count = 3;
+        app.connected = error.is_none() && start.is_none();
+        app.connection_error = error.map(str::to_string);
+        app.pending.engine_start = start;
+        let output = render_to_string(&mut app, 100, 30);
+        assert!(output.contains(expected), "{output}");
+    }
+
+    /// #918: a long reason must not push off the screen what siggy does
+    /// about it.
+    #[rstest]
+    #[case(110, "error: signal-cli: Error while checking account +1… │")]
+    #[case(80, "error: signal-cli: E… │")]
+    fn status_bar_fits_the_reason_and_the_notice(#[case] width: u16, #[case] expected: &str) {
+        let mut app = demo_app();
+        app.connected = false;
+        app.connection_error = Some(
+            "signal-cli: Error while checking account +1***...100: Connection closed!".to_string(),
+        );
+        app.status_message = "signal-cli stopped; retrying every minute".to_string();
+        let output = render_to_string(&mut app, width, 30);
+        let bar = output.lines().last().unwrap();
+        assert!(bar.contains(expected), "{bar}");
+        assert!(bar.contains(&app.status_message), "{bar}");
     }
 
     #[test]

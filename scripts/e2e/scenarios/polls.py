@@ -49,6 +49,33 @@ def _vote(t, *keys):
     t.press("Enter")
 
 
+def vote_while_signal_cli_is_down(t):
+    """A vote that signal-cli never takes is undone; a later one counts."""
+    votes = "SELECT option_indexes FROM poll_votes WHERE poll_timestamp = ?"
+    t.start()
+    t.open_chat(CLUB)
+    asked = t.timestamp()
+    t.receive(message(ALICE, asked, group=CLUB, **poll_create("Pizza night?", "Friday", "Saturday")))
+    t.sees("Pizza night?", "Friday", "Saturday")
+    t.normal_mode()
+    t.signal_cli_exits_on_start(after=2.5, stderr="Connection closed!", times=2)
+    t.kill_signal_cli(stderr="Connection closed!")
+    t.sees("● reconnecting (1/6)")
+    _vote(t, "Space")
+    t.stored([("[0]",)], votes, asked)
+    t.sees("retrying in 2s (2/6)")
+    t.stored([], votes, asked)
+    t.sees("retrying in 4s (3/6)")
+    _vote(t, "Space")
+    t.sees("Vote not sent, so it was undone: signal-cli is not running")
+    t.stored([], votes, asked)
+    t.sees("● connected")
+    _vote(t, "j", "Space")
+    t.delivered("sendPollVote", pollTimestamp=asked, option=[1])
+    t.stored([("[1]",)], votes, asked)
+    assert len(t.rpc("request", "sendPollVote")) == 1
+
+
 def failed_vote_on_received_poll(t):
     """A changed vote counts up; one that fails puts the previous one back."""
     votes = "SELECT option_indexes FROM poll_votes WHERE poll_timestamp = ?"

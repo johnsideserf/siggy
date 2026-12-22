@@ -700,8 +700,8 @@ impl Backend for NativeBackend {
         false
     }
 
-    async fn try_reconnect(&mut self, _config: &Config) -> bool {
-        false
+    async fn try_reconnect(&mut self, _config: &Config) -> Result<(), String> {
+        Err("the native engine reconnects by itself".to_string())
     }
 
     async fn resync_after_reconnect(&mut self) {}
