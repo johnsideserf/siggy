@@ -906,6 +906,9 @@ mod tests {
     #[case::remote_delete_group(
         r#""dataMessage":{"timestamp":1700000200000,"expiresInSeconds":0,"viewOnce":false,"remoteDelete":{"targetTimestamp":1700000010000,"timestamp":1700000010000},"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":7,"type":"DELIVER"}}"#
     )]
+    #[case::admin_delete_group(
+        r#""dataMessage":{"timestamp":1700000200000,"expiresInSeconds":0,"viewOnce":false,"adminDelete":{"targetAuthor":"+15551234567","targetAuthorNumber":"+15551234567","targetAuthorUuid":null,"targetTimestamp":1700000010000,"targetSentTimestamp":1700000010000},"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":7,"type":"DELIVER"}}"#
+    )]
     #[case::pin_1to1(
         r#""dataMessage":{"timestamp":1700000200000,"expiresInSeconds":0,"viewOnce":false,"pinMessage":{"targetAuthor":"+15551234567","targetAuthorNumber":"+15551234567","targetAuthorUuid":null,"targetSentTimestamp":1700000010000,"pinDurationSeconds":0}}"#
     )]
@@ -938,6 +941,48 @@ mod tests {
     fn no_sender_event_is_dropped(#[case] payload: &str) {
         let event = parse_signal_event(&no_sender_frame(payload), std::path::Path::new("/tmp"));
         assert!(event.is_none(), "expected no event, got {event:?}");
+    }
+
+    /// Our own admin delete from another device names its author by uuid
+    /// when no number is known. Outside a group, or with no author, there is
+    /// nothing to delete, and no empty message either (#921).
+    #[test]
+    fn admin_delete_needs_a_group_and_an_author() {
+        let parse = |group: serde_json::Value, uuid: serde_json::Value| {
+            let resp = make_resp(json!({
+                "envelope": {
+                    "source": "+15550000000", "sourceNumber": "+15550000000",
+                    "timestamp": 1700000200000_i64,
+                    "syncMessage": { "sentMessage": {
+                        "destination": null,
+                        "timestamp": 1700000200000_i64,
+                        "message": null,
+                        "groupInfo": group,
+                        "adminDelete": {
+                            "targetAuthorNumber": null,
+                            "targetAuthorUuid": uuid,
+                            "targetTimestamp": 1700000010000_i64
+                        }
+                    }}
+                }
+            }));
+            parse_signal_event(&resp, std::path::Path::new("/tmp"))
+        };
+        let group = json!({ "groupId": "dGVzdGdyb3VwaWQ=", "type": "DELIVER" });
+        match parse(group.clone(), json!("author-uuid")) {
+            Some(SignalEvent::RemoteDeleteReceived {
+                conv_id,
+                sender,
+                target_timestamp,
+            }) => {
+                assert_eq!(conv_id, "dGVzdGdyb3VwaWQ=");
+                assert_eq!(sender, "author-uuid");
+                assert_eq!(target_timestamp, 1700000010000);
+            }
+            other => panic!("Expected RemoteDeleteReceived, got {other:?}"),
+        }
+        assert!(parse(group, json!(null)).is_none());
+        assert!(parse(json!(null), json!("author-uuid")).is_none());
     }
 
     /// Empty-string ids name nobody either.
