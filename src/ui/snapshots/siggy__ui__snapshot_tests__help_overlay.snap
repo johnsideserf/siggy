@@ -19,7 +19,7 @@ expression: output
                │  /clearcache             Delete cached image thumbnails            │et.example.com│
                │  /lock                   Lock the session                          │              │
                │  /lock-reset             Change the lock passphrase                │y…            │
-               │  /quit                   Exit siggy                                │              │
+               │  /quit, /exit            Exit siggy                                │              │
                │                                                                    │              │
                │  Shortcuts                                                         │              │
                │  Ctrl+p                  Command palette                           │              │

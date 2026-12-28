@@ -37,7 +37,7 @@ All commands start with `/`. Type `/` in Insert mode to open the autocomplete po
 | `/lock` | | | Lock the session |
 | `/lock-reset` | | | Change the lock passphrase (needs current passphrase) |
 | `/help` | `/h` | | Show help overlay |
-| `/quit` | `/q` | | Exit siggy |
+| `/quit` | `/q`, `/exit` | | Exit siggy |
 
 ## Autocomplete
 

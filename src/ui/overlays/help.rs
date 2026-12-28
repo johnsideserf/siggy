@@ -47,7 +47,7 @@ pub(in crate::ui) fn draw_help(frame: &mut Frame, app: &mut App, area: Rect) {
         ("/clearcache", "Delete cached image thumbnails"),
         ("/lock", "Lock the session"),
         ("/lock-reset", "Change the lock passphrase"),
-        ("/quit", "Exit siggy"),
+        ("/quit, /exit", "Exit siggy"),
     ];
 
     // Dynamic shortcuts from active keybindings. Unbound actions show a dash
