@@ -15,11 +15,12 @@ use ratatui::{
     layout::Rect,
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Paragraph, Wrap},
 };
 
-use super::super::centered_popup;
+use super::super::{centered_popup, truncate};
 use crate::app::App;
+use crate::attachment_path::quote_text;
 
 pub(in crate::ui) fn draw_action_menu(frame: &mut Frame, app: &App, area: Rect) {
     let theme = &app.theme;
@@ -84,26 +85,48 @@ pub(in crate::ui) fn draw_action_menu(frame: &mut Frame, app: &App, area: Rect) 
     frame.render_widget(popup, inner);
 }
 
+/// Outgoing prompt, the longer of the two. The popup is sized to this
+/// string; Paragraph still wraps if the terminal clamps the popup (#819).
+const OUTGOING_DELETE_PROMPT: &str = "Delete for everyone? (y)es / (l)ocal / (n)o";
+const INCOMING_DELETE_PROMPT: &str = "Delete locally? (y)es / (n)o";
+
 pub(in crate::ui) fn draw_delete_confirm(frame: &mut Frame, app: &App, area: Rect) {
     let theme = &app.theme;
     let msg = app.selected_message();
     let is_outgoing = msg.is_some_and(|m| m.is_outgoing());
 
-    let (popup_area, block) = centered_popup(frame, area, 44, 5, " Delete Message ", theme);
+    // Left indent (2) + borders (2) + one column of slack so the prompt
+    // does not sit on the rounded border.
+    let popup_width = (OUTGOING_DELETE_PROMPT.chars().count() as u16) + 2 + 2 + 1;
+    let (popup_area, block) =
+        centered_popup(frame, area, popup_width, 5, " Delete Message ", theme);
 
     let prompt = if is_outgoing {
-        "Delete for everyone? (y)es / (l)ocal / (n)o"
+        OUTGOING_DELETE_PROMPT
     } else {
-        "Delete locally? (y)es / (n)o"
+        INCOMING_DELETE_PROMPT
     };
 
+    // Which message it is (#944), on one line: borders, indent and quotes.
+    // A file goes by its name, as in a reply.
+    let body = msg.and_then(|m| m.body.lines().next()).unwrap_or_default();
+    let body = truncate(
+        quote_text(body),
+        popup_area.width.saturating_sub(6) as usize,
+    );
+
     let lines = vec![
-        Line::from(""),
+        Line::from(Span::styled(
+            format!("  \u{201c}{body}\u{201d}"),
+            Style::default().fg(theme.fg_muted),
+        )),
         Line::from(Span::styled(
             format!("  {prompt}"),
             Style::default().fg(theme.fg),
         )),
     ];
-    let popup = Paragraph::new(lines).block(block);
+    let popup = Paragraph::new(lines)
+        .block(block)
+        .wrap(Wrap { trim: false });
     frame.render_widget(popup, popup_area);
 }

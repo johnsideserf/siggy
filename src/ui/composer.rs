@@ -18,7 +18,8 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{Block, BorderType, Borders, Paragraph},
 };
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use super::truncate;
 use crate::app::{App, InputMode};
@@ -39,11 +40,14 @@ fn vertical_scroll_for(cursor_line: usize, visible_lines: usize) -> usize {
     cursor_line.saturating_sub(visible_lines.saturating_sub(1))
 }
 
-fn char_cols(ch: char) -> usize {
-    if ch == '\t' {
-        1
+/// How many cells `cluster` (one drawn character, maybe several `char`s, such
+/// as ❤️ or 👍🏽) takes. ratatui measures the same way and skips control
+/// characters.
+fn cluster_cols(cluster: &str) -> usize {
+    if cluster.contains(char::is_control) {
+        0
     } else {
-        UnicodeWidthChar::width(ch).unwrap_or(0)
+        cluster.width()
     }
 }
 
@@ -70,26 +74,27 @@ fn layout_composer(buffer: &str, cursor: usize, text_width: usize) -> ComposerLa
     let mut cursor_row = None;
     let mut cursor_col = 0usize;
 
-    for (idx, ch) in buffer.char_indices() {
-        if ch != '\n' {
-            let w = char_cols(ch);
-            if text_width > 0 && col > 0 && col + w > text_width {
-                rows.push((row_start, idx));
-                row_start = idx;
-                col = 0;
-            }
+    for (idx, cluster) in buffer.grapheme_indices(true) {
+        let next = idx + cluster.len();
+        let is_break = cluster.ends_with('\n');
+        let cols = cluster_cols(cluster);
+        if !is_break && text_width > 0 && col > 0 && col + cols > text_width {
+            rows.push((row_start, idx));
+            row_start = idx;
+            col = 0;
         }
-        if cursor == idx {
+        // Between the `char`s of one cluster, the cursor is on the cluster.
+        if (idx..next).contains(&cursor) {
             cursor_row = Some(rows.len());
             cursor_col = col;
         }
-        if ch == '\n' {
+        if is_break {
             rows.push((row_start, idx));
-            row_start = idx + ch.len_utf8();
+            row_start = next;
             col = 0;
-            continue;
+        } else {
+            col += cols;
         }
-        col += char_cols(ch);
     }
 
     if cursor == buffer.len() {
@@ -153,7 +158,8 @@ pub(crate) fn composer_outer_height(app: &App, area_width: u16, max_height: u16)
     let prefix = composer_prefix_cols(app);
     let text_width = composer_text_cols(area_width, prefix);
     let rows = layout_composer(&app.input.buffer, app.input.cursor, text_width).display_rows();
-    (rows as u16 + 2).clamp(3, max_height.max(3))
+    let height = u16::try_from(rows).unwrap_or(u16::MAX).saturating_add(2);
+    height.clamp(3, max_height.max(3))
 }
 
 /// Byte offset for a click at terminal `(col, row)` inside the composer.
@@ -186,15 +192,12 @@ fn byte_at_visual(buffer: &str, text_width: usize, visual_row: usize, visual_col
         return buffer.len();
     };
     let mut col = 0usize;
-    for (idx, ch) in buffer[start..end].char_indices() {
-        if ch == '\n' {
-            break;
-        }
-        let w = char_cols(ch);
-        if col >= visual_col || (w > 0 && col + w > visual_col) {
+    for (idx, cluster) in buffer[start..end].grapheme_indices(true) {
+        let cols = cluster_cols(cluster);
+        if col >= visual_col || (cols > 0 && col + cols > visual_col) {
             return start + idx;
         }
-        col += w;
+        col += cols;
     }
     end
 }
@@ -241,7 +244,10 @@ pub(super) fn draw_input(frame: &mut Frame, app: &mut App, area: Rect) {
         )));
     }
 
-    let badge = app.pending_attachment.as_ref().map(|path| attachment_badge(path));
+    let badge = app
+        .pending_attachment
+        .as_ref()
+        .map(|path| attachment_badge(path));
     let prefix = "> ";
     let prefix_len = composer_prefix_cols(app);
     app.mouse.input_prefix_len = prefix_len as u16;
@@ -383,6 +389,64 @@ mod tests {
         let byte = cursor_byte_for_click(buffer, 0, area, 2, 8, 1);
         // content starts at x = 1 + 2 = 3, click col 8 -> text col 5.
         assert_eq!(byte, 5);
+    }
+
+    #[test]
+    fn a_click_never_lands_inside_an_emoji() {
+        let buffer = "a👍🏽b";
+        let area = Rect::new(0, 0, 40, 3);
+        // Text starts at x = 3: `a`, two cells of thumb, `b`.
+        let clicked = |x| cursor_byte_for_click(buffer, 0, area, 2, x, 1);
+        let b = buffer.len() - 1;
+        assert_eq!([3, 4, 5, 6, 7].map(clicked), [0, 1, 1, b, b + 1]);
+    }
+
+    /// What is drawn for `text` with the cursor after it: the cursor's cell,
+    /// and the cell after the last drawn one, both from the text's start.
+    fn drawn(text: &str) -> ((u16, u16), (u16, u16)) {
+        let db = crate::db::Database::open_in_memory().unwrap();
+        let mut app = App::new("+10000000000".to_string(), db, Path::new(""));
+        app.input.buffer = text.to_string();
+        app.input.cursor = text.len();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(14, 8)).unwrap();
+        terminal
+            .draw(|frame| draw_input(frame, &mut app, Rect::new(0, 0, 14, 8)))
+            .unwrap();
+        let cursor = terminal.get_cursor_position().unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut end = (0, 0);
+        for y in 1..7 {
+            for x in 3..13 {
+                let symbol = buffer[(x, y)].symbol();
+                if symbol != " " {
+                    end = (x - 3 + Span::raw(symbol).width() as u16, y - 1);
+                }
+            }
+        }
+        ((cursor.x - 3, cursor.y - 1), end)
+    }
+
+    /// The box is 10 cells wide inside.
+    #[rstest]
+    #[case::plain("hello", (5, 0))]
+    #[case::wrapped("hello world", (1, 1))]
+    #[case::full_row("0123456789", (0, 1))]
+    #[case::wide("ab🔥", (4, 0))]
+    #[case::cjk("日本語", (6, 0))]
+    #[case::variation_selector("ab❤️", (4, 0))]
+    #[case::family("ab👨‍👩‍👧", (4, 0))]
+    #[case::flag("ab🇯🇴", (4, 0))]
+    #[case::skin_tone("ab👍🏽", (4, 0))]
+    #[case::accent("abe\u{301}", (3, 0))]
+    #[case::tab("a\tb", (2, 0))]
+    #[case::heart_at_the_edge("012345678❤️", (2, 1))]
+    fn the_cursor_is_right_after_the_drawn_text(#[case] text: &str, #[case] at: (u16, u16)) {
+        let (cursor, end) = drawn(text);
+        assert_eq!(cursor, at);
+        if at != (0, 1) {
+            assert_eq!(end, cursor, "drawn up to the cursor");
+        }
     }
 
     /// The old formula, kept here as the reference the fix must match at every

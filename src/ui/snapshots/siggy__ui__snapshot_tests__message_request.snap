@@ -1,12 +1,12 @@
 ---
-source: src/ui.rs
+source: src/ui/mod.rs
 expression: output
 ---
  Chats               │╭ +15550007777 ──────────────────────────────────────────────────────────────╮
 ▸ ? +15550007777     ││[14:00] <+15550007777> Hey, I got your number from the meetup. Is this the  │
-  • ##Family (2)     ││right person?                                                               │
+  • #Family (2)      ││right person?                                                               │
   • Carol (1)        ││                                                                            │
-    ##Rust Devs      ││                                                                            │
+    #Rust Devs       ││                                                                            │
     Bob              ││                                                                            │
     Alice            ││                                                                            │
     Dave             ││                                                                            │

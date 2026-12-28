@@ -25,8 +25,11 @@ pub mod headless;
 pub mod mock;
 #[cfg(feature = "native-backend")]
 pub mod native;
+pub mod reconnect;
 #[cfg(feature = "signal-cli-backend")]
 pub mod signal_cli;
+#[cfg(all(test, feature = "signal-cli-backend"))]
+mod undo_tests;
 
 use std::time::Duration;
 
@@ -85,20 +88,18 @@ pub const NEEDS_CLI_BINARY: bool = false;
 
 /// Retry policy for the main loop's reconnect supervisor (plan U5, flow gap
 /// G2, #640). Adapters expose it via [`Backend::reconnect_policy`] so the
-/// policy is an engine property, not a main-loop constant: U11 lets the
-/// native adapter retry network-class errors indefinitely while signal-cli
-/// keeps its 6-attempt respawn cap (#497).
+/// policy is an engine property, not a main-loop constant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReconnectPolicy {
-    /// How many attempts before giving up and leaving the disconnect error
-    /// on screen.
-    pub max_attempts: u32,
+    /// How many attempts follow the [`backoff`](Self::backoff) schedule.
+    /// After those the supervisor goes on every [`reconnect::SLOW_RETRY`].
+    pub quick_attempts: u32,
 }
 
 impl Default for ReconnectPolicy {
-    /// signal-cli's policy (#497): 6 respawn attempts, exponential backoff.
+    /// signal-cli's policy (#497): 6 quick attempts, exponential backoff.
     fn default() -> Self {
-        Self { max_attempts: 6 }
+        Self { quick_attempts: 6 }
     }
 }
 
@@ -120,7 +121,8 @@ impl ReconnectPolicy {
 /// Methods are grouped:
 ///
 /// - identity and capabilities: [`display_name`](Backend::display_name),
-///   [`supports_group_admin`](Backend::supports_group_admin)
+///   [`supports_group_admin`](Backend::supports_group_admin),
+///   [`supports_block_sync`](Backend::supports_block_sync)
 /// - send path: [`dispatch`](Backend::dispatch)
 /// - main-loop plumbing carried over from the retired `MessagingBackend`
 ///   enum: [`startup`](Backend::startup), [`drain_events`](Backend::drain_events),
@@ -151,14 +153,24 @@ pub trait Backend {
         true
     }
 
+    /// Capability flag (plan KTD-10, #643 U16): whether a block or unblock
+    /// reaches the user's other devices. The native engine answers false:
+    /// it has no safe way to sync one yet (`SyncMessage.Blocked` replaces
+    /// the whole list, which would undo blocks made on the phone), so a
+    /// block there stays on this device and the status copy says so.
+    fn supports_block_sync(&self) -> bool {
+        true
+    }
+
     /// Route one [`SendRequest`] to the engine. Owns the request's follow-up
     /// app-state effects (pending-send registration, status messages, local
     /// failure marking) exactly as the old `dispatch_send` in `main.rs` did.
     async fn dispatch(&mut self, app: &mut App, req: SendRequest);
 
     /// One-time startup work after the [`App`] is constructed and loaded from
-    /// the DB: mark connected and kick off the initial contact/group/identity
-    /// sync (or populate demo fixtures).
+    /// the DB: kick off the initial contact/group/identity sync (or populate
+    /// demo fixtures). Doesn't mark a supervised engine connected: that takes
+    /// an answer (#918).
     async fn startup(&mut self, app: &mut App);
 
     /// Drain pending backend events into `app` without blocking. Returns true
@@ -177,24 +189,54 @@ pub trait Backend {
 
     /// Whether the main loop's reconnect supervisor applies to this backend.
     /// Preserves the old `matches!(backend, MessagingBackend::Signal(_))`
-    /// gate; the supervisor's cap and backoff come from
+    /// gate; the supervisor's backoff comes from
     /// [`reconnect_policy`](Backend::reconnect_policy).
     fn supports_reconnect(&self) -> bool;
 
     /// Retry policy for [`try_reconnect`](Backend::try_reconnect) (plan U5,
-    /// flow gap G2). Defaults to signal-cli's 6-attempt exponential-backoff
-    /// policy (#497); only consulted when
+    /// flow gap G2). Defaults to signal-cli's (#497); only consulted when
     /// [`supports_reconnect`](Backend::supports_reconnect) is true.
     fn reconnect_policy(&self) -> ReconnectPolicy {
         ReconnectPolicy::default()
     }
 
-    /// Attempt to re-establish the engine connection. Returns true on
-    /// success. See #497 for the signal-cli respawn semantics.
-    async fn try_reconnect(&mut self, config: &Config) -> bool;
+    /// Start the engine again. `Ok` means only that it was started; whether
+    /// it works is for [`has_answered`](Backend::has_answered) to say (#918).
+    /// `Err` is the user-facing reason why it couldn't be started. See #497
+    /// for the signal-cli respawn semantics.
+    async fn try_reconnect(&mut self, config: &Config) -> Result<(), String>;
 
-    /// Best-effort re-run of the startup sync after a successful reconnect.
+    /// Whether the engine process started last has shown that it works, by
+    /// answering a request or delivering an event (#918). Only asked when
+    /// [`supports_reconnect`](Backend::supports_reconnect) is true: until
+    /// then siggy doesn't call itself connected.
+    fn has_answered(&self) -> bool {
+        false
+    }
+
+    /// Best-effort re-run of the startup sync, sent right after a restart.
+    /// Its replies are what the restarted engine proves itself with.
     async fn resync_after_reconnect(&mut self);
+
+    /// Act on `app.pending.contacts_refresh` (#887), called every main-loop
+    /// pass: a new message request may mean the contact list is stale.
+    ///
+    /// The default drops the want. Engines that learn contacts some other
+    /// way (native: contact sync events) need nothing more. signal-cli
+    /// overrides it to re-run `listContacts`, debounced, so a request from
+    /// someone who is a contact after all gets accepted.
+    async fn refresh_contacts_if_wanted(&mut self, app: &mut App) {
+        app.pending.contacts_refresh = false;
+    }
+
+    /// Act on `app.pending.groups_refresh`, called every main-loop pass: a
+    /// group changed. signal-cli overrides it to re-run `listGroups`,
+    /// debounced. The default drops the want: the native engine sends the
+    /// list by itself when a group changes.
+    async fn refresh_groups_if_wanted(&mut self, app: &mut App) {
+        app.pending.groups_refresh = false;
+        app.pending.groups_refresh_now = false;
+    }
 }
 
 #[cfg(test)]
@@ -260,6 +302,7 @@ mod tests {
                 target_author: "+15559876543".into(),
                 target_timestamp: 1,
                 remove: false,
+                previous: None,
             },
         )
         .await;
@@ -544,6 +587,17 @@ mod tests {
                 poll_timestamp: 9,
                 option_indexes: vec![0],
                 vote_count: 1,
+                undo: crate::domain::Undo::PollVote {
+                    conv_id: "+15551234567".into(),
+                    poll_timestamp: 9,
+                    sent: crate::signal::types::PollVote {
+                        voter: "+10000000000".into(),
+                        voter_name: None,
+                        option_indexes: vec![0],
+                        vote_count: 1,
+                    },
+                    previous: None,
+                },
             },
         )
         .await;
@@ -565,6 +619,31 @@ mod tests {
                 SendRequest::PollTerminate { .. },
             ]
         ));
+    }
+
+    /// #887: only signal-cli re-reads its contact list on a new request, and
+    /// its group list when a group changed. Every other engine drops the
+    /// want, so it is not retried each frame.
+    #[tokio::test]
+    async fn engines_without_a_refresh_drop_the_want() {
+        async fn refresh<B: Backend>(backend: &mut B, app: &mut App) {
+            backend.refresh_contacts_if_wanted(app).await;
+            backend.refresh_groups_if_wanted(app).await;
+        }
+        let mut app = test_app();
+        app.pending.contacts_refresh = true;
+        app.pending.groups_refresh = true;
+        app.pending.groups_refresh_now = true;
+        let mut mock = MockBackend::default();
+        refresh(&mut mock, &mut app).await;
+        assert!(!app.pending.contacts_refresh);
+        assert!(!app.pending.groups_refresh);
+        assert!(!app.pending.groups_refresh_now);
+        assert!(mock.dispatched.is_empty());
+
+        app.pending.contacts_refresh = true;
+        refresh(&mut DemoBackend, &mut app).await;
+        assert!(!app.pending.contacts_refresh);
     }
 
     #[tokio::test]
@@ -616,16 +695,14 @@ mod tests {
             &mut mock,
             &mut app,
             SendRequest::UpdateProfile {
-                given_name: "A".into(),
-                family_name: "B".into(),
-                about: "".into(),
-                about_emoji: "".into(),
+                changes: [Some("A".into()), None, None, None],
             },
         )
         .await;
         assert!(matches!(
             &mock.dispatched[..],
-            [SendRequest::UpdateProfile { given_name, .. }] if given_name == "A"
+            [SendRequest::UpdateProfile { changes: [Some(given_name), None, None, None] }]
+                if given_name == "A"
         ));
     }
 
@@ -642,7 +719,25 @@ mod tests {
         assert_eq!(app.status_message, status_before);
         assert!(!demo.drain_events(&mut app));
         assert!(!demo.supports_reconnect());
-        assert!(!demo.try_reconnect(&Config::default()).await);
+        assert!(demo.try_reconnect(&Config::default()).await.is_err());
+    }
+
+    /// The profile editor stays open until an update is confirmed, so Save
+    /// has to say why nothing happens (#917).
+    #[tokio::test]
+    async fn demo_mode_says_that_it_does_not_save_the_profile() {
+        use crossterm::event::KeyCode;
+        let mut app = test_app();
+        app.input.buffer = "/profile".to_string();
+        app.handle_input();
+        let keys = [KeyCode::Enter, KeyCode::Char('A'), KeyCode::Enter];
+        for key in keys.into_iter().chain([KeyCode::Down; 4]) {
+            assert!(app.handle_profile_key(key).is_none());
+        }
+        let save = app.handle_profile_key(KeyCode::Enter).expect("a save");
+        route(&mut DemoBackend, &mut app, save).await;
+        assert_eq!(app.status_message, "Demo mode: the profile is not saved");
+        assert!(app.is_overlay(crate::app::OverlayKind::Profile));
     }
 
     #[tokio::test]
@@ -674,6 +769,13 @@ mod tests {
         assert!(MockBackend::default().supports_group_admin());
     }
 
+    /// #643 U16: only the native engine opts out of block sync.
+    #[test]
+    fn block_sync_capability_defaults_to_supported() {
+        assert!(DemoBackend.supports_block_sync());
+        assert!(MockBackend::default().supports_block_sync());
+    }
+
     // --- Reconnect policy (plan U5, flow gap G2) ---
 
     /// Moved from main.rs's `reconnect_backoff_is_exponential_and_capped`
@@ -693,9 +795,8 @@ mod tests {
     }
 
     #[test]
-    fn reconnect_policy_defaults_to_signal_cli_attempt_cap() {
-        // The old MAX_RECONNECT_ATTEMPTS constant (#497), now trait-supplied.
-        assert_eq!(ReconnectPolicy::default().max_attempts, 6);
+    fn reconnect_policy_defaults_to_signal_clis() {
+        assert_eq!(ReconnectPolicy::default().quick_attempts, 6);
         assert_eq!(
             MockBackend::default().reconnect_policy(),
             ReconnectPolicy::default()

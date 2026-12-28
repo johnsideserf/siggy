@@ -114,7 +114,7 @@ pub(super) fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
             if let Some(indicator) = mute_state.and_then(|m| m.sidebar_indicator(now)) {
                 spans.push(Span::styled(indicator, Style::default().fg(theme.fg_muted)));
             }
-            if app.blocked_conversations.contains(id) {
+            if app.blocked.conversations.contains(id) {
                 spans.push(Span::styled(" x", Style::default().fg(theme.error)));
             }
             // Archived marker: only visible when an archived conversation is

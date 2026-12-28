@@ -30,7 +30,7 @@ pub(crate) use composer::{composer_prefix_cols, cursor_byte_for_click};
 // LinkRegion now lives in `domain` (#495); keep `crate::ui::LinkRegion` working
 // for existing callers by re-exporting it here.
 pub use crate::domain::LinkRegion;
-use links::collect_link_regions;
+use links::{collect_link_regions, resolve_link_regions};
 use overlays::about::draw_about;
 use overlays::action_menu::{draw_action_menu, draw_delete_confirm};
 use overlays::contacts::draw_contacts;
@@ -110,9 +110,9 @@ pub(crate) fn status_symbol(
     (sym, fg)
 }
 
-/// Hash a sender name to one of ~8 distinct colors. "you" always gets sender_self.
-pub(crate) fn sender_color(name: &str, theme: &Theme) -> Color {
-    if name == "you" {
+/// Hash a sender name to one of ~8 distinct colors. We always get sender_self.
+pub(crate) fn sender_color(name: &str, is_us: bool, theme: &Theme) -> Color {
+    if is_us {
         return theme.sender_self;
     }
     let hash: u32 = name
@@ -399,14 +399,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     app.image.link_regions = collect_link_regions(frame.buffer_mut(), area, app.theme.link);
 
-    // Resolve hidden URLs for attachment links (display text has no URI scheme)
-    for link in &mut app.image.link_regions {
-        if !link.url.contains("://")
-            && let Some(url) = app.image.link_url_map.get(&link.text)
-        {
-            link.url = url.clone();
-        }
-    }
+    resolve_link_regions(&mut app.image.link_regions, &app.image.link_url_map);
 }
 
 #[cfg(test)]
@@ -419,23 +412,25 @@ mod tests {
     // --- sender_color ---
 
     #[test]
-    fn sender_color_you_returns_self() {
+    fn sender_color_is_ours_whatever_the_name() {
         let theme = default_theme();
-        assert_eq!(sender_color("you", &theme), theme.sender_self);
+        assert_eq!(sender_color("you", true, &theme), theme.sender_self);
+        let theirs = sender_color("you", false, &theme);
+        assert!(theme.sender_palette.contains(&theirs));
     }
 
     #[test]
     fn sender_color_deterministic() {
         let theme = default_theme();
-        let c1 = sender_color("Alice", &theme);
-        let c2 = sender_color("Alice", &theme);
+        let c1 = sender_color("Alice", false, &theme);
+        let c2 = sender_color("Alice", false, &theme);
         assert_eq!(c1, c2);
     }
 
     #[test]
     fn sender_color_in_palette() {
         let theme = default_theme();
-        let c = sender_color("Bob", &theme);
+        let c = sender_color("Bob", false, &theme);
         assert!(theme.sender_palette.contains(&c));
     }
 
@@ -491,9 +486,9 @@ mod tests {
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
-    use crate::app::{App, InputMode, PinPending};
+    use crate::app::{App, InputMode};
     use crate::db::Database;
-    use crate::domain::EmojiPickerSource;
+    use crate::domain::{EmojiPickerSource, EngineStart};
     use crate::image_render::ImageProtocol;
     use chrono::NaiveDate;
     use ratatui::{Terminal, backend::TestBackend};
@@ -583,6 +578,116 @@ mod snapshot_tests {
             !output.contains("connected | "),
             "ambient status must not render as a notice"
         );
+    }
+
+    /// #918: a started signal-cli that hasn't answered is neither connected
+    /// nor an error.
+    #[rstest]
+    #[case(EngineStart::First, "● connecting │")]
+    #[case(EngineStart::Retry { attempt: 2, max: 6 }, "● reconnecting (2/6) │")]
+    #[case(EngineStart::SlowRetry, "● reconnecting │")]
+    fn status_bar_shows_an_engine_start(#[case] start: EngineStart, #[case] expected: &str) {
+        let mut app = demo_app();
+        app.connected = false;
+        app.pending.engine_start = Some(start);
+        app.update_status();
+        let output = render_to_string(&mut app, 100, 30);
+        assert!(output.contains(expected), "{output}");
+        assert!(!output.contains("connected") && !output.contains("error"));
+    }
+
+    /// #918: signal-cli can stop during the initial sync.
+    #[rstest]
+    #[case(None, None, "Syncing... ")]
+    #[case(
+        Some("signal-cli: no network"),
+        None,
+        "● error: signal-cli: no network"
+    )]
+    #[case(None, Some(EngineStart::SlowRetry), "● reconnecting │")]
+    fn status_bar_shows_a_stop_during_sync(
+        #[case] error: Option<&str>,
+        #[case] start: Option<EngineStart>,
+        #[case] expected: &str,
+    ) {
+        let mut app = demo_app();
+        app.sync.active = true;
+        app.sync.message_count = 3;
+        app.connected = error.is_none() && start.is_none();
+        app.connection_error = error.map(str::to_string);
+        app.pending.engine_start = start;
+        let output = render_to_string(&mut app, 100, 30);
+        assert!(output.contains(expected), "{output}");
+    }
+
+    /// #918: a long reason must not push off the screen what siggy does
+    /// about it.
+    #[rstest]
+    #[case(110, "error: signal-cli: Error while checking account +1… │")]
+    #[case(80, "error: signal-cli: E… │")]
+    fn status_bar_fits_the_reason_and_the_notice(#[case] width: u16, #[case] expected: &str) {
+        let mut app = demo_app();
+        app.connected = false;
+        app.connection_error = Some(
+            "signal-cli: Error while checking account +1***...100: Connection closed!".to_string(),
+        );
+        app.status_message = "signal-cli stopped; retrying every minute".to_string();
+        let output = render_to_string(&mut app, width, 30);
+        let bar = output.lines().last().unwrap();
+        assert!(bar.contains(expected), "{bar}");
+        assert!(bar.contains(&app.status_message), "{bar}");
+    }
+
+    /// An error during the startup sync shows beside its progress, and
+    /// stays once the sync is over (#916).
+    #[test]
+    fn status_bar_keeps_an_error_through_the_startup_sync() {
+        use crate::signal::types::{SignalEvent, SignalMessage};
+        let mut app = demo_app();
+        app.update_status();
+        app.sync.active = true;
+        let receive = |app: &mut App| {
+            app.handle_signal_event(SignalEvent::MessageReceived(SignalMessage {
+                source: "+15550001111".to_string(),
+                body: Some("hi".to_string()),
+                timestamp: chrono::Utc::now(),
+                ..Default::default()
+            }));
+        };
+        let bar = |app: &mut App| {
+            let screen = render_to_string(app, 100, 30);
+            screen.lines().last().unwrap().to_string()
+        };
+
+        receive(&mut app);
+        assert_eq!(bar(&mut app), " Syncing... (1 messages received)");
+        app.handle_signal_event(SignalEvent::Error("sendTyping: no".to_string()));
+        receive(&mut app);
+        assert_eq!(
+            bar(&mut app),
+            " Syncing... (2 messages received) │ error: sendTyping: no"
+        );
+        app.end_sync();
+        assert!(bar(&mut app).contains("● connected │ error: sendTyping: no │"));
+    }
+
+    /// All three at once: signal-cli stops during the sync, for a long
+    /// reason, and an action fails with it (#916, #918).
+    #[test]
+    fn status_bar_shows_a_failed_action_when_signal_cli_stops_during_sync() {
+        let mut app = demo_app();
+        app.sync.active = true;
+        app.sync.message_count = 3;
+        app.connected = false;
+        app.connection_error = Some(
+            "signal-cli: Error while checking account +1***...100: Connection closed!".to_string(),
+        );
+        app.status_message = "Reaction not sent: signal-cli is not running".to_string();
+        let output = render_to_string(&mut app, 100, 30);
+        let bar = output.lines().last().unwrap();
+        assert!(!bar.contains("Syncing"), "{bar}");
+        assert!(bar.contains("● error: signal-cli: "), "{bar}");
+        assert!(bar.contains(&app.status_message), "{bar}");
     }
 
     #[test]
@@ -680,6 +785,7 @@ mod snapshot_tests {
                 is_deleted: false,
                 is_pinned: false,
                 sender_id: "+15550001111".to_string(),
+                is_attachment: false,
                 expires_in_seconds: 0,
                 expiration_start_ms: 0,
                 poll_data: None,
@@ -734,6 +840,51 @@ mod snapshot_tests {
         app.open_overlay(OverlayKind::Help);
         let output = render_to_string(&mut app, 100, 30);
         insta::assert_snapshot!(output);
+    }
+
+    /// #848: on a terminal tall enough for the whole help, the gg / dd
+    /// sequences show by name, no key column reads "?", and the longest
+    /// description isn't cut off.
+    #[test]
+    fn help_overlay_shows_sequences_and_never_question_marks() {
+        let mut app = demo_app();
+        app.open_overlay(OverlayKind::Help);
+        let output = render_to_string(&mut app, 120, 70);
+        assert!(output.contains("gg / G"), "gg missing:\n{output}");
+        assert!(output.contains("dd "), "dd missing:\n{output}");
+        assert!(
+            output.contains("Switch to a conversation (@handle works)"),
+            "long description cut off:\n{output}"
+        );
+        assert!(
+            output.contains("Ctrl+Left / Ctrl+Right  Resize sidebar"),
+            "no gap after the longest key:\n{output}"
+        );
+        for line in output.lines().filter(|l| l.contains("│  ")) {
+            assert!(!line.contains("  ? "), "help row shows '?': {line}");
+        }
+    }
+
+    /// #848: the keybindings overlay names the sequences and marks unbound
+    /// actions as unbound instead of "?".
+    #[test]
+    fn keybindings_overlay_marks_unbound_actions() {
+        let mut app = demo_app();
+        app.open_overlay(OverlayKind::Keybindings);
+        let output = render_to_string(&mut app, 120, 80);
+        assert!(output.contains("unbound"), "no unbound marker:\n{output}");
+        let mut seen_gg = false;
+        for _ in 0..app.keybindings_overlay_total() {
+            let out = render_to_string(&mut app, 120, 80);
+            seen_gg |= out.contains("gg");
+            assert!(
+                !out.lines()
+                    .any(|l| l.trim_end_matches(['│', ' ']).ends_with(" ?")),
+                "a binding reads '?':\n{out}"
+            );
+            app.keybindings_overlay.index += 1;
+        }
+        assert!(seen_gg, "gg never shown");
     }
 
     #[test]
@@ -1033,12 +1184,6 @@ mod snapshot_tests {
         let mut app = demo_app();
         app.open_overlay(OverlayKind::PinDuration);
         app.pin_duration.index = 1;
-        app.pin_duration.pending = Some(PinPending {
-            conv_id: "+15551234567".to_string(),
-            is_group: false,
-            target_author: "+15551234567".to_string(),
-            target_timestamp: 1000,
-        });
         let output = render_to_string(&mut app, 100, 30);
         insta::assert_snapshot!(output);
     }
@@ -1046,9 +1191,9 @@ mod snapshot_tests {
     #[test]
     fn test_action_menu_overlay() {
         let mut app = demo_app();
+        app.scroll.focused_index = Some(0);
         app.open_overlay(OverlayKind::ActionMenu);
         app.action_menu.index = 0;
-        app.scroll.focused_index = Some(0);
         let output = render_to_string(&mut app, 100, 30);
         insta::assert_snapshot!(output);
     }
@@ -1075,7 +1220,6 @@ mod snapshot_tests {
             ("+15551234567".to_string(), "Alice".to_string()),
             ("+15559876543".to_string(), "Bob".to_string()),
         ];
-        app.forward.body = "Hello world".to_string();
         let output = render_to_string(&mut app, 100, 30);
         insta::assert_snapshot!(output);
     }

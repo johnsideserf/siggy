@@ -128,7 +128,11 @@ pub struct IdentityInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reaction {
     pub emoji: String,
+    /// Display name of the person who reacted.
     pub sender: String,
+    /// Who reacted, as the reactions table has it: their wire id, or
+    /// `OUTGOING_SENDER` for this account.
+    pub sender_id: String,
 }
 
 /// Poll data attached to a poll-create message.
@@ -140,6 +144,14 @@ pub struct PollData {
     pub closed: bool,
 }
 
+impl PollData {
+    /// The body of the message row that shows the poll: a poll has no text
+    /// of its own on the wire.
+    pub fn message_body(&self) -> String {
+        format!("\u{1F4CA} {}", self.question)
+    }
+}
+
 /// A single option in a poll.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PollOption {
@@ -148,11 +160,14 @@ pub struct PollOption {
 }
 
 /// A vote on a poll from a specific user.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PollVote {
     pub voter: String,
     pub voter_name: Option<String>,
+    /// The choices; empty for a vote taken back.
     pub option_indexes: Vec<i64>,
+    /// Goes up with each vote the person casts on this poll, from 1; the
+    /// vote with the highest count is the one that holds.
     pub vote_count: i64,
 }
 
@@ -210,6 +225,14 @@ pub enum ConnectionEvent {
     Reconnecting { attempt: u32 },
 }
 
+/// The editable parts of a Signal profile, in the order the profile editor
+/// shows them: given name, family name, about, about emoji. Empty means unset.
+pub type ProfileFields = [String; 4];
+
+/// New values for [`ProfileFields`]. `None` leaves a field as it is, and an
+/// empty one clears it.
+pub type ProfileChanges = [Option<String>; 4];
+
 /// Events received from signal-cli
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
@@ -226,6 +249,12 @@ pub enum SignalEvent {
     },
     SendFailed {
         token: SendToken,
+    },
+    /// The outcome of a request that changes something here
+    /// (`PendingState::undos`, #912): `error` says why it failed.
+    RequestFinished {
+        token: SendToken,
+        error: Option<String>,
     },
     TypingIndicator {
         sender: String,
@@ -248,15 +277,32 @@ pub enum SignalEvent {
         sender_name: Option<String>,
         target_timestamp: i64,
         new_body: String,
+        /// The edited body's mentions and text styles, UTF-16 offsets into
+        /// `new_body`, as `SignalMessage` carries them (#868).
+        mentions: Vec<Mention>,
+        text_styles: Vec<TextStyle>,
         #[allow(dead_code)]
         new_timestamp: i64,
         #[allow(dead_code)]
         is_outgoing: bool,
     },
+    /// A message was deleted for everyone, by its author or by a group admin.
     RemoteDeleteReceived {
         conv_id: String,
+        /// The author of the deleted message, also when an admin deleted it.
         #[allow(dead_code)]
         sender: String,
+        target_timestamp: i64,
+    },
+    /// "Delete for me" on another of our devices (SyncMessage.deleteForMe,
+    /// #860): delete `target_author`'s message at `target_timestamp` in
+    /// `conv_id` here too, as siggy's own local delete does. Keys use the
+    /// conversation formats (E.164 or ACI uuid; base64 group id); our own
+    /// messages carry our account as the author. Native only: signal-cli
+    /// 0.14.10 does not expose it.
+    DeleteForMeReceived {
+        conv_id: String,
+        target_author: String,
         target_timestamp: i64,
     },
     PinReceived {
@@ -275,9 +321,11 @@ pub enum SignalEvent {
         target_author: String,
         target_timestamp: i64,
     },
+    /// A poll someone sent, or one of ours from another device. It is a
+    /// message like any other (#910): `message` is the row that shows it,
+    /// with [`PollData::message_body`] as its body.
     PollCreated {
-        conv_id: String,
-        timestamp: i64,
+        message: SignalMessage,
         poll_data: PollData,
     },
     PollVoteReceived {
@@ -290,16 +338,29 @@ pub enum SignalEvent {
     },
     PollTerminated {
         conv_id: String,
+        /// Who ended it. Only the poll's author can.
+        sender: String,
         target_timestamp: i64,
     },
+    /// A system row from the wire (signal-cli only: missed call, safety
+    /// number change, group update). The 1:1 ones come from the peer.
     SystemMessage {
         conv_id: String,
+        /// `conv_id` is a group: the request gate (#887) skips it, and a
+        /// missing conversation is created as a group (#892).
+        is_group: bool,
         body: String,
         timestamp: DateTime<Utc>,
         timestamp_ms: i64,
     },
     ExpirationTimerChanged {
         conv_id: String,
+        /// `conv_id` is a group (#892).
+        is_group: bool,
+        /// Our own change (a sync transcript from another device), not
+        /// the peer's: a missing 1:1 it creates is accepted, not a
+        /// request (#892).
+        is_outgoing: bool,
         seconds: i64,
         body: String,
         timestamp: DateTime<Utc>,
@@ -309,6 +370,15 @@ pub enum SignalEvent {
         read_messages: Vec<(String, i64)>,
     },
     ContactList(Vec<Contact>),
+    /// Our own profile, as asked for by the request `token` (#917). Not sent
+    /// when the profile is unknown.
+    OwnProfile {
+        token: SendToken,
+        fields: ProfileFields,
+    },
+    /// Profile names for non-contacts (native only, U16 PR D). Never
+    /// journaled: re-emitted from the store at every session start.
+    ProfileNames(Vec<ProfileNameEntry>),
     GroupList(Vec<Group>),
     IdentityList(Vec<IdentityInfo>),
     /// getUserStatus response: registration status per queried recipient,
@@ -354,6 +424,9 @@ impl SignalEvent {
                 format!("SendTimestamp(token={token}, ts={server_ts})",)
             }
             Self::SendFailed { token } => format!("SendFailed(token={token})"),
+            Self::RequestFinished { token, error } => {
+                format!("RequestFinished(token={token}, ok={})", error.is_none())
+            }
             Self::TypingIndicator {
                 sender, is_typing, ..
             } => format!(
@@ -390,6 +463,15 @@ impl SignalEvent {
                 "RemoteDeleteReceived(conv={}, target_ts={target_timestamp})",
                 mask_phone(conv_id),
             ),
+            Self::DeleteForMeReceived {
+                conv_id,
+                target_author,
+                target_timestamp,
+            } => format!(
+                "DeleteForMeReceived(conv={}, author={}, target_ts={target_timestamp})",
+                mask_phone(conv_id),
+                mask_phone(target_author),
+            ),
             Self::PinReceived {
                 conv_id,
                 target_timestamp,
@@ -406,9 +488,12 @@ impl SignalEvent {
                 "UnpinReceived(conv={}, target_ts={target_timestamp})",
                 mask_phone(conv_id),
             ),
-            Self::PollCreated {
-                conv_id, timestamp, ..
-            } => format!("PollCreated(conv={}, ts={timestamp})", mask_phone(conv_id),),
+            Self::PollCreated { message, .. } => format!(
+                "PollCreated(from={}, group={}, ts={})",
+                mask_phone(&message.source),
+                message.group_id.is_some(),
+                message.timestamp.timestamp_millis(),
+            ),
             Self::PollVoteReceived {
                 conv_id,
                 target_timestamp,
@@ -421,10 +506,12 @@ impl SignalEvent {
             ),
             Self::PollTerminated {
                 conv_id,
+                sender,
                 target_timestamp,
             } => format!(
-                "PollTerminated(conv={}, target_ts={target_timestamp})",
+                "PollTerminated(conv={}, sender={}, target_ts={target_timestamp})",
                 mask_phone(conv_id),
+                mask_phone(sender),
             ),
             Self::SystemMessage { conv_id, body, .. } => format!(
                 "SystemMessage(conv={}, body={})",
@@ -441,6 +528,8 @@ impl SignalEvent {
                 format!("ReadSyncReceived(count={})", read_messages.len(),)
             }
             Self::ContactList(contacts) => format!("ContactList(count={})", contacts.len()),
+            Self::OwnProfile { token, .. } => format!("OwnProfile(token={token})"),
+            Self::ProfileNames(names) => format!("ProfileNames(count={})", names.len()),
             Self::GroupList(groups) => format!("GroupList(count={})", groups.len()),
             Self::IdentityList(ids) => format!("IdentityList(count={})", ids.len()),
             Self::UserStatusList(statuses) => {
@@ -571,7 +660,7 @@ pub struct JsonRpcError {
 }
 
 /// A body range mention from signal-cli's bodyRanges array.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mention {
     pub start: usize,  // UTF-16 offset in body
     pub length: usize, // Always 1 (U+FFFC)
@@ -580,7 +669,7 @@ pub struct Mention {
 
 /// A text style range from signal-cli's textStyles/bodyRanges array.
 // Serde: journaled by the native receive path (#642 U11, KTD-2).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextStyle {
     pub start: usize,  // UTF-16 offset in body
     pub length: usize, // UTF-16 length
@@ -612,12 +701,17 @@ impl StyleType {
     }
 }
 
-/// Contact info from signal-cli
-#[derive(Debug, Clone)]
+/// A contact from the contact list. Every entry makes its person a known
+/// contact (their 1:1 is never a message request), so backends emit only
+/// real contacts here (#887).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Contact {
     /// E.164 phone number. `None` for username-only contacts
     /// (phone-number-privacy users) — those carry a uuid instead (#612).
     pub number: Option<String>,
+    /// Display name: the contact-assigned name (nickname, else contact
+    /// name), else, on signal-cli, the profile name of a contact the user
+    /// shares their profile with.
     pub name: Option<String>,
     pub uuid: Option<String>,
     /// Signal username with discriminator (e.g. `alice.42`), without `@` (#612).
@@ -630,6 +724,22 @@ impl Contact {
     pub fn key(&self) -> Option<&str> {
         self.number.as_deref().or(self.uuid.as_deref())
     }
+}
+
+/// A Signal profile name for someone who is not a synced contact (U16 PR
+/// D, #643): group members and message-request senders. Display-only: it
+/// names the conversation and the sender's rows, but unlike a contact
+/// name it never makes the person a known contact, so a request stays a
+/// request. Only the native backend produces these. signal-cli names such
+/// people in `sourceName`, which lands in the same display-only
+/// `profile_names` map (#887).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileNameEntry {
+    /// Conversation/map key in KTD-6 form: E.164 when known, else the ACI.
+    pub id: String,
+    /// The ACI uuid, for mention resolution.
+    pub uuid: String,
+    pub name: String,
 }
 
 /// One entry of a getUserStatus response (#612). `recipient` echoes the
@@ -652,4 +762,7 @@ pub struct Group {
     pub members: Vec<String>,
     /// (phone, uuid) pairs for members where UUID is known
     pub member_uuids: Vec<(String, String)>,
+    /// The group's disappearing-message timer in seconds, 0 when off. `None`
+    /// if the list doesn't say, or was asked for before the timer changed.
+    pub expiration_timer: Option<i64>,
 }

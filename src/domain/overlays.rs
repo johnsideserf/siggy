@@ -12,9 +12,11 @@
 
 use std::collections::HashMap;
 
+use crate::conversation_store::DisplayMessage;
+use crate::db::RowAuthor;
 use crate::keybindings::{KeyAction, KeyCombo};
 use crate::settings_profile::SettingsProfile;
-use crate::signal::types::{IdentityInfo, PollData, PollOption};
+use crate::signal::types::{IdentityInfo, PollOption, ProfileChanges, ProfileFields, SendToken};
 use crate::theme::Theme;
 
 /// Which sub-overlay of the /group menu is currently active.
@@ -29,12 +31,58 @@ pub enum GroupMenuState {
     LeaveConfirm, // y/n confirmation
 }
 
-/// Context saved when the pin duration picker is open (remembers which message is being pinned).
-pub struct PinPending {
+/// The message something was opened on (#944): an overlay, a reply, the
+/// first `d` of `dd`. Found again by what identifies the message, since its
+/// place in the list, or being the newest, can change before the next key.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MessageTarget {
     pub conv_id: String,
-    pub is_group: bool,
-    pub target_author: String,
-    pub target_timestamp: i64,
+    pub author: RowAuthor,
+    /// The message's own timestamp, not that of an edit.
+    pub timestamp_ms: i64,
+    /// Which of the message's rows: its text and attachments have one each.
+    pub row: usize,
+    /// It was a deleted message to begin with, so it isn't gone.
+    pub was_deleted: bool,
+}
+
+impl MessageTarget {
+    /// The message at `index`. `None` for a system row, which is no message.
+    pub fn new(conv_id: &str, messages: &[DisplayMessage], index: usize) -> Option<Self> {
+        let msg = messages.get(index).filter(|m| !m.is_system)?;
+        let mut target = Self {
+            conv_id: conv_id.to_string(),
+            author: RowAuthor::of_row(msg),
+            timestamp_ms: msg.timestamp_ms,
+            row: 0,
+            was_deleted: msg.is_deleted,
+        };
+        target.row = target.rows(&messages[..index]).count();
+        Some(target)
+    }
+
+    fn rows(&self, messages: &[DisplayMessage]) -> impl Iterator<Item = usize> {
+        messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.timestamp_ms == self.timestamp_ms && self.author.owns(m, false))
+            .map(|(i, _)| i)
+    }
+
+    /// Where the message is now. `None` once it is gone: expired or deleted.
+    pub fn find(&self, messages: &[DisplayMessage]) -> Option<usize> {
+        self.rows(messages)
+            .nth(self.row)
+            .filter(|&i| self.was_deleted || !messages[i].is_deleted)
+    }
+
+    /// Our message sent at `local_ts` got its timestamp from the server.
+    pub fn sent(&mut self, conv_id: &str, local_ts: i64, server_ts: i64) {
+        if self.conv_id == conv_id && self.author == RowAuthor::Me && self.timestamp_ms == local_ts
+        {
+            self.timestamp_ms = server_ts;
+        }
+    }
 }
 
 /// Context saved when the poll vote overlay is open.
@@ -152,8 +200,6 @@ pub struct ForwardOverlayState {
     pub filter: String,
     /// Filtered list of (conv_id, display_name)
     pub filtered: Vec<(String, String)>,
-    /// Body of the message being forwarded
-    pub body: String,
 }
 
 /// State for the pin duration picker overlay.
@@ -161,8 +207,6 @@ pub struct ForwardOverlayState {
 pub struct PinDurationOverlayState {
     /// Cursor position in pin duration picker
     pub index: usize,
-    /// Pending pin context (conversation, target message)
-    pub pending: Option<PinPending>,
 }
 
 /// State for the theme picker overlay.
@@ -185,17 +229,42 @@ pub struct VerifyOverlayState {
     pub confirming: bool,
 }
 
-/// State for the profile editor overlay.
+/// State for the profile editor overlay (#917). The keys and the backend's
+/// answers are handled in `handlers::profile`.
 #[derive(Default)]
 pub struct ProfileOverlayState {
     /// Cursor position in profile editor
     pub index: usize,
     /// Whether currently editing a profile field
     pub editing: bool,
-    /// Profile fields: [given_name, family_name, about, about_emoji]
-    pub fields: [String; 4],
+    /// Our profile as Signal has it. `None` while it loads, and when the
+    /// backend can't tell.
+    pub current: Option<ProfileFields>,
+    /// What the user entered since the last save.
+    pub edits: ProfileChanges,
     /// Temp buffer while editing a profile field
     pub edit_buffer: String,
+    /// What `edit_buffer` held when editing began.
+    pub edit_start: String,
+    /// The request for `current` that is on its way.
+    pub load: Option<SendToken>,
+    /// The update that is on its way. `edits` don't change until it is
+    /// answered, because it may fail.
+    pub save: Option<SendToken>,
+}
+
+impl ProfileOverlayState {
+    /// The current value of `field`, if it is known.
+    pub fn known(&self, field: usize) -> Option<&str> {
+        self.current.as_ref().map(|fields| fields[field].as_str())
+    }
+
+    /// The new value of `field`, if the user changed it.
+    pub fn change(&self, field: usize) -> Option<&str> {
+        self.edits[field]
+            .as_deref()
+            .filter(|value| self.known(field) != Some(value))
+    }
 }
 
 /// State for the group management menu overlay.
@@ -214,7 +283,8 @@ pub struct GroupMenuOverlayState {
     /// KTD-10 capability gate (#643 U13): true when the active backend
     /// cannot perform group admin operations (the native engine, until
     /// presage grows admin APIs). Mutating menu entries answer with
-    /// capability copy instead of transitioning.
+    /// capability copy instead of transitioning. `/disappearing` reads it
+    /// too: a group's timer is a group-admin change on the wire (U16).
     pub admin_gated: bool,
 }
 
@@ -235,7 +305,7 @@ pub struct KeybindingsOverlayState {
     pub available_profiles: Vec<String>,
 }
 
-/// State for the poll vote overlay and pending poll data.
+/// State for the poll vote overlay.
 #[derive(Default)]
 pub struct PollVoteOverlayState {
     /// Cursor position in poll vote overlay
@@ -244,8 +314,10 @@ pub struct PollVoteOverlayState {
     pub selections: Vec<bool>,
     /// Pending poll vote context
     pub pending: Option<PollVotePending>,
-    /// Buffered poll data for races (keyed by conv_id + timestamp)
-    pub pending_polls: HashMap<(String, i64), PollData>,
+    /// The count of the last vote sent on a poll this session, by
+    /// `(conv_id, poll_timestamp)`. A failed vote is undone in the DB, but
+    /// may have reached someone, so its count is not used again (#912).
+    pub spent_counts: HashMap<(String, i64), i64>,
 }
 
 /// State for the settings profile manager overlay.

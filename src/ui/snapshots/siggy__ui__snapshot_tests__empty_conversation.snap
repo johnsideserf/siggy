@@ -1,12 +1,12 @@
 ---
-source: src/ui.rs
+source: src/ui/mod.rs
 expression: output
 ---
  Chats               │╭ Empty ─────────────────────────────────────────────────────────────────────╮
   ? +15550007777 (1) ││                                                                            │
-  • ##Family (2)     ││                                                                            │
+  • #Family (2)      ││                                                                            │
   • Carol (1)        ││                                                                            │
-    ##Rust Devs      ││                                                                            │
+    #Rust Devs       ││                                                                            │
     Bob              ││                                                                            │
     Alice            ││                                                                            │
     Dave             ││                                                                            │

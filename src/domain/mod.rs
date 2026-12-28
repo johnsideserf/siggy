@@ -6,6 +6,7 @@
 //! since each was ~10-30 lines of pure-data struct and the per-file
 //! split added navigation cost without payoff.
 
+mod block;
 mod emoji_picker;
 mod file_picker;
 mod image;
@@ -22,6 +23,7 @@ mod search;
 mod send;
 mod typing;
 
+pub use block::BlockState;
 pub use emoji_picker::{CATEGORIES, EmojiPickerAction, EmojiPickerSource, EmojiPickerState};
 pub use file_picker::{FilePickerOutcome, FilePickerState};
 pub use image::{
@@ -36,14 +38,14 @@ pub use mouse::MouseState;
 pub use notification::{NotificationPreview, NotificationState};
 pub use overlays::{
     ActionMenuState, ContactsOverlayState, ForwardOverlayState, GroupMenuOverlayState,
-    GroupMenuState, HelpOverlayState, KeybindingsOverlayState, PaletteItem, PaletteState,
-    PinDurationOverlayState, PinPending, PollVoteOverlayState, PollVotePending,
+    GroupMenuState, HelpOverlayState, KeybindingsOverlayState, MessageTarget, PaletteItem,
+    PaletteState, PinDurationOverlayState, PollVoteOverlayState, PollVotePending,
     ProfileOverlayState, SettingsOverlayState, SettingsProfileOverlayState, SidebarFilterState,
     ThemePickerState, VerifyOverlayState,
 };
-pub use pending::{BufferedReceipt, PendingState};
+pub use pending::{BufferedReceipt, EngineStart, PendingState, READ_SYNC_BATCH};
 pub use reaction::ReactionState;
 pub use scroll::ScrollState;
 pub use search::{SearchAction, SearchState};
-pub use send::SendRequest;
+pub use send::{InFlight, SendRequest, Undo};
 pub use typing::TypingState;
