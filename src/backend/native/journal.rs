@@ -1,8 +1,16 @@
 //! Durable receive journal (#642 U11, plan KTD-2).
 //!
-//! libsignal-service acks each envelope on the websocket *before* yielding
-//! it to the stream, so anything the process has pulled but not persisted
-//! is gone if it crashes. The contract: the engine thread appends each
+//! presage acks each envelope to the server *before* yielding it to the
+//! stream, so anything the process has pulled but not persisted is gone if
+//! it crashes. Since the #777 bump the ack comes later than it used to:
+//! presage acks after it has decrypted and stored the envelope, just
+//! before yielding the item (an envelope dropped unacked inside presage is
+//! delivered again on the next connection). Before, libsignal-service
+//! acked each envelope as it was read off the websocket. The window this
+//! journal covers - item yielded and acked, events not yet persisted by
+//! siggy - is the same either way.
+//!
+//! The contract: the engine thread appends each
 //! mapped event here, on its own connection, before pulling the next
 //! stream item; the main thread deletes the row after committing the
 //! event's effects; startup replays leftovers, and the v16 entry_seq dedup
@@ -29,7 +37,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
-use crate::signal::types::{ReceiptKind, SignalEvent, SignalMessage};
+use crate::signal::types::{Mention, ReceiptKind, SignalEvent, SignalMessage, TextStyle};
 
 /// The journaled subset of [`SignalEvent`]: exactly the variants whose loss
 /// at a crash would be user-visible data loss. Transient events (typing,
@@ -61,6 +69,12 @@ pub enum JournalEvent {
         sender_name: Option<String>,
         target_timestamp: i64,
         new_body: String,
+        // Absent from entries journaled before #868: an edit replays
+        // without them, as it was handled then.
+        #[serde(default)]
+        mentions: Vec<Mention>,
+        #[serde(default)]
+        text_styles: Vec<TextStyle>,
         new_timestamp: i64,
         is_outgoing: bool,
     },
@@ -71,17 +85,32 @@ pub enum JournalEvent {
     },
     TimerChange {
         conv_id: String,
+        // Absent from entries journaled before #892: they replay as an
+        // incoming 1:1 update, the reading the request gate holds to.
+        #[serde(default)]
+        is_group: bool,
+        #[serde(default)]
+        is_outgoing: bool,
         seconds: i64,
         body: String,
         timestamp_ms: i64,
     },
     System {
         conv_id: String,
+        // Absent before #892, as for TimerChange.
+        #[serde(default)]
+        is_group: bool,
         body: String,
         timestamp_ms: i64,
     },
     ReadSync {
         read_messages: Vec<(String, i64)>,
+    },
+    /// #860: a phone-side "delete for me" of one message.
+    DeleteForMe {
+        conv_id: String,
+        target_author: String,
+        target_timestamp: i64,
     },
 }
 
@@ -130,6 +159,8 @@ impl JournalEvent {
                 sender_name,
                 target_timestamp,
                 new_body,
+                mentions,
+                text_styles,
                 new_timestamp,
                 is_outgoing,
             } => Some(Self::Edit {
@@ -138,6 +169,8 @@ impl JournalEvent {
                 sender_name: sender_name.clone(),
                 target_timestamp: *target_timestamp,
                 new_body: new_body.clone(),
+                mentions: mentions.clone(),
+                text_styles: text_styles.clone(),
                 new_timestamp: *new_timestamp,
                 is_outgoing: *is_outgoing,
             }),
@@ -152,28 +185,43 @@ impl JournalEvent {
             }),
             SignalEvent::ExpirationTimerChanged {
                 conv_id,
+                is_group,
+                is_outgoing,
                 seconds,
                 body,
                 timestamp_ms,
                 ..
             } => Some(Self::TimerChange {
                 conv_id: conv_id.clone(),
+                is_group: *is_group,
+                is_outgoing: *is_outgoing,
                 seconds: *seconds,
                 body: body.clone(),
                 timestamp_ms: *timestamp_ms,
             }),
             SignalEvent::SystemMessage {
                 conv_id,
+                is_group,
                 body,
                 timestamp_ms,
                 ..
             } => Some(Self::System {
                 conv_id: conv_id.clone(),
+                is_group: *is_group,
                 body: body.clone(),
                 timestamp_ms: *timestamp_ms,
             }),
             SignalEvent::ReadSyncReceived { read_messages } => Some(Self::ReadSync {
                 read_messages: read_messages.clone(),
+            }),
+            SignalEvent::DeleteForMeReceived {
+                conv_id,
+                target_author,
+                target_timestamp,
+            } => Some(Self::DeleteForMe {
+                conv_id: conv_id.clone(),
+                target_author: target_author.clone(),
+                target_timestamp: *target_timestamp,
             }),
             _ => None,
         }
@@ -216,6 +264,8 @@ impl JournalEvent {
                 sender_name,
                 target_timestamp,
                 new_body,
+                mentions,
+                text_styles,
                 new_timestamp,
                 is_outgoing,
             } => SignalEvent::EditReceived {
@@ -224,6 +274,8 @@ impl JournalEvent {
                 sender_name,
                 target_timestamp,
                 new_body,
+                mentions,
+                text_styles,
                 new_timestamp,
                 is_outgoing,
             },
@@ -238,11 +290,15 @@ impl JournalEvent {
             },
             Self::TimerChange {
                 conv_id,
+                is_group,
+                is_outgoing,
                 seconds,
                 body,
                 timestamp_ms,
             } => SignalEvent::ExpirationTimerChanged {
                 conv_id,
+                is_group,
+                is_outgoing,
                 seconds,
                 body,
                 timestamp: ts_utc(timestamp_ms),
@@ -250,15 +306,26 @@ impl JournalEvent {
             },
             Self::System {
                 conv_id,
+                is_group,
                 body,
                 timestamp_ms,
             } => SignalEvent::SystemMessage {
                 conv_id,
+                is_group,
                 body,
                 timestamp: ts_utc(timestamp_ms),
                 timestamp_ms,
             },
             Self::ReadSync { read_messages } => SignalEvent::ReadSyncReceived { read_messages },
+            Self::DeleteForMe {
+                conv_id,
+                target_author,
+                target_timestamp,
+            } => SignalEvent::DeleteForMeReceived {
+                conv_id,
+                target_author,
+                target_timestamp,
+            },
         }
     }
 }
@@ -397,6 +464,8 @@ mod tests {
                 sender_name: None,
                 target_timestamp: 42,
                 new_body: "edited".into(),
+                mentions: vec![],
+                text_styles: vec![],
                 new_timestamp: 43,
                 is_outgoing: false,
             },
@@ -407,6 +476,8 @@ mod tests {
             },
             SignalEvent::ExpirationTimerChanged {
                 conv_id: "+15550001111".into(),
+                is_group: false,
+                is_outgoing: false,
                 seconds: 3600,
                 body: "Disappearing messages set to 1 hour".into(),
                 timestamp: ts_utc(9),
@@ -414,12 +485,18 @@ mod tests {
             },
             SignalEvent::SystemMessage {
                 conv_id: "+15550001111".into(),
+                is_group: false,
                 body: "sys".into(),
                 timestamp: ts_utc(9),
                 timestamp_ms: 9,
             },
             SignalEvent::ReadSyncReceived {
                 read_messages: vec![("+15550001111".into(), 42)],
+            },
+            SignalEvent::DeleteForMeReceived {
+                conv_id: "+15550001111".into(),
+                target_author: "+15550001111".into(),
+                target_timestamp: 42,
             },
         ];
         for event in &events {
@@ -430,6 +507,160 @@ mod tests {
                 std::mem::discriminant(&back),
                 "variant changed across journal roundtrip: {event:?} -> {back:?}"
             );
+        }
+    }
+
+    #[test]
+    fn edit_roundtrips_its_mentions_and_styles() {
+        // #868: an edit's body ranges survive a crash replay like a
+        // message's do.
+        let mention = Mention {
+            start: 0,
+            length: 1,
+            uuid: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(),
+        };
+        let event = SignalEvent::EditReceived {
+            conv_id: "+15550001111".into(),
+            sender: "+15550001111".into(),
+            sender_name: None,
+            target_timestamp: 42,
+            new_body: "\u{FFFC} bold".into(),
+            mentions: vec![mention.clone()],
+            text_styles: vec![TextStyle {
+                start: 2,
+                length: 4,
+                style: StyleType::Bold,
+            }],
+            new_timestamp: 43,
+            is_outgoing: false,
+        };
+        match roundtrip(&event) {
+            SignalEvent::EditReceived {
+                mentions,
+                text_styles,
+                ..
+            } => {
+                assert_eq!(mentions, vec![mention]);
+                assert_eq!(
+                    text_styles,
+                    vec![TextStyle {
+                        start: 2,
+                        length: 4,
+                        style: StyleType::Bold,
+                    }]
+                );
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn edit_journaled_before_body_ranges_still_replays() {
+        // An entry written before #868 has no mentions / text_styles keys.
+        let json = r#"{"Edit":{"conv_id":"+15550001111","sender":"+15550001111",
+            "sender_name":null,"target_timestamp":42,"new_body":"edited",
+            "new_timestamp":43,"is_outgoing":false}}"#;
+        let parsed: JournalEvent = serde_json::from_str(json).expect("old entry parses");
+        match parsed.into_signal() {
+            SignalEvent::EditReceived {
+                new_body,
+                mentions,
+                text_styles,
+                ..
+            } => {
+                assert_eq!(new_body, "edited");
+                assert!(mentions.is_empty());
+                assert!(text_styles.is_empty());
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    /// #892: the direction and group flag that decide the request gate
+    /// survive a crash replay.
+    #[test]
+    fn timer_and_system_rows_roundtrip_their_gate_inputs() {
+        let ts = ts_utc(9);
+        for (is_group, is_outgoing) in [(false, false), (false, true), (true, false)] {
+            let event = SignalEvent::ExpirationTimerChanged {
+                conv_id: "+15550001111".into(),
+                is_group,
+                is_outgoing,
+                seconds: 3600,
+                body: "Disappearing messages set to 1 hour".into(),
+                timestamp: ts,
+                timestamp_ms: 9,
+            };
+            match roundtrip(&event) {
+                SignalEvent::ExpirationTimerChanged {
+                    is_group: g,
+                    is_outgoing: o,
+                    seconds,
+                    ..
+                } => assert_eq!((g, o, seconds), (is_group, is_outgoing, 3600)),
+                other => panic!("wrong variant: {other:?}"),
+            }
+        }
+        let event = SignalEvent::SystemMessage {
+            conv_id: "Z3JvdXA=".into(),
+            is_group: true,
+            body: "Group updated".into(),
+            timestamp: ts,
+            timestamp_ms: 9,
+        };
+        match roundtrip(&event) {
+            SignalEvent::SystemMessage { is_group, .. } => assert!(is_group),
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    /// #892: entries journaled before the gate inputs existed still
+    /// replay, as incoming 1:1 events (the gated reading).
+    #[test]
+    fn timer_and_system_rows_journaled_before_892_still_replay() {
+        let timer = r#"{"TimerChange":{"conv_id":"+15550001111","seconds":3600,
+            "body":"Disappearing messages set to 1 hour","timestamp_ms":9}}"#;
+        let parsed: JournalEvent = serde_json::from_str(timer).expect("old entry parses");
+        match parsed.into_signal() {
+            SignalEvent::ExpirationTimerChanged {
+                is_group,
+                is_outgoing,
+                seconds,
+                ..
+            } => assert_eq!((is_group, is_outgoing, seconds), (false, false, 3600)),
+            other => panic!("wrong variant: {other:?}"),
+        }
+        let system = r#"{"System":{"conv_id":"+15550001111","body":"sys","timestamp_ms":9}}"#;
+        let parsed: JournalEvent = serde_json::from_str(system).expect("old entry parses");
+        match parsed.into_signal() {
+            SignalEvent::SystemMessage { is_group, .. } => assert!(!is_group),
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    /// #860, KTD-2: a phone-side delete is acked like any envelope, so a
+    /// crash before it is applied must not lose it. It replays exactly:
+    /// same conversation, author and timestamp, nothing widened.
+    #[test]
+    fn delete_for_me_roundtrips_exactly() {
+        let event = SignalEvent::DeleteForMeReceived {
+            conv_id: "Z3JvdXBpZA==".into(),
+            target_author: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(),
+            target_timestamp: 1_700_000_000_123,
+        };
+        let journaled = JournalEvent::from_signal(&event).expect("journaled");
+        assert!(matches!(journaled, JournalEvent::DeleteForMe { .. }));
+        match roundtrip(&event) {
+            SignalEvent::DeleteForMeReceived {
+                conv_id,
+                target_author,
+                target_timestamp,
+            } => {
+                assert_eq!(conv_id, "Z3JvdXBpZA==");
+                assert_eq!(target_author, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+                assert_eq!(target_timestamp, 1_700_000_000_123);
+            }
+            other => panic!("wrong variant: {other:?}"),
         }
     }
 
@@ -446,6 +677,7 @@ mod tests {
                 group_id: None,
             },
             SignalEvent::ContactList(vec![]),
+            SignalEvent::ProfileNames(vec![]),
             SignalEvent::GroupList(vec![]),
         ] {
             assert!(

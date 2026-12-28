@@ -6,6 +6,7 @@ use chrono::DateTime;
 
 use crate::signal::types::*;
 
+use super::helpers::first_str;
 use super::message::{parse_data_message, parse_edit_message, parse_sent_sync};
 
 pub fn parse_signal_event(
@@ -24,31 +25,41 @@ pub fn parse_signal_event(
 
 /// Extract the canonical sender identifier from a signal-cli envelope.
 /// Prefers `sourceNumber` (phone), falls back to `sourceUuid` for contacts
-/// with phone-number privacy enabled, and finally to "unknown" if neither is
-/// present. Returning a phone or UUID means conversations keyed off this
-/// identifier route through signal-cli's recipient field correctly (it
-/// accepts both formats). (#315)
-pub(super) fn envelope_source(envelope: &serde_json::Value) -> String {
-    envelope
-        .get("sourceNumber")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| envelope.get("sourceUuid").and_then(|v| v.as_str()))
-        .unwrap_or("unknown")
-        .to_string()
+/// with phone-number privacy enabled. Returning a phone or UUID means
+/// conversations keyed off this identifier route through signal-cli's
+/// recipient field correctly (it accepts both formats). (#315)
+///
+/// `None` when the envelope names nobody (signal-cli writes the source
+/// fields as null then). There is deliberately no placeholder: a made-up
+/// id became a conversation and a contact called "unknown" (#896). Each
+/// caller decides what an event without a sender means, and most drop it.
+pub(super) fn envelope_source(envelope: &serde_json::Value) -> Option<String> {
+    first_str(envelope, &["sourceNumber", "sourceUuid"]).map(str::to_string)
 }
 
-/// Extract the canonical destination identifier from a sent (sync) message.
-/// Prefers `destinationNumber`, falls back to `destination`, then
-/// `destinationUuid`. Returns None for group sends or messages with no
-/// resolvable recipient.
+/// Drop an event that needs a sender the envelope does not name, with one
+/// debug-log line naming the event kind only (no ids, no content).
+pub(super) fn dropped_no_sender<T>(kind: &str) -> Option<T> {
+    crate::debug_log::logf(format_args!("{kind} with no sender: dropped"));
+    None
+}
+
+/// Extract the canonical destination identifier from a sent (sync) message:
+/// the number, else the uuid, exactly as [`envelope_source`] keys the same
+/// person's incoming messages, so both land in one conversation (#913).
+/// The deprecated `destination` is not read: it repeats one of the two, or
+/// holds an id no incoming message is keyed by (`PNI:...`). Returns None
+/// for group sends or messages with no resolvable recipient.
 pub(super) fn sent_destination(sent: &serde_json::Value) -> Option<String> {
-    sent.get("destinationNumber")
-        .or_else(|| sent.get("destination"))
-        .or_else(|| sent.get("destinationUuid"))
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
+    first_str(sent, &["destinationNumber", "destinationUuid"]).map(str::to_string)
+}
+
+/// Drop our own 1:1 transcript that names no recipient, with one PII-free
+/// log line. The envelope's source is this account, so it must never stand
+/// in for the recipient (#913).
+pub(super) fn dropped_no_destination<T>(kind: &str) -> Option<T> {
+    crate::debug_log::logf(format_args!("{kind} with no destination: dropped"));
+    None
 }
 
 fn parse_receive_event(
@@ -68,15 +79,16 @@ fn parse_receive_event(
         let exc_type = exc.get("type").and_then(|v| v.as_str()).unwrap_or("");
         if exc_type == "UntrustedIdentityException" {
             let envelope = params.get("envelope");
-            let conv_id = envelope
-                .map(envelope_source)
-                .filter(|s| s != "unknown")
-                .or_else(|| {
-                    exc.get("sender")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string())
-                })
-                .unwrap_or_else(|| "unknown".to_string());
+            let sender = envelope.and_then(envelope_source).or_else(|| {
+                exc.get("sender")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+            });
+            // Nobody to file it under: no conversation is invented (#896).
+            let Some(conv_id) = sender else {
+                return dropped_no_sender("safety-number change");
+            };
             let timestamp_ms = envelope
                 .and_then(|e| e.get("timestamp"))
                 .and_then(|v| v.as_i64())
@@ -84,6 +96,7 @@ fn parse_receive_event(
             let timestamp = DateTime::from_timestamp_millis(timestamp_ms).unwrap_or_default();
             return Some(SignalEvent::SystemMessage {
                 conv_id,
+                is_group: false,
                 body: "\u{26A0} Safety number changed".to_string(),
                 timestamp,
                 timestamp_ms,
@@ -113,7 +126,10 @@ fn parse_receive_event(
             } else {
                 "voice"
             };
-            let conv_id = envelope_source(envelope);
+            // A call's conversation is the caller's: none without one (#896).
+            let Some(conv_id) = envelope_source(envelope) else {
+                return dropped_no_sender("missed call");
+            };
             let timestamp_ms = envelope
                 .get("timestamp")
                 .and_then(|v| v.as_i64())
@@ -121,6 +137,7 @@ fn parse_receive_event(
             let timestamp = DateTime::from_timestamp_millis(timestamp_ms).unwrap_or_default();
             return Some(SignalEvent::SystemMessage {
                 conv_id,
+                is_group: false,
                 body: format!("Missed {kind} call"),
                 timestamp,
                 timestamp_ms,
@@ -175,7 +192,9 @@ fn parse_read_sync(sync: &serde_json::Value) -> Option<SignalEvent> {
 
 fn parse_typing_indicator(envelope: &serde_json::Value) -> Option<SignalEvent> {
     let typing = envelope.get("typingMessage")?;
-    let sender = envelope_source(envelope);
+    let Some(sender) = envelope_source(envelope) else {
+        return dropped_no_sender("typing indicator");
+    };
     let sender_name = envelope
         .get("sourceName")
         .and_then(|v| v.as_str())
@@ -200,7 +219,9 @@ fn parse_typing_indicator(envelope: &serde_json::Value) -> Option<SignalEvent> {
 
 fn parse_receipt_message(envelope: &serde_json::Value) -> Option<SignalEvent> {
     let receipt = envelope.get("receiptMessage")?;
-    let sender = envelope_source(envelope);
+    let Some(sender) = envelope_source(envelope) else {
+        return dropped_no_sender("receipt");
+    };
     // signal-cli uses boolean fields: isDelivery, isRead, isViewed.
     let bool_field = |k: &str| receipt.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
     let receipt_type = if bool_field("isRead") {

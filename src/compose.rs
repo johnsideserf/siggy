@@ -19,21 +19,15 @@
 
 use crate::signal::types::StyleType;
 
-/// The result of parsing composer markup: the stripped body plus the same
-/// style ranges in the two coordinate systems callers need. `byte_ranges`
-/// feeds local display (`DisplayMessage::style_ranges`); `utf16_ranges` feeds
-/// signal-cli's `textStyle` param; `removed_utf16` lets callers shift offsets
-/// that were computed on the original text (mention placeholders).
+/// The result of parsing composer markup: the stripped body plus its style
+/// ranges, which feed local display (`DisplayMessage::style_ranges`). The
+/// send path binds mentions in `body` and moves the ranges to wire UTF-16
+/// offsets itself (#882), as a mention collapses to one placeholder there.
 pub struct Markup {
     /// Text with style markers removed.
     pub body: String,
-    /// Style ranges as byte (start, end) offsets into `body`.
+    /// Style ranges as byte (start, end) offsets into `body`, in order.
     pub byte_ranges: Vec<(usize, usize, StyleType)>,
-    /// Style ranges as UTF-16 (start, length) into `body`.
-    pub utf16_ranges: Vec<(usize, usize, StyleType)>,
-    /// UTF-16 offsets, in the original text, of each removed marker char,
-    /// ascending. Every marker char is ASCII, so each is one UTF-16 unit.
-    pub removed_utf16: Vec<usize>,
 }
 
 /// The style marker starting at `chars[i]`, as (marker length, style).
@@ -106,20 +100,8 @@ pub fn parse_markup(text: &str) -> Markup {
     let chars: Vec<char> = text.chars().collect();
     let in_uri = uri_mask(&chars);
 
-    // UTF-16 offset of each original char (prefix sums), plus end sentinel.
-    let mut orig_utf16 = Vec::with_capacity(chars.len() + 1);
-    let mut acc = 0usize;
-    for c in &chars {
-        orig_utf16.push(acc);
-        acc += c.len_utf16();
-    }
-    orig_utf16.push(acc);
-
     let mut body = String::with_capacity(text.len());
-    let mut out_utf16 = 0usize;
     let mut byte_ranges = Vec::new();
-    let mut utf16_ranges = Vec::new();
-    let mut removed_utf16 = Vec::new();
 
     let mut i = 0;
     while i < chars.len() {
@@ -132,41 +114,109 @@ pub fn parse_markup(text: &str) -> Markup {
                 && next_ok
                 && let Some(close) = find_closer(&chars, &in_uri, i + dlen, dlen)
             {
-                for k in 0..dlen {
-                    removed_utf16.push(orig_utf16[i + k]);
-                }
                 let start_byte = body.len();
-                let start_utf16 = out_utf16;
-                for &c in &chars[i + dlen..close] {
-                    body.push(c);
-                    out_utf16 += c.len_utf16();
-                }
+                body.extend(&chars[i + dlen..close]);
                 byte_ranges.push((start_byte, body.len(), style));
-                utf16_ranges.push((start_utf16, out_utf16 - start_utf16, style));
-                for k in 0..dlen {
-                    removed_utf16.push(orig_utf16[close + k]);
-                }
                 i = close + dlen;
                 continue;
             }
         }
         body.push(chars[i]);
-        out_utf16 += chars[i].len_utf16();
         i += 1;
     }
 
-    Markup {
-        body,
-        byte_ranges,
-        utf16_ranges,
-        removed_utf16,
+    Markup { body, byte_ranges }
+}
+
+/// The composer marker for `style`.
+fn marker(style: StyleType) -> &'static str {
+    match style {
+        StyleType::Bold => "*",
+        StyleType::Italic => "_",
+        StyleType::Strikethrough => "~",
+        StyleType::Monospace => "`",
+        StyleType::Spoiler => "||",
     }
+}
+
+/// The inverse of [`parse_markup`] (#880): composer text that parses back
+/// to exactly `body` styled by `ranges` (byte (start, end) offsets into
+/// `body`, in any order). `None` when markup can't write them losslessly:
+/// overlapping or nested ranges, an empty range, a marker the parse rules
+/// would not accept (next to a letter or digit, against whitespace, across
+/// a newline, inside a URL), or `body` holding literal markers that would
+/// parse as styles.
+pub fn to_markup(body: &str, ranges: &[(usize, usize, StyleType)]) -> Option<String> {
+    let mut sorted = ranges.to_vec();
+    sorted.sort_by_key(|&(s, e, _)| (s, e));
+    let mut out = String::with_capacity(body.len() + 4 * sorted.len());
+    let mut copied = 0;
+    for &(start, end, style) in &sorted {
+        if start < copied
+            || start >= end
+            || !body.is_char_boundary(start)
+            || !body.is_char_boundary(end)
+        {
+            return None;
+        }
+        out.push_str(&body[copied..start]);
+        out.push_str(marker(style));
+        out.push_str(&body[start..end]);
+        out.push_str(marker(style));
+        copied = end;
+    }
+    out.push_str(body.get(copied..)?);
+    let back = parse_markup(&out);
+    (back.body == body && back.byte_ranges == sorted).then_some(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rstest::rstest;
+
+    #[rstest]
+    #[case("*bold* _it_ ~s~ `m` ||sp|| plain")]
+    #[case("(*a*), _b_.")]
+    #[case("\u{1F600} *\u{e9}t\u{e9}* x")]
+    #[case("*\u{FFFC} rocks*")]
+    #[case("snake_case and 2 * 3")]
+    fn to_markup_inverts_parse_markup(#[case] text: &str) {
+        let m = parse_markup(text);
+        assert_eq!(to_markup(&m.body, &m.byte_ranges).as_deref(), Some(text));
+    }
+
+    #[test]
+    fn to_markup_accepts_ranges_in_any_order() {
+        let ranges = [(6, 7, StyleType::Italic), (0, 1, StyleType::Bold)];
+        assert_eq!(
+            to_markup("a and b", &ranges).as_deref(),
+            Some("*a* and _b_")
+        );
+    }
+
+    #[rstest]
+    #[case::overlap("abcdefgh", vec![(0, 4, StyleType::Bold), (2, 6, StyleType::Italic)])]
+    #[case::same_span("ab", vec![(0, 2, StyleType::Bold), (0, 2, StyleType::Italic)])]
+    #[case::nested("ab cd", vec![(0, 5, StyleType::Bold), (3, 5, StyleType::Italic)])]
+    #[case::after_letter("foobar", vec![(3, 6, StyleType::Bold)])]
+    #[case::before_letter("foobar", vec![(0, 3, StyleType::Bold)])]
+    #[case::leading_space(" a", vec![(0, 2, StyleType::Bold)])]
+    #[case::trailing_space("a ", vec![(0, 2, StyleType::Bold)])]
+    #[case::newline("a\nb", vec![(0, 3, StyleType::Bold)])]
+    #[case::url_interior("https://ex.com/a", vec![(8, 14, StyleType::Italic)])]
+    #[case::url_end("x https://ex.com", vec![(2, 16, StyleType::Bold)])]
+    #[case::empty("ab", vec![(1, 1, StyleType::Bold)])]
+    #[case::out_of_bounds("ab", vec![(1, 5, StyleType::Bold)])]
+    #[case::mid_char("\u{e9}", vec![(0, 1, StyleType::Bold)])]
+    #[case::literal_markers("a *b* c", vec![])]
+    #[case::literal_beside_range("*x* y", vec![(4, 5, StyleType::Bold)])]
+    fn to_markup_refuses_what_it_cannot_write(
+        #[case] body: &str,
+        #[case] ranges: Vec<(usize, usize, StyleType)>,
+    ) {
+        assert_eq!(to_markup(body, &ranges), None);
+    }
 
     fn parse(text: &str) -> (String, Vec<(usize, usize, StyleType)>) {
         let m = parse_markup(text);
@@ -255,28 +305,25 @@ mod tests {
     }
 
     #[test]
-    fn utf16_ranges_and_removed_offsets() {
-        // "😀 *bold*": emoji is 2 UTF-16 units / 4 bytes.
+    fn byte_ranges_after_multibyte_text() {
+        // "😀 *bold*": emoji is 4 bytes.
         let m = parse_markup("\u{1F600} *bold*");
         assert_eq!(m.body, "\u{1F600} bold");
         assert_eq!(m.byte_ranges, vec![(5, 9, StyleType::Bold)]);
-        assert_eq!(m.utf16_ranges, vec![(3, 4, StyleType::Bold)]);
-        // Markers sat at UTF-16 offsets 3 and 8 in the original text.
-        assert_eq!(m.removed_utf16, vec![3, 8]);
     }
 
     #[test]
-    fn spoiler_removed_offsets_cover_both_chars() {
-        let m = parse_markup("||s||");
-        assert_eq!(m.body, "s");
-        assert_eq!(m.removed_utf16, vec![0, 1, 3, 4]);
+    fn spoiler_strips_both_marker_chars() {
+        assert_eq!(
+            parse("a ||s|| b"),
+            ("a s b".to_string(), vec![(2, 3, StyleType::Spoiler)])
+        );
     }
 
     #[test]
     fn mention_placeholder_is_valid_span_content() {
         let m = parse_markup("*\u{FFFC} rocks*");
         assert_eq!(m.body, "\u{FFFC} rocks");
-        assert_eq!(m.utf16_ranges, vec![(0, 7, StyleType::Bold)]);
-        assert_eq!(m.removed_utf16, vec![0, 8]);
+        assert_eq!(m.byte_ranges, vec![(0, 9, StyleType::Bold)]);
     }
 }

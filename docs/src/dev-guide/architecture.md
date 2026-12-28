@@ -75,9 +75,9 @@ sequenceDiagram
     end
     M->>DB: Open database
     M->>SC: Spawn signal-cli
-    SC-->>M: Connected
     M->>SC: Sync contacts, groups, identities
     M->>M: Enter event loop
+    SC-->>M: First reply (now connected)
 ```
 
 ## Key dependencies

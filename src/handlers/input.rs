@@ -9,8 +9,9 @@ use std::collections::HashSet;
 
 use chrono::Utc;
 
-use crate::app::{App, GroupMenuState, OverlayKind, SendRequest, WireQuote};
+use crate::app::{App, EditTarget, GroupMenuState, OverlayKind, SendRequest, WireQuote};
 use crate::conversation_store::{DisplayMessage, Quote, db_warn};
+use crate::db::RowAuthor;
 use crate::domain::EmojiPickerSource;
 use crate::input::{self, InputAction};
 use crate::mute::MuteState;
@@ -28,7 +29,14 @@ pub fn handle_input(app: &mut App) -> Option<SendRequest> {
     app.input.buffer.clear();
     app.input.cursor = 0;
 
-    let action = input::parse_input(&input);
+    // An edit sends its text as the message's new body (#881), trimmed as
+    // a send's is: text that reads as a command (`/help`, `:q`) can be a
+    // message's, and editing it must not run it.
+    let action = if app.editing_message.is_some() {
+        InputAction::SendText(trimmed.to_string())
+    } else {
+        input::parse_input(&input)
+    };
     match action {
         InputAction::SendText(raw_text) => send_text(app, raw_text),
         InputAction::Join(target) => {
@@ -48,11 +56,9 @@ pub fn handle_input(app: &mut App) -> Option<SendRequest> {
             None
         }
         InputAction::Quit => {
-            if app.input.buffer.is_empty() || app.input.quit_confirm {
-                app.should_quit = true;
-            } else {
-                app.input.quit_confirm = true;
-            }
+            // The command line was already consumed above, so `/quit` exits.
+            // The quit key is what clears a non-empty draft first (#808).
+            app.should_quit = true;
             None
         }
         InputAction::Lock => {
@@ -139,12 +145,7 @@ pub fn handle_input(app: &mut App) -> Option<SendRequest> {
             None
         }
         InputAction::Verify => verify(app),
-        InputAction::Profile => {
-            app.open_overlay(OverlayKind::Profile);
-            app.profile.index = 0;
-            app.profile.editing = false;
-            None
-        }
+        InputAction::Profile => Some(super::profile::open(app)),
         InputAction::About => {
             app.open_overlay(OverlayKind::About);
             None
@@ -211,7 +212,12 @@ pub fn handle_input(app: &mut App) -> Option<SendRequest> {
 }
 
 fn send_text(app: &mut App, raw_text: String) -> Option<SendRequest> {
-    let text = input::replace_shortcodes(&raw_text);
+    // An edit converts only the shortcodes it typed: the message's own
+    // stay text (#883).
+    let text = match &app.editing_message {
+        Some(edit) => input::replace_shortcodes_in_edit(&edit.original, &raw_text),
+        None => input::replace_shortcodes(&raw_text),
+    };
     if text.is_empty()
         && app.pending_attachment.is_none()
         && app.editing_message.is_none()
@@ -220,8 +226,27 @@ fn send_text(app: &mut App, raw_text: String) -> Option<SendRequest> {
         return None;
     }
 
-    if let Some((edit_ts, edit_conv_id)) = app.editing_message.take() {
-        return try_send_edit(app, edit_ts, edit_conv_id, &text);
+    if let Some(edit) = &app.editing_message
+        && !text.is_empty()
+        && let Some(why) = why_not_editable(app, edit)
+    {
+        app.status_message = format!("can't edit: this message {why}");
+        // The edit stays open, with what was typed.
+        app.input.cursor = raw_text.len();
+        app.input.buffer = raw_text;
+        return None;
+    }
+    if let Some(edit) = app.editing_message.take() {
+        return try_send_edit(app, edit.timestamp_ms, edit.conv_id, &text);
+    }
+    if let Some((_, _, target)) = &app.reply_target
+        && app.find_target(target).is_none()
+    {
+        app.status_message = "can't reply: that message is gone (Esc drops the reply)".to_string();
+        // As for an edit: what was typed stays.
+        app.input.cursor = raw_text.len();
+        app.input.buffer = raw_text;
+        return None;
     }
 
     let Some(conv_id) = app.active_conversation.clone() else {
@@ -251,7 +276,8 @@ fn send_text(app: &mut App, raw_text: String) -> Option<SendRequest> {
         .map(|c| c.is_group)
         .unwrap_or(false);
 
-    let display_markup = crate::compose::parse_markup(&text);
+    let composed = compose_text(app, &text);
+    let display_markup = &composed.markup;
     let (display_body, outgoing_image_path) =
         build_outgoing_attachment_body(app, &display_markup.body, attachment.as_deref());
     // The stripped text is a suffix of display_body (an attachment prefix may
@@ -263,16 +289,17 @@ fn send_text(app: &mut App, raw_text: String) -> Option<SendRequest> {
         .map(|&(s, e, st)| (s + prefix_len, e + prefix_len, st))
         .collect();
 
-    let mut mention_ranges = Vec::new();
-    for (name, _uuid) in &app.autocomplete.pending_mentions {
-        let needle = format!("@{name}");
-        if let Some(pos) = display_body.find(&needle) {
-            mention_ranges.push((pos, pos + needle.len()));
-        }
-    }
+    let mention_ranges = composed.mention_ranges(prefix_len);
 
-    let wire = prepare_wire_text(app, &text);
+    let wire = composed.wire(app);
     app.autocomplete.pending_mentions.clear();
+    // The raw body behind display_body: the wire body behind the same
+    // attachment prefix, so re-resolving its mentions reproduces the body
+    // shown, prefix and all (#867).
+    let raw = (!wire.mentions.is_empty()).then(|| {
+        let prefix = &display_body[..prefix_len];
+        raw_with_prefix(prefix, &wire)
+    });
 
     let now = Utc::now();
     let local_ts_ms = now.timestamp_millis();
@@ -299,25 +326,16 @@ fn send_text(app: &mut App, raw_text: String) -> Option<SendRequest> {
         reactions: Vec::new(),
         mention_ranges,
         style_ranges,
-        body_raw: if wire.mentions.is_empty() {
-            None
-        } else {
-            Some(wire.body.clone())
-        },
-        mentions: wire
-            .mentions
-            .iter()
-            .map(|(start, uuid)| Mention {
-                start: *start,
-                length: 1,
-                uuid: uuid.clone(),
-            })
-            .collect(),
+        body_raw: raw.as_ref().map(|(b, _)| b.clone()),
+        mentions: raw.as_ref().map(|(_, m)| m.clone()).unwrap_or_default(),
         quote,
         is_edited: false,
         is_deleted: false,
         is_pinned: false,
         sender_id: app.account.clone(),
+        // One row for the attachment and its caption together: the text
+        // row of this message.
+        is_attachment: false,
         expires_in_seconds: out_expires,
         expiration_start_ms: out_expiry_start,
         poll_data: None,
@@ -339,6 +357,20 @@ fn send_text(app: &mut App, raw_text: String) -> Option<SendRequest> {
         false,
         0,
     );
+    // Stored like a received message's, so a mention rebuild and mention
+    // highlights work after a restart too (#867).
+    if let Some((body_raw, mentions)) = &raw {
+        app.db_warn_visible(
+            app.db.upsert_message_mentions(
+                &conv_id,
+                local_ts_ms,
+                &RowAuthor::Me,
+                body_raw,
+                mentions,
+            ),
+            "upsert_message_mentions",
+        );
+    }
     app.scroll.offset = 0;
     app.scroll.focused_index = None;
     app.reply_target = None;
@@ -357,33 +389,193 @@ fn send_text(app: &mut App, raw_text: String) -> Option<SendRequest> {
     })
 }
 
-/// The wire form of composer text: mention placeholders substituted, style
-/// markers stripped, and all offsets in wire-body coordinates.
-struct WireText {
-    body: String,
+/// The wire form of composer text: style markers stripped, mention
+/// placeholders substituted, and all offsets in wire-body coordinates.
+#[derive(Debug, PartialEq)]
+pub(crate) struct WireText {
+    pub(crate) body: String,
     /// Mention (UTF-16 offset, uuid) pairs.
-    mentions: Vec<(usize, String)>,
+    pub(crate) mentions: Vec<(usize, String)>,
     /// UTF-16 (start, length, style) ranges.
-    styles: Vec<(usize, usize, StyleType)>,
+    pub(crate) styles: Vec<(usize, usize, StyleType)>,
 }
 
-/// Build the wire form of composer text. Mentions are substituted first, then
-/// markup is parsed on the substituted text; the mention offsets shift left by
-/// one UTF-16 unit per marker char removed before them (all markers are ASCII).
-fn prepare_wire_text(app: &App, text: &str) -> WireText {
-    let (marked_body, marked_mentions) = app.prepare_outgoing_mentions(text);
-    let markup = crate::compose::parse_markup(&marked_body);
-    let mentions = marked_mentions
-        .into_iter()
-        .map(|(off, uuid)| {
-            let shift = markup.removed_utf16.iter().filter(|&&r| r < off).count();
-            (off - shift, uuid)
+/// Composer text read for sending: its markup parsed out, then its picked
+/// mentions bound in what is left (#882).
+pub(crate) struct Composed {
+    /// The text with its markup parsed out: the shown body and its styles.
+    pub(crate) markup: crate::compose::Markup,
+    /// The picked mentions bound in `markup.body`: (byte start, byte end,
+    /// index into the picks), in body order.
+    pub(crate) spans: Vec<(usize, usize, usize)>,
+}
+
+impl Composed {
+    /// The byte ranges of the bound mentions in a shown body that has
+    /// `prefix_len` bytes (an attachment prefix) before `markup.body`.
+    fn mention_ranges(&self, prefix_len: usize) -> Vec<(usize, usize)> {
+        self.spans
+            .iter()
+            .map(|&(start, end, _)| (start + prefix_len, end + prefix_len))
+            .collect()
+    }
+
+    /// The wire form: each bound mention with a uuid becomes one U+FFFC
+    /// (a pick without one has nothing to mention and stays text), and
+    /// each style range moves to wire UTF-16 offsets around them.
+    pub(crate) fn wire(&self, app: &App) -> WireText {
+        let body = &self.markup.body;
+        let mentioned: Vec<(usize, usize, &str)> = self
+            .spans
+            .iter()
+            .filter_map(|&(start, end, pick)| {
+                let uuid = app.autocomplete.pending_mentions[pick].1.as_deref()?;
+                Some((start, end, uuid))
+            })
+            .collect();
+        let mut wire = String::with_capacity(body.len());
+        let mut mentions = Vec::with_capacity(mentioned.len());
+        let mut copied = 0;
+        for &(start, end, uuid) in &mentioned {
+            wire.push_str(&body[copied..start]);
+            mentions.push((wire.encode_utf16().count(), uuid.to_string()));
+            wire.push('\u{FFFC}');
+            copied = end;
+        }
+        wire.push_str(&body[copied..]);
+        // A body byte offset in wire UTF-16 units: each mention before it
+        // collapsed to one unit. No style range ends inside a bound
+        // mention (see `bound_mention_spans`), so a range over one covers
+        // its whole placeholder.
+        let to_wire = |b: usize| -> usize {
+            let lost: usize = mentioned
+                .iter()
+                .filter(|&&(_, end, _)| end <= b)
+                .map(|&(start, end, _)| body[start..end].encode_utf16().count() - 1)
+                .sum();
+            body[..b].encode_utf16().count() - lost
+        };
+        let styles = self
+            .markup
+            .byte_ranges
+            .iter()
+            .map(|&(start, end, style)| {
+                let ws = to_wire(start);
+                (ws, to_wire(end) - ws, style)
+            })
+            .collect();
+        WireText {
+            body: wire,
+            mentions,
+            styles,
+        }
+    }
+}
+
+/// Read composer `text` for sending (#882). Markup is parsed first, on the
+/// text as typed, and the picked mentions are bound in the stripped body
+/// after, so the shown message and the wire agree on both: a marker next
+/// to an `@Name` (`_@Bob_`) is a boundary exactly when it is a marker, and
+/// a literal one (`@Bob*x*`, no style) stays literal on both sides.
+pub(crate) fn compose_text(app: &App, text: &str) -> Composed {
+    let markup = crate::compose::parse_markup(text);
+    let spans = bound_mention_spans(app, &markup.body, &markup.byte_ranges);
+    Composed { markup, spans }
+}
+
+/// The picked mentions that bind in `body`, styled by `ranges` (byte
+/// ranges into `body`): `(start, end, pick)` in body order. A pick does
+/// not bind an `@Name`:
+/// - that a style range starts or ends inside, since the mention's one
+///   placeholder can't carry part of a style;
+/// - under monospace, which is literal text, like a code span: Signal
+///   clients don't render a mention inside monospace alike, and the `@`
+///   popup opens inside a code span too, so a pick there is no sure sign
+///   of a mention. Every client shows a monospace `@Name` the same way.
+fn bound_mention_spans(
+    app: &App,
+    body: &str,
+    ranges: &[(usize, usize, StyleType)],
+) -> Vec<(usize, usize, usize)> {
+    app.autocomplete.picked_mention_spans(body, |start, end| {
+        ranges.iter().all(|&(rs, re, style)| {
+            let cuts = (start < rs && rs < end) || (start < re && re < end);
+            let code = style == StyleType::Monospace && rs < end && start < re;
+            !cuts && !code
+        })
+    })
+}
+
+/// The composer text that edits a message whose caption is `caption`,
+/// styled by `ranges` (byte offsets into `caption`), with the caption's
+/// mentions already in the composer's picks and `shown` their byte spans
+/// in `caption` (#880). Sent unchanged, it reproduces the caption and its
+/// styles on both the display and the wire side, and binds the mentions
+/// shown (or at least those the plain caption would). `None` when markup
+/// can't write the styles losslessly (see [`crate::compose::to_markup`])
+/// or would keep a mention from binding: a marker inside its `@Name`, or
+/// monospace over it (#882).
+pub(crate) fn edit_markup(
+    app: &App,
+    caption: &str,
+    ranges: &[(usize, usize, StyleType)],
+    shown: &[(usize, usize)],
+) -> Option<String> {
+    let text = crate::compose::to_markup(caption, ranges)?;
+    // `text` parses back to `caption` styled by `ranges`, so sending it
+    // binds what `compose_text` binds in `caption` under those styles.
+    let mentioned = |composed: Composed| -> Vec<(usize, usize)> {
+        composed
+            .spans
+            .into_iter()
+            .filter(|&(_, _, pick)| app.autocomplete.pending_mentions[pick].1.is_some())
+            .map(|(start, end, _)| (start, end))
+            .collect()
+    };
+    let styled = mentioned(compose_text(app, &text));
+    let mut shown = shown.to_vec();
+    shown.sort_unstable();
+    (styled == shown || styled == mentioned(compose_text(app, caption))).then_some(text)
+}
+
+/// The stored raw body and mentions of a composed message: `wire`'s body
+/// behind `prefix` (text the display body shows before it), mention
+/// offsets shifted to match (#867).
+fn raw_with_prefix(prefix: &str, wire: &WireText) -> (String, Vec<Mention>) {
+    let shift = prefix.encode_utf16().count();
+    let mentions = wire
+        .mentions
+        .iter()
+        .map(|(start, uuid)| Mention {
+            start: start + shift,
+            length: 1,
+            uuid: uuid.clone(),
         })
         .collect();
-    WireText {
-        body: markup.body,
-        mentions,
-        styles: markup.utf16_ranges,
+    (format!("{prefix}{}", wire.body), mentions)
+}
+
+/// Why our message can't be edited (any more), if so. It may have changed
+/// since the user began to edit it.
+fn why_not_editable(app: &App, edit: &EditTarget) -> Option<&'static str> {
+    let conv = app.store.conversations.get(&edit.conv_id);
+    let message = conv.and_then(|conv| {
+        conv.messages.iter().find(|m| {
+            m.timestamp_ms == edit.timestamp_ms && m.is_outgoing() && RowAuthor::Me.owns(m, true)
+        })
+    });
+    // Expired, or its chat was merged into another (#944).
+    let Some(message) = message else {
+        return Some("is gone");
+    };
+    if message.is_deleted {
+        return Some("was deleted");
+    }
+    // An edit names the message by the timestamp the server gives it.
+    match message.status {
+        Some(MessageStatus::Sending) => Some("is still being sent"),
+        Some(MessageStatus::Failed) => Some("was never sent"),
+        _ => None,
     }
 }
 
@@ -393,49 +585,130 @@ fn try_send_edit(
     edit_conv_id: String,
     text: &str,
 ) -> Option<SendRequest> {
+    // No edit empties a message. Removing an attachment's caption (an
+    // empty-body edit) waits until other clients are checked to keep the
+    // attachment, which the edit does not re-send (#880).
     if text.is_empty() {
+        app.status_message = "edit cancelled: an edit can't be empty".to_string();
         return None;
     }
-    let original_quote = app
-        .store
-        .conversations
-        .get(&edit_conv_id)
-        .and_then(|conv| conv.find_msg_idx(edit_ts).map(|idx| &conv.messages[idx]))
-        .filter(|msg| msg.is_outgoing())
+    // Our own message's text row (#866): a message sent from another device
+    // is a text row plus attachment rows at one timestamp, and the quote
+    // lives on the text row.
+    let text_row = app.store.conversations.get(&edit_conv_id).and_then(|conv| {
+        conv.messages
+            .iter()
+            .find(|m| m.timestamp_ms == edit_ts && m.is_outgoing() && RowAuthor::Me.owns(m, true))
+    });
+    let original_quote = text_row
         .and_then(|msg| msg.quote.as_ref())
         .map(|q| (q.timestamp_ms, q.author_id.clone(), q.body.clone()));
-
-    let display_markup = crate::compose::parse_markup(text);
+    // An attachment sent from here shares this row with its caption, behind
+    // a `[image: f]` prefix. The edit replaces the caption only (#875).
+    let attachment_prefix = text_row.and_then(|msg| {
+        outgoing_attachment_prefix(&msg.body, msg.image_path.as_deref()).map(str::to_string)
+    });
+    let composed = compose_text(app, text);
+    let display_markup = &composed.markup;
+    let display_body = match &attachment_prefix {
+        Some(prefix) if display_markup.body.is_empty() => prefix.clone(),
+        Some(prefix) => format!("{prefix} {}", display_markup.body),
+        None => display_markup.body.clone(),
+    };
+    // As in send_text: the caption is a suffix of display_body, so its
+    // display ranges shift by the prefix length.
+    let prefix_len = display_body.len() - display_markup.body.len();
+    let style_ranges: Vec<(usize, usize, StyleType)> = display_markup
+        .byte_ranges
+        .iter()
+        .map(|&(s, e, st)| (s + prefix_len, e + prefix_len, st))
+        .collect();
+    let mention_ranges = composed.mention_ranges(prefix_len);
+    let wire = composed.wire(app);
+    app.autocomplete.pending_mentions.clear();
+    // The edit's raw body + mentions replace the old ones (none clears
+    // them), so a mention rebuild re-resolves the edit, not the text it
+    // replaced (#867). The raw body keeps the prefix, as on send.
+    let raw =
+        (!wire.mentions.is_empty()).then(|| raw_with_prefix(&display_body[..prefix_len], &wire));
     let conv = app.store.conversations.get_mut(&edit_conv_id)?;
-    if let Some(idx) = conv
-        .find_msg_idx(edit_ts)
-        .filter(|&idx| conv.messages[idx].is_outgoing())
-    {
-        conv.messages[idx].body = display_markup.body.clone();
-        conv.messages[idx].style_ranges = display_markup.byte_ranges.clone();
-        conv.messages[idx].is_edited = true;
+    for m in conv.message_rows_mut(edit_ts, &RowAuthor::Me, true) {
+        m.body = display_body.clone();
+        m.style_ranges = style_ranges.clone();
+        m.mention_ranges = mention_ranges.clone();
+        m.body_raw = raw.as_ref().map(|(b, _)| b.clone());
+        m.mentions = raw.as_ref().map(|(_, ms)| ms.clone()).unwrap_or_default();
+        m.is_edited = true;
     }
     let is_group = conv.is_group;
-    let wire = prepare_wire_text(app, text);
-    app.autocomplete.pending_mentions.clear();
     app.db_warn_visible(
-        app.db
-            .update_message_body(&edit_conv_id, edit_ts, &display_markup.body),
+        app.db.update_message_body(
+            &edit_conv_id,
+            edit_ts,
+            &RowAuthor::Me,
+            &display_body,
+            &style_ranges,
+            raw.as_ref().map(|(b, ms)| (b.as_str(), ms.as_slice())),
+        ),
         "update_message_body",
     );
-    let now = Utc::now();
+    let local_ts_ms = Utc::now().timestamp_millis();
+    if let Ok(Some(row)) = app.db.revised_row(&edit_conv_id, edit_ts, &RowAuthor::Me) {
+        app.pending.track_edit(&edit_conv_id, local_ts_ms, row);
+    }
+    let edit_timestamp = super::revisions::latest(app, &edit_conv_id, edit_ts, &RowAuthor::Me);
     Some(SendRequest::Edit {
         recipient: edit_conv_id,
         body: wire.body,
         is_group,
-        edit_timestamp: edit_ts,
-        local_ts_ms: now.timestamp_millis(),
+        edit_timestamp,
+        local_ts_ms,
         mentions: wire.mentions,
         text_styles: wire.styles,
         quote_timestamp: original_quote.as_ref().map(|(ts, _, _)| *ts),
         quote_author: original_quote.as_ref().map(|(_, a, _)| a.clone()),
         quote_body: original_quote.map(|(_, _, b)| b),
     })
+}
+
+/// The `[image: f]` / `[attachment: f]` prefix that
+/// [`build_outgoing_attachment_body`] put in front of an outgoing message's
+/// caption, if `body` has one (#875). Only the body records it (the row
+/// keeps no attachment path across a restart), so it is read back from the
+/// body's shape: the bracket ends at the first `]` that ends the body or is
+/// followed by the space before the caption. A live image row's
+/// `image_path` names the file exactly, which settles a file name that
+/// itself holds `] `.
+pub(crate) fn outgoing_attachment_prefix<'a>(
+    body: &'a str,
+    image_path: Option<&str>,
+) -> Option<&'a str> {
+    let ends_prefix = |end: usize| body.len() == end || body[end..].starts_with(' ');
+    if let Some(fname) = image_path
+        .map(std::path::Path::new)
+        .and_then(std::path::Path::file_name)
+    {
+        let exact = format!("[image: {}]", fname.to_string_lossy());
+        if body.starts_with(&exact) && ends_prefix(exact.len()) {
+            return Some(&body[..exact.len()]);
+        }
+    }
+    if !body.starts_with("[image: ") && !body.starts_with("[attachment: ") {
+        return None;
+    }
+    body.match_indices(']')
+        .map(|(i, _)| i + 1)
+        .find(|&end| ends_prefix(end))
+        .map(|end| &body[..end])
+}
+
+/// The caption of an outgoing message's body: the body behind its
+/// attachment prefix (see [`outgoing_attachment_prefix`]), or all of it.
+pub(crate) fn outgoing_caption<'a>(body: &'a str, image_path: Option<&str>) -> &'a str {
+    match outgoing_attachment_prefix(body, image_path) {
+        Some(prefix) => body[prefix.len()..].strip_prefix(' ').unwrap_or(""),
+        None => body,
+    }
 }
 
 fn build_outgoing_attachment_body(
@@ -471,30 +744,19 @@ fn build_outgoing_attachment_body(
 }
 
 fn build_outgoing_quote(app: &App) -> (Option<Quote>, Option<i64>, Option<String>, Option<String>) {
-    let Some((author_phone, body, ts)) = app.reply_target.as_ref() else {
+    let Some((author_phone, body, target)) = app.reply_target.as_ref() else {
         return (None, None, None, None);
     };
-    let author_display = app
-        .store
-        .contact_names
-        .get(author_phone)
-        .cloned()
-        .unwrap_or_else(|| {
-            if *author_phone == app.account {
-                "you".to_string()
-            } else {
-                author_phone.clone()
-            }
-        });
+    let ts = super::revisions::latest(app, &target.conv_id, target.timestamp_ms, &target.author);
     let quote = Quote {
-        author: author_display,
+        author: app.store.quote_author(author_phone, &app.account),
         body: body.clone(),
-        timestamp_ms: *ts,
+        timestamp_ms: ts,
         author_id: author_phone.clone(),
     };
     (
         Some(quote),
-        Some(*ts),
+        Some(ts),
         Some(author_phone.clone()),
         Some(body.clone()),
     )
@@ -656,6 +918,19 @@ fn mute(app: &mut App, opt_dur: Option<String>) {
     };
 }
 
+/// Status copy after a block or unblock (`verb`). KTD-10 (#643 U16): on a
+/// backend that cannot sync blocks (native), the block still applies here
+/// but never reaches the phone, and the copy says so.
+fn block_status(verb: &str, name: &str, sync_gated: bool) -> String {
+    if sync_gated {
+        format!(
+            "{verb} {name} on this device only - the native engine can't sync blocks to your phone yet (#643)"
+        )
+    } else {
+        format!("{verb} {name}")
+    }
+}
+
 fn block(app: &mut App) -> Option<SendRequest> {
     let Some(conv_id) = app.active_conversation.clone() else {
         app.status_message = "no active conversation to block".to_string();
@@ -667,7 +942,7 @@ fn block(app: &mut App) -> Option<SendRequest> {
         .get(&conv_id)
         .map(|c| c.is_group)
         .unwrap_or(false);
-    if app.blocked_conversations.contains(&conv_id) {
+    if app.blocked.conversations.contains(&conv_id) {
         let name = app
             .store
             .conversations
@@ -683,8 +958,8 @@ fn block(app: &mut App) -> Option<SendRequest> {
             .get(&conv_id)
             .map(|c| c.name.as_str())
             .unwrap_or(&conv_id);
-        app.status_message = format!("blocked {name}");
-        app.blocked_conversations.insert(conv_id.clone());
+        app.status_message = block_status("blocked", name, app.blocked.sync_gated);
+        app.blocked.conversations.insert(conv_id.clone());
         db_warn(app.db.set_blocked(&conv_id, true), "set_blocked");
         Some(SendRequest::Block {
             recipient: conv_id,
@@ -704,14 +979,14 @@ fn unblock(app: &mut App) -> Option<SendRequest> {
         .get(&conv_id)
         .map(|c| c.is_group)
         .unwrap_or(false);
-    if app.blocked_conversations.remove(&conv_id) {
+    if app.blocked.conversations.remove(&conv_id) {
         let name = app
             .store
             .conversations
             .get(&conv_id)
             .map(|c| c.name.as_str())
             .unwrap_or(&conv_id);
-        app.status_message = format!("unblocked {name}");
+        app.status_message = block_status("unblocked", name, app.blocked.sync_gated);
         db_warn(app.db.set_blocked(&conv_id, false), "set_blocked");
         Some(SendRequest::Unblock {
             recipient: conv_id,
@@ -777,6 +1052,11 @@ fn verify(app: &mut App) -> Option<SendRequest> {
     Some(SendRequest::ListIdentities)
 }
 
+/// Capability copy for a group disappearing timer on a backend without
+/// group admin (#643 U16).
+pub(crate) const GROUP_TIMER_GATED: &str =
+    "group disappearing timer: not supported by the native engine yet (#643)";
+
 fn set_disappearing(app: &mut App, duration_str: String) -> Option<SendRequest> {
     let seconds = match input::parse_duration_to_seconds(&duration_str) {
         Ok(s) => s,
@@ -795,13 +1075,13 @@ fn set_disappearing(app: &mut App, duration_str: String) -> Option<SendRequest> 
         .get(&conv_id)
         .map(|c| c.is_group)
         .unwrap_or(false);
-    if let Some(conv) = app.store.conversations.get_mut(&conv_id) {
-        conv.expiration_timer = seconds;
+    // KTD-10 (#643 U16): a group's timer changes only through a GroupChange,
+    // which is group admin.
+    if is_group && app.group_menu.admin_gated {
+        app.status_message = GROUP_TIMER_GATED.to_string();
+        return None;
     }
-    app.db_warn_visible(
-        app.db.update_expiration_timer(&conv_id, seconds),
-        "update_expiration_timer",
-    );
+    // The old timer stays until the request has worked (`handlers::undo`).
     Some(SendRequest::UpdateExpiration {
         conv_id,
         is_group,
@@ -819,12 +1099,9 @@ fn create_poll(
         app.status_message = "No active conversation".to_string();
         return None;
     };
-    let is_group = app
-        .store
-        .conversations
-        .get(&conv_id)
-        .map(|c| c.is_group)
-        .unwrap_or(false);
+    let conv = app.store.conversations.get(&conv_id);
+    let is_group = conv.is_some_and(|c| c.is_group);
+    let expires = conv.map_or(0, |c| c.expiration_timer);
     let now = Utc::now();
     let local_ts_ms = now.timestamp_millis();
 
@@ -844,7 +1121,7 @@ fn create_poll(
     };
 
     let poll_data_for_db = poll_data.clone();
-    let body = format!("\u{1F4CA} {question}");
+    let body = poll_data.message_body();
     let poll_msg = DisplayMessage {
         sender: "you".to_string(),
         timestamp: now,
@@ -864,8 +1141,9 @@ fn create_poll(
         is_deleted: false,
         is_pinned: false,
         sender_id: app.account.clone(),
-        expires_in_seconds: 0,
-        expiration_start_ms: 0,
+        is_attachment: false,
+        expires_in_seconds: expires,
+        expiration_start_ms: if expires > 0 { local_ts_ms } else { 0 },
         poll_data: Some(poll_data),
         poll_votes: Vec::new(),
         preview: None,
@@ -877,7 +1155,7 @@ fn create_poll(
     app.on_message_added(&conv_id, poll_msg, WireQuote::default(), false, 0);
     app.db_warn_visible(
         app.db
-            .upsert_poll_data(&conv_id, local_ts_ms, &poll_data_for_db),
+            .upsert_poll_data(&conv_id, local_ts_ms, &RowAuthor::Me, &poll_data_for_db),
         "upsert_poll_data",
     );
 
@@ -890,4 +1168,56 @@ fn create_poll(
         allow_multiple,
         local_ts_ms,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{outgoing_attachment_prefix, outgoing_caption};
+
+    #[test]
+    fn attachment_prefix_is_read_back_from_the_body() {
+        let cases: &[(&str, Option<&str>, Option<&str>, &str)] = &[
+            // (body, image_path, prefix, caption)
+            ("[image: a.png] hi", None, Some("[image: a.png]"), "hi"),
+            ("[image: a.png]", None, Some("[image: a.png]"), ""),
+            (
+                "[attachment: x.pdf] hi",
+                None,
+                Some("[attachment: x.pdf]"),
+                "hi",
+            ),
+            // A `]` inside the name, not before a space, is part of it.
+            ("[image: a]b.png] hi", None, Some("[image: a]b.png]"), "hi"),
+            // `] ` inside the name: only the image path tells.
+            (
+                "[image: a] b.png] hi",
+                None,
+                Some("[image: a]"),
+                "b.png] hi",
+            ),
+            (
+                "[image: a] b.png] hi",
+                Some("/tmp/a] b.png"),
+                Some("[image: a] b.png]"),
+                "hi",
+            ),
+            // Not a prefix: plain text, mid-text brackets, a received body.
+            ("hi [image: a.png] x", None, None, "hi [image: a.png] x"),
+            ("plain", Some("/tmp/a.png"), None, "plain"),
+            (
+                "[image: a.png](file:///dl/a.png)",
+                None,
+                None,
+                "[image: a.png](file:///dl/a.png)",
+            ),
+        ];
+        for &(body, image_path, prefix, caption) in cases {
+            assert_eq!(
+                outgoing_attachment_prefix(body, image_path),
+                prefix,
+                "{body}"
+            );
+            assert_eq!(outgoing_caption(body, image_path), caption, "{body}");
+        }
+    }
 }

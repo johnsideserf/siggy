@@ -15,8 +15,10 @@ pub struct MockBackend {
     pub dispatched: Vec<SendRequest>,
     /// Whether the reconnect supervisor applies (plan U5 supervisor tests).
     pub reconnectable: bool,
-    /// What [`Backend::try_reconnect`] reports back to the supervisor.
+    /// Whether [`Backend::try_reconnect`] can start a process.
     pub reconnect_ok: bool,
+    /// Whether the current "process" has answered. A restart clears it.
+    pub answered: bool,
     /// How many times [`Backend::try_reconnect`] was called through the
     /// trait (plan U5: the supervisor must route every attempt here).
     pub reconnect_calls: u32,
@@ -43,9 +45,18 @@ impl Backend for MockBackend {
         self.reconnectable
     }
 
-    async fn try_reconnect(&mut self, _config: &Config) -> bool {
+    async fn try_reconnect(&mut self, _config: &Config) -> Result<(), String> {
         self.reconnect_calls += 1;
-        self.reconnect_ok
+        self.answered = false;
+        if self.reconnect_ok {
+            Ok(())
+        } else {
+            Err("mock: not executable".to_string())
+        }
+    }
+
+    fn has_answered(&self) -> bool {
+        self.answered
     }
 
     async fn resync_after_reconnect(&mut self) {

@@ -21,6 +21,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use crate::attachment_path::{ReceivedDirs, body_path, file_uri_to_path};
 use crate::db::Database;
 use crate::signal::types::LinkPreview;
 
@@ -28,24 +29,6 @@ use crate::signal::types::LinkPreview;
 /// transform `path_to_file_uri` applies when it writes an attachment body.
 fn norm(path: &str) -> String {
     path.replace('\\', "/")
-}
-
-/// The file path of a siggy-generated attachment row body:
-/// `[image: label](file:///…)`, `[attachment: label](file:///…)` or
-/// `[voice ▶ label](file:///…)`. Ordinary text that merely contains a
-/// `file://` URI yields nothing. The URI is taken from the LAST `](file://`
-/// up to the closing `)`, so a sender-chosen label cannot shift it.
-fn attachment_body_path(body: &str) -> Option<String> {
-    let generated = body.starts_with("[image: ")
-        || body.starts_with("[attachment: ")
-        || body.starts_with("[voice \u{25b6} ");
-    if !generated {
-        return None;
-    }
-    let inner = body.strip_suffix(')')?;
-    let pos = inner.rfind("](file://")?;
-    let path = crate::app::file_uri_to_path(&inner[pos + 2..]);
-    (!path.is_empty()).then_some(path)
 }
 
 /// The link-preview image path stored in a `link_preview` JSON column.
@@ -59,7 +42,7 @@ fn preview_image_path(link_preview: Option<&str>) -> Option<String> {
 /// (#788) for rows that expire or are deleted; over-matching there only
 /// drops our own cached copies, so sender-controlled bodies are fine.
 pub(crate) fn row_file_paths(body: &str, link_preview: Option<&str>, out: &mut Vec<String>) {
-    out.extend(attachment_body_path(body));
+    out.extend(body_path(body));
     out.extend(preview_image_path(link_preview));
 }
 
@@ -67,7 +50,7 @@ pub(crate) fn row_file_paths(body: &str, link_preview: Option<&str>, out: &mut V
 /// attachment path, its link-preview image, and any other `file://` URI in
 /// the body. Deliberately broad, since over-matching only ever keeps a file.
 fn referenced_paths(body: &str, link_preview: Option<&str>, out: &mut HashSet<String>) {
-    for p in attachment_body_path(body)
+    for p in body_path(body)
         .into_iter()
         .chain(preview_image_path(link_preview))
     {
@@ -79,7 +62,7 @@ fn referenced_paths(body: &str, link_preview: Option<&str>, out: &mut HashSet<St
         let end = tail
             .find(|c: char| c.is_whitespace() || c == ')')
             .unwrap_or(tail.len());
-        out.insert(norm(&crate::app::file_uri_to_path(&tail[..end])));
+        out.insert(norm(&file_uri_to_path(&tail[..end])));
         rest = &tail["file://".len()..];
     }
 }
@@ -145,6 +128,7 @@ pub(crate) fn remove_unreferenced(
         referenced_paths(body, link_preview.as_deref(), &mut referenced);
     }
 
+    let received_dirs = ReceivedDirs::new(download_dir);
     let mut removed = Vec::new();
     for (cand, canon) in eligible {
         let canon_str = canon.to_string_lossy().into_owned();
@@ -153,10 +137,13 @@ pub(crate) fn remove_unreferenced(
         }
         // A reference spelled differently (e.g. through a symlinked
         // download_dir) can still name the same file: canonicalize the
-        // references that share the file name.
+        // references that share the file name. No message shows a received
+        // file from elsewhere, so other paths are not looked up.
         let name = file_name_of(&norm(&canon_str)).to_string();
         let shared = referenced.iter().any(|r| {
-            file_name_of(r) == name && Path::new(r).canonicalize().is_ok_and(|c| c == canon)
+            file_name_of(r) == name
+                && received_dirs.contains(r)
+                && Path::new(r).canonicalize().is_ok_and(|c| c == canon)
         });
         if shared {
             continue;
@@ -191,30 +178,6 @@ pub(crate) fn removed_set(removed: &[String]) -> HashSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn attachment_body_path_reads_generated_rows_only() {
-        assert_eq!(
-            attachment_body_path("[image: a.png](file:///dl/a.png)").as_deref(),
-            Some(if cfg!(windows) {
-                "dl/a.png"
-            } else {
-                "/dl/a.png"
-            })
-        );
-        assert!(attachment_body_path("[voice \u{25b6} v.ogg 0:03](file:///dl/v.ogg)").is_some());
-        assert!(attachment_body_path("[attachment: x.pdf](file:///dl/x.pdf)").is_some());
-        // Plain text quoting a URI is not an attachment row.
-        assert_eq!(attachment_body_path("see file:///dl/a.png"), None);
-        assert_eq!(attachment_body_path("[image: a.png]"), None);
-    }
-
-    #[test]
-    fn attachment_body_path_ignores_uri_in_label() {
-        let body = "[image: x](file:///dl/victim)](file:///dl/real.png)";
-        let p = attachment_body_path(body).unwrap();
-        assert!(p.ends_with("dl/real.png"), "{p}");
-    }
 
     #[test]
     fn preview_image_path_reads_json() {

@@ -92,14 +92,14 @@ pub(in crate::ui) fn draw_keybindings(frame: &mut Frame, app: &App, area: Rect) 
             // Action row
             let action = action.unwrap();
             let label = keybindings::action_label(action);
-            let key_display = if is_selected && app.keybindings_overlay.capturing {
-                "[Press key...]".to_string()
+            // key_label covers the gg / dd sequences too. An unbound action
+            // says so, dimmed, instead of "?" (which reads as "press ?"; #848).
+            let (key_display, unbound) = if is_selected && app.keybindings_overlay.capturing {
+                ("[Press key...]".to_string(), false)
             } else {
-                // Multi-key sequences not in the binding map
-                match action {
-                    KeyAction::ScrollToTop => "gg".to_string(),
-                    KeyAction::DeleteMessage => "dd".to_string(),
-                    _ => app.keybindings.display_key(action),
+                match app.keybindings.key_label(action) {
+                    Some(k) => (k, false),
+                    None => ("unbound".to_string(), true),
                 }
             };
 
@@ -111,10 +111,15 @@ pub(in crate::ui) fn draw_keybindings(frame: &mut Frame, app: &App, area: Rect) 
             } else {
                 Style::default().fg(theme.fg_secondary)
             };
-            let key_style = if is_selected {
-                Style::default().bg(theme.bg_selected).fg(theme.accent)
+            let key_fg = if unbound {
+                theme.fg_muted
             } else {
-                Style::default().fg(theme.accent)
+                theme.accent
+            };
+            let key_style = if is_selected {
+                Style::default().bg(theme.bg_selected).fg(key_fg)
+            } else {
+                Style::default().fg(key_fg)
             };
 
             let padded_label = format!("{label:width$}", width = key_col_width);

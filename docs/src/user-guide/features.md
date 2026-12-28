@@ -1,11 +1,336 @@
 # Features
 
-## Messaging
+<!-- Docsite only: siggy-docs.js folds each group below into a
+     collapsible section. Keep this above the first group. -->
+<div class="siggy-accordion" data-open="1"></div>
+
+## Chatting
+
+Writing, reacting to and managing messages.
+
+### Messaging
 
 Send and receive 1:1 and group messages. Messages sent from your phone (or other
 linked devices) sync into the TUI automatically.
 
-## Attachments
+### Multi-line input
+
+Press `Alt+Enter` or `Shift+Enter` in Insert mode to insert a newline. Compose
+multi-line messages before sending with Enter. The input area expands
+automatically to show all lines.
+
+### Text styling
+
+Signal formatting is rendered in the chat area:
+
+- **Bold** -- displayed with terminal bold
+- **Italic** -- displayed with terminal italic
+- **Strikethrough** -- displayed with terminal strikethrough
+- **Monospace** -- displayed in gray
+- **Spoiler** -- hidden behind block characters (`████`); focus the message
+  with `j`/`k` in Normal mode to reveal the text while focused
+
+Styles compose correctly with @mentions and link highlighting. Since v1.18.0,
+styles are saved with the message and survive a restart. Messages stored by
+earlier versions load without their styles.
+
+#### Sending formatted text
+
+Wrap text in markers as you type and siggy converts them to Signal style
+ranges on send (the markers are stripped from the delivered message):
+
+| Marker | Style |
+|--------|-------|
+| `*bold*` | Bold |
+| `_italic_` | Italic |
+| `~strikethrough~` | Strikethrough |
+| `` `monospace` `` | Monospace |
+| `\|\|spoiler\|\|` | Spoiler |
+
+Markers only take effect when they wrap text directly (no spaces inside) and
+sit on word boundaries, so `snake_case`, `2 * 3`, and URLs containing
+underscores are sent unchanged. A marker pair cannot span multiple lines.
+Unmatched markers are sent literally. Formatting also applies when editing a
+message: starting an edit loads the text with its markers, so the edit keeps
+its styles. If a message's styles can't be written as markers (for example,
+two styles that overlap), the edit loads the plain text and the status bar
+warns that sending may change them.
+
+### @mentions
+
+In group chats, type `@` to open a member autocomplete popup. Filter by name and
+press Tab to insert the mention. Works in 1:1 chats too (with the conversation
+partner). Incoming mentions are highlighted in cyan+bold.
+
+A mention can be styled as a whole: `_@Bob_` and `*@Bob*` are sent as an
+italic or bold mention. Two cases stay plain text and mention no one, both on
+your screen and for the recipient:
+
+- a mention inside monospace (`` `@Bob` ``), because monospace is for
+  literal text such as code. To mention Bob, put `@Bob` outside the
+  backticks.
+- a style marker inside the name (`@*Bob*`).
+
+### Message reactions
+
+React to any message with `r` in Normal mode to open the emoji picker. Navigate
+with `h`/`l` or press `1`-`8` to jump directly, then Enter to send.
+
+Reactions display below messages as compact badges:
+
+```
+👍 2  ❤️ 1
+```
+
+Selecting the same emoji you already reacted with removes the reaction (toggle
+behavior), matching other Signal clients.
+
+Enable "Verbose reactions" in `/settings` to show sender names instead of counts.
+To hide reactions entirely, disable "Show reactions" in `/settings`.
+Reactions sync across devices and persist in the database.
+
+![Reactions, quote reply, link preview, and poll](../reactions-quotereply-linkpreview-poll.png)
+
+### Reply, edit, and delete
+
+In Normal mode, act on the focused message:
+
+- **`q` -- Quote reply** -- reply with a quoted block showing the original
+  message. A reply indicator appears above your input while composing. An
+  attachment is quoted by its file name.
+- **`e` -- Edit** -- edit your own outgoing messages. The original text is
+  loaded into the input buffer with its style markers and mentions. For a
+  message with an attachment, only the caption is loaded and the
+  `[image: …]` part is kept. The file itself can't be edited. Edited messages
+  display "(edited)".
+- **`dd` -- Delete** -- delete a message. Outgoing messages offer "delete for
+  everyone" (remote delete) or "delete locally". Incoming messages can be
+  deleted locally. Deleted messages show as "[deleted]". A message you delete
+  for everyone stays until Signal has confirmed it, and is kept if that fails.
+
+All three features sync across devices and persist in the database.
+
+These actions, and the others below, stay with the message you started them on,
+even if new messages arrive meanwhile. If that message is gone, siggy does
+nothing and says so in the status bar.
+
+While editing, what you type is always the message text. It is never run as
+a command, even if it starts with `/` or is `:q`; press `Esc` to leave the
+edit first. Emoji shortcodes already in the message (such as a literal
+`:heart:`) stay as written, and only the ones you type during the edit turn
+into emoji. Leading and trailing spaces are trimmed, as on a normal send. An
+empty edit is cancelled. If the message can't be edited because it is still
+being sent, was never sent or has been deleted, the status bar says so and the
+edit stays open with your text.
+
+Sometimes siggy can't tell who sent a message. That happens with a group
+message that arrived with no sender (shown as "Unknown sender"), or with a
+very old message whose sender name matches more than one person. On such a
+message, reply, react, pin and vote are refused with a note in the status
+bar, so nothing is sent to the wrong person.
+
+Your own messages are shown as "you". Someone whose name is "You" is shown with
+part of their number or id, as in "You (+1***0123)". So is anyone called
+"Unknown sender".
+
+### Forward messages
+
+Press `f` in Normal mode on a focused message to forward it to another
+conversation. A filterable picker overlay lets you choose the destination.
+
+Forwarding a photo or another attachment sends the file itself. The caption of
+a received file is a message of its own in siggy, so forward it separately. A
+file you sent from siggy goes with its caption.
+
+If the file is no longer on this computer, siggy says so in the status bar and
+sends nothing. The same goes for a file you sent from siggy before its last
+restart, because siggy doesn't keep where it was.
+
+### Message action menu
+
+Press `Enter` in Normal mode on a focused message to open a contextual action
+menu. Available actions depend on the message type:
+
+| Action | Key | Available on |
+|---|---|---|
+| Reply | `q` | Non-deleted messages |
+| Edit | `e` | Your own texts and captions |
+| React | `r` | All messages |
+| Copy | `y` | All messages |
+| Forward | `f` | Non-deleted messages |
+| Delete | `d` | Non-deleted messages |
+
+Navigate with `j`/`k`, press Enter to execute, or press the shortcut key
+directly. Press `Esc` to close.
+
+### Pinned messages
+
+Pin important messages to the top of a conversation. Press `p` in Normal mode
+on a focused message (or use the action menu) to pin it. Choose a duration:
+forever, 24 hours, 7 days, or 30 days. Pinned messages show as a banner at the
+top of the chat area. Press `p` on an already-pinned message to unpin it. Pin
+state syncs across all linked devices.
+
+### Polls
+
+Create polls with `/poll "question" "option1" "option2"`. Add `--single` to
+restrict voting to one option. Polls display inline as bar charts showing vote
+counts and percentages.
+
+Press Enter on a poll message in Normal mode and choose Vote. Select options
+with Space, then press Enter to vote. Vote again to change your choice; the
+list always opens with nothing ticked. Your votes sync across devices. If a
+vote can't be sent, siggy puts your previous one back and says so in the
+status bar.
+
+From v1.18.1, polls that other people create, and polls you create on your
+phone, appear in siggy like any other message. Polls that arrived in an
+earlier version stay missing. Votes you cast in siggy before v1.18.1 never
+reached anyone, although siggy still shows them: vote again to send them.
+
+Up to v1.17.1, every vote received through signal-cli 0.14.x was counted as
+the poll author's. From v1.18.0, votes on polls you create in siggy go to the
+person who cast them. A poll that got votes before the upgrade can keep one
+stale vote, filed under you. It holds the choices of the last person who
+voted back then, and it still counts.
+
+Only the person who created a poll can end it.
+
+### Sticker messages
+
+Incoming stickers render as inline images (like photo attachments) when
+signal-cli has the sticker pack cached locally, using your configured
+`image_mode`. When the pack is not cached, they fall back to a
+`[Sticker: emoji]` placeholder (e.g. `[Sticker: 👍]`), or `[Sticker]` when
+the sticker has no associated emoji.
+
+### View-once messages
+
+View-once messages display as `[View-once message]` with any attachments
+suppressed, respecting the sender's ephemeral intent.
+
+## Reading and history
+
+Unread state, receipts, history and search.
+
+### Persistence
+
+All conversations, messages, and read markers are stored in a SQLite database with
+WAL (Write-Ahead Logging) mode for safe concurrent access. Data survives app restarts.
+
+The database is stored in your data directory, unless `db_path` in the config
+says otherwise:
+- **Linux:** `~/.local/share/siggy/siggy.db`
+- **macOS:** `~/Library/Application Support/siggy/siggy.db`
+- **Windows:** `%APPDATA%\siggy\siggy.db`
+
+### Message history pagination
+
+Scrolling to the top of a conversation automatically loads older messages from
+the database. A loading indicator appears briefly while fetching. This lets you
+browse your full message history without loading everything upfront.
+
+### Date separators
+
+Day-boundary separator lines appear between messages from different days,
+showing "Today", "Yesterday", or the full date (e.g. "Mar 12, 2026"). Toggle
+via `/settings` > "Date separators" (enabled by default).
+
+### Unread tracking
+
+The sidebar shows unread counts (e.g. `(3)`) next to each conversation with a
+colored dot indicator. When you open a conversation, a "new messages" separator
+line marks where you left off. Read markers persist across restarts.
+
+Conversations automatically reorder to the top of the sidebar when messages
+are sent or received, so your most active chats are always visible.
+
+Use `/unread` to flip a read conversation back to unread: the newest incoming
+message counts as unread again, the conversation closes, and the sidebar shows
+a badge. The marker persists across restarts.
+
+### Read receipts
+
+siggy sends read receipts to message senders when you view a conversation,
+letting them know you've read their messages. This can be toggled off via
+`/settings` > "Send read receipts".
+
+### Cross-device read sync
+
+When you read messages on your phone or another linked device, siggy marks the
+same messages as read, in the chat they belong to. Unread counts update
+automatically.
+
+### Typing indicators
+
+When someone is typing, their name appears below the chat area. Contact name
+resolution is used where available. siggy also sends typing indicators to
+your conversation partners while you type, so they can see when you're composing
+a message.
+
+### System messages
+
+Certain Signal events display as system messages (dimmed, centered) in the chat:
+
+- **Missed calls** -- "Missed voice call" / "Missed video call"
+- **Safety number changes** -- warning when a contact's safety number changes
+- **Group updates** -- "Group updated" when a member changes the group, such as
+  its members or its disappearing message timer
+- **Disappearing message timer** -- in 1:1 chats, e.g. "Disappearing messages
+  set to 1 day"
+
+### Visible message selection
+
+![Focused message](../focussed-message.png)
+
+When scrolling in Normal mode, the focused message gets a subtle dark background
+highlight. This makes it clear which message `r` (react) and `y`/`Y` (copy) will
+target. Use `k`/`j` to move to the previous or next message, skipping date
+separators and system messages. The first press highlights the newest message.
+
+### Jump to quoted message
+
+When a message contains a quoted reply, press `Q` in Normal mode to jump to the
+original quoted message. The viewport scrolls to show the original in context.
+Press `Ctrl+O` to jump back to where you were. Multiple jumps stack, so you can
+follow a chain of quotes and unwind them all.
+
+If the quoted message is older than the messages loaded so far, siggy loads
+older history until it reaches it. If it isn't in siggy's history at all (it
+was deleted, or arrived before this device was linked), the status bar says
+"Quoted message not found in history".
+
+### Message search
+
+Use `/search <query>` (alias `/s`) to search across all conversations. Results
+appear in a scrollable overlay with sender, snippet, and conversation name.
+Press Enter to jump to the message in context.
+
+After searching, use `n`/`N` in Normal mode to cycle through matches without
+re-opening the overlay.
+
+### Export chat history
+
+Use `/export` to save the active conversation's messages to a file in your
+Downloads directory as `siggy-export-<name>-<date>.<ext>`. Three formats are
+available:
+
+- `/export` or `/export txt` - plain text in a simple IRC-style format
+- `/export md` - Markdown, nicer for reading and sharing
+- `/export json` - structured output for scripting (pipe through `jq`)
+
+Add a number to export only the last N messages, in either order:
+`/export md 100` or `/export 100 md`.
+
+All formats include timestamps, sender names, message bodies, "(edited)"
+labels, quoted replies, and reactions. JSON additionally carries sender IDs,
+millisecond timestamps, and deleted/system flags.
+
+## Attachments and links
+
+Images, files, links and previews.
+
+### Attachments
 
 - **Images** -- rendered inline based on the `image_mode` setting:
   - `halfblock` (default) -- Unicode halfblock art, universal fallback
@@ -25,7 +350,7 @@ linked devices) sync into the TUI automatically.
   stops playback. Set `audio_player` in the config to use a specific command
   instead (see [Configuration](configuration.md)). If no player is available
   it falls back to opening the file in your OS default app.
-- **Other files** -- shown as `[attachment: filename]` with the download path
+- **Other files** -- shown as `[attachment: filename]`, linked to the saved file
 - **Send files** -- use `/attach` to open a file browser and attach a file to
   your next message
 - **Clipboard paste** -- use `/paste` to send images directly from your clipboard
@@ -36,7 +361,11 @@ Received attachments are saved to the `download_dir` configured in your config f
 there, the new one is saved as `name-<id>.ext` (e.g. `photo-a1b2c3d4.jpg`) and shown
 under that name.
 
-### Image thumbnail cache
+siggy shows received files from the current `download_dir` and from signal-cli's own
+storage. If you point the setting at another directory, files you received before
+stay where they are, and after a restart siggy shows only their names.
+
+#### Image thumbnail cache
 
 siggy keeps a small PNG copy of each image it shows (received, sent and
 link-preview images) in your cache directory (`~/.cache/siggy/thumbs/` on
@@ -49,49 +378,42 @@ Turn it off with **Image cache** in `/settings` (`image_cache = false`); that
 keeps the existing files, and `/clearcache` deletes them. See
 [Security](security.md#files-on-disk).
 
-## Clickable links
+### Clickable links
 
-URLs and file paths in messages are rendered as
+Web links in messages and the names of attachments are rendered as
 [OSC 8 hyperlinks](https://gist.github.com/egmontkob/eb114294efbcd5adb1944c9f3cb5feda).
 In supported terminals (Windows Terminal, iTerm2, Kitty, etc.), you can click them
-to open in your browser.
+to open them. A file path in the text of a message is not a link.
 
-## Typing indicators
+### Link previews
 
-When someone is typing, their name appears below the chat area. Contact name
-resolution is used where available. siggy also sends typing indicators to
-your conversation partners while you type, so they can see when you're composing
-a message.
+Incoming messages containing URLs display link preview cards with the page
+title, description, and thumbnail image (when available). Toggle via
+`/settings` > "Link previews" (enabled by default).
 
-## Persistence
+#### Sending previews
 
-All conversations, messages, and read markers are stored in a SQLite database with
-WAL (Write-Ahead Logging) mode for safe concurrent access. Data survives app restarts.
+Signal previews are generated by the sender, so to send one, run:
 
-The database is stored alongside the config file:
-- **Linux / macOS:** `~/.config/siggy/siggy.db`
-- **Windows:** `%APPDATA%\siggy\siggy.db`
+```
+/preview https://example.com/article
+```
 
-## Date separators
+siggy fetches the page in the background, extracts the Open Graph metadata
+(title, description, thumbnail), and shows `preview: <title>` on the composer.
+Your next message in any conversation carries the preview card; if your text
+does not contain the URL, siggy appends it (Signal requires the URL in the
+message body). Run `/preview` with no argument to discard a pending preview.
 
-Day-boundary separator lines appear between messages from different days,
-showing "Today", "Yesterday", or the full date (e.g. "Mar 12, 2026"). Toggle
-via `/settings` > "Date separators" (enabled by default).
+Previews are never fetched automatically while you type: fetching a URL
+reveals your IP address to that site, so it only happens on the explicit
+command.
 
-## Unread tracking
+## Conversations and contacts
 
-The sidebar shows unread counts (e.g. `(3)`) next to each conversation with a
-colored dot indicator. When you open a conversation, a "new messages" separator
-line marks where you left off. Read markers persist across restarts.
+Chats, groups and the people in them.
 
-Conversations automatically reorder to the top of the sidebar when messages
-are sent or received, so your most active chats are always visible.
-
-Use `/unread` to flip a read conversation back to unread: the newest incoming
-message counts as unread again, the conversation closes, and the sidebar shows
-a badge. The marker persists across restarts.
-
-## Archive
+### Archive
 
 Use `/archive` to hide the current conversation from the sidebar. Archived
 conversations behave like the official app:
@@ -103,59 +425,77 @@ conversations behave like the official app:
 
 The archived flag persists in the local database.
 
-## Notifications
-
-Terminal bell notifications fire when new messages arrive in background
-conversations. Configure them per type:
-
-- `notify_direct` -- 1:1 messages (default: on)
-- `notify_group` -- group messages (default: on)
-- `desktop_notifications` -- OS-level desktop notifications (default: off)
-- `/mute` -- per-conversation mute (persists in the database)
-- `/bell` -- toggle notification types at runtime
-
-Desktop notifications use `notify-rust` for cross-platform support (Linux D-Bus,
-macOS NSNotification, Windows WinRT toast). They show the sender name and a
-message preview, and respect the same mute/block/accept conditions as bell
-notifications.
-
-## Contact resolution
+### Contact resolution
 
 On startup, siggy requests your contact list and group list from signal-cli.
 Names from your Signal address book are used throughout the sidebar, chat area,
 and typing indicators.
 
-## Responsive layout
+### Group management
 
-The sidebar auto-hides on narrow terminals (less than 60 columns). Use
-`Ctrl+Left` / `Ctrl+Right` to resize it, or `/sidebar` to toggle it.
+Use `/group` (alias `/g`) to manage groups directly from the TUI:
 
-## Command palette
+- **View members** -- see all group members
+- **Add member** -- type-to-filter contact picker to add members
+- **Remove member** -- type-to-filter member picker to remove members
+- **Rename** -- change the group name
+- **Create** -- create a new group (available from any conversation)
+- **Leave** -- leave the group with confirmation
 
-Press `Ctrl+P` to open a fuzzy finder over everything: conversations and
-slash commands in one list. Type to filter (fuzzy subsequence matching, so
-`arc` finds `/archive` and `jke` finds `Jake`), navigate with `Up`/`Down`,
-and press Enter to:
+### Message requests
 
-- **jump to a conversation**, or
-- **run a command** -- argument-less commands (like `/help` or `/settings`)
-  execute immediately; commands that take arguments (like `/join` or
-  `/export`) prefill the composer so you can finish typing them.
+A new 1:1 conversation started by someone who isn't in your Signal contact
+list is a message request. This applies to their messages, and also to a
+disappearing-timer change, a missed call or a safety-number change from them.
+Their profile name is shown, but having one doesn't make them a contact. A
+chat you accepted on another device counts as accepted. A banner appears at
+the top of the conversation with options to accept or delete. Unaccepted
+conversations do not trigger notifications or send read receipts.
 
-With an empty query, your conversations are listed first (in sidebar order)
-followed by all commands. `Ctrl+P` is bound in the Default and Minimal
-keybinding profiles; in Emacs it is left unbound (`Ctrl+P` is line-up there)
-but can be bound via `command_palette` in a keybindings override.
+If you add someone as a contact on your phone while siggy is running and they
+then message you, siggy reads your contact list again (at most once a
+minute). It then moves the chat out of requests and sends one notification
+for the messages that arrived in the meantime. For the same reason, a
+contact's very first message can show as a request for a moment at startup,
+until the contact list has loaded.
 
-## Sidebar filter
+The contact pickers (`/contacts`, adding a group member, `/join` completion)
+list only your contacts, not message-request senders or group members you
+haven't added.
 
-Press `s` in Normal mode to activate the sidebar filter. Type to narrow
-conversations by name -- the sidebar title changes to show your filter text
-(e.g. `/ali`). Press Enter to jump to the first match, or Esc to cancel.
-Backspacing to empty also cancels. Tab/Shift-Tab conversation switching and
-mouse clicks automatically clear the filter.
+### Block and unblock
 
-## Incognito mode
+Use `/block` to block the current conversation's contact or group, and
+`/unblock` to unblock. Blocked conversations do not trigger notifications,
+read receipts, or typing indicators.
+
+### Profile editor
+
+Use `/profile` to edit your Signal profile: given name, family name, about
+text, and about emoji. Navigate fields with `j`/`k` and press Enter to edit
+inline. Press `x` to clear a field, and `x` again to take that back. The given
+name can't be empty.
+
+siggy loads your current profile when the editor opens. A field shows
+`(unchanged)` while its value is loading or can't be loaded, and `(empty)` only
+if it really is empty. In an `(unchanged)` field, `x` is the only way to clear:
+leaving the input empty changes nothing.
+
+Save sends only the fields you changed. The editor closes once signal-cli
+confirms the update. If it fails, the editor keeps what you typed, so you can
+save again. Esc discards your changes.
+
+Versions before v1.18.1 sent all four fields, always starting out empty. Saving
+there cleared every field you didn't retype, so check your profile if you used
+`/profile` with an older version.
+
+The native backend preview can't read or change your profile yet.
+
+## Privacy and security
+
+Keeping what's on screen and on disk private.
+
+### Incognito mode
 
 ```sh
 siggy --incognito
@@ -165,7 +505,7 @@ Uses an in-memory database instead of on-disk SQLite. No messages, conversations
 or read markers are written to disk. The status bar shows a bold magenta
 **incognito** indicator. When you exit, everything is gone.
 
-## Session lock + boss key
+### Session lock + boss key
 
 `Ctrl-L` (or `/lock`) blanks the visible chat behind a passphrase prompt --
 think "boss key" for terminal sessions. The passphrase is stored as an
@@ -189,159 +529,7 @@ path it removed. The next `/lock` sets a fresh passphrase. By design there
 is no in-app recovery -- the lock is a casual-snooping deterrent, not a
 defence against filesystem access.
 
-## Message reactions
-
-React to any message with `r` in Normal mode to open the emoji picker. Navigate
-with `h`/`l` or press `1`-`8` to jump directly, then Enter to send.
-
-Reactions display below messages as compact badges:
-
-```
-👍 2  ❤️ 1
-```
-
-Selecting the same emoji you already reacted with removes the reaction (toggle
-behavior), matching other Signal clients.
-
-Enable "Verbose reactions" in `/settings` to show sender names instead of counts.
-To hide reactions entirely, disable "Show reactions" in `/settings`.
-Reactions sync across devices and persist in the database.
-
-![Reactions, quote reply, link preview, and poll](../reactions-quotereply-linkpreview-poll.png)
-
-## @mentions
-
-In group chats, type `@` to open a member autocomplete popup. Filter by name and
-press Tab to insert the mention. Works in 1:1 chats too (with the conversation
-partner). Incoming mentions are highlighted in cyan+bold.
-
-## Visible message selection
-
-![Focused message](../focussed-message.png)
-
-When scrolling in Normal mode, the focused message gets a subtle dark background
-highlight. This makes it clear which message `r` (react) and `y`/`Y` (copy) will
-target. Use `J`/`K` (Shift+j/k) to jump between messages, skipping date
-separators and system messages.
-
-## Reply, edit, and delete
-
-In Normal mode, act on the focused message:
-
-- **`q` -- Quote reply** -- reply with a quoted block showing the original
-  message. A reply indicator appears above your input while composing.
-- **`e` -- Edit** -- edit your own outgoing messages. The original text is
-  loaded into the input buffer. Edited messages display "(edited)".
-- **`d` -- Delete** -- delete a message. Outgoing messages offer "delete for
-  everyone" (remote delete) or "delete locally". Incoming messages can be
-  deleted locally. Deleted messages show as "[deleted]".
-
-All three features sync across devices and persist in the database.
-
-## Jump to quoted message
-
-When a message contains a quoted reply, press `Q` in Normal mode to jump to the
-original quoted message. The viewport scrolls to show the original in context.
-Press `Ctrl+O` to jump back to where you were. Multiple jumps stack, so you can
-follow a chain of quotes and unwind them all.
-
-If the quoted message is not in the loaded message history, a status message
-indicates it's too far back.
-
-## Message search
-
-Use `/search <query>` (alias `/s`) to search across all conversations. Results
-appear in a scrollable overlay with sender, snippet, and conversation name.
-Press Enter to jump to the message in context.
-
-After searching, use `n`/`N` in Normal mode to cycle through matches without
-re-opening the overlay.
-
-## Text styling
-
-Signal formatting is rendered in the chat area:
-
-- **Bold** -- displayed with terminal bold
-- **Italic** -- displayed with terminal italic
-- **Strikethrough** -- displayed with terminal strikethrough
-- **Monospace** -- displayed in gray
-- **Spoiler** -- hidden behind block characters (`████`); focus the message
-  with `J`/`K` in Normal mode to reveal the text while focused
-
-Styles compose correctly with @mentions and link highlighting.
-
-### Sending formatted text
-
-Wrap text in markers as you type and siggy converts them to Signal style
-ranges on send (the markers are stripped from the delivered message):
-
-| Marker | Style |
-|--------|-------|
-| `*bold*` | Bold |
-| `_italic_` | Italic |
-| `~strikethrough~` | Strikethrough |
-| `` `monospace` `` | Monospace |
-| `\|\|spoiler\|\|` | Spoiler |
-
-Markers only take effect when they wrap text directly (no spaces inside) and
-sit on word boundaries, so `snake_case`, `2 * 3`, and URLs containing
-underscores are sent unchanged. A marker pair cannot span multiple lines.
-Unmatched markers are sent literally. Formatting also applies when editing a
-message, but note that editing re-opens the plain text without markers, so
-re-add them if you want the edit to stay formatted.
-
-## Sticker messages
-
-Incoming stickers render as inline images (like photo attachments) when
-signal-cli has the sticker pack cached locally, using your configured
-`image_mode`. When the pack is not cached, they fall back to a
-`[Sticker: emoji]` placeholder (e.g. `[Sticker: 👍]`), or `[Sticker]` when
-the sticker has no associated emoji.
-
-## View-once messages
-
-View-once messages display as `[View-once message]` with any attachments
-suppressed, respecting the sender's ephemeral intent.
-
-## System messages
-
-Certain Signal events display as system messages (dimmed, centered) in the chat:
-
-- **Missed calls** -- "Missed voice call" / "Missed video call"
-- **Safety number changes** -- warning when a contact's safety number changes
-- **Group updates** -- group metadata changes (member adds/removes)
-- **Disappearing message timer** -- e.g. "Disappearing messages set to 1 day"
-
-## Message action menu
-
-Press `Enter` in Normal mode on a focused message to open a contextual action
-menu. Available actions depend on the message type:
-
-| Action | Key | Available on |
-|---|---|---|
-| Reply | `q` | Non-deleted messages |
-| Edit | `e` | Your own outgoing messages |
-| React | `r` | All messages |
-| Copy | `y` | All messages |
-| Forward | `f` | Non-deleted messages |
-| Delete | `d` | Non-deleted messages |
-
-Navigate with `j`/`k`, press Enter to execute, or press the shortcut key
-directly. Press `Esc` to close.
-
-## Read receipts
-
-siggy sends read receipts to message senders when you view a conversation,
-letting them know you've read their messages. This can be toggled off via
-`/settings` > "Send read receipts".
-
-## Cross-device read sync
-
-When you read messages on your phone or another linked device, siggy
-receives the read sync and marks those conversations as read. Unread counts
-update automatically.
-
-## Disappearing messages
+### Disappearing messages
 
 siggy honors Signal's disappearing message timers. When a conversation has
 a timer set, messages auto-expire after the configured duration. Set the timer
@@ -350,33 +538,58 @@ with `/disappearing <duration>` (alias `/dm`):
 - `30s`, `5m`, `1h`, `1d`, `1w` -- set the timer
 - `off` -- disable disappearing messages
 
-Timer changes from other devices sync automatically.
+The timer changes once Signal has confirmed it; the status bar says so, or why
+it failed. Timer changes from other devices sync automatically. A group has one
+timer for everybody: siggy takes it from the group itself, and shows "Group
+updated" when a member changes it.
 
-## Group management
+### Identity verification
 
-Use `/group` (alias `/g`) to manage groups directly from the TUI:
+Use `/verify` to verify the identity keys of your contacts. In 1:1 chats, the
+overlay shows the contact's safety number and current trust level. In group
+chats, browse members and verify individually. You can trust or untrust
+identity keys directly from the overlay.
 
-- **View members** -- see all group members
-- **Add member** -- type-to-filter contact picker to add members
-- **Remove member** -- type-to-filter member picker to remove members
-- **Rename** -- change the group name
-- **Create** -- create a new group (available from any conversation)
-- **Leave** -- leave the group with confirmation
+## Navigation and layout
 
-## Message requests
+Getting around the TUI.
 
-Messages from unknown senders (not in your contacts) are flagged as message
-requests. A banner appears at the top of the conversation with options to accept
-or delete. Unaccepted conversations do not trigger notifications or send read
-receipts.
+### Command palette
 
-## Block and unblock
+Press `Ctrl+P` to open a fuzzy finder over everything: conversations and
+slash commands in one list. Type to filter (fuzzy subsequence matching, so
+`arc` finds `/archive` and `jke` finds `Jake`), navigate with `Up`/`Down`,
+and press Enter to:
 
-Use `/block` to block the current conversation's contact or group, and
-`/unblock` to unblock. Blocked conversations do not trigger notifications,
-read receipts, or typing indicators.
+- **jump to a conversation**, or
+- **run a command** -- argument-less commands (like `/help` or `/settings`)
+  execute immediately; commands that take arguments (like `/join` or
+  `/export`) prefill the composer so you can finish typing them.
 
-## Mouse support
+With an empty query, your conversations are listed first (in sidebar order)
+followed by all commands. `Ctrl+P` is bound in the Default and Minimal
+keybinding profiles; in Emacs it is left unbound (`Ctrl+P` is line-up there)
+but can be bound via `command_palette` in a keybindings override.
+
+### Sidebar filter
+
+Press `s` in Normal mode to activate the sidebar filter. Type to narrow
+conversations by name -- the sidebar title changes to show your filter text
+(e.g. `/ali`). Press Enter to jump to the first match, or Esc to cancel.
+Backspacing to empty also cancels. Tab/Shift-Tab conversation switching and
+mouse clicks automatically clear the filter.
+
+### Responsive layout
+
+The sidebar auto-hides on narrow terminals (less than 60 columns). Use
+`Ctrl+Left` / `Ctrl+Right` to resize it, or `/sidebar` to toggle it.
+
+### Sidebar position
+
+The sidebar can be placed on the left (default) or right side of the screen.
+Toggle via `/settings` > "Sidebar on right".
+
+### Mouse support
 
 Mouse support is enabled by default. Toggle via `/settings` > "Mouse support".
 
@@ -385,13 +598,32 @@ Mouse support is enabled by default. Toggle via `/settings` > "Mouse support".
 - **Click input bar** -- position the cursor by clicking
 - **Overlay scroll** -- scroll wheel navigates lists in overlays
 
-## Color themes
+**Selecting and copying text.** While mouse support is on, siggy receives
+mouse events, so a plain click-and-drag doesn't select text in your terminal.
+Ways to copy:
+
+- **Copy a message** -- in Normal mode, move to a message (`k`/`j`) and press
+  `y` to copy its text, or `Y` for the full line with time and sender. Insert
+  mode uses `Alt+y`. The action menu (`Enter`) has Copy too. This copies just
+  the message, without the sidebar or borders.
+- **Terminal selection** -- hold a modifier while you drag and the terminal
+  selects as usual: `Shift` in most terminals (kitty, Alacritty, foot,
+  WezTerm, Ghostty, GNOME Terminal, Windows Terminal), `Option` in iTerm2,
+  `Fn` in macOS Terminal. The selection is plain screen text, so it can include
+  the sidebar (`/sidebar` hides it) and box borders.
+- **Turn mouse support off** in `/settings` and plain drag selects again.
+
+## Customization
+
+Making siggy look and behave your way.
+
+### Color themes
 
 Open the theme picker with `/theme` (alias `/t`) or from `/settings` > Theme.
 Choose from built-in themes with customizable sidebar, chat, status bar, and
 accent colors.
 
-### Custom themes
+#### Custom themes
 
 Drop a `*.toml` theme file in your themes directory and it appears in the picker:
 
@@ -403,67 +635,54 @@ The repo ships a fully-commented starting point at
 copy it in, edit the colors (named 16-color values, `#rrggbb` hex, or
 `indexed(N)` 256-color), set a unique `name`, and pick it via `/theme`.
 
-## Pinned messages
+### Configurable keybindings
 
-Pin important messages to the top of a conversation. Press `p` in Normal mode
-on a focused message (or use the action menu) to pin it. Choose a duration:
-forever, 24 hours, 7 days, or 30 days. Pinned messages show as a banner at the
-top of the chat area. Press `p` on an already-pinned message to unpin it. Pin
-state syncs across all linked devices.
+![Keybindings overlay](../keybinds-menu.png)
 
-## Link previews
+All keybindings are fully configurable. Choose from three built-in profiles
+(Default, Emacs, Minimal) or create your own. Override individual keys via
+`~/.config/siggy/keybindings.toml` (`<name>.keybindings.toml` when started
+with `-c <name>.toml`), or rebind keys live in the app with `/keybindings`
+(alias `/kb`).
 
-Incoming messages containing URLs display link preview cards with the page
-title, description, and thumbnail image (when available). Toggle via
-`/settings` > "Link previews" (enabled by default).
+See [Keybindings](keybindings.md) for full details on profiles, customization,
+and the TOML format.
 
-### Sending previews
+### Notifications
 
-Signal previews are generated by the sender, so to send one, run:
+Terminal bell notifications fire when new messages arrive in background
+conversations. Configure them per type:
 
-```
-/preview https://example.com/article
-```
+- `notify_direct` -- 1:1 messages (default: on)
+- `notify_group` -- group messages (default: on)
+- `desktop_notifications` -- OS-level desktop notifications (default: off)
+- `/mute` -- per-conversation mute (persists in the database)
+- `/bell` -- toggle notification types at runtime
 
-siggy fetches the page in the background, extracts the Open Graph metadata
-(title, description, thumbnail), and shows `preview: <title>` on the composer.
-Your next message in any conversation carries the preview card; if your text
-does not contain the URL, siggy appends it (Signal requires the URL in the
-message body). Run `/preview` with no argument to discard a pending preview.
+Desktop notifications use `notify-rust` for cross-platform support (Linux D-Bus,
+macOS NSNotification, Windows WinRT toast). They show the sender name and a
+message preview, and respect the same mute/block/accept conditions as bell
+notifications.
 
-Previews are never fetched automatically while you type: fetching a URL
-reveals your IP address to that site, so it only happens on the explicit
-command.
+### Emoji-to-text mode
 
-## Polls
+Enable "Emoji to text" in `/settings` to convert emoji to text representations
+at render time. Common emoji get classic emoticons (:) :( ;) :D <3 +1 etc.),
+while all other emoji get Discord/Slack-style :shortcodes: (e.g. :fire: :wave:).
 
-Create polls with `/poll "question" "option1" "option2"`. Add `--single` to
-restrict voting to one option. Polls display inline as bar charts showing vote
-counts and percentages.
+This is display-only -- stored messages keep the original emoji. Applies to
+message bodies, quoted replies, system messages, and reaction summaries.
 
-Press Enter on a poll message in Normal mode to open the vote overlay. Select
-options with Space (multi-select) or Enter (single-select), then confirm. Your
-votes sync across devices.
+## Updates, demo and automation
 
-## Identity verification
+Everything else.
 
-Use `/verify` to verify the identity keys of your contacts. In 1:1 chats, the
-overlay shows the contact's safety number and current trust level. In group
-chats, browse members and verify individually. You can trust or untrust
-identity keys directly from the overlay.
-
-## Profile editor
-
-Use `/profile` to edit your Signal profile. Change your given name, family
-name, about text, and about emoji. Navigate fields with `j`/`k`, press Enter
-to edit inline, and Save to push changes to Signal's servers.
-
-## About
+### About
 
 Use `/about` to see the app version, description, author, license, and
 repository link.
 
-## Checking for updates
+### Checking for updates
 
 Press `u` in the About overlay, or run `/update` (which opens About for you),
 to check whether a newer siggy release exists. The result shows in About and
@@ -500,68 +719,7 @@ If the guess is wrong, set `install_method` in the config (`"brew"`,
 manager to own updates can set `update_check = false`, which removes the `u`
 key and the `/update` command. See [Configuration](configuration.md).
 
-## Sidebar position
-
-The sidebar can be placed on the left (default) or right side of the screen.
-Toggle via `/settings` > "Sidebar on right".
-
-## Configurable keybindings
-
-![Keybindings overlay](../keybinds-menu.png)
-
-All keybindings are fully configurable. Choose from three built-in profiles
-(Default, Emacs, Minimal) or create your own. Override individual keys via
-`~/.config/siggy/keybindings.toml` (`<name>.keybindings.toml` when started
-with `-c <name>.toml`), or rebind keys live in the app with `/keybindings`
-(alias `/kb`).
-
-See [Keybindings](keybindings.md) for full details on profiles, customization,
-and the TOML format.
-
-## Emoji-to-text mode
-
-Enable "Emoji to text" in `/settings` to convert emoji to text representations
-at render time. Common emoji get classic emoticons (:) :( ;) :D <3 +1 etc.),
-while all other emoji get Discord/Slack-style :shortcodes: (e.g. :fire: :wave:).
-
-This is display-only -- stored messages keep the original emoji. Applies to
-message bodies, quoted replies, system messages, and reaction summaries.
-
-## Multi-line input
-
-Press `Alt+Enter` or `Shift+Enter` in Insert mode to insert a newline. Compose
-multi-line messages before sending with Enter. The input area expands
-automatically to show all lines.
-
-## Message history pagination
-
-Scrolling to the top of a conversation automatically loads older messages from
-the database. A loading indicator appears briefly while fetching. This lets you
-browse your full message history without loading everything upfront.
-
-## Forward messages
-
-Press `f` in Normal mode on a focused message to forward it to another
-conversation. A filterable picker overlay lets you choose the destination.
-
-## Export chat history
-
-Use `/export` to save the active conversation's messages to a file in your
-Downloads directory as `siggy-export-<name>-<date>.<ext>`. Three formats are
-available:
-
-- `/export` or `/export txt` - plain text in a simple IRC-style format
-- `/export md` - Markdown, nicer for reading and sharing
-- `/export json` - structured output for scripting (pipe through `jq`)
-
-Add a number to export only the last N messages, in either order:
-`/export md 100` or `/export 100 md`.
-
-All formats include timestamps, sender names, message bodies, "(edited)"
-labels, quoted replies, and reactions. JSON additionally carries sender IDs,
-millisecond timestamps, and deleted/system flags.
-
-## Demo mode
+### Demo mode
 
 ```sh
 siggy --demo
@@ -570,32 +728,42 @@ siggy --demo
 Launches with dummy conversations and messages. No signal-cli process is spawned.
 Useful for testing the UI, exploring keybindings, and taking screenshots.
 
-## Automation and scheduling
+### Automation and scheduling
 
 siggy exposes a small non-interactive CLI (no TUI) for scripting. See the CLI
 flags table in [Configuration](configuration.md) for the full list; the
-automation-relevant ones are `--check` (guard), `--send`, `--list`, and
-`--receive`. Output is plain or tab-separated stdout with scriptable exit codes.
+automation-relevant ones are `--check` (guard), `--send`, `--list`,
+`--receive` and `--watch`. Output is plain or tab-separated stdout with
+scriptable exit codes.
 
 ```sh
 # guard, then send
 siggy --check && siggy --send +15551234567 "build passed"
 
-# stream incoming messages and auto-reply to a keyword
-siggy --receive | while IFS=$'\t' read -r ts from group body; do
-  case "$body" in *ping*) siggy --send "$from" "pong";; esac
+# stream incoming messages as tab-separated rows (ts, sender, group-id, body)
+siggy --receive | while IFS= read -r line; do
+  # group-id is empty for direct messages; bash's `read` merges empty
+  # tab-separated fields, so split on a non-whitespace separator instead
+  IFS=$'\x1f' read -r ts from group body <<< "${line//$'\t'/$'\x1f'}"
+  printf '%s: %s\n' "$from" "$body" >> ~/signal.log
 done
 ```
 
-> **One instance per account.** signal-cli allows only one process per account
-> at a time, so `--send` and `--receive` cannot run while the siggy TUI is open
-> (or while another `--receive` is streaming). Close the running instance first.
-> If you forget, the command reports "another siggy or signal-cli instance is
-> using this account". `--check` and `--list` are unaffected: `--check` only
-> queries the signal-cli version (no account lock) and `--list` reads the cached
-> database.
+To reply automatically, use [message triggers](#message-triggers) with
+`siggy --watch` rather than calling `siggy --send` from a `--receive` loop:
+the `--send` would need the account that `--receive` is already using, so it
+is refused (see below).
 
-### Message triggers
+> **One instance per account.** Only one siggy can use an account at a time:
+> the TUI, `--send`, `--receive` and `--watch` each take the account. Starting
+> a second one exits straight away with "another siggy instance (pid N) is
+> using this account - close it and try again", so you know which process to
+> close. A separate `signal-cli` you run yourself is reported as "another siggy
+> or signal-cli instance is using this account". `--check` and `--list` are
+> unaffected: `--check` only queries the signal-cli version (no account lock)
+> and `--list` reads the cached database.
+
+#### Message triggers
 
 Rules in `triggers.toml` (next to `config.toml`) auto-respond to incoming
 messages: "on a message matching X from Y, reply Z and/or run a command".
@@ -631,11 +799,14 @@ Safety rails, because message bodies are controlled by whoever messages you:
   reply to each other forever.
 - Rules with no `from`/`conversation` filter load with a warning.
 
+A received poll counts as a message with the text `📊 <question>`, so an
+`exact` or `prefix` rule needs the `📊 ` too.
+
 In the TUI, `/triggers` reloads the file and reports the rule count;
 warnings go to the debug log. In `--watch` mode, each firing logs a
 tab-separated line to stdout.
 
-### Scheduled messages
+#### Scheduled messages
 
 There is no built-in scheduler; use your OS scheduler with `siggy --send`, which
 keeps siggy dependency-free and reuses the scheduler you already trust.
@@ -655,4 +826,6 @@ keeps siggy dependency-free and reuses the scheduler you already trust.
 
 `--send` exits 0 only once the message is confirmed sent, so a wrapping script
 can detect and retry failures. The account must already be linked (check with
-`siggy --check`).
+`siggy --check`). A scheduled `--send` also fails, with exit code 1, if the
+TUI or `--watch` is running on the same account at that moment, so retry
+later or schedule it for when siggy is closed.

@@ -4,9 +4,9 @@ expression: output
 ---
  Chats               │╭ siggy ─────────────────────────────────────────────────────────────────────╮
   ? +15550007777 (1) ││                                                                            │
-  • ##Family (2)     ││  Welcome to siggy                                                          │
+  • #Family (2)      ││  Welcome to siggy                                                          │
   • Carol (1)        ││                                                                            │
-    ##Rust Devs      ││  Getting started                                                           │
+    #Rust Devs       ││  Getting started                                                           │
     Bob              ││  Tab / Shift+Tab    cycle through conversations                            │
     Alice            ││  /join <contact>    open a conversation by name or number                  │
     Dave             ││  Esc                switch to Normal mode (vim keys)                       │

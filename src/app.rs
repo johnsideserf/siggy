@@ -14,15 +14,16 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Instant;
 
+use crate::attachment_path::{self, ReceivedDirs};
 pub use crate::autocomplete::AutocompleteMode;
 use crate::autocomplete::AutocompleteState;
 pub use crate::conversation_store::{Conversation, DisplayMessage, Quote};
-use crate::conversation_store::{ConversationStore, db_warn};
-use crate::db::Database;
+use crate::conversation_store::{ConversationStore, OUTGOING_SENDER, db_warn};
+use crate::db::{Database, RowAuthor};
 use crate::domain::{
-    ActionMenuState, ContactsOverlayState, EmojiPickerState, FilePickerState, ForwardOverlayState,
-    GroupMenuOverlayState, ImageState, InputState, KeybindingsOverlayState, LockState, MediaState,
-    MouseState, NotificationState, PaletteItem, PaletteState, PendingState,
+    ActionMenuState, BlockState, ContactsOverlayState, EmojiPickerState, FilePickerState,
+    ForwardOverlayState, GroupMenuOverlayState, ImageState, InputState, KeybindingsOverlayState,
+    LockState, MediaState, MouseState, NotificationState, PaletteItem, PaletteState, PendingState,
     PinDurationOverlayState, PollVoteOverlayState, ProfileOverlayState, ReactionState, ScrollState,
     SearchAction, SearchState, SettingsOverlayState, SettingsProfileOverlayState,
     SidebarFilterState, ThemePickerState, TypingState, VerifyOverlayState,
@@ -31,8 +32,9 @@ use crate::domain::{
 // (#495). Re-export them here so existing `crate::app::*` references across the
 // handlers, UI, and main loop keep resolving unchanged.
 pub use crate::domain::{
-    GroupMenuState, ImageRenderResult, PinPending, PollVotePending, SendRequest, VisibleImage,
+    GroupMenuState, ImageRenderResult, MessageTarget, PollVotePending, SendRequest, VisibleImage,
 };
+use crate::handlers::revisions;
 use crate::image_render;
 use crate::image_render::ImageProtocol;
 use crate::input::COMMANDS;
@@ -98,6 +100,9 @@ pub(crate) const PASTE_CLEANUP_DELAY_SECS: u64 = 10;
 /// other `status_message` as a highlighted transient notice (#643).
 pub(crate) const AMBIENT_STATUS_PREFIX: &str = "connected | ";
 
+/// `status_message` until the backend has started.
+const INITIAL_STATUS: &str = "connecting...";
+
 /// Snap a byte position to the nearest valid char boundary at or before `pos`.
 pub(crate) fn floor_char_boundary(buf: &str, pos: usize) -> usize {
     let pos = pos.min(buf.len());
@@ -120,6 +125,16 @@ pub struct WireQuote {
     pub author: Option<String>,
     pub body: Option<String>,
     pub timestamp: Option<i64>,
+}
+
+/// The message an edit in the composer replaces.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EditTarget {
+    pub timestamp_ms: i64,
+    pub conv_id: String,
+    /// The composer text the edit started from. Shortcodes it already
+    /// held are the message's text, not codes to convert (#883).
+    pub original: String,
 }
 
 impl App {
@@ -180,19 +195,22 @@ impl App {
         let timestamp_ms = msg.timestamp_ms;
         let expires_in_seconds = msg.expires_in_seconds;
         let expiration_start_ms = msg.expiration_start_ms;
+        let style_ranges = msg.style_ranges.clone();
+        let is_attachment = msg.is_attachment;
 
         if !self.store.conversations.contains_key(conv_id) {
             return None;
         }
 
         // Outgoing sync-transcript replay check (#640 U6). Only sync echoes
-        // carry a pre-confirmed status AND the 'you' sender; locally composed
-        // echoes have a fresh unique local timestamp and never match.
+        // are ours with a pre-confirmed status. A message composed here is
+        // new, even in the same millisecond as another.
         if !is_system
-            && sender == "you"
+            && msg.is_outgoing()
+            && status != Some(MessageStatus::Sending)
             && self
                 .db
-                .outgoing_message_exists(conv_id, timestamp_ms, &body)
+                .outgoing_message_exists(conv_id, timestamp_ms, entry_seq, &body)
         {
             return None;
         }
@@ -226,6 +244,8 @@ impl App {
                 expires_in_seconds,
                 expiration_start_ms,
                 entry_seq,
+                &style_ranges,
+                is_attachment,
             )
         };
         let was_duplicate = matches!(db_result, Ok(None));
@@ -262,6 +282,10 @@ impl App {
         {
             *read_idx += 1;
         }
+        let active = self.active_conversation.as_deref() == Some(conv_id);
+        self.scroll.follow(conv_id, active, |i| {
+            Some(if i >= insert_idx { i + 1 } else { i })
+        });
 
         if expires_in_seconds > 0 {
             self.expiring_msg_count += 1;
@@ -280,10 +304,19 @@ impl App {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    // Test seam: the `(title, body)` of every desktop notification shown
+    // on this thread, in order.
+    pub(crate) static DESKTOP_NOTIFICATIONS_SHOWN: std::cell::RefCell<Vec<(String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Fire an OS-level desktop notification.
 ///
 /// Runs on `tokio::task::spawn_blocking` so it never stalls the event loop, but it
 /// also does NOT deduplicate or rate-limit: each call produces one OS notification.
+/// Test builds record `(title, body)` in `DESKTOP_NOTIFICATIONS_SHOWN` instead.
 ///
 /// **Caller contract:** gate this behind the sync-burst check (`!app.sync.active`)
 /// or its equivalent. Firing it from inside an initial-sync replay produces a flood
@@ -317,6 +350,12 @@ pub(crate) fn show_desktop_notification(
     let title = crate::debug_log::strip_control_chars(&title, false);
     let preview = crate::debug_log::strip_control_chars(&preview, false);
 
+    // Tests record what would be shown instead of reaching the OS.
+    #[cfg(test)]
+    {
+        DESKTOP_NOTIFICATIONS_SHOWN.with(|n| n.borrow_mut().push((title, preview)));
+    }
+    #[cfg(not(test))]
     tokio::task::spawn_blocking(move || {
         let _ = notify_rust::Notification::new()
             .summary(&title)
@@ -497,7 +536,7 @@ impl ActionMenuHint {
     }
 }
 
-// PinPending and PollVotePending moved to `domain::overlays` (#495);
+// PollVotePending moved to `domain::overlays` (#495);
 // re-exported below.
 
 /// Tracks the initial sync burst when the app starts.
@@ -604,8 +643,9 @@ pub struct App {
     pub notifications: NotificationState,
     /// Conversations muted from notifications, keyed by conversation id.
     pub muted_conversations: HashMap<String, MuteState>,
-    /// Conversations blocked via signal-cli
-    pub blocked_conversations: HashSet<String>,
+    /// Conversations blocked on this device, plus whether the backend can
+    /// sync blocks to the user's other devices (#643 U16).
+    pub blocked: BlockState,
     /// Autocomplete popup state: candidates, selection, pending mentions.
     pub autocomplete: AutocompleteState,
     /// Settings overlay state (cursor, customize sub-menu cursor, mouse snapshot)
@@ -656,10 +696,11 @@ pub struct App {
     /// Populated when a paste attachment send is dispatched; deletion deferred 10s after
     /// the backend confirms or fails the send, to avoid deleting before it reads the file.
     pub pending_paste_cleanups: HashMap<crate::signal::types::SendToken, (PathBuf, Instant)>,
-    /// Reply target: (author_phone, body_snippet, timestamp_ms)
-    pub reply_target: Option<(String, String, i64)>,
-    /// Message being edited: (timestamp_ms, conv_id)
-    pub editing_message: Option<(i64, String)>,
+    /// Reply target: (author_phone, body_snippet, message)
+    pub reply_target: Option<(String, String, MessageTarget)>,
+    /// Message being edited. Enter sends the composer text as its new
+    /// body, never as a command (#881).
+    pub editing_message: Option<EditTarget>,
     /// Search overlay state
     pub search: SearchState,
     /// Send read receipts to message senders when viewing conversations
@@ -1809,9 +1850,8 @@ impl App {
             .map(|phone| {
                 let name = self
                     .store
-                    .contact_names
-                    .get(&phone)
-                    .cloned()
+                    .person_name(&phone)
+                    .map(str::to_string)
                     .unwrap_or_else(|| phone.clone());
                 (phone, name)
             })
@@ -1849,9 +1889,8 @@ impl App {
                             .map(|phone| {
                                 let name = self
                                     .store
-                                    .contact_names
-                                    .get(phone)
-                                    .cloned()
+                                    .person_name(phone)
+                                    .map(str::to_string)
                                     .unwrap_or_else(|| phone.clone());
                                 (phone.clone(), name)
                             })
@@ -1916,34 +1955,25 @@ impl App {
     /// Build a SendRequest::Reaction for an arbitrary emoji string.
     /// If the user already reacted with the same emoji, removes it instead (toggle behavior).
     pub(crate) fn prepare_reaction_send_emoji(&mut self, emoji: &str) -> Option<SendRequest> {
+        // The send itself refuses, whichever way the emoji was picked: an
+        // unknown sender has no id to target (#896 follow-up).
+        if crate::handlers::keys::refuse_unknown_sender(self, "react") {
+            return None;
+        }
         let conv_id = self.active_conversation.clone()?;
         let conv = self.store.conversations.get(&conv_id)?;
         let is_group = conv.is_group;
 
-        let index = self
-            .scroll
-            .focused_index
-            .unwrap_or_else(|| conv.messages.len().saturating_sub(1));
+        let index = self.selected_index()?;
         let msg = conv.messages.get(index)?;
 
         let target_timestamp = msg.timestamp_ms;
-        let target_author = if msg.is_outgoing() {
-            self.account.clone()
-        } else {
-            // Reverse lookup: find the phone number for this display name
-            self.store
-                .contact_names
-                .iter()
-                .find(|(_, name)| name.as_str() == msg.sender)
-                .map(|(num, _)| num.clone())
-                .unwrap_or_else(|| msg.sender.clone())
-        };
+        let target_author = self.store.message_author_id(&conv_id, msg, &self.account)?;
 
         // Check if user already reacted with the same emoji (toggle → remove)
-        let is_remove = msg
-            .reactions
-            .iter()
-            .any(|r| r.is_from_me() && r.emoji == emoji);
+        let own = msg.reactions.iter().find(|r| r.is_from_me());
+        let previous = own.map(|r| r.emoji.clone());
+        let is_remove = previous.as_deref() == Some(emoji);
 
         // Optimistic local update
         if let Some(conv) = self.store.conversations.get_mut(&conv_id)
@@ -1959,7 +1989,8 @@ impl App {
                 } else {
                     msg.reactions.push(Reaction {
                         emoji: emoji.to_string(),
-                        sender: "you".to_string(),
+                        sender: OUTGOING_SENDER.to_string(),
+                        sender_id: OUTGOING_SENDER.to_string(),
                     });
                 }
             }
@@ -1979,14 +2010,24 @@ impl App {
                 "upsert_reaction",
             );
         }
+        // A reaction synced from our other device used to be stored under our
+        // account number (before #854); drop it so it can't reappear beside
+        // this one, or after this removal, on reload.
+        self.db_warn_visible(
+            self.db
+                .remove_reaction(&conv_id, target_timestamp, &target_author, &self.account),
+            "remove_reaction",
+        );
 
+        let author = self.store.row_author(&target_author, &self.account);
         Some(SendRequest::Reaction {
-            conv_id,
             emoji: emoji.to_string(),
             is_group,
             target_author,
-            target_timestamp,
+            target_timestamp: revisions::latest(self, &conv_id, target_timestamp, &author),
+            conv_id,
             remove: is_remove,
+            previous,
         })
     }
 
@@ -2004,7 +2045,8 @@ impl App {
                 nerd_icon: "\u{f045a}",
             });
         }
-        if msg.is_outgoing() && !msg.is_system && !msg.is_deleted {
+        let is_file = crate::attachment_path::is_file(msg);
+        if msg.is_outgoing() && !msg.is_system && !msg.is_deleted && !is_file {
             items.push(ActionMenuItem {
                 label: "Edit",
                 key_hint: ActionMenuHint::Edit,
@@ -2061,7 +2103,7 @@ impl App {
             }
         }
         if !msg.is_deleted {
-            if extract_file_uri(&msg.body).is_some() {
+            if attachment_path::named_file(msg).is_some() {
                 items.push(ActionMenuItem {
                     label: "Open attachment",
                     key_hint: ActionMenuHint::OpenAttachment,
@@ -2101,10 +2143,24 @@ impl App {
             ActionMenuHint::Delete => keys::execute_delete_confirm(self),
             ActionMenuHint::PinToggle => keys::execute_pin_toggle(self),
             ActionMenuHint::Vote => {
-                // Vote on poll
+                // Vote on poll. A vote targets the poll's author.
+                if keys::refuse_unknown_sender(self, "vote") {
+                    return None;
+                }
+                // A vote names the poll by the timestamp the server gives it.
+                let unsent = match self.selected_message().and_then(|m| m.status) {
+                    Some(MessageStatus::Sending) => Some("is still being sent"),
+                    Some(MessageStatus::Failed) => Some("was never sent"),
+                    _ => None,
+                };
+                if let Some(why) = unsent {
+                    self.status_message = format!("can't vote: this poll {why}");
+                    return None;
+                }
                 if let Some(msg) = self.selected_message()
                     && let Some(ref poll) = msg.poll_data
                     && !poll.closed
+                    && let Some(poll_author) = keys::focused_author(self)
                 {
                     let conv_id = self.active_conversation.clone().unwrap_or_default();
                     let is_group = self
@@ -2113,7 +2169,6 @@ impl App {
                         .get(&conv_id)
                         .map(|c| c.is_group)
                         .unwrap_or(false);
-                    let poll_author = msg.route_author(&self.account).to_string();
                     let options = poll.options.clone();
                     let allow_multiple = poll.allow_multiple;
                     let poll_timestamp = msg.timestamp_ms;
@@ -2147,15 +2202,12 @@ impl App {
                         .unwrap_or(false);
                     let poll_timestamp = msg.timestamp_ms;
                     // Optimistic close
-                    if let Some(conv) = self.store.conversations.get_mut(&conv_id)
-                        && let Some(idx) = conv.find_msg_idx(poll_timestamp)
-                        && let Some(ref mut poll) = conv.messages[idx].poll_data
-                    {
-                        poll.closed = true;
-                    }
-                    self.db_warn_visible(
-                        self.db.close_poll(&conv_id, poll_timestamp),
-                        "close_poll",
+                    crate::handlers::signal::set_poll_closed(
+                        self,
+                        &conv_id,
+                        poll_timestamp,
+                        &crate::db::RowAuthor::Me,
+                        true,
                     );
                     return Some(SendRequest::PollTerminate {
                         recipient: conv_id,
@@ -2167,10 +2219,11 @@ impl App {
             }
             ActionMenuHint::OpenAttachment => {
                 // Open attachment
-                if let Some(msg) = self.selected_message()
-                    && let Some(uri) = extract_file_uri(&msg.body)
+                if let Some(path) = self
+                    .selected_message()
+                    .and_then(attachment_path::named_file)
                 {
-                    self.open_file(&uri);
+                    self.open_file(&path);
                 }
                 None
             }
@@ -2239,29 +2292,60 @@ impl App {
 
     /// Jump to a message by its timestamp_ms in the active conversation.
     /// Sets scroll.offset so the message is visible, and scroll.focused_index.
-    fn jump_to_message_timestamp(&mut self, target_ts: i64) {
-        let conv_id = match self.active_conversation.as_ref() {
-            Some(id) => id.clone(),
-            None => return,
+    ///
+    /// Search results come from the whole DB, but only the newest page of a
+    /// conversation is in memory, so older history is paged in until the
+    /// target is loaded (#821). Returns false (and sets a status message)
+    /// when the message can't be found.
+    fn jump_to_message_timestamp(&mut self, target_ts: i64) -> bool {
+        let Some(conv_id) = self.active_conversation.clone() else {
+            return false;
         };
-        let conv = match self.store.conversations.get(&conv_id) {
-            Some(c) => c,
-            None => return,
+        let idx = loop {
+            let Some(conv) = self.store.conversations.get(&conv_id) else {
+                return false;
+            };
+            if let Some(i) = conv.find_msg_idx(target_ts) {
+                break Some(i);
+            }
+            // Messages are sorted oldest first: once the oldest loaded one is
+            // at or before the target, paging further back can't find it.
+            let reached = conv
+                .messages
+                .first()
+                .is_some_and(|m| m.timestamp_ms <= target_ts);
+            if reached || !self.store.has_more_messages.contains(&conv_id) {
+                break None;
+            }
+            let before = conv.messages.len();
+            self.load_more_messages();
+            let after = self
+                .store
+                .conversations
+                .get(&conv_id)
+                .map_or(0, |c| c.messages.len());
+            if after <= before {
+                break None;
+            }
         };
-        let total = conv.messages.len();
-        if total == 0 {
-            return;
-        }
 
-        // Find the message index matching this timestamp
-        let idx = conv.find_msg_idx(target_ts);
-        if let Some(i) = idx {
-            // Set scroll.offset so the message is visible (roughly centered)
-            let from_bottom = total.saturating_sub(i + 1);
-            self.scroll.offset = from_bottom;
-            self.scroll.focused_index = Some(i);
-            self.mode = InputMode::Normal;
-        }
+        let Some(i) = idx else {
+            self.status_message = "Message not found in history".to_string();
+            return false;
+        };
+        let total = self
+            .store
+            .conversations
+            .get(&conv_id)
+            .map_or(0, |c| c.messages.len());
+        let from_bottom = total.saturating_sub(i + 1);
+        // Widen the render window so it reaches back to the target; the
+        // chat pane only draws the newest messages plus `window_extra`.
+        self.scroll.window_extra = self.scroll.window_extra.max(from_bottom + 1);
+        self.scroll.offset = from_bottom;
+        self.scroll.focused_index = Some(i);
+        self.mode = InputMode::Normal;
+        true
     }
 
     /// Jump to the original message quoted by the currently focused message.
@@ -2270,8 +2354,13 @@ impl App {
             Some(m) => m,
             None => return,
         };
+        // The quote may name any revision of the message (#915).
         let quote_ts = match &msg.quote {
-            Some(q) => q.timestamp_ms,
+            Some(q) => {
+                let conv_id = self.active_conversation.as_deref();
+                let author = self.store.row_author(&q.author_id, &self.account);
+                revisions::original(self, conv_id, q.timestamp_ms, Some(&author))
+            }
             None => {
                 self.status_message = "No quote on this message".to_string();
                 return;
@@ -2283,24 +2372,12 @@ impl App {
             .jump_stack
             .push((self.scroll.offset, self.scroll.focused_index));
 
-        // Try to find the quoted message
-        let conv_id = match self.active_conversation.as_ref() {
-            Some(id) => id.clone(),
-            None => return,
-        };
-        let found = self
-            .store
-            .conversations
-            .get(&conv_id)
-            .and_then(|c| c.find_msg_idx(quote_ts))
-            .is_some();
-
-        if found {
-            self.jump_to_message_timestamp(quote_ts);
-        } else {
+        // Pages older history in when the quote is outside the loaded page,
+        // like a search hit (#821). Paging shifts the saved index along.
+        if !self.jump_to_message_timestamp(quote_ts) {
             // Pop the saved position since we didn't actually jump
             self.scroll.jump_stack.pop();
-            self.status_message = "Quoted message not in loaded history".to_string();
+            self.status_message = "Quoted message not found in history".to_string();
         }
     }
 
@@ -2329,8 +2406,9 @@ impl App {
             } => {
                 self.close_overlay();
                 self.join_conversation(&conv_id);
-                self.jump_to_message_timestamp(timestamp_ms);
-                if let Some(msg) = status {
+                if self.jump_to_message_timestamp(timestamp_ms)
+                    && let Some(msg) = status
+                {
                     self.status_message = msg;
                 }
             }
@@ -2374,7 +2452,7 @@ impl App {
             input: InputState::default(),
             sidebar_visible: true,
             scroll: ScrollState::default(),
-            status_message: "connecting...".to_string(),
+            status_message: INITIAL_STATUS.to_string(),
             should_quit: false,
             triggers: crate::trigger::TriggerEngine::default(),
             account,
@@ -2392,7 +2470,7 @@ impl App {
             connection_error: None,
             notifications: NotificationState::new(),
             muted_conversations: HashMap::new(),
-            blocked_conversations: HashSet::new(),
+            blocked: BlockState::default(),
             autocomplete: AutocompleteState::new(),
             settings_overlay: SettingsOverlayState {
                 mouse_snapshot: true,
@@ -2469,6 +2547,7 @@ impl App {
         self.purge_expired_rows(Utc::now().timestamp_millis());
         let conv_data = self.db.load_conversations(Self::PAGE_SIZE)?;
         let order = self.db.load_conversation_order()?;
+        let received_dirs = ReceivedDirs::new(&self.media.download_dir);
 
         for mut conv in conv_data {
             let id = conv.id.clone();
@@ -2487,23 +2566,10 @@ impl App {
                 }
             }
 
-            // Resolve image paths from stored messages (rendering is deferred to main loop)
+            // Image paths come from attachment rows (rendering is deferred
+            // to the main loop).
             for msg in &mut conv.messages {
-                if msg.body.starts_with("[image:") {
-                    let path_str = if let Some(uri_pos) = msg.body.find("file:///") {
-                        let uri_slice = msg.body[uri_pos..].trim_end_matches(')');
-                        Some(file_uri_to_path(uri_slice))
-                    } else if let Some(arrow_pos) = msg.body.find(" -> ") {
-                        Some(msg.body[arrow_pos + 4..].trim_end_matches(']').to_string())
-                    } else {
-                        None
-                    };
-                    if let Some(p) = path_str
-                        && Path::new(&p).exists()
-                    {
-                        msg.image_path = Some(p);
-                    }
-                }
+                attachment_path::resolve_loaded(msg, &self.account, &received_dirs);
             }
 
             // Mark conversations that may have more messages in DB
@@ -2520,29 +2586,32 @@ impl App {
 
         self.store.conversation_order = order;
         self.muted_conversations = self.db.load_mutes()?;
-        self.blocked_conversations = self.db.load_blocked()?;
+        self.blocked.conversations = self.db.load_blocked()?;
 
         // Fix 1:1 conversations still named as phone numbers: scan message senders
         // for a real display name (from source_name in previous sessions).
+        // Also repair a 1:1 an earlier version renamed to '' from a system
+        // row's empty sender: the history's name if any, else the id, which
+        // the contact sync and this pass can still improve later.
         for conv in self.store.conversations.values_mut() {
-            if !conv.is_group && conv.name == conv.id && conv.name.starts_with('+') {
-                // Find the most recent non-"you" sender with a real name
-                if let Some(name) = conv
-                    .messages
-                    .iter()
-                    .rev()
-                    .find(|m| {
-                        m.sender != "you" && m.sender != conv.id && !m.sender.starts_with('+')
-                    })
-                    .map(|m| m.sender.clone())
-                {
-                    db_warn(
-                        self.db.upsert_conversation(&conv.id, &name, false),
-                        "upsert_conversation",
-                    );
-                    conv.name = name;
-                }
+            if conv.is_group {
+                continue;
             }
+            let blank = conv.name.is_empty();
+            let number_named = conv.name == conv.id && conv.name.starts_with('+');
+            if !blank && !number_named {
+                continue;
+            }
+            let name = match conv.sender_name_from_history() {
+                Some(name) => name.to_string(),
+                None if blank => conv.id.clone(),
+                None => continue,
+            };
+            db_warn(
+                self.db.upsert_conversation(&conv.id, &name, false),
+                "upsert_conversation",
+            );
+            conv.name = name;
         }
 
         Ok(())
@@ -2620,27 +2689,14 @@ impl App {
 
         // Post-process: demote stale Sending → Failed (see load_from_db, #486),
         // resolve image paths
+        let received_dirs = ReceivedDirs::new(&self.media.download_dir);
         let mut processed: Vec<DisplayMessage> = new_msgs
             .into_iter()
             .map(|mut msg| {
                 if msg.status == Some(MessageStatus::Sending) {
                     msg.status = Some(MessageStatus::Failed);
                 }
-                if msg.body.starts_with("[image:") {
-                    let path_str = if let Some(uri_pos) = msg.body.find("file:///") {
-                        let uri_slice = msg.body[uri_pos..].trim_end_matches(')');
-                        Some(file_uri_to_path(uri_slice))
-                    } else if let Some(arrow_pos) = msg.body.find(" -> ") {
-                        Some(msg.body[arrow_pos + 4..].trim_end_matches(']').to_string())
-                    } else {
-                        None
-                    };
-                    if let Some(p) = path_str
-                        && Path::new(&p).exists()
-                    {
-                        msg.image_path = Some(p);
-                    }
-                }
+                attachment_path::resolve_loaded(&mut msg, &self.account, &received_dirs);
                 msg
             })
             .collect();
@@ -2655,10 +2711,16 @@ impl App {
         if let Some(read_idx) = self.store.last_read_index.get_mut(&conv_id) {
             *read_idx += prepend_count;
         }
-        if self.active_conversation.as_ref() == Some(&conv_id)
-            && let Some(ref mut fi) = self.scroll.focused_index
-        {
-            *fi += prepend_count;
+        if self.active_conversation.as_ref() == Some(&conv_id) {
+            if let Some(ref mut fi) = self.scroll.focused_index {
+                *fi += prepend_count;
+            }
+            // Quote jump-back positions index into the same message list.
+            for (_, saved) in &mut self.scroll.jump_stack {
+                if let Some(i) = saved {
+                    *i += prepend_count;
+                }
+            }
         }
     }
 
@@ -2794,52 +2856,116 @@ impl App {
         }
         self.mark_read();
 
-        // Update status
-        self.status_message = if self.connected {
-            "connected".to_string()
-        } else {
-            "disconnected".to_string()
-        };
+        // While the engine is down or being (re)started, the status bar
+        // already says so (#918). A notice, such as what failed during the
+        // sync, stays (#916).
+        if !self.connected
+            && self.connection_error.is_none()
+            && self.pending.engine_start.is_none()
+            && self.notice().is_none_or(|n| n == INITIAL_STATUS)
+        {
+            self.status_message = "disconnected".to_string();
+        }
     }
 
-    /// Queue read receipts for unread incoming messages in a conversation.
-    /// Messages from `start_index` onward are considered unread.
-    /// Groups timestamps by sender and appends to `pending.read_receipts`.
+    /// Queue read receipts and read syncs for unread incoming messages in a
+    /// conversation. Messages from `start_index` onward are considered
+    /// unread. Every one is synced to our own devices
+    /// (`pending.read_syncs`, #861); receipts, grouped by sender into
+    /// `pending.read_receipts`, only go out when `send_read_receipts` is on
+    /// and the conversation is accepted and not blocked.
     fn queue_read_receipts_for_conv(&mut self, conv_id: &str, start_index: usize) {
-        if !self.send_read_receipts {
+        let Some(len) = self
+            .store
+            .conversations
+            .get(conv_id)
+            .map(|c| c.messages.len())
+        else {
             return;
-        }
-        let conv = match self.store.conversations.get(conv_id) {
-            Some(c) => c,
-            None => return,
         };
-        if !conv.accepted {
-            return;
-        }
-        if self.blocked_conversations.contains(conv_id) {
+        let read = self.incoming_read_targets(conv_id, start_index..len);
+        self.queue_receipts_for(conv_id, &read);
+        self.pending.read_syncs.extend(read);
+    }
+
+    /// The read receipts a request withheld, now that the contact list has
+    /// accepted it (#887): incoming messages before `end_index` (those
+    /// already marked read). Receipts only: their read syncs went out when
+    /// they were read, since syncs never depend on `accepted`.
+    pub(crate) fn queue_withheld_read_receipts(&mut self, conv_id: &str, end_index: usize) {
+        let read = self.incoming_read_targets(conv_id, 0..end_index);
+        self.queue_receipts_for(conv_id, &read);
+    }
+
+    /// `(sender, timestamp)` of the incoming messages at `range` (clamped)
+    /// in a conversation, an edited one by its latest revision (#915):
+    /// status is None, not system, a real sender_id,
+    /// and not from ourselves (shouldn't happen for incoming, but guard).
+    fn incoming_read_targets(
+        &self,
+        conv_id: &str,
+        range: std::ops::Range<usize>,
+    ) -> Vec<(String, i64)> {
+        let Some(conv) = self.store.conversations.get(conv_id) else {
+            return Vec::new();
+        };
+        let end = range.end.min(conv.messages.len());
+        let start = range.start.min(end);
+        conv.messages[start..end]
+            .iter()
+            .filter(|msg| {
+                msg.status.is_none()
+                    && !msg.is_system
+                    && !msg.sender_id.is_empty()
+                    && msg.sender_id != self.account
+            })
+            .map(|msg| {
+                let read = if msg.is_edited {
+                    revisions::latest(self, conv_id, msg.timestamp_ms, &RowAuthor::of_row(msg))
+                } else {
+                    msg.timestamp_ms
+                };
+                (msg.sender_id.clone(), read)
+            })
+            .collect()
+    }
+
+    /// Queue read receipts for `read`, grouped by sender, when
+    /// `send_read_receipts` is on and the conversation is accepted and not
+    /// blocked.
+    fn queue_receipts_for(&mut self, conv_id: &str, read: &[(String, i64)]) {
+        let accepted = self
+            .store
+            .conversations
+            .get(conv_id)
+            .is_some_and(|c| c.accepted);
+        if !(self.send_read_receipts && accepted && !self.blocked.conversations.contains(conv_id)) {
             return;
         }
         // Collect timestamps grouped by sender phone number
         let mut by_sender: HashMap<String, Vec<i64>> = HashMap::new();
-        for msg in conv.messages.iter().skip(start_index) {
-            // Only incoming messages: status is None, not system, has a real sender_id
-            if msg.status.is_some() || msg.is_system || msg.sender_id.is_empty() {
-                continue;
-            }
-            // Skip messages from ourselves (shouldn't happen for incoming, but guard)
-            if msg.sender_id == self.account {
-                continue;
-            }
-            by_sender
-                .entry(msg.sender_id.clone())
-                .or_default()
-                .push(msg.timestamp_ms);
+        for (sender, ts) in read {
+            by_sender.entry(sender.clone()).or_default().push(*ts);
         }
         for (recipient, timestamps) in by_sender {
             if !timestamps.is_empty() {
                 self.pending.read_receipts.push((recipient, timestamps));
             }
         }
+    }
+
+    /// Queue a read sync to our own devices for one incoming message read
+    /// here (#861). Unlike a receipt it goes to us, so neither
+    /// `send_read_receipts` nor the conversation's accepted or blocked
+    /// state gates it. Same caller contract as
+    /// [`Self::queue_single_read_receipt`]: `sender_id` is the remote peer.
+    pub(crate) fn queue_single_read_sync(&mut self, sender_id: &str, timestamp_ms: i64) {
+        if sender_id.is_empty() || sender_id == self.account {
+            return;
+        }
+        self.pending
+            .read_syncs
+            .push((sender_id.to_string(), timestamp_ms));
     }
 
     /// Queue a read receipt for a single incoming message.
@@ -3066,12 +3192,30 @@ impl App {
         if kind == OverlayKind::Help {
             self.scroll.help.offset = 0;
         }
+        match kind {
+            // These act on the message they open on (#944), also when one
+            // opens from another.
+            OverlayKind::ActionMenu
+            | OverlayKind::DeleteConfirm
+            | OverlayKind::ReactionPicker
+            | OverlayKind::PinDuration
+            | OverlayKind::PollVote
+            | OverlayKind::Forward => {
+                if self.scroll.opened_on.is_none() {
+                    self.scroll.opened_on = self.selected_target();
+                }
+            }
+            // The reaction picker's, if it opened from there.
+            OverlayKind::EmojiPicker => {}
+            _ => self.scroll.opened_on = None,
+        }
         self.current_overlay = Some(kind);
     }
 
     /// Clear `current_overlay`.
     pub fn close_overlay(&mut self) {
         self.current_overlay = None;
+        self.scroll.opened_on = None;
     }
 
     /// Open `kind` only if no other App-owned overlay is currently active
@@ -3168,26 +3312,13 @@ impl App {
                     .saturating_sub(removed_below(*read_idx))
                     .min(conv.messages.len());
             }
-            if self.active_conversation.as_deref() == Some(conv_id) {
-                if let Some(fi) = self.scroll.focused_index {
-                    self.scroll.focused_index = if removed_idxs.binary_search(&fi).is_ok() {
-                        // The focused message itself expired: drop focus
-                        // rather than silently moving it to a neighbor (the
-                        // delete-confirm overlay targets this index).
-                        None
-                    } else {
-                        Some(fi - removed_below(fi))
-                    };
-                }
-            } else if let Some(pos) = self.scroll.positions.get_mut(conv_id)
-                && let Some(fi) = pos.1
-            {
-                pos.1 = if removed_idxs.binary_search(&fi).is_ok() {
-                    None
-                } else {
-                    Some(fi - removed_below(fi))
-                };
-            }
+            // Where the focused message itself expired, drop the focus rather
+            // than silently moving it to a neighbor.
+            let active = self.active_conversation.as_deref() == Some(conv_id);
+            self.scroll.follow(conv_id, active, |i| {
+                let kept = removed_idxs.binary_search(&i).is_err();
+                kept.then(|| i - removed_below(i))
+            });
         }
 
         self.expiring_msg_count = self.expiring_msg_count.saturating_sub(removed_count);
@@ -3364,10 +3495,12 @@ impl App {
         self.store.conversation_order.retain(|id| id != &conv_id);
         self.store.last_read_index.remove(&conv_id);
         self.store.has_more_messages.remove(&conv_id);
-        self.store.groups.remove(&conv_id);
+        if self.store.groups.remove(&conv_id).is_some() {
+            self.store.closed_groups.insert(conv_id.clone());
+        }
         self.scroll.positions.remove(&conv_id);
         self.muted_conversations.remove(&conv_id);
-        self.blocked_conversations.remove(&conv_id);
+        self.blocked.conversations.remove(&conv_id);
         self.db_warn_visible(self.db.delete_conversation(&conv_id), "delete_conversation");
 
         self.active_conversation = None;
@@ -3402,48 +3535,12 @@ impl App {
 
     /// Handle keys in the profile editor overlay.
     pub fn handle_profile_key(&mut self, code: KeyCode) -> Option<SendRequest> {
-        crate::handlers::keys::handle_profile_key(self, code)
+        crate::handlers::profile::handle_key(self, code)
     }
 
     /// Handle a key press while the poll vote overlay is open.
     pub fn handle_poll_vote_key(&mut self, code: KeyCode) -> Option<SendRequest> {
         crate::handlers::keys::handle_poll_vote_key(self, code)
-    }
-
-    /// Prepare outgoing mentions: replace @Name with U+FFFC and compute UTF-16 offsets.
-    /// Returns (wire_body, mentions_for_rpc).
-    pub(crate) fn prepare_outgoing_mentions(&self, text: &str) -> (String, Vec<(usize, String)>) {
-        if self.autocomplete.pending_mentions.is_empty() {
-            return (text.to_string(), Vec::new());
-        }
-
-        let mut wire = text.to_string();
-        let mut mentions: Vec<(usize, String)> = Vec::new();
-
-        // Process mentions in reverse order of their position in the string
-        // to avoid offset invalidation
-        let mut found: Vec<(usize, usize, String)> = Vec::new(); // (byte_start, byte_end, uuid)
-        for (name, uuid) in &self.autocomplete.pending_mentions {
-            let pattern = format!("@{name}");
-            if let Some(uuid) = uuid
-                && let Some(pos) = wire.find(&pattern)
-            {
-                found.push((pos, pos + pattern.len(), uuid.clone()));
-            }
-        }
-        found.sort_by_key(|b| std::cmp::Reverse(b.0)); // reverse order
-
-        for (byte_start, byte_end, uuid) in &found {
-            // Compute UTF-16 offset before replacement
-            let utf16_offset = wire[..*byte_start].encode_utf16().count();
-            wire.replace_range(*byte_start..*byte_end, "\u{FFFC}");
-            mentions.push((utf16_offset, uuid.clone()));
-        }
-
-        // Re-sort mentions by UTF-16 offset ascending for the RPC
-        mentions.sort_by_key(|(off, _)| *off);
-
-        (wire, mentions)
     }
 
     /// Handle a line of user input; returns Some((conv_id, body, is_group, local_ts_ms)) if we need to send a message
@@ -3455,17 +3552,19 @@ impl App {
     /// Called after every input change in Insert mode.
     pub fn update_autocomplete(&mut self) {
         let buf = &self.input.buffer;
+        // An edit's text is never a command (#881), so it completes none:
+        // accepting one would rewrite the text and send it.
+        let commands = self.editing_message.is_none();
 
         // Try command autocomplete first: starts with '/' and no space yet
-        if buf.starts_with('/') && !buf.contains(' ') {
+        if commands && buf.starts_with('/') && !buf.contains(' ') {
             let prefix = buf.to_lowercase();
             let mut candidates = Vec::new();
             for (i, cmd) in COMMANDS.iter().enumerate() {
                 if !self.command_visible(cmd) {
                     continue;
                 }
-                if cmd.name.starts_with(&prefix) || cmd.aliases().any(|a| a.starts_with(&prefix))
-                {
+                if cmd.name.starts_with(&prefix) || cmd.aliases().any(|a| a.starts_with(&prefix)) {
                     candidates.push(i);
                 }
             }
@@ -3482,7 +3581,9 @@ impl App {
         }
 
         // Try /join autocomplete: starts with "/join " or "/j "
-        let join_prefix = if buf.starts_with("/join ") {
+        let join_prefix = if !commands {
+            None
+        } else if buf.starts_with("/join ") {
             Some("/join ".len())
         } else if buf.starts_with("/j ") {
             Some("/j ".len())
@@ -3568,9 +3669,8 @@ impl App {
                     for member_phone in &group.members {
                         let name = self
                             .store
-                            .contact_names
-                            .get(member_phone)
-                            .cloned()
+                            .person_name(member_phone)
+                            .map(str::to_string)
                             .unwrap_or_else(|| member_phone.clone());
                         let uuid = self.store.number_to_uuid.get(member_phone).cloned();
                         if filter_lower.is_empty()
@@ -3585,9 +3685,8 @@ impl App {
                 // 1:1 chat: offer the contact as a mention candidate
                 let name = self
                     .store
-                    .contact_names
-                    .get(conv_id)
-                    .cloned()
+                    .person_name(conv_id)
+                    .map(str::to_string)
                     .unwrap_or_else(|| conv_id.clone());
                 let uuid = self.store.number_to_uuid.get(conv_id).cloned();
                 if filter_lower.is_empty()
@@ -3839,7 +3938,7 @@ impl App {
             && self
                 .active_conversation
                 .as_ref()
-                .is_some_and(|id| !self.blocked_conversations.contains(id))
+                .is_some_and(|id| !self.blocked.conversations.contains(id))
         {
             self.typing.sent = true;
             return self.build_typing_request(false);
@@ -4269,6 +4368,12 @@ impl App {
         }
     }
 
+    /// `status_message`, unless it is empty or ambient.
+    pub(crate) fn notice(&self) -> Option<&str> {
+        Some(self.status_message.as_str())
+            .filter(|s| !s.is_empty() && !s.starts_with(AMBIENT_STATUS_PREFIX))
+    }
+
     pub(crate) fn update_status(&mut self) {
         if self.active_conversation.is_some() {
             if let Some(ambient) = self.ambient_status() {
@@ -4308,17 +4413,48 @@ impl App {
         self.status_message = format!("{AMBIENT_STATUS_PREFIX}no conversation selected");
     }
 
-    /// Get the message at the current scroll position.
-    /// Returns the message at the bottom of the visible viewport.
-    /// scroll.offset=0 means the newest message; higher values go older.
+    /// The message an action applies to: the one the open overlay is about
+    /// (`None` once that is gone, #944), else the focused one, else the
+    /// newest.
     pub fn selected_message(&self) -> Option<&DisplayMessage> {
         let conv_id = self.active_conversation.as_ref()?;
         let conv = self.store.conversations.get(conv_id)?;
-        let index = self
-            .scroll
-            .focused_index
-            .unwrap_or_else(|| conv.messages.len().saturating_sub(1));
-        conv.messages.get(index)
+        conv.messages.get(self.selected_index()?)
+    }
+
+    /// Where [`Self::selected_message`] is in the active conversation.
+    fn selected_index(&self) -> Option<usize> {
+        if let Some(target) = &self.scroll.opened_on {
+            return self.find_target(target);
+        }
+        let conv_id = self.active_conversation.as_ref()?;
+        let newest = self.store.conversations.get(conv_id)?.messages.len();
+        let newest = newest.checked_sub(1)?;
+        Some(self.scroll.focused_index.unwrap_or(newest))
+    }
+
+    /// What identifies [`Self::selected_message`], to find it again later.
+    pub(crate) fn selected_target(&self) -> Option<MessageTarget> {
+        self.target_at(self.selected_index()?)
+    }
+
+    /// The same for the focused message, whatever an overlay is about.
+    pub(crate) fn focused_target(&self) -> Option<MessageTarget> {
+        self.target_at(self.scroll.focused_index?)
+    }
+
+    fn target_at(&self, index: usize) -> Option<MessageTarget> {
+        let conv_id = self.active_conversation.as_ref()?;
+        let conv = self.store.conversations.get(conv_id)?;
+        MessageTarget::new(conv_id, &conv.messages, index)
+    }
+
+    /// Where `target` is in the active conversation. `None` when the message
+    /// is gone, or that conversation is another one by now.
+    pub(crate) fn find_target(&self, target: &MessageTarget) -> Option<usize> {
+        let conv_id = self.active_conversation.as_ref()?;
+        let conv = self.store.conversations.get(conv_id)?;
+        (target.conv_id == *conv_id).then(|| target.find(&conv.messages))?
     }
 
     /// Jump to the next or previous non-system message.
@@ -4463,9 +4599,8 @@ impl App {
         }
     }
 
-    fn open_file(&mut self, uri: &str) {
-        let path = file_uri_to_path(uri);
-        match classify_file_open(&path, &self.media.download_dir) {
+    fn open_file(&mut self, path: &str) {
+        match classify_file_open(path, &self.media.download_dir) {
             OpenFileDecision::NotFound => {
                 self.status_message = format!("File not found: {path}");
             }
@@ -4482,7 +4617,7 @@ impl App {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .map(str::to_string)
-                    .unwrap_or_else(|| path.clone());
+                    .unwrap_or_else(|| path.to_string());
                 // Voice/audio: play inline via a detected CLI player (#199)
                 // instead of handing off to the OS default app. Falls back to
                 // open::that when no player is installed. Pressing `o` on the
@@ -4610,26 +4745,6 @@ pub(crate) fn is_in_rect(col: u16, row: u16, rect: Rect) -> bool {
     col >= rect.x && col < rect.x + rect.width && row >= rect.y && row < rect.y + rect.height
 }
 
-/// Extract a local file path from a file:/// URI. On Unix the third slash is the
-/// root path separator, so it must be preserved; on Windows it's just the scheme.
-pub(crate) fn file_uri_to_path(uri: &str) -> String {
-    let uri = uri.trim();
-    if let Some(rest) = uri.strip_prefix("file:///") {
-        #[cfg(windows)]
-        {
-            rest.to_string()
-        }
-        #[cfg(not(windows))]
-        {
-            format!("/{rest}")
-        }
-    } else if let Some(rest) = uri.strip_prefix("file://") {
-        rest.to_string()
-    } else {
-        uri.to_string()
-    }
-}
-
 /// File extensions safe to hand to the OS shell-open handler. Anything not on
 /// this list (executables, scripts, shortcuts, unknown types) is shown but not
 /// opened, because attachment filenames are chosen by the remote sender.
@@ -4654,8 +4769,12 @@ enum OpenFileDecision {
 /// Vet a file path before shell-opening it. Message bodies are remote-
 /// controlled text, so the path must canonicalize inside `download_dir` and
 /// carry an allowlisted extension; the OS open handler would otherwise
-/// execute attacker-named files (.hta, .lnk, .desktop) on a keypress.
+/// execute attacker-named files (.hta, .lnk, .desktop) on a keypress. A path
+/// that doesn't even read as inside `download_dir` is not looked up.
 fn classify_file_open(path: &str, download_dir: &Path) -> OpenFileDecision {
+    if !attachment_path::is_inside(path, download_dir) {
+        return OpenFileDecision::OutsideDownloadDir;
+    }
     let Ok(canon) = Path::new(path).canonicalize() else {
         return OpenFileDecision::NotFound;
     };
@@ -4674,19 +4793,6 @@ fn classify_file_open(path: &str, download_dir: &Path) -> OpenFileDecision {
         Some(e) if SAFE_OPEN_EXTENSIONS.contains(&e) => OpenFileDecision::Allow(canon),
         _ => OpenFileDecision::UnsafeType,
     }
-}
-
-/// Extract the first `file:///` URI from a message body.
-/// Stops at whitespace or `)` to handle `[image: name](file:///path)` format.
-/// Anything extracted here is untrusted; `open_file` vets it via
-/// `classify_file_open` before handing it to the OS.
-fn extract_file_uri(body: &str) -> Option<String> {
-    let pos = body.find("file:///")?;
-    let rest = &body[pos..];
-    let end = rest
-        .find(|c: char| c.is_whitespace() || c == ')')
-        .unwrap_or(rest.len());
-    Some(rest[..end].to_string())
 }
 
 /// Extract the first `https://` or `http://` URL from a message body.

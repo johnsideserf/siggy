@@ -4,14 +4,17 @@
 //! - `LinkRegion` describes a contiguous run of "link-styled" cells
 //!   in the rendered buffer (link color fg + UNDERLINED). Used by
 //!   `main`'s OSC 8 emitter and by `domain::ImageState::link_regions`.
-//! - `extract_url` peels a `https://` / `http://` / `file:///` URL
-//!   out of arbitrary text.
+//! - `extract_url` peels a `https://` / `http://` URL out of arbitrary
+//!   text.
 //! - `is_link_style` and `collect_link_regions` rescan the buffer
 //!   after rendering to find link runs (handles wrapped lines).
+//! - `resolve_link_regions` gives attachment labels their file link.
 //! - `split_spans_by_newline` is a generic "split spans on `\n`"
 //!   helper used by chat_pane to wrap multi-line bodies.
 //! - `styled_uri_spans` builds the styled `Vec<Span>` for a message
 //!   body, layering URI/mention/spoiler/bold/italic styles together.
+
+use std::collections::HashMap;
 
 use ratatui::{
     buffer::Buffer,
@@ -24,18 +27,45 @@ use crate::domain::LinkRegion;
 use crate::signal::types::StyleType;
 use crate::theme::Theme;
 
+/// The schemes of the addresses that are links wherever they appear. A file
+/// is only linked from its attachment row.
+const WEB_SCHEMES: [&str; 2] = ["https://", "http://"];
+
+/// Where the first web address in `text` starts.
+fn find_web_url(text: &str) -> Option<usize> {
+    WEB_SCHEMES.iter().filter_map(|s| text.find(s)).min()
+}
+
 /// Extract a URL from link-styled text.
 fn extract_url(text: &str) -> String {
-    for scheme in &["file:///", "https://", "http://"] {
-        if let Some(pos) = text.find(scheme) {
-            let uri_start = &text[pos..];
-            let uri_end = uri_start
-                .find(|c: char| c.is_whitespace())
-                .unwrap_or(uri_start.len());
-            return uri_start[..uri_end].to_string();
-        }
+    let url = &text[find_web_url(text).unwrap_or(0)..];
+    if !WEB_SCHEMES.iter().any(|s| url.starts_with(s)) {
+        return text.to_string();
     }
-    text.to_string()
+    let end = url.find(char::is_whitespace).unwrap_or(url.len());
+    url[..end].to_string()
+}
+
+/// How a link looks.
+pub(in crate::ui) fn link_style(theme: &Theme) -> Style {
+    Style::default()
+        .fg(theme.link)
+        .add_modifier(Modifier::UNDERLINED)
+}
+
+/// Give the regions that show an attachment's label the link in `files`
+/// (label to URI), and drop those that are neither that nor a web address.
+pub(in crate::ui) fn resolve_link_regions(
+    regions: &mut Vec<LinkRegion>,
+    files: &HashMap<String, String>,
+) {
+    regions.retain_mut(|region| {
+        if let Some(uri) = files.get(&region.text) {
+            region.url = uri.clone();
+            return true;
+        }
+        WEB_SCHEMES.iter().any(|s| region.url.starts_with(s))
+    });
 }
 
 /// Check if a cell's style matches the link style (link color fg + UNDERLINED).
@@ -163,59 +193,24 @@ pub(in crate::ui) fn split_spans_by_newline(spans: Vec<Span<'static>>) -> Vec<Ve
     lines
 }
 
-/// Split a message body into spans, styling any URI (https://, http://, file:///) as
-/// underlined blue text. Non-URI text is rendered as plain spans.
+/// Split a message's text into spans, styling web addresses (https://,
+/// http://) as links. Other text is rendered as plain spans. The body of an
+/// attachment row is not text: see `attachment_path::label_and_link`.
 ///
 /// `reveal_spoilers` controls SPOILER ranges: masked behind block characters
 /// normally, shown as real text (in the muted spoiler color) when the message
 /// is focused (#616).
-///
-/// Returns `(spans, Option<hidden_url>)`. For attachment bodies like
-/// `[image: label](file:///path)`, the bracket text is the visible link and
-/// the URI inside parens is returned separately (not displayed).
 pub(in crate::ui) fn styled_uri_spans(
     body: &str,
     mention_ranges: &[(usize, usize)],
     style_ranges: &[(usize, usize, StyleType)],
     theme: &Theme,
     reveal_spoilers: bool,
-) -> (Vec<Span<'static>>, Option<String>) {
-    let link_style = Style::default()
-        .fg(theme.link)
-        .add_modifier(Modifier::UNDERLINED);
+) -> Vec<Span<'static>> {
+    let link_style = link_style(theme);
     let mention_style = Style::default()
         .fg(theme.mention)
         .add_modifier(Modifier::BOLD);
-
-    // Attachment/image/voice patterns: extract bracket text as display, URI as hidden metadata
-    if body.starts_with("[image:")
-        || body.starts_with("[attachment:")
-        || body.starts_with("[voice ")
-    {
-        // Extract the bracket portion: [image: label], [attachment: label], or [voice ▶ label]
-        if let Some(bracket_end) = body.find(']') {
-            let display_text = &body[..=bracket_end]; // e.g. "[image: photo.jpg]"
-
-            // Extract URI from either new format ](file:///...) or old format ] file:///...
-            let hidden_url = if let Some(uri_pos) = body.find("file:///") {
-                let uri_start = &body[uri_pos..];
-                // End at whitespace, closing paren, or end of string
-                let uri_end = uri_start
-                    .find(|c: char| c.is_whitespace() || c == ')')
-                    .unwrap_or(uri_start.len());
-                Some(uri_start[..uri_end].to_string())
-            } else {
-                None
-            };
-
-            if hidden_url.is_some() {
-                return (
-                    vec![Span::styled(display_text.to_string(), link_style)],
-                    hidden_url,
-                );
-            }
-        }
-    }
 
     // Build a sorted list of styled regions: mentions and URIs
     // Each region: (byte_start, byte_end, style)
@@ -231,14 +226,8 @@ pub(in crate::ui) fn styled_uri_spans(
     // Find URI regions
     let mut search_pos = 0;
     while search_pos < body.len() {
-        let rest = &body[search_pos..];
-        let next_uri = ["https://", "http://", "file:///"]
-            .iter()
-            .filter_map(|scheme| rest.find(scheme).map(|pos| (pos, *scheme)))
-            .min_by_key(|(pos, _)| *pos);
-
-        match next_uri {
-            Some((rel_pos, _scheme)) => {
+        match find_web_url(&body[search_pos..]) {
+            Some(rel_pos) => {
                 let abs_start = search_pos + rel_pos;
                 let uri_slice = &body[abs_start..];
                 let uri_len = uri_slice
@@ -275,7 +264,7 @@ pub(in crate::ui) fn styled_uri_spans(
         if pos < body.len() {
             spans.push(Span::raw(body[pos..].to_string()));
         }
-        return (spans, None);
+        return spans;
     }
 
     // With text styles: collect all boundary points and build segments where
@@ -363,7 +352,7 @@ pub(in crate::ui) fn styled_uri_spans(
         }
     }
 
-    (spans, None)
+    spans
 }
 
 #[cfg(test)]
@@ -374,7 +363,9 @@ mod tests {
     #[rstest]
     #[case("https://example.com", "https://example.com")]
     #[case("http://foo.bar/baz", "http://foo.bar/baz")]
-    #[case("file:///tmp/a.txt", "file:///tmp/a.txt")]
+    #[case("https://a.b/?u=http://c.d", "https://a.b/?u=http://c.d")]
+    #[case("http://a.b/?u=https://c.d", "http://a.b/?u=https://c.d")]
+    #[case("https://a.b/?u=file:///c", "https://a.b/?u=file:///c")]
     #[case("check https://x.com/path here", "https://x.com/path")]
     #[case("no-scheme.com", "no-scheme.com")]
     fn extract_url_cases(#[case] input: &str, #[case] expected: &str) {
@@ -386,14 +377,14 @@ mod tests {
         let theme = crate::theme::default_theme();
         let ranges = vec![(6, 12, StyleType::Spoiler)];
 
-        let (spans, _) = styled_uri_spans("it is secret", &[], &ranges, &theme, false);
+        let spans = styled_uri_spans("it is secret", &[], &ranges, &theme, false);
         let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(
             text,
             "it is \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}"
         );
 
-        let (spans, _) = styled_uri_spans("it is secret", &[], &ranges, &theme, true);
+        let spans = styled_uri_spans("it is secret", &[], &ranges, &theme, true);
         let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(text, "it is secret");
         // Revealed text keeps the muted spoiler color as a "was hidden" hint.

@@ -8,14 +8,96 @@
 
 use std::path::PathBuf;
 
-use crate::signal::types::{LinkPreview, StyleType};
+use crate::signal::types::{LinkPreview, PollVote, ProfileChanges, SendToken, StyleType};
+
+/// What a request means for this device, for when its outcome is known
+/// (#912, #916). `handlers::undo` makes it from the request and settles it.
+///
+/// A message is named by its own timestamp here, while the request names
+/// its latest revision (#915).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Undo {
+    // Shown at once. `previous` is what to put back on a failure.
+    /// Our vote on the poll at `poll_timestamp`: `sent` replaced `previous`.
+    PollVote {
+        conv_id: String,
+        poll_timestamp: i64,
+        sent: PollVote,
+        previous: Option<PollVote>,
+    },
+    Reaction {
+        conv_id: String,
+        target_author: String,
+        target_timestamp: i64,
+        previous: Option<String>,
+    },
+    Pin {
+        conv_id: String,
+        target_timestamp: i64,
+        pinned: bool,
+        previous: bool,
+    },
+    PollEnd {
+        conv_id: String,
+        poll_timestamp: i64,
+        /// Whether it had ended before.
+        previous: bool,
+    },
+    Block {
+        conv_id: String,
+        blocked: bool,
+        previous: bool,
+    },
+    /// A message request.
+    Accept {
+        conv_id: String,
+    },
+
+    // Done once the request has worked, so a failure changes nothing.
+    /// Our message at `target_timestamp`, for everyone.
+    Delete {
+        conv_id: String,
+        target_timestamp: i64,
+    },
+    Timer {
+        conv_id: String,
+        is_group: bool,
+        seconds: i64,
+        /// When it was asked for (ms).
+        since: i64,
+    },
+    Rename {
+        group_id: String,
+        name: String,
+    },
+    Leave {
+        group_id: String,
+    },
+    /// Changes nothing here: only what to say.
+    Report {
+        waiting: Option<String>,
+        done: String,
+        failed: String,
+        /// Whether it changes a group, so that only a new group list shows
+        /// the result.
+        changes_group: bool,
+    },
+}
+
+/// A request on its way whose outcome matters here.
+pub struct InFlight {
+    pub token: SendToken,
+    pub undo: Undo,
+    /// A later change of the same thing has worked: this one's outcome no
+    /// longer shows.
+    pub superseded: bool,
+}
 
 /// A request from the UI to the main loop to send something.
-// Under the native feature the U12 adapter routes Message/ResolveUsername
-// but the rest of the vocabulary is still capability-gated, so field-read
-// analysis flags those variants' payloads. Fields become read again as
-// U13-U15 land each family; drop the allow when the vocabulary is fully
-// routed.
+// Under the native feature the adapter routes messages, username lookup,
+// reactions, edits and remote deletes (U12-U15), but the U16+ tail is still
+// capability-gated, so field-read analysis flags those variants' payloads.
+// Drop the allow when the vocabulary is fully routed.
 #[cfg_attr(feature = "native-backend", allow(dead_code))]
 pub enum SendRequest {
     Message {
@@ -40,6 +122,8 @@ pub enum SendRequest {
         target_author: String,
         target_timestamp: i64,
         remove: bool,
+        /// Our reaction this one replaced or removed.
+        previous: Option<String>,
     },
     Edit {
         recipient: String,
@@ -67,6 +151,13 @@ pub enum SendRequest {
     ReadReceipt {
         recipient: String,
         timestamps: Vec<i64>,
+    },
+    /// Tell our own other devices which messages were read here (#861):
+    /// `(author, timestamp)` per message, the author as a conversation key
+    /// (E.164 or ACI uuid). Queued whenever messages are read, regardless
+    /// of `send_read_receipts`: it goes to us, never to the contact.
+    ReadSync {
+        messages: Vec<(String, i64)>,
     },
     UpdateExpiration {
         conv_id: String,
@@ -132,6 +223,7 @@ pub enum SendRequest {
         poll_timestamp: i64,
         option_indexes: Vec<i64>,
         vote_count: i64,
+        undo: Undo,
     },
     PollTerminate {
         recipient: String,
@@ -148,11 +240,10 @@ pub enum SendRequest {
         recipient: String,
         safety_number: String,
     },
+    /// Ask for our own profile, for the profile editor (#917).
+    LoadProfile,
     UpdateProfile {
-        given_name: String,
-        family_name: String,
-        about: String,
-        about_emoji: String,
+        changes: ProfileChanges,
     },
 }
 
@@ -168,6 +259,7 @@ impl SendRequest {
             SendRequest::RemoteDelete { .. } => "deletes",
             SendRequest::Typing { .. } => "typing indicators",
             SendRequest::ReadReceipt { .. } => "read receipts",
+            SendRequest::ReadSync { .. } => "read syncs",
             SendRequest::UpdateExpiration { .. } => "disappearing-message timers",
             SendRequest::CreateGroup { .. }
             | SendRequest::AddGroupMembers { .. }
@@ -183,7 +275,7 @@ impl SendRequest {
             SendRequest::ListIdentities => "identity listing",
             SendRequest::ResolveUsername { .. } => "username lookup",
             SendRequest::TrustIdentity { .. } => "identity trust",
-            SendRequest::UpdateProfile { .. } => "profile updates",
+            SendRequest::LoadProfile | SendRequest::UpdateProfile { .. } => "profile updates",
         }
     }
 }
@@ -205,6 +297,7 @@ mod tests {
                 target_author: String::new(),
                 target_timestamp: 0,
                 remove: false,
+                previous: None,
             }
             .kind_name(),
             "reactions"

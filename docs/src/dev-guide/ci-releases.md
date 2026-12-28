@@ -11,12 +11,18 @@ results. A new push to a PR cancels that PR's run in progress.
 
 | Job | What it runs |
 |---|---|
-| Lint | `cargo fmt --check`, `cargo clippy --locked --tests -- -D warnings`, `scripts/check-app-field-count.sh`, `scripts/check-changelog.sh`, and `scripts/release-credits.sh --strict` on release PRs |
+| Lint | `cargo fmt --check`, `cargo clippy --locked --tests -- -D warnings`, `scripts/check-app-field-count.sh`, `scripts/check-changelog.sh`, `scripts/check-msrv-docs.sh` (the "Rust 1.NN+" lines in the README, translations and docs match `rust-version`), and `scripts/release-credits.sh --strict` on release PRs |
 | Test | `cargo test --locked` on Linux, macOS and Windows, through `scripts/check-test-tmpdir.sh`, which fails if the run leaves anything in a fresh temp dir |
+| End-to-end | `scripts/e2e/test_fake.py` and `scripts/e2e/run.py` on Linux: the real binary against a strict fake signal-cli, see [End-to-end Tests](e2e-testing.md) |
 | MSRV | `cargo check --locked` on the `rust-version` declared in `Cargo.toml` |
 | Native lane | clippy and tests with `--no-default-features --features native-backend` (informational) |
 
 CI must pass before merging any PR.
+
+When you bump `rust-version`, run `bash scripts/check-msrv-docs.sh --fix` and
+commit the result. It rewrites the version on every "Rust 1.NN+" line it
+would otherwise flag (README, CONTRIBUTING, translations, this site) and
+leaves the wording alone.
 
 ### Fuzzing
 
@@ -145,3 +151,9 @@ Documentation is built with mdBook and deployed to GitHub Pages by
 `.github/workflows/docs.yml` on every push to `master` that touches `docs/`.
 Merging a release PR (which always changes `docs/src/changelog.md`) therefore
 redeploys the site with the new changelog.
+
+To fold a long page into collapsible sections, put
+`<div class="siggy-accordion" data-open="1"></div>` above its first `##`.
+`data-open` takes a number (the first N sections start open) or h2 ids
+(`data-open="future"`); add `data-count` to show each section's list item
+count. Without JavaScript, and on GitHub, the page stays fully expanded.

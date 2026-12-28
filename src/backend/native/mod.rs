@@ -5,10 +5,17 @@
 //! linking and the store-backed link-state probe ([`linking`]); U11 adds
 //! the receive path: the pure mapping layer ([`receive`]), the durable
 //! journal ([`journal`], KTD-2), and the stream supervisor
-//! ([`supervisor`]). Sending remains an honest stub until U12.
+//! ([`supervisor`]). U12 adds the send path ([`send`]), U13/U14 extend it
+//! to groups and attachments, and U15 builds rich outgoing bodies in the
+//! pure [`outgoing`] layer. U16 adds typing, receipts, timers, message
+//! requests, and engine-side dropping of blocked traffic (blocks
+//! themselves stay on this device: [`Backend::supports_block_sync`]).
 
+pub mod attachments;
 pub mod journal;
 pub mod linking;
+pub mod outgoing;
+pub mod profiles;
 pub mod receive;
 pub mod runtime;
 pub mod send;
@@ -18,7 +25,8 @@ pub mod supervisor;
 use crate::app::{App, SendRequest};
 use crate::config::Config;
 use crate::debug_log;
-use crate::handlers;
+use crate::domain::Undo;
+use crate::handlers::{self, undo};
 use crate::signal::types::LinkState;
 
 use super::Backend;
@@ -55,6 +63,23 @@ impl NativeBackend {
         let ts = now.max(self.last_wire_ts + 1);
         self.last_wire_ts = ts;
         ts
+    }
+
+    /// Publish the app's blocked set to the engine's receive filter (U16
+    /// PR C) if it changed. Called on Block/Unblock and on every drain, so
+    /// changes that bypass those requests (deleting a blocked conversation
+    /// clears its block) reach the engine within a tick too. Equal sets
+    /// publish nothing, so the engine is not woken every frame.
+    fn mirror_blocked(&self, app: &App) {
+        let Some(engine) = &self.engine else { return };
+        engine.blocked.send_if_modified(|mirror| {
+            if *mirror == app.blocked.conversations {
+                false
+            } else {
+                mirror.clone_from(&app.blocked.conversations);
+                true
+            }
+        });
     }
 
     /// Instance-free link-state probe, same signature as
@@ -130,6 +155,14 @@ fn apply_status(app: &mut App, status: &EngineStatus) {
     }
 }
 
+/// A request can't go out: undo what it changed here, and say why.
+fn not_sent(app: &mut App, undo: Option<Undo>, status: String) {
+    if let Some(undo) = undo {
+        undo::revert(app, undo);
+    }
+    app.status_message = status;
+}
+
 impl Backend for NativeBackend {
     fn display_name(&self) -> &'static str {
         ENGINE_NAME
@@ -141,30 +174,50 @@ impl Backend for NativeBackend {
         false
     }
 
+    /// No safe block sync (U16 PR C, OPTION 1): the storage service is
+    /// read-only to presage, and `SyncMessage.Blocked` replaces the whole
+    /// list - which would unblock everything blocked on the phone. Blocks
+    /// stay on this device; the engine drops blocked traffic itself (see
+    /// [`supervisor`]). Since #777 presage also keeps the phone's blocked
+    /// flags from the storage service and silently drops traffic from
+    /// those contacts and groups before siggy sees it; siggy's own block
+    /// list is not written there (follow-up, not handled yet).
+    fn supports_block_sync(&self) -> bool {
+        false
+    }
+
     /// U12: 1:1 messages and username resolution route over the engine
-    /// thread's command channel; U13: groups now route as well. Everything else
-    /// states its unit honestly instead of silently dropping the request (KTD-10 spirit):
-    /// attachments U14, rich bodies U15, reactions/edits/deletes U15,
-    /// receipt/typing/profile tail U16+.
+    /// thread's command channel; U13: groups now route as well; U14:
+    /// attachments ride the same commands; U15: rich bodies (mentions,
+    /// styles, quotes, link previews) too; reactions and remote deletes
+    /// route as fire-and-forget commands and edits as token-tracked ones,
+    /// matching what the signal-cli adapter does for each. U16: typing and
+    /// read receipts route as silent fire-and-forget commands (debug log
+    /// only), 1:1 disappearing timers as a reported fire-and-forget one
+    /// (group timers are gated app-side), message-request responses as a
+    /// reported fire-and-forget sync to our own devices. Block and unblock
+    /// send nothing (they stay on this device, app copy says so) and only
+    /// update the engine's receive filter. Everything else (pins, polls,
+    /// identities, profile, group admin) states its unit honestly instead
+    /// of silently dropping the request (KTD-10 spirit).
     async fn dispatch(&mut self, app: &mut App, req: SendRequest) {
+        // The engine reports no outcome that could be waited for: a change
+        // is applied once it is queued, and undone if it can't be (#916).
+        let undo = undo::of(app, &req);
         match req {
             SendRequest::Message {
                 recipient,
                 body,
                 is_group,
                 local_ts_ms,
+                mentions,
+                text_styles,
                 attachment,
-                ..
-                // mentions/text_styles/quote/preview deferred to U15: the
-                // body still carries the display text, so the message
-                // sends as plain text until rich bodies land.
+                preview,
+                quote_timestamp,
+                quote_author,
+                quote_body,
             } => {
-                if attachment.is_some() {
-                    app.status_message =
-                        "native engine: attachments not implemented yet (#642 U14)".to_string();
-                    handlers::signal::mark_send_failed(app, &recipient, local_ts_ms);
-                    return;
-                }
                 if self.engine.is_none() {
                     app.status_message = "native engine: not connected".to_string();
                     handlers::signal::mark_send_failed(app, &recipient, local_ts_ms);
@@ -180,12 +233,21 @@ impl Backend for NativeBackend {
                 app.pending
                     .sends
                     .insert(token.clone(), (recipient.clone(), local_ts_ms));
+                let attachment_path = attachment.clone();
+                let rich = outgoing::RichBody::from_request(
+                    mentions,
+                    text_styles,
+                    preview,
+                    (quote_timestamp, quote_author, quote_body),
+                );
                 let command = if is_group {
                     send::SendCommand::GroupMessage {
                         token: token.clone(),
                         group_id: recipient.clone(),
                         body,
                         timestamp_ms: wire_ts as u64,
+                        attachment,
+                        rich,
                     }
                 } else {
                     send::SendCommand::Message {
@@ -193,6 +255,8 @@ impl Backend for NativeBackend {
                         recipient: recipient.clone(),
                         body,
                         timestamp_ms: wire_ts as u64,
+                        attachment,
+                        rich,
                     }
                 };
                 if engine.commands.send(command).is_err() {
@@ -201,7 +265,313 @@ impl Backend for NativeBackend {
                     app.pending.sends.remove(&token);
                     app.status_message = "native engine: send failed (engine stopped)".to_string();
                     handlers::signal::mark_send_failed(app, &recipient, local_ts_ms);
+                } else if let Some(path) = attachment_path {
+                    // Paste-cleanup parity with the signal-cli adapter: a
+                    // paste temp file is deleted after send confirmation;
+                    // the sentinel keeps it alive until then.
+                    if path.starts_with(&app.paste_temp_path) {
+                        let sentinel = std::time::Instant::now()
+                            + std::time::Duration::from_secs(
+                                crate::app::PASTE_CLEANUP_SENTINEL_SECS,
+                            );
+                        app.pending_paste_cleanups
+                            .insert(token.clone(), (path, sentinel));
+                    }
                 }
+            }
+            SendRequest::Reaction {
+                conv_id,
+                emoji,
+                is_group,
+                target_author,
+                target_timestamp,
+                remove,
+                previous: _,
+            } => {
+                // The app already applied the reaction locally and in the
+                // DB (prepare_reaction_send_emoji). Fire-and-forget: no
+                // pending send token, and a failure in the engine only
+                // reaches the status bar.
+                let Ok(target_timestamp) = u64::try_from(target_timestamp) else {
+                    let status = "Reaction not sent: invalid target message";
+                    return not_sent(app, undo, status.to_string());
+                };
+                if self.engine.is_none() {
+                    let status = "Reaction not sent: not connected";
+                    return not_sent(app, undo, status.to_string());
+                }
+                let wire_ts = self.next_wire_ts();
+                let engine = self.engine.as_ref().expect("checked above");
+                debug_log::logf(format_args!(
+                    "native reaction: conv={} group={is_group} remove={remove} wire_ts={wire_ts}",
+                    debug_log::mask_phone(&conv_id)
+                ));
+                let command = send::SendCommand::Reaction(send::OutgoingReaction {
+                    conv_id,
+                    is_group,
+                    emoji,
+                    target_author,
+                    target_timestamp,
+                    remove,
+                    timestamp_ms: wire_ts as u64,
+                });
+                if engine.commands.send(command).is_err() {
+                    let status = "Reaction not sent: native engine stopped";
+                    not_sent(app, undo, status.to_string());
+                }
+            }
+            SendRequest::Edit {
+                recipient,
+                body,
+                is_group,
+                edit_timestamp,
+                local_ts_ms,
+                mentions,
+                text_styles,
+                quote_timestamp,
+                quote_author,
+                quote_body,
+            } => {
+                // The app already rewrote the body locally and in the DB
+                // (try_send_edit). Tracking mirrors signal-cli, which sends
+                // an edit as a `send` RPC and registers its id with
+                // (recipient, local_ts_ms); here the wire timestamp is the
+                // token (KTD-4).
+                let Ok(target_timestamp) = u64::try_from(edit_timestamp) else {
+                    app.status_message = "Edit not sent: invalid target message".to_string();
+                    return;
+                };
+                if self.engine.is_none() {
+                    app.status_message = "Edit not sent: not connected".to_string();
+                    return;
+                }
+                let wire_ts = self.next_wire_ts();
+                let engine = self.engine.as_ref().expect("checked above");
+                let token = crate::signal::types::SendToken::new(wire_ts.to_string());
+                debug_log::logf(format_args!(
+                    "native edit: to={} group={is_group} target={edit_timestamp} wire_ts={wire_ts}",
+                    debug_log::mask_phone(&recipient)
+                ));
+                app.pending
+                    .sends
+                    .insert(token.clone(), (recipient.clone(), local_ts_ms));
+                let rich = outgoing::RichBody::from_request(
+                    mentions,
+                    text_styles,
+                    None,
+                    (quote_timestamp, quote_author, quote_body),
+                );
+                let command = send::SendCommand::Edit(send::OutgoingEdit {
+                    token: token.clone(),
+                    recipient,
+                    is_group,
+                    target_timestamp,
+                    body,
+                    rich,
+                    timestamp_ms: wire_ts as u64,
+                });
+                if engine.commands.send(command).is_err() {
+                    app.pending.sends.remove(&token);
+                    app.status_message = "Edit not sent: native engine stopped".to_string();
+                }
+            }
+            SendRequest::RemoteDelete {
+                recipient,
+                is_group,
+                target_timestamp,
+            } => {
+                // Fire-and-forget: no pending send token, failures in the
+                // engine reach the status bar. The message is deleted here
+                // once the request is queued.
+                let Ok(target_timestamp) = u64::try_from(target_timestamp) else {
+                    app.status_message = "Delete not sent: invalid target message".to_string();
+                    return;
+                };
+                if self.engine.is_none() {
+                    app.status_message = "Delete not sent: not connected".to_string();
+                    return;
+                }
+                let wire_ts = self.next_wire_ts();
+                let engine = self.engine.as_ref().expect("checked above");
+                debug_log::logf(format_args!(
+                    "native delete: to={} group={is_group} target={target_timestamp} wire_ts={wire_ts}",
+                    debug_log::mask_phone(&recipient)
+                ));
+                let command = send::SendCommand::RemoteDelete(send::OutgoingDelete {
+                    recipient,
+                    is_group,
+                    target_timestamp,
+                    timestamp_ms: wire_ts as u64,
+                });
+                if engine.commands.send(command).is_err() {
+                    app.status_message = "Delete not sent: native engine stopped".to_string();
+                } else if let Some(undo) = undo {
+                    undo::apply(app, undo);
+                }
+            }
+            SendRequest::Typing {
+                recipient,
+                is_group,
+                stop,
+            } => {
+                // Silent by agreement (U16): typing fires on every typing
+                // burst, failures are frequent offline and not actionable.
+                // Not connected / engine gone: drop it quietly.
+                if self.engine.is_none() {
+                    return;
+                }
+                let wire_ts = self.next_wire_ts();
+                let engine = self.engine.as_ref().expect("checked above");
+                let command = send::SendCommand::Typing(send::OutgoingTyping {
+                    conv_id: recipient,
+                    is_group,
+                    stop,
+                    timestamp_ms: wire_ts as u64,
+                });
+                if engine.commands.send(command).is_err() {
+                    debug_log::logf(format_args!("native typing: engine stopped"));
+                }
+            }
+            SendRequest::ReadReceipt {
+                recipient,
+                timestamps,
+            } => {
+                // Like the signal-cli adapter's sendReceipt: no tracking,
+                // failures reach the debug log only. `send_read_receipts`
+                // was already honored app-side before this was queued.
+                let timestamps: Vec<u64> = timestamps
+                    .into_iter()
+                    .filter_map(|ts| u64::try_from(ts).ok())
+                    .collect();
+                if timestamps.is_empty() {
+                    return;
+                }
+                if self.engine.is_none() {
+                    debug_log::logf(format_args!("native read receipt: not connected"));
+                    return;
+                }
+                let wire_ts = self.next_wire_ts();
+                let engine = self.engine.as_ref().expect("checked above");
+                let command = send::SendCommand::ReadReceipt {
+                    sender: recipient,
+                    timestamps,
+                    timestamp_ms: wire_ts as u64,
+                };
+                if engine.commands.send(command).is_err() {
+                    debug_log::logf(format_args!("native read receipt: engine stopped"));
+                }
+            }
+            SendRequest::ReadSync { messages } => {
+                // #861: one sync per batch to our own devices. Silent like
+                // receipts. Unlike signal-cli (whose sendReceipt carries
+                // the sync, so it only syncs when receipts are on), this
+                // also runs with send_read_receipts off.
+                let messages: Vec<(String, u64)> = messages
+                    .into_iter()
+                    .filter_map(|(author, ts)| Some((author, u64::try_from(ts).ok()?)))
+                    .collect();
+                if messages.is_empty() {
+                    return;
+                }
+                if self.engine.is_none() {
+                    debug_log::logf(format_args!("native read sync: not connected"));
+                    return;
+                }
+                let wire_ts = self.next_wire_ts();
+                let engine = self.engine.as_ref().expect("checked above");
+                let command = send::SendCommand::ReadSync {
+                    messages,
+                    timestamp_ms: wire_ts as u64,
+                };
+                if engine.commands.send(command).is_err() {
+                    debug_log::logf(format_args!("native read sync: engine stopped"));
+                }
+            }
+            SendRequest::UpdateExpiration {
+                conv_id,
+                is_group,
+                seconds,
+            } => {
+                // Fire-and-forget: the timer changes here, with its status,
+                // once the request is queued, and a failure in the engine
+                // only reaches the status bar.
+                if is_group {
+                    // Gated app-side before any local write; defensive: a
+                    // DataMessage cannot change a v2 group's timer.
+                    app.status_message = handlers::input::GROUP_TIMER_GATED.to_string();
+                    return;
+                }
+                let Ok(wire_seconds) = u32::try_from(seconds) else {
+                    app.status_message =
+                        "Disappearing timer not sent: invalid duration".to_string();
+                    return;
+                };
+                if self.engine.is_none() {
+                    app.status_message = "Disappearing timer not sent: not connected".to_string();
+                    return;
+                }
+                let wire_ts = self.next_wire_ts();
+                let engine = self.engine.as_ref().expect("checked above");
+                debug_log::logf(format_args!(
+                    "native timer: to={} seconds={wire_seconds} wire_ts={wire_ts}",
+                    debug_log::mask_phone(&conv_id)
+                ));
+                let command = send::SendCommand::ExpirationTimer(send::OutgoingTimer {
+                    recipient: conv_id,
+                    seconds: wire_seconds,
+                    timestamp_ms: wire_ts as u64,
+                });
+                if engine.commands.send(command).is_err() {
+                    app.status_message =
+                        "Disappearing timer not sent: native engine stopped".to_string();
+                } else if let Some(undo) = undo {
+                    undo::succeed(app, undo);
+                }
+            }
+            SendRequest::MessageRequestResponse {
+                recipient,
+                is_group,
+                response_type,
+            } => {
+                // The app already accepted or deleted the conversation
+                // locally; fire-and-forget with the optimistic status once
+                // queued, failures in the engine reach the status bar.
+                let what = send::MESSAGE_REQUEST_RESPONSE;
+                let Some(response) = send::RequestResponse::parse(&response_type) else {
+                    app.status_message =
+                        format!("{what} not sent: unsupported response '{response_type}'");
+                    return;
+                };
+                if self.engine.is_none() {
+                    return not_sent(app, undo, format!("{what} not sent: not connected"));
+                }
+                let wire_ts = self.next_wire_ts();
+                let engine = self.engine.as_ref().expect("checked above");
+                debug_log::logf(format_args!(
+                    "native request response: {response_type} for {} group={is_group} wire_ts={wire_ts}",
+                    debug_log::mask_phone(&recipient)
+                ));
+                let command =
+                    send::SendCommand::MessageRequestResponse(send::OutgoingRequestResponse {
+                        recipient,
+                        is_group,
+                        response,
+                        timestamp_ms: wire_ts as u64,
+                    });
+                if engine.commands.send(command).is_err() {
+                    not_sent(app, undo, format!("{what} not sent: native engine stopped"));
+                } else if let Some(undo) = undo {
+                    undo::succeed(app, undo);
+                }
+            }
+            SendRequest::Block { .. } | SendRequest::Unblock { .. } => {
+                // OPTION 1 (#643 decisions): no wire call at all - never
+                // SyncMessage.Blocked (a full-list replace would unblock
+                // everything blocked on the phone), no MRR BLOCK. The app
+                // already applied the change locally and set the
+                // this-device-only copy; all that is left is the engine's
+                // receive filter.
+                self.mirror_blocked(app);
             }
             SendRequest::ResolveUsername { username } => match &self.engine {
                 Some(engine) => {
@@ -221,10 +591,11 @@ impl Backend for NativeBackend {
                 }
             },
             other => {
-                app.status_message = format!(
+                let reason = format!(
                     "native engine: {} not implemented yet (#642)",
                     other.kind_name()
                 );
+                not_sent(app, undo, reason);
             }
         }
     }
@@ -260,7 +631,12 @@ impl Backend for NativeBackend {
                 "native startup: in-memory DB, journaling disabled"
             ));
         }
-        match supervisor::spawn(store::store_file(&app.account), journal_db) {
+        match supervisor::spawn(
+            store::store_file(&app.account),
+            journal_db,
+            app.media.download_dir.clone(),
+            app.blocked.conversations.clone(),
+        ) {
             Ok(engine) => {
                 self.engine = Some(engine);
                 app.startup_status = "Connecting to Signal...".to_string();
@@ -273,6 +649,7 @@ impl Backend for NativeBackend {
     }
 
     fn drain_events(&mut self, app: &mut App) -> bool {
+        self.mirror_blocked(app);
         let Some(engine) = self.engine.as_mut() else {
             return false;
         };
@@ -333,8 +710,8 @@ impl Backend for NativeBackend {
         false
     }
 
-    async fn try_reconnect(&mut self, _config: &Config) -> bool {
-        false
+    async fn try_reconnect(&mut self, _config: &Config) -> Result<(), String> {
+        Err("the native engine reconnects by itself".to_string())
     }
 
     async fn resync_after_reconnect(&mut self) {}
@@ -569,6 +946,70 @@ mod tests {
         assert!(!backend.drain_events(&mut app));
     }
 
+    /// This engine can't send votes yet, so one must not stay on screen as
+    /// if it had been sent (#912).
+    #[tokio::test]
+    async fn a_vote_this_engine_cannot_send_is_undone() {
+        use crate::signal::types::{PollData, PollOption};
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, _command_rx, mut backend) = engine_backend();
+        let poll_data = PollData {
+            question: "Lunch?".to_string(),
+            options: vec![PollOption {
+                id: 0,
+                text: "yes".to_string(),
+            }],
+            allow_multiple: false,
+            closed: false,
+        };
+        let message = incoming_message();
+        let (conv_id, ts) = (message.source.clone(), message.timestamp.timestamp_millis());
+        app.handle_signal_event(SignalEvent::PollCreated { message, poll_data });
+        app.active_conversation = Some(conv_id.clone());
+        app.scroll.focused_index = Some(0);
+        app.execute_action_by_hint(crate::app::ActionMenuHint::Vote);
+        app.poll_vote.selections = vec![true];
+        let vote = app.handle_poll_vote_key(crossterm::event::KeyCode::Enter);
+        assert_eq!(app.db.load_poll_votes(&conv_id, ts).unwrap().len(), 1);
+
+        backend.dispatch(&mut app, vote.expect("a vote")).await;
+
+        assert!(app.db.load_poll_votes(&conv_id, ts).unwrap().is_empty());
+        let conv = &app.store.conversations[&conv_id];
+        assert!(conv.messages[0].poll_votes.is_empty());
+        assert!(app.status_message.contains("polls not implemented yet"));
+    }
+
+    /// This engine can't read or change the profile yet. It says so when the
+    /// editor opens, and Save doesn't throw the text away (#917).
+    #[tokio::test]
+    async fn the_profile_editor_says_that_this_engine_cannot_save() {
+        use crossterm::event::KeyCode;
+        const REFUSAL: &str = "native engine: profile updates not implemented yet (#642)";
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+
+        app.input.buffer = "/profile".to_string();
+        let load = app.handle_input().expect("a request for the profile");
+        backend.dispatch(&mut app, load).await;
+        assert_eq!(app.status_message, REFUSAL);
+
+        app.status_message.clear();
+        let keys = [KeyCode::Enter, KeyCode::Char('A'), KeyCode::Enter];
+        for key in keys.into_iter().chain([KeyCode::Down; 4]) {
+            assert!(app.handle_profile_key(key).is_none());
+        }
+        for _ in 0..2 {
+            let save = app.handle_profile_key(KeyCode::Enter).expect("a save");
+            backend.dispatch(&mut app, save).await;
+            assert_eq!(app.status_message, REFUSAL);
+            assert!(app.is_overlay(crate::app::OverlayKind::Profile));
+        }
+        assert!(command_rx.try_recv().is_err());
+    }
+
     // --- U12 dispatch: send routing (KTD-4) ---
 
     #[tokio::test]
@@ -642,38 +1083,180 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatch_gates_attachments_honestly() {
+    async fn dispatch_routes_attachments_to_the_engine() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = file_backed_app(dir.path());
         let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
 
-        // 1:1 attachment: still U14.
-        let mut with_attachment = message_req("+15550001111", "hi", 1);
+        let mut with_attachment = message_req("+15550001111", "caption", 1);
         if let SendRequest::Message { attachment, .. } = &mut with_attachment {
-            *attachment = Some(std::path::PathBuf::from("x.png"));
+            *attachment = Some(std::path::PathBuf::from("/tmp/x.png"));
         }
         backend.dispatch(&mut app, with_attachment).await;
-        assert!(app.status_message.contains("U14"));
+        let send::SendCommand::Message {
+            attachment, body, ..
+        } = command_rx
+            .try_recv()
+            .expect("attachment send reaches the engine")
+        else {
+            panic!("expected Message command");
+        };
+        assert_eq!(
+            attachment.as_deref(),
+            Some(std::path::Path::new("/tmp/x.png"))
+        );
+        assert_eq!(body, "caption");
 
-        // Group attachment: the attachment gate wins over group routing.
-        let mut group_attachment = message_req("Z3JvdXBpZA==", "hi", 2);
+        let mut group = message_req("Z3JvdXBpZA==", "hi", 2);
         if let SendRequest::Message {
             is_group,
             attachment,
             ..
-        } = &mut group_attachment
+        } = &mut group
         {
             *is_group = true;
-            *attachment = Some(std::path::PathBuf::from("x.png"));
+            *attachment = Some(std::path::PathBuf::from("/tmp/y.jpg"));
         }
-        backend.dispatch(&mut app, group_attachment).await;
-        assert!(app.status_message.contains("U14"));
-
-        assert!(
-            command_rx.try_recv().is_err(),
-            "gated requests never reach the engine"
+        backend.dispatch(&mut app, group).await;
+        let send::SendCommand::GroupMessage { attachment, .. } = command_rx
+            .try_recv()
+            .expect("group attachment reaches the engine")
+        else {
+            panic!("expected GroupMessage command");
+        };
+        assert_eq!(
+            attachment.as_deref(),
+            Some(std::path::Path::new("/tmp/y.jpg"))
         );
-        assert!(app.pending.sends.is_empty());
+        assert_eq!(app.pending.sends.len(), 2);
+    }
+
+    const BOB_ACI: &str = "0f0f0f0f-1111-2222-3333-444444444444";
+
+    fn rich_req(recipient: &str, is_group_flag: bool) -> SendRequest {
+        let mut req = message_req(recipient, "hey \u{FFFC} look", 1);
+        if let SendRequest::Message {
+            is_group,
+            mentions,
+            text_styles,
+            preview,
+            quote_timestamp,
+            quote_author,
+            quote_body,
+            ..
+        } = &mut req
+        {
+            *is_group = is_group_flag;
+            *mentions = vec![(4, BOB_ACI.into())];
+            *text_styles = vec![(6, 4, crate::signal::types::StyleType::Italic)];
+            *preview = Some(crate::signal::types::LinkPreview {
+                url: "https://example.com".into(),
+                title: Some("Example".into()),
+                description: Some("desc".into()),
+                image_path: None,
+                image_created_by_siggy: false,
+            });
+            *quote_timestamp = Some(1_699_999_990_000);
+            *quote_author = Some("+15559876543".into());
+            *quote_body = Some("original".into());
+        }
+        req
+    }
+
+    fn assert_rich_carried(rich: &outgoing::RichBody) {
+        assert_eq!(rich.mentions, vec![(4, BOB_ACI.to_string())]);
+        assert_eq!(
+            rich.text_styles,
+            vec![(6, 4, crate::signal::types::StyleType::Italic)]
+        );
+        assert_eq!(
+            rich.quote,
+            Some(outgoing::QuoteRef {
+                timestamp_ms: 1_699_999_990_000,
+                author: "+15559876543".into(),
+                body: "original".into(),
+            })
+        );
+        let preview = rich.preview.as_ref().expect("preview carried");
+        assert_eq!(preview.url, "https://example.com");
+        assert_eq!(preview.title.as_deref(), Some("Example"));
+        assert_eq!(preview.description.as_deref(), Some("desc"));
+    }
+
+    /// U15: mentions, styles, quote and preview are no longer dropped at
+    /// the adapter boundary - they reach the engine command channel.
+    #[tokio::test]
+    async fn dispatch_carries_rich_fields_to_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+
+        backend
+            .dispatch(&mut app, rich_req("+15550001111", false))
+            .await;
+        let send::SendCommand::Message { rich, body, .. } = command_rx.try_recv().unwrap() else {
+            panic!("expected Message command");
+        };
+        assert_eq!(body, "hey \u{FFFC} look");
+        assert_rich_carried(&rich);
+
+        backend
+            .dispatch(&mut app, rich_req("Z3JvdXBpZA==", true))
+            .await;
+        let send::SendCommand::GroupMessage { rich, .. } = command_rx.try_recv().unwrap() else {
+            panic!("expected GroupMessage command");
+        };
+        assert_rich_carried(&rich);
+    }
+
+    /// Composer → engine, end to end: the mention offset and style range
+    /// the composer computes (UTF-16, emoji before them) land on the
+    /// placeholder and the styled word in the DataMessage the builder
+    /// makes from the command.
+    #[tokio::test]
+    async fn composer_rich_text_reaches_the_wire_at_utf16_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        app.store
+            .get_or_create_conversation("+15550001111", "Bob", false, &app.db);
+        app.active_conversation = Some("+15550001111".to_string());
+        app.autocomplete.pending_mentions = vec![("Bob".to_string(), Some(BOB_ACI.to_string()))];
+        app.input.buffer = "👋🏽 hi @Bob *look*".to_string();
+        app.input.cursor = app.input.buffer.len();
+
+        let req = app.handle_input().expect("composer produced a send");
+        backend.dispatch(&mut app, req).await;
+        let send::SendCommand::Message {
+            body,
+            rich,
+            timestamp_ms,
+            ..
+        } = command_rx.try_recv().unwrap()
+        else {
+            panic!("expected Message command");
+        };
+
+        let wire = outgoing::resolve_rich(&rich, |key| key.parse().ok(), None);
+        let dm = outgoing::data_message(body, timestamp_ms, vec![], wire);
+        let units: Vec<u16> = dm.body.as_deref().unwrap().encode_utf16().collect();
+        let [mention, style] = &dm.body_ranges[..] else {
+            panic!("expected one mention and one style: {:?}", dm.body_ranges);
+        };
+        let at = |r: &presage::libsignal_service::proto::BodyRange| {
+            let start = r.start.unwrap() as usize;
+            String::from_utf16(&units[start..start + r.length.unwrap() as usize]).unwrap()
+        };
+        assert_eq!(at(mention), "\u{FFFC}");
+        assert_eq!(
+            mention.associated_value,
+            Some(
+                presage::libsignal_service::proto::body_range::AssociatedValue::MentionAci(
+                    BOB_ACI.to_string()
+                )
+            )
+        );
+        assert_eq!(at(style), "look");
     }
 
     #[tokio::test]
@@ -731,20 +1314,1095 @@ mod tests {
         backend
             .dispatch(
                 &mut app,
-                SendRequest::Reaction {
-                    conv_id: "+15550001111".into(),
-                    emoji: "x".into(),
+                SendRequest::Pin {
+                    recipient: "+15550001111".into(),
                     is_group: false,
                     target_author: "+15550001111".into(),
-                    target_timestamp: 1,
-                    remove: false,
+                    target_timestamp: 1_700_000_000_000,
+                    pin_duration: 0,
                 },
             )
             .await;
         assert!(
-            app.status_message.contains("reactions"),
+            app.status_message.contains("pins"),
             "capability copy names the operation: {}",
             app.status_message
+        );
+    }
+
+    // --- U16: typing and read receipts ---
+
+    fn typing_req(recipient: &str, is_group: bool, stop: bool) -> SendRequest {
+        SendRequest::Typing {
+            recipient: recipient.into(),
+            is_group,
+            stop,
+        }
+    }
+
+    /// Typing routes to the engine for 1:1 and groups, START before STOP
+    /// with increasing wire timestamps, and never touches the status bar
+    /// (it used to hit the unrouted arm twice per typing burst).
+    #[tokio::test]
+    async fn dispatch_routes_typing_to_the_engine_silently() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        let status_before = app.status_message.clone();
+
+        backend
+            .dispatch(&mut app, typing_req("+15550001111", false, false))
+            .await;
+        backend
+            .dispatch(&mut app, typing_req("+15550001111", false, true))
+            .await;
+        backend
+            .dispatch(&mut app, typing_req("Z3JvdXBpZA==", true, false))
+            .await;
+
+        let mut sent = Vec::new();
+        while let Ok(command) = command_rx.try_recv() {
+            let send::SendCommand::Typing(t) = command else {
+                panic!("expected Typing command");
+            };
+            sent.push(t);
+        }
+        let [start, stop, group] = &sent[..] else {
+            panic!("expected three typing commands, got {}", sent.len());
+        };
+        assert_eq!(
+            (start.conv_id.as_str(), start.is_group, start.stop),
+            ("+15550001111", false, false)
+        );
+        assert_eq!(
+            (stop.conv_id.as_str(), stop.is_group, stop.stop),
+            ("+15550001111", false, true)
+        );
+        assert_eq!(
+            (group.conv_id.as_str(), group.is_group, group.stop),
+            ("Z3JvdXBpZA==", true, false)
+        );
+        assert!(start.timestamp_ms < stop.timestamp_ms);
+        assert!(stop.timestamp_ms < group.timestamp_ms);
+        assert_eq!(app.status_message, status_before, "typing is silent");
+        assert!(app.pending.sends.is_empty(), "typing is not token-tracked");
+    }
+
+    /// Not connected or engine gone: typing is dropped silently, never a
+    /// status line per keystroke burst.
+    #[tokio::test]
+    async fn typing_without_a_live_engine_is_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let status_before = app.status_message.clone();
+
+        let mut no_engine = NativeBackend::new();
+        no_engine
+            .dispatch(&mut app, typing_req("+15550001111", false, false))
+            .await;
+        assert_eq!(app.status_message, status_before);
+
+        let (_event_tx, _status_tx, command_rx, mut dead) = engine_backend();
+        drop(command_rx); // engine thread died
+        dead.dispatch(&mut app, typing_req("Z3JvdXBpZA==", true, true))
+            .await;
+        assert_eq!(app.status_message, status_before);
+    }
+
+    /// Read receipts route per sender with the message timestamps; like the
+    /// signal-cli adapter, failures never reach the status bar.
+    #[tokio::test]
+    async fn dispatch_routes_read_receipts_to_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        let status_before = app.status_message.clone();
+
+        backend
+            .dispatch(
+                &mut app,
+                SendRequest::ReadReceipt {
+                    recipient: "+15550001111".into(),
+                    timestamps: vec![1_700_000_000_005, 1_700_000_000_006],
+                },
+            )
+            .await;
+        let send::SendCommand::ReadReceipt {
+            sender, timestamps, ..
+        } = command_rx.try_recv().expect("receipt reaches the engine")
+        else {
+            panic!("expected ReadReceipt command");
+        };
+        assert_eq!(sender, "+15550001111");
+        assert_eq!(timestamps, vec![1_700_000_000_005, 1_700_000_000_006]);
+        assert_eq!(app.status_message, status_before);
+
+        // No engine / dead engine: dropped with a debug log only.
+        let mut no_engine = NativeBackend::new();
+        no_engine
+            .dispatch(
+                &mut app,
+                SendRequest::ReadReceipt {
+                    recipient: "+15550001111".into(),
+                    timestamps: vec![1],
+                },
+            )
+            .await;
+        drop(command_rx);
+        backend
+            .dispatch(
+                &mut app,
+                SendRequest::ReadReceipt {
+                    recipient: "+15550001111".into(),
+                    timestamps: vec![1],
+                },
+            )
+            .await;
+        assert_eq!(app.status_message, status_before);
+    }
+
+    /// #861: read syncs route to the engine as one command per batch, with
+    /// the (sender, timestamp) pairs as the app named them. Silent like
+    /// receipts: nothing reaches the status bar, with or without an engine.
+    #[tokio::test]
+    async fn dispatch_routes_read_syncs_to_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        let status_before = app.status_message.clone();
+        let sync = |messages: Vec<(&str, i64)>| SendRequest::ReadSync {
+            messages: messages
+                .into_iter()
+                .map(|(sender, ts)| (sender.to_string(), ts))
+                .collect(),
+        };
+
+        backend
+            .dispatch(
+                &mut app,
+                sync(vec![
+                    ("+15550001111", 1_700_000_000_005),
+                    ("Z", -1),
+                    ("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", 1_700_000_000_006),
+                ]),
+            )
+            .await;
+        let send::SendCommand::ReadSync { messages, .. } =
+            command_rx.try_recv().expect("read sync reaches the engine")
+        else {
+            panic!("expected ReadSync command");
+        };
+        assert_eq!(
+            messages,
+            vec![
+                ("+15550001111".to_string(), 1_700_000_000_005),
+                (
+                    "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".to_string(),
+                    1_700_000_000_006
+                ),
+            ],
+            "a negative timestamp names no message and is dropped"
+        );
+        assert!(command_rx.try_recv().is_err(), "one command per batch");
+
+        // Nothing addressable: no command at all.
+        backend.dispatch(&mut app, sync(vec![("Z", -1)])).await;
+        backend.dispatch(&mut app, sync(vec![])).await;
+        assert!(command_rx.try_recv().is_err());
+
+        // No engine / dead engine: dropped with a debug log only.
+        let mut no_engine = NativeBackend::new();
+        no_engine
+            .dispatch(&mut app, sync(vec![("+15550001111", 1)]))
+            .await;
+        drop(command_rx);
+        backend
+            .dispatch(&mut app, sync(vec![("+15550001111", 1)]))
+            .await;
+        assert_eq!(app.status_message, status_before);
+    }
+
+    /// #484 under native: the local timestamp is not the wire one, and the
+    /// engine only confirms (SendTimestamp) after presage's send returns -
+    /// which includes a store write and a websocket open AFTER the network
+    /// send. A fast phone's delivery receipt can beat it. The receipt
+    /// buffers, replays on the confirm, and the message is Delivered live
+    /// and after a reload.
+    #[tokio::test]
+    async fn receipt_before_native_send_confirm_buffers_then_delivers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("siggy-test.db");
+        let config_path = dir.path().join("config.toml");
+        let conv = "+15550001111";
+        let mut app = file_backed_app(dir.path());
+        let (event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        app.store
+            .get_or_create_conversation(conv, "Ada", false, &app.db);
+        app.active_conversation = Some(conv.to_string());
+        app.input.buffer = "hello".to_string();
+        app.input.cursor = app.input.buffer.len();
+        // Local and wire timestamps can coincide inside one millisecond;
+        // push the wire clock ahead so the race is deterministic.
+        backend.last_wire_ts = chrono::Utc::now().timestamp_millis() + 60_000;
+
+        let req = app.handle_input().expect("composer produced a send");
+        backend.dispatch(&mut app, req).await;
+        let send::SendCommand::Message {
+            token,
+            timestamp_ms: wire,
+            ..
+        } = command_rx.try_recv().unwrap()
+        else {
+            panic!("expected Message command");
+        };
+        let local_ts = app.store.conversations[conv]
+            .messages
+            .last()
+            .unwrap()
+            .timestamp_ms;
+        assert_ne!(local_ts, wire as i64, "the race needs local != wire");
+
+        let feed = |event| {
+            event_tx
+                .send(EngineEvent {
+                    journal_id: None,
+                    event,
+                })
+                .unwrap()
+        };
+
+        // Receipt first (receive stream)...
+        feed(SignalEvent::ReceiptReceived {
+            sender: conv.to_string(),
+            receipt_type: crate::signal::types::ReceiptKind::Delivery,
+            timestamps: vec![wire as i64],
+        });
+        backend.drain_events(&mut app);
+        assert_eq!(
+            app.store.conversations[conv]
+                .messages
+                .last()
+                .unwrap()
+                .status,
+            Some(crate::signal::types::MessageStatus::Sending),
+            "receipt cannot match before the confirm"
+        );
+        assert_eq!(app.pending.receipts.len(), 1, "receipt buffered");
+
+        // ...confirm second (send task).
+        feed(SignalEvent::SendTimestamp {
+            token,
+            server_ts: wire as i64,
+        });
+        backend.drain_events(&mut app);
+
+        let live = app.store.conversations[conv].messages.last().unwrap();
+        assert_eq!(live.timestamp_ms, wire as i64);
+        assert_eq!(
+            live.status,
+            Some(crate::signal::types::MessageStatus::Delivered),
+            "buffered receipt replayed on the confirm"
+        );
+        assert!(app.pending.receipts.is_empty());
+        drop(app);
+
+        let mut fresh = App::new(
+            "+10000000000".to_string(),
+            Database::open(&db_path).unwrap(),
+            &config_path,
+        );
+        fresh.load_from_db().unwrap();
+        let reloaded = fresh.store.conversations[conv].messages.last().unwrap();
+        assert_eq!(reloaded.timestamp_ms, wire as i64);
+        assert_eq!(
+            reloaded.status,
+            Some(crate::signal::types::MessageStatus::Delivered),
+            "Delivered survives a reload"
+        );
+    }
+
+    // --- U16 PR B: disappearing-message timers ---
+
+    fn timer_req(conv_id: &str, is_group: bool, seconds: i64) -> SendRequest {
+        SendRequest::UpdateExpiration {
+            conv_id: conv_id.into(),
+            is_group,
+            seconds,
+        }
+    }
+
+    /// 1:1 timer changes route to the engine on the shared KTD-4 clock,
+    /// untracked (fire-and-forget), with signal-cli's optimistic copy.
+    #[tokio::test]
+    async fn dispatch_routes_1to1_timer_to_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+
+        backend
+            .dispatch(&mut app, timer_req("+15550001111", false, 3600))
+            .await;
+        let send::SendCommand::ExpirationTimer(set) = command_rx.try_recv().unwrap() else {
+            panic!("expected ExpirationTimer command");
+        };
+        assert_eq!(
+            set,
+            send::OutgoingTimer {
+                recipient: "+15550001111".into(),
+                seconds: 3600,
+                timestamp_ms: set.timestamp_ms,
+            }
+        );
+        assert_eq!(app.status_message, "Disappearing messages set to 1h");
+
+        backend
+            .dispatch(&mut app, timer_req(BOB_ACI, false, 0))
+            .await;
+        let send::SendCommand::ExpirationTimer(off) = command_rx.try_recv().unwrap() else {
+            panic!("expected ExpirationTimer command");
+        };
+        assert_eq!(off.recipient, BOB_ACI);
+        assert_eq!(off.seconds, 0, "off goes out as an explicit zero");
+        assert!(off.timestamp_ms > set.timestamp_ms, "KTD-4 clock");
+        assert_eq!(app.status_message, "Disappearing messages disabled");
+        assert!(app.pending.sends.is_empty(), "no send token");
+    }
+
+    #[tokio::test]
+    async fn timer_without_engine_reports_not_connected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let mut backend = NativeBackend::new();
+        backend
+            .dispatch(&mut app, timer_req("+15550001111", false, 3600))
+            .await;
+        assert_eq!(
+            app.status_message,
+            "Disappearing timer not sent: not connected"
+        );
+    }
+
+    #[tokio::test]
+    async fn timer_with_dead_engine_thread_reports_honestly() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, command_rx, mut backend) = engine_backend();
+        drop(command_rx);
+        backend
+            .dispatch(&mut app, timer_req("+15550001111", false, 3600))
+            .await;
+        assert_eq!(
+            app.status_message,
+            "Disappearing timer not sent: native engine stopped"
+        );
+    }
+
+    /// A timer the wire field cannot hold is refused, not truncated.
+    #[tokio::test]
+    async fn out_of_range_timer_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        backend
+            .dispatch(
+                &mut app,
+                timer_req("+15550001111", false, i64::from(u32::MAX) + 1),
+            )
+            .await;
+        assert!(command_rx.try_recv().is_err(), "nothing reaches the engine");
+        assert_eq!(
+            app.status_message,
+            "Disappearing timer not sent: invalid duration"
+        );
+    }
+
+    /// Group timers are gated app-side before any local write; a group
+    /// request that reaches the adapter anyway still never hits the wire
+    /// (a DataMessage cannot change a v2 group's timer).
+    #[tokio::test]
+    async fn group_timer_never_reaches_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        backend
+            .dispatch(&mut app, timer_req("Z3JvdXBpZA==", true, 3600))
+            .await;
+        assert!(command_rx.try_recv().is_err());
+        assert_eq!(
+            app.status_message,
+            "group disappearing timer: not supported by the native engine yet (#643)"
+        );
+    }
+
+    /// Composer → engine: `/disappearing 1h` on a 1:1 reaches the engine,
+    /// and sets the local timer once it is queued.
+    #[tokio::test]
+    async fn composer_timer_command_reaches_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        app.group_menu.admin_gated = !backend.supports_group_admin();
+        let conv = "+15550001111";
+        app.store
+            .get_or_create_conversation(conv, "Ada", false, &app.db);
+        app.active_conversation = Some(conv.to_string());
+        app.input.buffer = "/disappearing 1h".to_string();
+        app.input.cursor = app.input.buffer.len();
+
+        let req = app.handle_input().expect("timer request");
+        backend.dispatch(&mut app, req).await;
+        assert_eq!(app.store.conversations[conv].expiration_timer, 3600);
+        let send::SendCommand::ExpirationTimer(timer) = command_rx.try_recv().unwrap() else {
+            panic!("expected ExpirationTimer command");
+        };
+        assert_eq!((timer.recipient.as_str(), timer.seconds), (conv, 3600));
+        assert_eq!(app.status_message, "Disappearing messages set to 1h");
+    }
+
+    // --- U16 PR C: message requests and blocking ---
+
+    fn request_req(recipient: &str, is_group: bool, response_type: &str) -> SendRequest {
+        SendRequest::MessageRequestResponse {
+            recipient: recipient.into(),
+            is_group,
+            response_type: response_type.into(),
+        }
+    }
+
+    fn next_request_response(
+        command_rx: &mut mpsc::UnboundedReceiver<send::SendCommand>,
+    ) -> send::OutgoingRequestResponse {
+        match command_rx.try_recv().expect("command reaches the engine") {
+            send::SendCommand::MessageRequestResponse(r) => r,
+            _ => panic!("expected MessageRequestResponse command"),
+        }
+    }
+
+    /// Accept and delete route to the engine untracked, on the KTD-4
+    /// clock, with signal-cli's optimistic copy once queued. The group
+    /// branch routes too (unreachable from the app today).
+    #[tokio::test]
+    async fn dispatch_routes_message_request_responses_to_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+
+        backend
+            .dispatch(&mut app, request_req("+15550001111", false, "accept"))
+            .await;
+        let accept = next_request_response(&mut command_rx);
+        assert_eq!(
+            accept,
+            send::OutgoingRequestResponse {
+                recipient: "+15550001111".into(),
+                is_group: false,
+                response: send::RequestResponse::Accept,
+                timestamp_ms: accept.timestamp_ms,
+            }
+        );
+        assert_eq!(app.status_message, "Message request accepted");
+
+        backend
+            .dispatch(&mut app, request_req(BOB_ACI, false, "delete"))
+            .await;
+        let delete = next_request_response(&mut command_rx);
+        assert_eq!(delete.recipient, BOB_ACI);
+        assert_eq!(delete.response, send::RequestResponse::Delete);
+        assert!(delete.timestamp_ms > accept.timestamp_ms, "KTD-4 clock");
+        assert_eq!(app.status_message, "Message request deleted");
+
+        backend
+            .dispatch(&mut app, request_req("Z3JvdXBpZA==", true, "accept"))
+            .await;
+        let group = next_request_response(&mut command_rx);
+        assert!(group.is_group);
+        assert_eq!(group.recipient, "Z3JvdXBpZA==");
+        assert!(app.pending.sends.is_empty(), "no send token");
+    }
+
+    /// Every way a response can fail to go out says so in the status bar,
+    /// never with the success copy.
+    #[tokio::test]
+    async fn message_request_response_failures_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+
+        let mut no_engine = NativeBackend::new();
+        no_engine
+            .dispatch(&mut app, request_req("+15550001111", false, "accept"))
+            .await;
+        assert_eq!(
+            app.status_message,
+            "Message request response not sent: not connected"
+        );
+
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        backend
+            .dispatch(&mut app, request_req("+15550001111", false, "block"))
+            .await;
+        assert!(command_rx.try_recv().is_err(), "nothing reaches the engine");
+        assert_eq!(
+            app.status_message,
+            "Message request response not sent: unsupported response 'block'"
+        );
+
+        drop(command_rx); // engine thread died
+        backend
+            .dispatch(&mut app, request_req("+15550001111", false, "delete"))
+            .await;
+        assert_eq!(
+            app.status_message,
+            "Message request response not sent: native engine stopped"
+        );
+    }
+
+    /// The engine's copy of the blocked set.
+    fn mirrored(backend: &NativeBackend) -> std::collections::HashSet<String> {
+        backend.engine.as_ref().unwrap().blocked.borrow().clone()
+    }
+
+    /// OPTION 1 (#643 decisions): block and unblock never touch the wire
+    /// (no SyncMessage.Blocked, no MRR BLOCK) and leave the app's
+    /// this-device-only copy alone; they only republish the blocked set to
+    /// the engine's receive filter.
+    #[tokio::test]
+    async fn block_and_unblock_send_nothing_and_mirror_the_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        let block = || SendRequest::Block {
+            recipient: "+15550001111".into(),
+            is_group: false,
+        };
+
+        // handle_input already applied the block and set the copy.
+        app.blocked.conversations.insert("+15550001111".into());
+        app.status_message = "blocked Ada on this device only".into();
+        backend.dispatch(&mut app, block()).await;
+        assert!(command_rx.try_recv().is_err(), "no wire call");
+        assert_eq!(app.status_message, "blocked Ada on this device only");
+        assert_eq!(mirrored(&backend), app.blocked.conversations);
+
+        app.blocked.conversations.clear();
+        backend
+            .dispatch(
+                &mut app,
+                SendRequest::Unblock {
+                    recipient: "+15550001111".into(),
+                    is_group: false,
+                },
+            )
+            .await;
+        assert!(command_rx.try_recv().is_err(), "no wire call");
+        assert!(mirrored(&backend).is_empty(), "unblock reaches the filter");
+
+        // Not connected: still no copy overwrite, nothing to mirror into.
+        let mut no_engine = NativeBackend::new();
+        app.status_message = "unblocked Ada on this device only".into();
+        no_engine.dispatch(&mut app, block()).await;
+        assert_eq!(app.status_message, "unblocked Ada on this device only");
+    }
+
+    /// Composer → engine: `/block` on native blocks locally with the
+    /// honest copy, sends nothing, and reaches the receive filter.
+    #[tokio::test]
+    async fn composer_block_on_native_is_local_with_honest_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        assert!(!backend.supports_block_sync());
+        app.blocked.sync_gated = !backend.supports_block_sync();
+        let conv = "+15550001111";
+        app.store
+            .get_or_create_conversation(conv, "Ada", false, &app.db);
+        app.active_conversation = Some(conv.to_string());
+        app.input.buffer = "/block".to_string();
+        app.input.cursor = app.input.buffer.len();
+
+        let req = app.handle_input().expect("block request");
+        backend.dispatch(&mut app, req).await;
+        assert!(command_rx.try_recv().is_err(), "no wire call");
+        assert_eq!(
+            app.status_message,
+            "blocked Ada on this device only - the native engine can't sync blocks to your phone yet (#643)"
+        );
+        assert!(app.blocked.conversations.contains(conv));
+        assert!(mirrored(&backend).contains(conv));
+    }
+
+    /// The set loaded from the DB reaches the engine (spawn takes it; the
+    /// drain reconciles it too), and so does any later change that bypasses
+    /// Block/Unblock - deleting a blocked conversation drops it from the
+    /// app's set without a request.
+    #[tokio::test]
+    async fn drain_mirrors_the_blocked_set_from_startup_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        for (id, is_group) in [("+15550001111", false), ("Z3JvdXBpZA==", true)] {
+            app.db.upsert_conversation(id, id, is_group).unwrap();
+            app.db.set_blocked(id, true).unwrap();
+        }
+        app.load_from_db().unwrap();
+        assert_eq!(app.blocked.conversations.len(), 2, "loaded from the DB");
+        let (_event_tx, _status_tx, _command_rx, mut backend) = engine_backend();
+
+        backend.drain_events(&mut app);
+        assert_eq!(mirrored(&backend), app.blocked.conversations);
+
+        // An unchanged set does not wake the engine.
+        let watcher = backend.engine.as_ref().unwrap().blocked.subscribe();
+        backend.drain_events(&mut app);
+        assert!(!watcher.has_changed().unwrap(), "no republish when equal");
+
+        app.blocked.conversations.remove("Z3JvdXBpZA==");
+        backend.drain_events(&mut app);
+        assert!(watcher.has_changed().unwrap());
+        assert_eq!(
+            mirrored(&backend),
+            ["+15550001111".to_string()].into_iter().collect()
+        );
+    }
+
+    // --- U15 PR 2: reactions ---
+
+    fn reaction_req(conv_id: &str, is_group: bool, remove: bool) -> SendRequest {
+        SendRequest::Reaction {
+            conv_id: conv_id.into(),
+            emoji: "👍".into(),
+            is_group,
+            target_author: "+15559876543".into(),
+            target_timestamp: 1_700_000_010_000,
+            remove,
+            previous: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_routes_reactions_to_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        let status_before = app.status_message.clone();
+
+        backend
+            .dispatch(&mut app, reaction_req("+15550001111", false, false))
+            .await;
+        let send::SendCommand::Reaction(first) = command_rx.try_recv().unwrap() else {
+            panic!("expected Reaction command");
+        };
+        assert_eq!(
+            first,
+            send::OutgoingReaction {
+                conv_id: "+15550001111".into(),
+                is_group: false,
+                emoji: "👍".into(),
+                target_author: "+15559876543".into(),
+                target_timestamp: 1_700_000_010_000,
+                remove: false,
+                timestamp_ms: first.timestamp_ms,
+            }
+        );
+
+        backend
+            .dispatch(&mut app, reaction_req("Z3JvdXBpZA==", true, true))
+            .await;
+        let send::SendCommand::Reaction(second) = command_rx.try_recv().unwrap() else {
+            panic!("expected Reaction command");
+        };
+        assert_eq!(second.conv_id, "Z3JvdXBpZA==");
+        assert!(second.is_group);
+        assert!(second.remove);
+        assert!(
+            second.timestamp_ms > first.timestamp_ms,
+            "reactions take wire timestamps from the same KTD-4 clock"
+        );
+
+        assert!(
+            app.pending.sends.is_empty(),
+            "a reaction registers no send token (no Sent/Failed flips)"
+        );
+        assert_eq!(
+            app.status_message, status_before,
+            "no capability copy: reactions are routed now"
+        );
+    }
+
+    /// #916: what the engine gets shows here, and what never leaves (no
+    /// engine, a dead one, or not implemented) is undone or never done.
+    #[tokio::test]
+    async fn actions_that_never_leave_change_nothing_here() {
+        use crate::app::ActionMenuHint;
+        use crossterm::event::KeyCode;
+
+        const ADA: &str = "+15550001111";
+        const TS: i64 = 1_700_000_010_000;
+        type Act = fn(&mut App) -> Option<SendRequest>;
+        let acts: [(&str, bool, Act); 5] = [
+            ("react", true, |app| app.prepare_reaction_send_emoji("👍")),
+            ("delete", true, |app| {
+                app.open_overlay(crate::app::OverlayKind::DeleteConfirm);
+                app.handle_delete_confirm_key(KeyCode::Char('y'))
+            }),
+            ("timer", true, |app| {
+                app.input.buffer = "/disappearing 1h".to_string();
+                app.handle_input()
+            }),
+            ("accept", true, |app| {
+                app.handle_message_request_key(KeyCode::Char('a'))
+            }),
+            ("pin", false, |app| {
+                app.execute_action_by_hint(ActionMenuHint::PinToggle);
+                app.handle_pin_duration_key(KeyCode::Enter)
+            }),
+        ];
+        let state = |app: &App| format!("{:#?}", app.store.conversations[ADA]);
+        for (name, routed, act) in acts {
+            for engine_works in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut app = file_backed_app(dir.path());
+                app.handle_signal_event(SignalEvent::MessageReceived(SignalMessage {
+                    source: ADA.to_string(),
+                    timestamp: chrono::DateTime::from_timestamp_millis(TS - 1).unwrap(),
+                    body: Some("hello".to_string()),
+                    ..Default::default()
+                }));
+                app.handle_signal_event(SignalEvent::MessageReceived(SignalMessage {
+                    source: "+10000000000".to_string(),
+                    destination: Some(ADA.to_string()),
+                    is_outgoing: true,
+                    timestamp: chrono::DateTime::from_timestamp_millis(TS).unwrap(),
+                    body: Some("mine".to_string()),
+                    ..Default::default()
+                }));
+                app.active_conversation = Some(ADA.to_string());
+                let before = state(&app);
+                let request = act(&mut app).unwrap_or_else(|| panic!("{name}: a request"));
+
+                let (_event_tx, _status_tx, command_rx, mut backend) = engine_backend();
+                if engine_works {
+                    backend.dispatch(&mut app, request).await;
+                } else {
+                    drop(command_rx);
+                    backend.dispatch(&mut app, request).await;
+                }
+                let changed = state(&app) != before;
+                assert_eq!(changed, routed && engine_works, "{name}, {engine_works}");
+            }
+        }
+    }
+
+    /// The reaction timestamps share the message clock: a reaction and a
+    /// message sent in the same millisecond still get distinct wire ids.
+    #[tokio::test]
+    async fn reactions_and_messages_share_the_wire_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        backend
+            .dispatch(&mut app, message_req("+15550001111", "hi", 1))
+            .await;
+        backend
+            .dispatch(&mut app, reaction_req("+15550001111", false, false))
+            .await;
+        let send::SendCommand::Message { timestamp_ms, .. } = command_rx.try_recv().unwrap() else {
+            panic!("expected Message command");
+        };
+        let send::SendCommand::Reaction(reaction) = command_rx.try_recv().unwrap() else {
+            panic!("expected Reaction command");
+        };
+        assert!(reaction.timestamp_ms > timestamp_ms);
+    }
+
+    #[tokio::test]
+    async fn reaction_with_dead_engine_thread_reports_honestly() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, command_rx, mut backend) = engine_backend();
+        drop(command_rx); // engine thread died
+
+        backend
+            .dispatch(&mut app, reaction_req("+15550001111", false, false))
+            .await;
+        assert_eq!(
+            app.status_message,
+            "Reaction not sent: native engine stopped"
+        );
+        assert!(app.pending.sends.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reaction_without_engine_reports_not_connected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let mut backend = NativeBackend::new();
+        backend
+            .dispatch(&mut app, reaction_req("+15550001111", false, false))
+            .await;
+        assert_eq!(app.status_message, "Reaction not sent: not connected");
+    }
+
+    // --- U15 PR 3: edits and remote deletes ---
+
+    fn edit_req(recipient: &str, is_group: bool) -> SendRequest {
+        SendRequest::Edit {
+            recipient: recipient.into(),
+            body: "fixed \u{FFFC}".into(),
+            is_group,
+            edit_timestamp: 1_700_000_010_000,
+            local_ts_ms: 1_700_000_060_000,
+            mentions: vec![(6, BOB_ACI.into())],
+            text_styles: vec![(0, 5, crate::signal::types::StyleType::Bold)],
+            quote_timestamp: Some(1_699_999_990_000),
+            quote_author: Some("+15559876543".into()),
+            quote_body: Some("original".into()),
+        }
+    }
+
+    fn delete_req(recipient: &str, is_group: bool) -> SendRequest {
+        SendRequest::RemoteDelete {
+            recipient: recipient.into(),
+            is_group,
+            target_timestamp: 1_700_000_010_000,
+        }
+    }
+
+    /// Edits are tracked exactly like signal-cli tracks the edit's `send`
+    /// RPC: a pending entry (recipient, local_ts_ms) under the send token,
+    /// here the wire timestamp (KTD-4).
+    #[tokio::test]
+    async fn dispatch_routes_edits_to_the_engine_with_a_send_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        let status_before = app.status_message.clone();
+
+        backend
+            .dispatch(&mut app, edit_req("+15550001111", false))
+            .await;
+        let send::SendCommand::Edit(edit) = command_rx.try_recv().unwrap() else {
+            panic!("expected Edit command");
+        };
+        assert_eq!(edit.recipient, "+15550001111");
+        assert!(!edit.is_group);
+        assert_eq!(edit.target_timestamp, 1_700_000_010_000);
+        assert_eq!(edit.body, "fixed \u{FFFC}");
+        assert_eq!(edit.token.to_string(), edit.timestamp_ms.to_string());
+        assert_eq!(edit.rich.mentions, vec![(6, BOB_ACI.to_string())]);
+        assert_eq!(
+            edit.rich.text_styles,
+            vec![(0, 5, crate::signal::types::StyleType::Bold)]
+        );
+        assert_eq!(
+            edit.rich.quote.as_ref().map(|q| q.timestamp_ms),
+            Some(1_699_999_990_000)
+        );
+        assert!(edit.rich.preview.is_none(), "edits carry no preview");
+        assert_eq!(
+            app.pending.sends.get(&edit.token),
+            Some(&("+15550001111".to_string(), 1_700_000_060_000)),
+            "same pending entry signal-cli registers for an edit"
+        );
+        assert_eq!(app.status_message, status_before, "no capability copy");
+
+        backend
+            .dispatch(&mut app, edit_req("Z3JvdXBpZA==", true))
+            .await;
+        let send::SendCommand::Edit(group_edit) = command_rx.try_recv().unwrap() else {
+            panic!("expected Edit command");
+        };
+        assert!(group_edit.is_group);
+        assert_eq!(group_edit.recipient, "Z3JvdXBpZA==");
+        assert!(group_edit.timestamp_ms > edit.timestamp_ms, "KTD-4 clock");
+        assert_eq!(app.pending.sends.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn edit_with_dead_engine_thread_reports_and_drops_its_pending_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, command_rx, mut backend) = engine_backend();
+        drop(command_rx);
+
+        backend
+            .dispatch(&mut app, edit_req("+15550001111", false))
+            .await;
+        assert_eq!(app.status_message, "Edit not sent: native engine stopped");
+        assert!(
+            app.pending.sends.is_empty(),
+            "no confirmation will ever arrive; the entry must not leak"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_without_engine_reports_not_connected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let mut backend = NativeBackend::new();
+        backend
+            .dispatch(&mut app, edit_req("+15550001111", false))
+            .await;
+        assert_eq!(app.status_message, "Edit not sent: not connected");
+        assert!(app.pending.sends.is_empty());
+    }
+
+    /// Composer → engine for an edit of an own, already-confirmed message,
+    /// then both engine outcomes: as on signal-cli, the edit's token only
+    /// clears its pending entry - the edited row keeps its timestamp, body
+    /// and Sent status whether the edit is confirmed or fails.
+    #[tokio::test]
+    async fn edit_outcomes_leave_the_edited_row_alone_like_signal_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        let conv = "+15550001111";
+        app.store
+            .get_or_create_conversation(conv, "Bob", false, &app.db);
+        app.active_conversation = Some(conv.to_string());
+        app.input.buffer = "helo".to_string();
+        app.input.cursor = app.input.buffer.len();
+        let req = app.handle_input().expect("message send");
+        backend.dispatch(&mut app, req).await;
+        let send::SendCommand::Message { token, .. } = command_rx.try_recv().unwrap() else {
+            panic!("expected Message command");
+        };
+        let original_ts: i64 = token.to_string().parse().unwrap();
+        app.handle_signal_event(SignalEvent::SendTimestamp {
+            token,
+            server_ts: original_ts,
+        });
+
+        // Each edit names the latest revision that went out (#915).
+        let mut latest_ts = original_ts;
+        for outcome in ["failed", "confirmed", "failed", "failed"] {
+            app.editing_message = Some(crate::app::EditTarget {
+                timestamp_ms: original_ts,
+                conv_id: conv.to_string(),
+                original: String::new(),
+            });
+            app.input.buffer = format!("hello ({outcome})");
+            app.input.cursor = app.input.buffer.len();
+            let req = app.handle_input().expect("edit send");
+            backend.dispatch(&mut app, req).await;
+            let send::SendCommand::Edit(edit) = command_rx.try_recv().unwrap() else {
+                panic!("expected Edit command");
+            };
+            assert_eq!(edit.target_timestamp as i64, latest_ts, "{outcome}");
+            let event = if outcome == "confirmed" {
+                latest_ts = edit.timestamp_ms as i64;
+                SignalEvent::SendTimestamp {
+                    token: edit.token.clone(),
+                    server_ts: edit.timestamp_ms as i64,
+                }
+            } else {
+                SignalEvent::SendFailed {
+                    token: edit.token.clone(),
+                }
+            };
+            app.handle_signal_event(event);
+
+            assert!(app.pending.sends.is_empty(), "{outcome}: entry cleared");
+            let msg = app.store.conversations[conv].messages.last().unwrap();
+            assert_eq!(msg.timestamp_ms, original_ts, "{outcome}: id unchanged");
+            assert_eq!(msg.body, format!("hello ({outcome})"));
+            assert!(msg.is_edited);
+            assert_eq!(
+                msg.status,
+                Some(crate::signal::types::MessageStatus::Sent),
+                "{outcome}: status untouched"
+            );
+        }
+    }
+
+    /// Remote deletes are fire-and-forget like signal-cli's remoteDelete.
+    #[tokio::test]
+    async fn dispatch_routes_remote_deletes_without_a_send_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        let status_before = app.status_message.clone();
+
+        backend
+            .dispatch(&mut app, delete_req("+15550001111", false))
+            .await;
+        let send::SendCommand::RemoteDelete(first) = command_rx.try_recv().unwrap() else {
+            panic!("expected RemoteDelete command");
+        };
+        assert_eq!(
+            first,
+            send::OutgoingDelete {
+                recipient: "+15550001111".into(),
+                is_group: false,
+                target_timestamp: 1_700_000_010_000,
+                timestamp_ms: first.timestamp_ms,
+            }
+        );
+
+        backend
+            .dispatch(&mut app, delete_req("Z3JvdXBpZA==", true))
+            .await;
+        let send::SendCommand::RemoteDelete(second) = command_rx.try_recv().unwrap() else {
+            panic!("expected RemoteDelete command");
+        };
+        assert!(second.is_group);
+        assert!(second.timestamp_ms > first.timestamp_ms, "KTD-4 clock");
+        assert!(app.pending.sends.is_empty(), "no send token");
+        assert_eq!(app.status_message, status_before, "no capability copy");
+    }
+
+    #[tokio::test]
+    async fn remote_delete_with_dead_engine_thread_reports_honestly() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, command_rx, mut backend) = engine_backend();
+        drop(command_rx);
+        backend
+            .dispatch(&mut app, delete_req("+15550001111", false))
+            .await;
+        assert_eq!(app.status_message, "Delete not sent: native engine stopped");
+    }
+
+    #[tokio::test]
+    async fn remote_delete_without_engine_reports_not_connected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let mut backend = NativeBackend::new();
+        backend
+            .dispatch(&mut app, delete_req("+15550001111", false))
+            .await;
+        assert_eq!(app.status_message, "Delete not sent: not connected");
+    }
+
+    /// Reacting to MY OWN message: the app names the target author by the
+    /// account number, and that key takes the engine's own-number branch
+    /// (own contacts never list the account itself, Tier-3 #642).
+    #[tokio::test]
+    async fn reaction_to_own_message_targets_the_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        app.store
+            .get_or_create_conversation("+15550001111", "Bob", false, &app.db);
+        app.active_conversation = Some("+15550001111".to_string());
+        app.input.buffer = "my own message".to_string();
+        app.input.cursor = app.input.buffer.len();
+        let message = app.handle_input().expect("composer produced a send");
+        backend.dispatch(&mut app, message).await;
+        let _ = command_rx.try_recv().unwrap(); // the message itself
+
+        let req = app
+            .prepare_reaction_send_emoji("👍")
+            .expect("reaction request for the focused (own) message");
+        backend.dispatch(&mut app, req).await;
+        let send::SendCommand::Reaction(reaction) = command_rx.try_recv().unwrap() else {
+            panic!("expected Reaction command");
+        };
+        assert_eq!(reaction.target_author, app.account);
+        let own_aci: presage::libsignal_service::prelude::Uuid =
+            "99999999-8888-7777-6666-555555555555".parse().unwrap();
+        assert_eq!(
+            send::own_aci_for_number(&reaction.target_author, &app.account, own_aci),
+            Some(own_aci),
+            "own-message reactions resolve through the own-number branch"
         );
     }
 }
