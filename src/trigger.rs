@@ -15,6 +15,8 @@
 //!   `allow_run = true`.
 //! - Rules never fire on outgoing/synced-own messages, nor on messages
 //!   older than engine start (the initial sync replays history).
+//! - Rules wait until the sender's message request is accepted, unless they
+//!   name the sender or set `strangers = true`.
 //! - Each (rule, conversation) pair is rate limited (default 30s) so two
 //!   auto-responders cannot ping-pong.
 //!
@@ -51,6 +53,8 @@ pub struct Rule {
     pub reply: Option<String>,
     pub run: Option<Vec<String>>,
     pub rate_limit_secs: u64,
+    /// Also fires for people whose message request isn't accepted (#945).
+    pub strangers: bool,
 }
 
 /// The incoming message being evaluated.
@@ -62,6 +66,9 @@ pub struct MessageContext<'a> {
     pub conv_name: &'a str,
     pub is_group: bool,
     pub is_outgoing: bool,
+    /// The chat is accepted. Answering anyone else tells them that the
+    /// account is active.
+    pub accepted: bool,
     pub timestamp_ms: i64,
 }
 
@@ -115,6 +122,8 @@ struct RuleToml {
     reply: Option<String>,
     run: Option<Vec<String>>,
     rate_limit_secs: Option<u64>,
+    #[serde(default)]
+    strangers: bool,
 }
 
 impl TriggerEngine {
@@ -196,7 +205,12 @@ impl TriggerEngine {
             }
             if rule.from.is_none() && rule.conversation.is_none() {
                 engine.warnings.push(format!(
-                    "trigger {n}: no from/conversation filter - it fires for any sender"
+                    "trigger {n}: no from/conversation filter - it fires for {}",
+                    if rule.strangers {
+                        "anyone, also strangers"
+                    } else {
+                        "everyone you have accepted"
+                    }
                 ));
             }
             engine.rules.push(Rule {
@@ -207,6 +221,7 @@ impl TriggerEngine {
                 reply: rule.reply,
                 run: rule.run,
                 rate_limit_secs: rule.rate_limit_secs.unwrap_or(DEFAULT_RATE_LIMIT_SECS),
+                strangers: rule.strangers,
             });
         }
         engine
@@ -240,6 +255,12 @@ impl TriggerEngine {
                 && conv != ctx.conv_id
                 && conv != ctx.conv_name
             {
+                continue;
+            }
+            // A rule that names this person or chat means them. A chat's name
+            // doesn't count: a stranger's is the one they chose.
+            let named = rule.from.is_some() || rule.conversation.as_deref() == Some(ctx.conv_id);
+            if !(ctx.accepted || rule.strangers || named) {
                 continue;
             }
             let matched = match rule.match_mode {
@@ -333,6 +354,7 @@ mod tests {
             conv_name: "Alice",
             is_group: false,
             is_outgoing: false,
+            accepted: true,
             timestamp_ms: ts,
         }
     }
@@ -357,6 +379,29 @@ mod tests {
             }]
         );
         assert!(e.evaluate(&ctx("ping pong", "+2", 2000), now).is_empty());
+    }
+
+    /// Only a rule that names a stranger, or asks for strangers, answers one.
+    #[test]
+    fn strangers_need_a_rule_that_means_them() {
+        for (extra, fires) in [
+            ("", false),
+            ("strangers = false", false),
+            ("strangers = true", true),
+            ("from = \"+9\"", true),
+            ("conversation = \"+9\"", true),
+            // The stranger chose this name.
+            ("conversation = \"Alice\"", false),
+        ] {
+            let mut e = TriggerEngine::from_toml_str(&format!("{PING}\n{extra}"), 0);
+            let mut stranger = ctx("ping", "+9", 1);
+            stranger.accepted = false;
+            assert_eq!(
+                e.evaluate(&stranger, Instant::now()).len() == 1,
+                fires,
+                "{extra}"
+            );
+        }
     }
 
     #[test]

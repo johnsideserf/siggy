@@ -307,7 +307,6 @@ async fn run_receive_stream<H: Headless>(engine: &mut H) -> Result<()> {
 /// For 1:1 chats the conversation "name" is the phone number here (no
 /// contact list without the TUI), so `conversation` filters should use ids.
 async fn run_watch(config: &Config) -> Result<()> {
-    use std::io::Write;
     let mut engine = trigger::TriggerEngine::load_default();
     for warning in &engine.warnings {
         eprintln!("warning: {warning}");
@@ -321,51 +320,48 @@ async fn run_watch(config: &Config) -> Result<()> {
     println!("watching with {} rule(s)", engine.rule_count());
 
     let mut client = backend::headless::start(config).await?;
+    watch(&mut client, &mut engine).await
+}
+
+/// The loop of [`run_watch`]. A message from someone who isn't known to be a
+/// contact waits for a fresh contact list, as rules only fire for strangers
+/// if they say so (#945). A group counts as accepted: nothing here tells.
+async fn watch<H: Headless>(client: &mut H, engine: &mut trigger::TriggerEngine) -> Result<()> {
+    let mut contacts = std::collections::HashSet::new();
+    let mut waiting = Vec::new();
     loop {
         match client.next_event().await {
             Some(
                 signal::types::SignalEvent::MessageReceived(msg)
                 | signal::types::SignalEvent::PollCreated { message: msg, .. },
             ) => {
-                let Some(body) = msg.body.as_deref().filter(|b| !b.is_empty()) else {
+                let known = msg.is_outgoing
+                    || msg.group_id.is_some()
+                    || contacts.contains(&msg.source)
+                    || msg.body.as_deref().is_none_or(str::is_empty);
+                if known {
+                    fire_triggers(client, engine, &msg, true).await;
                     continue;
-                };
-                let conv_id = msg.group_id.clone().unwrap_or_else(|| msg.source.clone());
-                let is_group = msg.group_id.is_some();
-                let sender_name = msg
-                    .source_name
-                    .as_deref()
-                    .and_then(|name| person_name::shown_name(name, &msg.source));
-                let ctx = trigger::MessageContext {
-                    body,
-                    sender_id: &msg.source,
-                    sender_name: sender_name.as_deref(),
-                    conv_id: &conv_id,
-                    conv_name: msg.group_name.as_deref().unwrap_or(&conv_id),
-                    is_group,
-                    is_outgoing: msg.is_outgoing,
-                    timestamp_ms: msg.timestamp.timestamp_millis(),
-                };
-                for action in engine.evaluate(&ctx, Instant::now()) {
-                    let now_ms = chrono::Utc::now().timestamp_millis();
-                    match action {
-                        trigger::TriggerAction::Reply {
-                            conv_id,
-                            is_group,
-                            text,
-                        } => match client.send_text(&conv_id, &text, is_group).await {
-                            Ok(_) => println!("{now_ms}\treply\t{conv_id}\t{text}"),
-                            Err(e) => eprintln!("reply to {conv_id} failed: {e}"),
-                        },
-                        trigger::TriggerAction::Run { argv, stdin_json } => {
-                            match trigger::execute_run(&argv, stdin_json) {
-                                Ok(()) => println!("{now_ms}\trun\t{}", argv.join(" ")),
-                                Err(e) => eprintln!("run {} failed: {e}", argv.join(" ")),
-                            }
-                        }
+                }
+                match client.request_contacts().await {
+                    Ok(true) => waiting.push(msg),
+                    Ok(false) => fire_triggers(client, engine, &msg, true).await,
+                    Err(e) => {
+                        eprintln!("can't read the contacts: {e}");
+                        fire_triggers(client, engine, &msg, false).await;
                     }
                 }
-                let _ = std::io::stdout().flush();
+            }
+            Some(signal::types::SignalEvent::ContactList(list)) => {
+                contacts = list
+                    .into_iter()
+                    .flat_map(|contact| [contact.number, contact.uuid])
+                    .flatten()
+                    .collect();
+                for msg in std::mem::take(&mut waiting) {
+                    let accepted = contacts.contains(&msg.source);
+                    fire_triggers(client, engine, &msg, accepted).await;
+                }
             }
             None => break,
             Some(_) => {}
@@ -375,6 +371,55 @@ async fn run_watch(config: &Config) -> Result<()> {
         Some(hint) => Err(anyhow::anyhow!("{hint}")),
         None => Ok(()),
     }
+}
+
+/// Run the rules on a message and do what they say, with one line per action.
+async fn fire_triggers<H: Headless>(
+    client: &mut H,
+    engine: &mut trigger::TriggerEngine,
+    msg: &signal::types::SignalMessage,
+    accepted: bool,
+) {
+    use std::io::Write;
+    let Some(body) = msg.body.as_deref().filter(|b| !b.is_empty()) else {
+        return;
+    };
+    let conv_id = msg.group_id.clone().unwrap_or_else(|| msg.source.clone());
+    let sender_name = msg
+        .source_name
+        .as_deref()
+        .and_then(|name| person_name::shown_name(name, &msg.source));
+    let ctx = trigger::MessageContext {
+        body,
+        sender_id: &msg.source,
+        sender_name: sender_name.as_deref(),
+        conv_id: &conv_id,
+        conv_name: msg.group_name.as_deref().unwrap_or(&conv_id),
+        is_group: msg.group_id.is_some(),
+        is_outgoing: msg.is_outgoing,
+        accepted,
+        timestamp_ms: msg.timestamp.timestamp_millis(),
+    };
+    for action in engine.evaluate(&ctx, Instant::now()) {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        match action {
+            trigger::TriggerAction::Reply {
+                conv_id,
+                is_group,
+                text,
+            } => match client.send_text(&conv_id, &text, is_group).await {
+                Ok(_) => println!("{now_ms}\treply\t{conv_id}\t{text}"),
+                Err(e) => eprintln!("reply to {conv_id} failed: {e}"),
+            },
+            trigger::TriggerAction::Run { argv, stdin_json } => {
+                match trigger::execute_run(&argv, stdin_json) {
+                    Ok(()) => println!("{now_ms}\trun\t{}", argv.join(" ")),
+                    Err(e) => eprintln!("run {} failed: {e}", argv.join(" ")),
+                }
+            }
+        }
+    }
+    let _ = std::io::stdout().flush();
 }
 
 /// Pure core of the `--check` verdict (plan U5, #640): exit code plus the
@@ -2178,6 +2223,7 @@ mod tests {
     struct ScriptedEngine {
         events: VecDeque<SignalEvent>,
         sent: Vec<(String, String, bool)>,
+        contact_requests: usize,
         finish_hint: Option<String>,
         finished: bool,
     }
@@ -2187,6 +2233,7 @@ mod tests {
             Self {
                 events: events.into(),
                 sent: Vec::new(),
+                contact_requests: 0,
                 finish_hint: None,
                 finished: false,
             }
@@ -2209,9 +2256,73 @@ mod tests {
             Ok(SendToken::new("tok"))
         }
 
+        async fn request_contacts(&mut self) -> Result<bool> {
+            self.contact_requests += 1;
+            Ok(true)
+        }
+
         async fn finish(&mut self) -> Option<String> {
             self.finished = true;
             self.finish_hint.clone()
+        }
+    }
+
+    fn ping(from: &str, group: Option<&str>) -> SignalEvent {
+        SignalEvent::MessageReceived(signal::types::SignalMessage {
+            source: from.to_string(),
+            source_name: None,
+            source_uuid: None,
+            timestamp: chrono::Utc::now(),
+            body: Some("ping".to_string()),
+            attachments: vec![],
+            group_id: group.map(str::to_string),
+            group_name: None,
+            is_outgoing: false,
+            destination: None,
+            mentions: vec![],
+            text_styles: vec![],
+            quote: None,
+            expires_in_seconds: 0,
+            previews: Vec::new(),
+        })
+    }
+
+    /// `--watch` answers contacts and groups, and strangers only on request.
+    /// Contacts are looked up again for everyone who isn't known yet.
+    #[tokio::test]
+    async fn watch_answers_strangers_only_if_told_to() {
+        let contacts = |ids: &[&str]| {
+            let contact = |id: &&str| signal::types::Contact {
+                number: id.starts_with('+').then(|| id.to_string()),
+                uuid: (!id.starts_with('+')).then(|| id.to_string()),
+                name: None,
+                username: None,
+            };
+            SignalEvent::ContactList(ids.iter().map(contact).collect())
+        };
+        for (extra, expected) in [
+            ("", vec!["club", "+1", "u-2", "+3"]),
+            ("strangers = true", vec!["club", "+1", "u-2", "+9", "+3"]),
+            ("from = \"+9\"", vec!["+9"]),
+        ] {
+            let mut client = ScriptedEngine::new(vec![
+                ping("+9", Some("club")),
+                ping("+1", None),
+                ping("u-2", None),
+                ping("+9", None),
+                contacts(&["+1", "u-2"]),
+                ping("+3", None),
+                contacts(&["+1", "u-2", "+3"]),
+            ]);
+            let rule = format!("[[trigger]]\nmatch = \"ping\"\nreply = \"pong\"\n{extra}");
+            let mut engine = trigger::TriggerEngine::from_toml_str(&rule, 0);
+            watch(&mut client, &mut engine).await.unwrap();
+            let mut answered: Vec<_> = client.sent.iter().map(|(to, ..)| to.as_str()).collect();
+            if extra.starts_with("from") {
+                answered.retain(|to| *to != "club");
+            }
+            assert_eq!(answered, expected, "{extra}");
+            assert_eq!(client.contact_requests, 4);
         }
     }
 

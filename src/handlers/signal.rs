@@ -1106,16 +1106,30 @@ fn handle_message(app: &mut App, msg: SignalMessage, poll_data: Option<PollData>
         if !read_elsewhere {
             apply_notification_policy(app, &resolved, is_active, conv_accepted);
         }
-        evaluate_triggers(app, &msg, &resolved);
         revisions::apply_early_changes(app, &resolved.conv_id, resolved.msg_ts_ms);
+        evaluate_triggers(app, &msg, &resolved, conv_accepted);
     }
 }
 
 /// Run the message through the trigger engine (#615). Replies queue on
 /// `pending.trigger_sends` (drained into the normal send path by the main
 /// loop); `run` actions spawn immediately, fire-and-forget.
-fn evaluate_triggers(app: &mut App, msg: &SignalMessage, resolved: &ResolvedMessage) {
-    if app.triggers.rule_count() == 0 {
+fn evaluate_triggers(
+    app: &mut App,
+    msg: &SignalMessage,
+    resolved: &ResolvedMessage,
+    accepted: bool,
+) {
+    if app.triggers.rule_count() == 0 || app.blocked.conversations.contains(&resolved.conv_id) {
+        return;
+    }
+    // Its sender deleted it, and the delete came first.
+    let author = app.store.row_author(&msg.source, &app.account);
+    let conv = app.store.conversations.get_mut(&resolved.conv_id);
+    if conv.is_some_and(|conv| {
+        conv.message_rows_mut(resolved.msg_ts_ms, &author, false)
+            .any(|m| m.is_deleted)
+    }) {
         return;
     }
     let Some(body) = msg.body.as_deref().filter(|b| !b.is_empty()) else {
@@ -1130,6 +1144,7 @@ fn evaluate_triggers(app: &mut App, msg: &SignalMessage, resolved: &ResolvedMess
         conv_name: &resolved.conv_name,
         is_group: resolved.is_group,
         is_outgoing: msg.is_outgoing,
+        accepted,
         timestamp_ms: msg.timestamp.timestamp_millis(),
     };
     let actions = app.triggers.evaluate(&ctx, std::time::Instant::now());

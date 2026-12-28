@@ -5630,6 +5630,47 @@ fn trigger_reply_queues_send_and_echoes_locally(mut app: App) {
     assert_eq!(app.pending.trigger_sends.len(), 1);
 }
 
+/// Triggers wait for an accepted message request (#945), and never answer
+/// someone blocked or a message that is already deleted.
+#[rstest]
+#[case::contact(true, false, false, "", 1)]
+#[case::stranger(false, false, false, "", 0)]
+#[case::stranger_on_request(false, false, false, "strangers = true", 1)]
+#[case::blocked(true, true, false, "strangers = true", 0)]
+#[case::already_deleted(true, false, true, "strangers = true", 0)]
+fn triggers_answer_whom_they_should(
+    mut app: App,
+    #[case] contact: bool,
+    #[case] blocked: bool,
+    #[case] deleted: bool,
+    #[case] extra: &str,
+    #[case] replies: usize,
+) {
+    let rule = format!("[[trigger]]\nmatch = \"ping\"\nreply = \"pong\"\n{extra}");
+    app.triggers = crate::trigger::TriggerEngine::from_toml_str(&rule, 0);
+    if contact {
+        app.store
+            .contact_names
+            .insert("+1".to_string(), "Alice".to_string());
+    }
+    if blocked {
+        app.blocked.conversations.insert("+1".to_string());
+    }
+    let msg = SignalMessage {
+        body: Some("ping".to_string()),
+        ..msg_from("+1")
+    };
+    if deleted {
+        app.handle_signal_event(SignalEvent::RemoteDeleteReceived {
+            conv_id: "+1".to_string(),
+            sender: "+1".to_string(),
+            target_timestamp: msg.timestamp.timestamp_millis(),
+        });
+    }
+    app.handle_signal_event(SignalEvent::MessageReceived(msg));
+    assert_eq!(app.pending.trigger_sends.len(), replies);
+}
+
 #[rstest]
 fn trigger_engine_empty_by_default_in_app(mut app: App) {
     // App::new never loads the user's triggers.toml (tests/demo isolation).
@@ -10415,6 +10456,9 @@ fn messages_sent_here_in_one_millisecond_are_all_shown() {
 
 #[rstest]
 fn replayed_message_does_not_refire_triggers(mut app: App) {
+    app.store
+        .contact_names
+        .insert("+1".to_string(), "Alice".to_string());
     // The trigger engine's own rails (cooldown) are per-rule; the U6 newness
     // gate must stop a replayed envelope from even reaching evaluation.
     app.triggers = crate::trigger::TriggerEngine::from_toml_str(
@@ -16238,6 +16282,7 @@ fn a_poll_follows_the_chats_timer() {
 #[test]
 fn a_poll_fires_triggers() {
     let (mut app, _db_path) = app_914();
+    alice_is_a_contact_910(&mut app);
     app.triggers = crate::trigger::TriggerEngine::from_toml_str(
         "[[trigger]]\nmatch = \"Lunch?\"\nreply = \"yes\"\n",
         0,

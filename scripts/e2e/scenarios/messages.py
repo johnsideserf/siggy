@@ -681,3 +681,24 @@ def message_request(t):
     t.sees_line("<Sam>", "we met at the gym")
     t.submit("hi Sam")
     t.delivered("send", recipient=[STRANGER.number], message="hi Sam")
+
+
+def triggers_wait_for_acceptance(t):
+    """An automatic answer goes to a stranger only once they are accepted."""
+    t.account(strangers=[STRANGER])
+    folder = os.path.join(t.root, "config", "siggy")
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, "triggers.toml"), "w", encoding="utf-8") as file:
+        file.write('[[trigger]]\nmatch = "ping"\nreply = "pong"\nrate_limit_secs = 0\n')
+    t.start()
+    t.receive(message(STRANGER, t.timestamp(), "ping"), message(ALICE, t.timestamp(), "ping"))
+    t.delivered("send", recipient=[ALICE.number], message="pong")
+    assert len(t.rpc("request", "send")) == 1
+    t.submit(f"/join {STRANGER.number}")
+    t.sees("Message Request")
+    t.press("a")
+    t.requested("sendMessageRequestResponse", type="accept")
+    t.no_longer_sees("Message Request")
+    t.receive(message(STRANGER, t.timestamp(), "ping"))
+    t.delivered("send", recipient=[STRANGER.number], message="pong")
+    assert len(t.rpc("request", "send")) == 2

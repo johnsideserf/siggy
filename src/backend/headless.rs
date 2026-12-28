@@ -28,6 +28,10 @@ pub trait Headless {
     async fn send_text(&mut self, recipient: &str, body: &str, is_group: bool)
     -> Result<SendToken>;
 
+    /// Ask for the contacts, which arrive as a `ContactList` event. Returns
+    /// whether this engine can tell.
+    async fn request_contacts(&mut self) -> Result<bool>;
+
     /// Stop the engine. Returns a user-facing reason when it stopped for a
     /// recognised fatal cause (account lock held, not registered, relink
     /// needed), so the caller can report it instead of exiting cleanly.
@@ -57,6 +61,10 @@ impl Headless for crate::signal::client::SignalClient {
     ) -> Result<SendToken> {
         self.send_message(recipient, body, is_group, &[], &[], &[], None, None)
             .await
+    }
+
+    async fn request_contacts(&mut self) -> Result<bool> {
+        self.list_contacts().await.map(|_| true)
     }
 
     async fn finish(&mut self) -> Option<String> {
@@ -280,6 +288,11 @@ mod native_impl {
             };
             self.command(command)?;
             Ok(token)
+        }
+
+        // The engine reports contacts only when they change.
+        async fn request_contacts(&mut self) -> Result<bool> {
+            Ok(false)
         }
 
         async fn finish(&mut self) -> Option<String> {
