@@ -182,6 +182,14 @@ def message(sender, timestamp, text=None, group=None, **extra):
     return envelope(sender, timestamp, dataMessage=data_message(timestamp, text, group, **extra))
 
 
+def group_update(sender, timestamp, group):
+    """What the members get when `sender` changed the group: JsonGroupInfo
+    doesn't say what is new. signal-cli has fetched the group by then."""
+    frame = message(sender, timestamp, group=group)
+    frame["params"]["envelope"]["dataMessage"]["groupInfo"].update(type="UPDATE", revision=2)
+    return frame
+
+
 def edit(sender, timestamp, target, text, group=None):
     """JsonEditMessage. `target` is the revision being replaced."""
     return envelope(sender, timestamp, editMessage=_edit_record(timestamp, target, text, group))
@@ -275,6 +283,11 @@ def admin_delete(author, target):
 def poll_create(question, *options, multiple=True):
     """JsonPollCreate. There is no text: `message` stays null."""
     return {"pollCreate": {"question": question, "allowMultiple": multiple, "options": list(options)}}
+
+
+def poll_terminate(target):
+    """JsonPollTerminate"""
+    return {"pollTerminate": {"targetSentTimestamp": target}}
 
 
 def attachment(file_id, content_type, filename, size):

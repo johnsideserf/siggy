@@ -218,12 +218,18 @@ fn sweep_removes_missing_file_rows_stray_files_and_orphans() {
         ("live".to_string(), src_s.clone()),
         ("nofile".to_string(), src_s),
         ("orphan".to_string(), gone_src),
+        // Not a path on this computer (here: not even an absolute one).
+        ("elsewhere".to_string(), "Cargo.toml".to_string()),
     ];
+    std::fs::write(thumb_file(&cache, "elsewhere"), b"x").unwrap();
+    assert!(Path::new("Cargo.toml").exists());
 
-    let mut stale = sweep_files(&cache, &rows, SystemTime::now());
+    let received = ReceivedDirs::new(Path::new(""));
+    let mut stale = sweep_files(&cache, &rows, SystemTime::now(), &received);
     stale.sort();
 
-    assert_eq!(stale, vec!["nofile", "orphan"]);
+    assert_eq!(stale, vec!["elsewhere", "nofile", "orphan"]);
+    assert!(!thumb_file(&cache, "elsewhere").exists());
     assert!(thumb_file(&cache, "live").exists());
     assert!(!thumb_file(&cache, "orphan").exists(), "original is gone");
     assert!(!thumb_file(&cache, "stray").exists(), "no index row");
@@ -237,7 +243,8 @@ fn sweep_keeps_stray_files_newer_than_its_snapshot() {
     let dir = test_tempdir();
     std::fs::write(thumb_file(&dir, "fresh"), b"x").unwrap();
     let before = SystemTime::UNIX_EPOCH;
-    assert!(sweep_files(&dir, &[], before).is_empty());
+    let received = ReceivedDirs::new(Path::new(""));
+    assert!(sweep_files(&dir, &[], before, &received).is_empty());
     assert!(thumb_file(&dir, "fresh").exists());
 }
 

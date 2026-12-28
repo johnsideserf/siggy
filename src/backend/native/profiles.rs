@@ -554,7 +554,7 @@ pub(super) mod fixtures {
     use super::*;
     use presage::libsignal_service::Profile;
     use presage::libsignal_service::groups_v2::Role;
-    use presage::libsignal_service::prelude::phonenumber;
+    use presage::libsignal_service::prelude::{Timer, phonenumber};
     use presage::libsignal_service::proto::Verified;
     use presage::model::groups::{Group, Member};
     use presage::model::identity::OnNewIdentity;
@@ -640,7 +640,7 @@ pub(super) mod fixtures {
         let group = Group {
             title: title.to_string(),
             avatar: String::new(),
-            disappearing_messages_timer: None,
+            disappearing_messages_timer: Some(Timer { duration: 300 }),
             access_control: None,
             revision: 1,
             members: members

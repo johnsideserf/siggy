@@ -78,6 +78,9 @@ pub enum Undo {
         waiting: Option<String>,
         done: String,
         failed: String,
+        /// Whether it changes a group, so that only a new group list shows
+        /// the result.
+        changes_group: bool,
     },
 }
 

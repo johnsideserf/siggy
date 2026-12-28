@@ -52,6 +52,7 @@ pub(super) fn record(app: &mut App, conv_id: &str, message_rowid: i64, timestamp
         "record_revision",
     );
     apply_early_changes(app, conv_id, timestamp);
+    super::signal::apply_kept_poll_ends(app, conv_id, timestamp);
     super::signal::apply_kept_reads(app, conv_id, timestamp);
     super::signal::apply_kept_receipts(app, timestamp);
 }

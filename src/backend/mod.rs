@@ -228,6 +228,15 @@ pub trait Backend {
     async fn refresh_contacts_if_wanted(&mut self, app: &mut App) {
         app.pending.contacts_refresh = false;
     }
+
+    /// Act on `app.pending.groups_refresh`, called every main-loop pass: a
+    /// group changed. signal-cli overrides it to re-run `listGroups`,
+    /// debounced. The default drops the want: the native engine sends the
+    /// list by itself when a group changes.
+    async fn refresh_groups_if_wanted(&mut self, app: &mut App) {
+        app.pending.groups_refresh = false;
+        app.pending.groups_refresh_now = false;
+    }
 }
 
 #[cfg(test)]
@@ -612,18 +621,24 @@ mod tests {
         ));
     }
 
-    /// #887: only signal-cli re-reads its contact list on a new request.
-    /// Every other engine drops the want, so it is not retried each frame.
+    /// #887: only signal-cli re-reads its contact list on a new request, and
+    /// its group list when a group changed. Every other engine drops the
+    /// want, so it is not retried each frame.
     #[tokio::test]
-    async fn engines_without_a_contact_refresh_drop_the_want() {
+    async fn engines_without_a_refresh_drop_the_want() {
         async fn refresh<B: Backend>(backend: &mut B, app: &mut App) {
             backend.refresh_contacts_if_wanted(app).await;
+            backend.refresh_groups_if_wanted(app).await;
         }
         let mut app = test_app();
         app.pending.contacts_refresh = true;
+        app.pending.groups_refresh = true;
+        app.pending.groups_refresh_now = true;
         let mut mock = MockBackend::default();
         refresh(&mut mock, &mut app).await;
         assert!(!app.pending.contacts_refresh);
+        assert!(!app.pending.groups_refresh);
+        assert!(!app.pending.groups_refresh_now);
         assert!(mock.dispatched.is_empty());
 
         app.pending.contacts_refresh = true;

@@ -222,6 +222,17 @@ class Fake(unittest.TestCase):
         self.assertEqual(groups["Book Club"]["messageExpirationTime"], 60)
         self.assertFalse(groups[CLUB.name]["isMember"])
 
+    def test_a_member_changes_a_group(self):
+        fake = self.start()
+        order = {"group": {"id": CLUB.id, "expiration": 3600}}
+        update = {"frame": records.group_update(ALICE, 1, CLUB)}
+        with open(os.path.join(fake.directory, "inbox.jsonl"), "a", encoding="utf-8") as file:
+            file.write(json.dumps(order) + "\n" + json.dumps(update) + "\n")
+        info = fake.next()["params"]["envelope"]["dataMessage"]["groupInfo"]
+        self.assertEqual((info["groupId"], info["type"]), (CLUB.id, "UPDATE"))
+        [group] = fake.call("listGroups")["result"]
+        self.assertEqual((group["name"], group["messageExpirationTime"]), (CLUB.name, 3600))
+
     def test_sending_to_a_left_group(self):
         fake = self.start()
         fake.call("quitGroup", groupId=CLUB.id)

@@ -7,6 +7,9 @@ DIR is how the test talks to it:
   state.json   account state and scripted behaviour; kept across restarts
   inbox.jsonl  orders appended by the test, one JSON object per line:
                  {"frame": {...}}          write this notification
+                 {"group": {...}}          a member changed the group "id" on
+                                           the server; the other keys replace
+                                           those of its state (account.py)
                  {"rules": [...]}          replace the scripted behaviour
                  {"exit_on_start": {...}}  fail the account check like this at
                                            every start, or at the next N with
@@ -150,6 +153,8 @@ class Fake:
             orders = [json.loads(line) for line in new.splitlines()]
             for order in orders:
                 self.stored.update({k: v for k, v in order.items() if k in ("rules", "exit_on_start")})
+                if "group" in order:
+                    self.stored["account"]["groups"][order["group"]["id"]].update(order["group"])
             self.save()
         for order in orders:
             if "frame" in order:

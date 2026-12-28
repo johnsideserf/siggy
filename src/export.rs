@@ -222,6 +222,7 @@ mod tests {
         m.reactions = vec![Reaction {
             emoji: "\u{1F44D}".to_string(),
             sender: "bob".to_string(),
+            sender_id: "+2".to_string(),
         }];
         let out = render(ExportFormat::Text, "Alice", &[m], now());
         assert!(out.starts_with("Chat export: Alice\n"));
@@ -263,6 +264,7 @@ mod tests {
         m.reactions = vec![Reaction {
             emoji: "\u{2764}".to_string(),
             sender: "you".to_string(),
+            sender_id: "you".to_string(),
         }];
         let out = render(ExportFormat::Json, "Alice", &[m], now());
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();

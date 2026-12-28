@@ -17,7 +17,7 @@ import tempfile
 import time
 
 from account import new_state
-from records import ALICE, BOB, CAROL, CLUB, ME, Group, message
+from records import ALICE, BOB, CAROL, CLUB, ME, Group, group_update, message
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOCKET = os.environ.get("SIGGY_E2E_TMUX_SOCKET", "rel")
@@ -213,6 +213,11 @@ class Session:
         """Notifications for siggy, see records.py."""
         for frame in frames:
             self._order(frame=frame)
+
+    def group_changes(self, group, by, **state):
+        """`by` changes the group on the server. `state` as in account.py."""
+        self._order(group={"id": group.id, **state})
+        self.receive(group_update(by, self.timestamp(), group))
 
     def rules(self, *rules):
         """Script the fake, see fake_signal_cli.py. Applies to later requests."""

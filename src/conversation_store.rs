@@ -9,6 +9,7 @@ use ratatui::text::Line;
 use std::collections::{HashMap, HashSet};
 
 use crate::db::{Database, RowAuthor};
+use crate::person_name::shown_name;
 use crate::signal::types::{
     Group, LinkPreview, Mention, MessageStatus, PollData, PollVote, Reaction, StyleType, TextStyle,
 };
@@ -485,11 +486,11 @@ pub(crate) fn short_name(number: &str) -> String {
     }
 }
 
-/// Sentinel string used as `sender` / `sender_id` for outgoing messages and
-/// reactions. Persisted to the DB as the literal string `"you"` for legacy
-/// reasons, but new code should go through `DisplayMessage::is_outgoing` /
-/// `Reaction::is_from_me` / the `OUTGOING_SENDER` const rather than comparing
-/// the string directly. See issue #453 for the history.
+/// What siggy calls this account: the `sender` of our messages, and the
+/// `sender_id` of our reactions (in the DB, the `sender` of a reaction row).
+/// People choose their own names, so a `sender` never says whose a message
+/// is: use `DisplayMessage::is_outgoing` / `Reaction::is_from_me`. See issue
+/// #453 for the history.
 pub const OUTGOING_SENDER: &str = "you";
 
 /// Display name for a group message whose envelope named no sender
@@ -594,12 +595,17 @@ impl DisplayMessage {
     }
 
     /// Whether this message was sent from this account (vs. received from a
-    /// contact). Three signals combine because they overlap in different
-    /// data sources: `status.is_some()` is the canonical runtime marker
-    /// (outgoing messages carry a [`MessageStatus`]), while `sender` /
-    /// `sender_id == "you"` cover demo data and legacy DB rows respectively.
+    /// contact): our messages have a delivery status, received ones never do.
+    ///
+    /// The first versions stored neither a status nor a sender id, so for a
+    /// row without either the name is all there is. [`OUTGOING_SENDER`] as
+    /// the id is ours too: Signal's ids are phone numbers and uuids. A row
+    /// with any other sender id is never ours because of its name.
+    /// `db::OUTGOING_ROW_SQL` is the same rule for the DB.
     pub fn is_outgoing(&self) -> bool {
-        self.status.is_some() || self.sender == OUTGOING_SENDER || self.sender_id == OUTGOING_SENDER
+        self.status.is_some()
+            || self.sender_id == OUTGOING_SENDER
+            || (self.sender_id.is_empty() && !self.is_system && self.sender == OUTGOING_SENDER)
     }
 
     /// A group message whose envelope named no sender (#896 follow-up): an
@@ -642,7 +648,7 @@ impl DisplayMessage {
 impl crate::signal::types::Reaction {
     /// Whether this reaction was sent from this account.
     pub fn is_from_me(&self) -> bool {
-        self.sender == OUTGOING_SENDER
+        self.sender_id == OUTGOING_SENDER
     }
 }
 
@@ -770,6 +776,10 @@ pub struct ConversationStore {
     pub last_read_index: HashMap<String, usize>,
     /// Groups indexed by group_id (with member lists for @mention autocomplete).
     pub groups: HashMap<String, Group>,
+    /// Groups whose chat was deleted or left here since siggy started. The
+    /// group list still has them, but only a new message opens the chat
+    /// again.
+    pub closed_groups: HashSet<String>,
     /// Conversations that have more messages in the database to load.
     pub has_more_messages: HashSet<String>,
 }
@@ -788,6 +798,7 @@ impl ConversationStore {
             show_usernames: true,
             last_read_index: HashMap::new(),
             groups: HashMap::new(),
+            closed_groups: HashSet::new(),
             has_more_messages: HashSet::new(),
         }
     }
@@ -1010,7 +1021,8 @@ impl ConversationStore {
 
     /// Remember the name an envelope gave a sender (messages, typing
     /// indicators, reactions, edits, pins, votes), if none is known yet.
-    /// No-op when `name` is `None` or empty.
+    /// No-op when `name` is `None` or has nothing to see in it
+    /// ([`shown_name`]).
     ///
     /// Display-only (#887): the name lands in `profile_names`, never in
     /// `contact_names`. signal-cli's `sourceName` is the nickname, else the
@@ -1018,10 +1030,8 @@ impl ConversationStore {
     /// stranger's first message names them without making them a contact.
     /// Contacts come from the contact list alone, whose name wins anyway.
     pub fn remember_envelope_name(&mut self, id: &str, name: Option<&str>) {
-        if let Some(name) = name.filter(|n| !n.is_empty()) {
-            self.profile_names
-                .entry(id.to_string())
-                .or_insert_with(|| name.to_string());
+        if let Some(name) = name.and_then(|n| shown_name(n, id)) {
+            self.profile_names.entry(id.to_string()).or_insert(name);
         }
     }
 
@@ -1032,6 +1042,16 @@ impl ConversationStore {
             .get(id)
             .or_else(|| self.profile_names.get(id))
             .map(String::as_str)
+    }
+
+    /// What a quote calls its author, the person `id`.
+    pub fn quote_author(&self, id: &str, account: &str) -> String {
+        let name = if id == account {
+            OUTGOING_SENDER
+        } else {
+            self.person_name(id).unwrap_or(id)
+        };
+        name.to_string()
     }
 
     /// Move a conversation to the top of the sidebar order.
@@ -1225,7 +1245,7 @@ impl ConversationStore {
         for conv in self.conversations.values() {
             for msg in &conv.messages {
                 if !msg.sender_id.is_empty()
-                    && msg.sender_id != "you"
+                    && !msg.is_outgoing()
                     && !msg.sender.is_empty()
                     && msg.sender != msg.sender_id
                 {
@@ -1243,25 +1263,23 @@ impl ConversationStore {
             phone_to_name.insert(phone.clone(), name.clone());
         }
 
-        // Resolve reaction senders and quote authors
+        // Resolve reaction senders and quote authors, by their ids
         for conv in self.conversations.values_mut() {
             for msg in &mut conv.messages {
-                // Resolve reaction senders
                 for reaction in &mut msg.reactions {
-                    if reaction.is_from_me() {
-                        continue;
+                    if reaction.sender_id == account {
+                        reaction.sender_id = OUTGOING_SENDER.to_string();
                     }
-                    if reaction.sender == account {
+                    if reaction.is_from_me() {
                         reaction.sender = OUTGOING_SENDER.to_string();
-                    } else if let Some(name) = phone_to_name.get(&reaction.sender) {
+                    } else if let Some(name) = phone_to_name.get(&reaction.sender_id) {
                         reaction.sender = name.clone();
                     }
                 }
-                // Resolve quote author
                 if let Some(ref mut quote) = msg.quote {
-                    if quote.author == account {
-                        quote.author = "you".to_string();
-                    } else if let Some(name) = phone_to_name.get(&quote.author) {
+                    if quote.author_id == account {
+                        quote.author = OUTGOING_SENDER.to_string();
+                    } else if let Some(name) = phone_to_name.get(&quote.author_id) {
                         quote.author = name.clone();
                     }
                 }

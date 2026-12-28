@@ -4,6 +4,147 @@
      collapsible section, newest open. Keep this above the first entry. -->
 <div class="siggy-accordion" data-open="1"></div>
 
+## v1.18.1
+
+Patch release with security and privacy fixes: we recommend that everyone
+upgrades. Poll votes, received polls and messages from your phone no longer get
+lost, actions hit the message you picked, and siggy no longer shows a change as
+done when it failed.
+
+After upgrading, please do two things:
+
+- **Vote again** in polls where you voted in siggy. Those votes never reached
+  anyone.
+- **Check your Signal profile** if you ever saved it with `/profile`. That may
+  have cleared your last name, about text or emoji.
+
+### Security and privacy
+
+- **Files are read only from real attachments.** siggy now shows and opens only
+  files that you received as attachments or sent yourself.
+- **Only a poll's author can end it.** siggy used to accept that from other
+  people too.
+- **A contact named "you" can't be mistaken for you.** They are now shown with
+  part of their number or id, as in "You (+1***0123)", and their messages never
+  count as yours.
+- **One member's message can't change a group's disappearing timer.** siggy now
+  takes the timer from the group itself. If yours was wrong, it is corrected
+  when siggy starts.
+- **Forwards and replies to files no longer contain a path on your computer.**
+  Forwarding a received photo or file used to send its path as text, which can
+  include your user name. Replies quoted the start of it. siggy now sends the
+  file itself, and replies name only the file. siggy doesn't show the messages
+  you forwarded, but you can find and delete them on your phone.
+- **Desktop notifications on Linux use a patched `zbus`**
+  ([RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724)). A
+  crafted message on the local message bus could cut siggy off from it.
+
+### Fixed
+
+- **Your poll votes now reach the others.** signal-cli refused every vote cast
+  in siggy, but siggy showed it as counted. A vote that can't be sent is now
+  undone, and the status bar says why
+  ([#912](https://github.com/johnsideserf/siggy/issues/912)).
+- **Delete, react and the other actions hit the message you picked.** If a
+  message arrived while the delete box, the reaction picker or the action menu
+  was open, siggy could act on the wrong message. The delete box now also shows
+  which message it is about. If that message is gone when you confirm, siggy
+  does nothing and says so
+  ([#944](https://github.com/johnsideserf/siggy/issues/944)).
+- **Received polls appear in the chat.** Polls from other people, and polls you
+  create on your phone, were never shown. They now arrive like any other
+  message, with unread badge and notification. See
+  [Polls](https://siggy.chat/user-guide/features.html#polls)
+  ([#910](https://github.com/johnsideserf/siggy/issues/910)).
+- **Messages you send from your phone no longer go missing.** This affected
+  chats with contacts whose phone number you can't see. Edits and deletes made
+  on the phone were lost too, and reactions and timer changes were filed under
+  your own chat
+  ([#913](https://github.com/johnsideserf/siggy/issues/913)).
+- **Reading a group on your phone marks the right chat as read.** If you also
+  had a direct chat with the sender, siggy marked that one as read and left the
+  group unread ([#914](https://github.com/johnsideserf/siggy/issues/914)).
+- **`/profile` changes only what you edit.** It opened with empty fields and
+  sent them all, which cleared every field you didn't retype. It now shows your
+  current profile and sends only your changes. To clear a field, press `x`. See
+  [Profile editor](https://siggy.chat/user-guide/features.html#profile-editor)
+  ([#917](https://github.com/johnsideserf/siggy/issues/917)).
+- **A failed "delete for everyone" keeps your copy.** siggy deleted the message
+  here before Signal had confirmed it, so after a failure everyone had it except
+  you. Timer changes, group renames and leaving a group now wait for the
+  confirmation too. Reactions, pins, blocks and ended polls still show at once,
+  but are undone if they fail
+  ([#916](https://github.com/johnsideserf/siggy/issues/916)).
+- **Second and later edits are applied.** After a first edit, siggy ignored
+  edits that referred to it, so you could be left with an outdated text.
+  Deletes, reactions, receipts and replies that referred to an edit had the same
+  problem. An older edit that arrives late no longer replaces a newer one
+  ([#915](https://github.com/johnsideserf/siggy/issues/915)).
+- **Messages removed by a group admin disappear.** siggy kept showing them.
+  Thanks to [@ysfce](https://github.com/ysfce) for the fix
+  ([#921](https://github.com/johnsideserf/siggy/issues/921),
+  [#950](https://github.com/johnsideserf/siggy/pull/950)).
+- **siggy says so when signal-cli can't stay up.** It restarted signal-cli about
+  once a second and still showed "connected". It now shows the reason, waits
+  longer after each attempt, and then keeps trying every minute. Starting siggy
+  offline no longer opens the linking screen; siggy connects once the network
+  is back. Messages you type meanwhile are marked as failed, not left
+  as "sending". See
+  [Troubleshooting](https://siggy.chat/user-guide/troubleshooting.html#status-bar-says-reconnecting-or-signal-cli-stopped)
+  ([#918](https://github.com/johnsideserf/siggy/issues/918)).
+
+### Changed
+
+- **Edit and "delete for everyone" are refused while a message is still being
+  sent.** Other people's apps couldn't have matched them to the message. If you
+  were editing, your text stays in the input
+  ([#915](https://github.com/johnsideserf/siggy/issues/915),
+  [#916](https://github.com/johnsideserf/siggy/issues/916)).
+- **`--receive`, `--watch` and triggers include polls**, with the text
+  `📊 <question>`
+  ([#910](https://github.com/johnsideserf/siggy/issues/910)).
+- **Forwarding a file needs the file.** If it is no longer on your computer, or
+  if you sent it from siggy before the last restart, siggy says so and sends
+  nothing. See
+  [Forward messages](https://siggy.chat/user-guide/features.html#forward-messages).
+- **Images received before you changed `download_dir` show only their names**
+  after a restart. The files stay where they are.
+- **File links in plain text are no longer clickable.** Web links and
+  attachments still are.
+- **A changed group timer shows as "Group updated"**, without the new time. The
+  chat's title shows the timer.
+
+### Upgrading and downgrading
+
+The database moves to schema v22, which stores the time of each edit.
+
+The upgrade can't bring back what earlier versions lost:
+
+- Messages sent from your phone and polls that siggy missed stay missing here.
+  Your phone still has them.
+- Reactions and timers filed under your own chat stay there. If your own chat
+  got a timer that way, turn it off with `/disappearing off`.
+- Edits that siggy ignored stay ignored. A message edited before the upgrade can
+  also miss later edits, if they refer to one of those earlier edits.
+
+Going back to v1.18.0 works: it opens the upgraded database without a warning
+and shows your full history, with the latest text of edited messages. The
+problems above come back with it, including those under "Security and privacy".
+Two effects remain when you return to v1.18.1:
+
+- What v1.18.0 missed stays missing, and edits that refer to an edit made while
+  you were on v1.18.0 may not apply.
+- If you voted in a poll with v1.18.0, other people's apps may ignore your next
+  votes in that poll.
+
+### Native backend (preview, not in release builds yet)
+
+- **What the engine can't send is no longer shown as done.** The change is
+  undone and the status bar says why
+  ([#916](https://github.com/johnsideserf/siggy/issues/916)). `/profile` says
+  that it can't read or change your profile yet
+  ([#917](https://github.com/johnsideserf/siggy/issues/917)).
+
 ## v1.18.0
 
 Minor release: a security update to the bundled SQLite, stricter message

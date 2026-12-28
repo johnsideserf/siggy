@@ -20,6 +20,7 @@ use crate::conversation_store::{
 };
 use crate::db::{Database, RowAuthor};
 use crate::domain::Undo;
+use crate::person_name::shown_name;
 use crate::signal::types::{
     Contact, Group, IdentityInfo, LinkPreview, Mention, MessageStatus, PollData, PollVote,
     ProfileNameEntry, Reaction, ReceiptKind, SignalEvent, SignalMessage, StyleType, TextStyle,
@@ -229,10 +230,10 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
         }
         SignalEvent::PollTerminated {
             conv_id,
+            sender,
             target_timestamp,
         } => {
-            let poll = revisions::original(app, Some(&conv_id), target_timestamp, None);
-            handle_poll_terminated(app, &conv_id, poll);
+            handle_poll_terminated(app, &conv_id, &sender, target_timestamp);
         }
         SignalEvent::SystemMessage {
             conv_id,
@@ -243,6 +244,8 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
         } => {
             // The 1:1 ones (missed call, safety number) come from the peer.
             ensure_system_event_conversation(app, &conv_id, is_group, false);
+            // A group's say that it changed, and the list says how.
+            app.pending.groups_refresh |= is_group;
             handle_system_message(app, &conv_id, &body, timestamp, timestamp_ms);
         }
         SignalEvent::ExpirationTimerChanged {
@@ -255,18 +258,20 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
             timestamp_ms,
         } => {
             ensure_system_event_conversation(app, &conv_id, is_group, is_outgoing);
-            // A request honours the peer's timer too, as Signal does, and
-            // as their messages' timer already does in
-            // `accept_or_create_conversation`.
-            if let Some(conv) = app.store.conversations.get_mut(&conv_id) {
-                conv.expiration_timer = seconds;
-            }
-            app.db_warn_visible(
-                app.db.update_expiration_timer(&conv_id, seconds),
-                "update_expiration_timer",
-            );
+            let body = if is_group {
+                // Members change a group's timer on the server, not in a
+                // message: only the group list knows it.
+                app.pending.groups_refresh = true;
+                "Group updated"
+            } else {
+                // A request honours the peer's timer too, as Signal does,
+                // and as their messages' timer already does in
+                // `accept_or_create_conversation`.
+                set_expiration_timer(app, &conv_id, seconds);
+                &body
+            };
             // Insert system message
-            handle_system_message(app, &conv_id, &body, timestamp, timestamp_ms);
+            handle_system_message(app, &conv_id, body, timestamp, timestamp_ms);
         }
         SignalEvent::ReadSyncReceived { read_messages } => {
             handle_read_sync(app, read_messages);
@@ -385,6 +390,11 @@ struct ResolvedMessage {
     source_to_remember: Option<ContactIdentity>,
 }
 
+/// The name `msg`'s envelope has for its sender, as siggy shows it.
+fn shown_source_name(msg: &SignalMessage) -> Option<String> {
+    shown_name(msg.source_name.as_deref()?, &msg.source)
+}
+
 /// Pure read-only resolution of an incoming `SignalMessage`. Returns `None`
 /// for outgoing 1:1 messages with no destination (can't be routed).
 fn resolve_incoming(app: &App, msg: &SignalMessage) -> Option<ResolvedMessage> {
@@ -411,6 +421,7 @@ fn resolve_incoming(app: &App, msg: &SignalMessage) -> Option<ResolvedMessage> {
     // from an unknown sender, with the empty id that already marks an
     // author siggy cannot name. Never a contact or a cached name.
     let unknown_sender = !msg.is_outgoing && msg.source.is_empty();
+    let source_name = shown_source_name(msg);
 
     // Conversation name: prefer message metadata, then the contact (else
     // profile, U16 PR D) name, then raw ID. For groups, source_name is the
@@ -421,18 +432,18 @@ fn resolve_incoming(app: &App, msg: &SignalMessage) -> Option<ResolvedMessage> {
         .or(if is_group {
             None
         } else {
-            msg.source_name.as_deref()
+            source_name.as_deref()
         })
         .or_else(|| app.store.person_name(&conv_id))
         .unwrap_or(&conv_id)
         .to_string();
 
     let sender_display = if msg.is_outgoing {
-        "you".to_string()
+        OUTGOING_SENDER.to_string()
     } else if unknown_sender {
         crate::conversation_store::UNKNOWN_SENDER.to_string()
     } else {
-        msg.source_name
+        source_name
             .as_deref()
             .or_else(|| app.store.person_name(&msg.source))
             .map(str::to_string)
@@ -480,17 +491,8 @@ fn resolve_incoming(app: &App, msg: &SignalMessage) -> Option<ResolvedMessage> {
 
     // Resolve quote from wire format
     let msg_quote = msg.quote.as_ref().map(|(ts, author_phone, body)| {
-        let author_display = app
-            .store
-            .person_name(author_phone)
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                if *author_phone == app.account {
-                    "you".to_string()
-                } else {
-                    author_phone.clone()
-                }
-            });
+        let author_display = app.store.quote_author(author_phone, &app.account);
+        let body = crate::attachment_path::quote_text(body).to_string();
         (
             Quote {
                 author: author_display,
@@ -499,7 +501,7 @@ fn resolve_incoming(app: &App, msg: &SignalMessage) -> Option<ResolvedMessage> {
                 author_id: author_phone.clone(),
             },
             author_phone.clone(),
-            body.clone(),
+            body,
             *ts,
         )
     });
@@ -605,7 +607,7 @@ fn resolve_incoming(app: &App, msg: &SignalMessage) -> Option<ResolvedMessage> {
         Some(ContactIdentity {
             source: msg.source.clone(),
             source_uuid: msg.source_uuid.clone(),
-            source_name: msg.source_name.clone(),
+            source_name,
         })
     } else {
         None
@@ -714,9 +716,7 @@ fn remember_sender_identity(app: &mut App, r: &ResolvedMessage) {
     };
     app.store
         .remember_envelope_name(&identity.source, identity.source_name.as_deref());
-    if let (Some(uuid), Some(name)) = (&identity.source_uuid, &identity.source_name)
-        && !name.is_empty()
-    {
+    if let (Some(uuid), Some(name)) = (&identity.source_uuid, &identity.source_name) {
         app.store
             .uuid_to_name
             .entry(uuid.clone())
@@ -727,26 +727,43 @@ fn remember_sender_identity(app: &mut App, r: &ResolvedMessage) {
 /// Ensure a conversation row exists for this message; mark it unaccepted if
 /// it is a new 1:1 from a sender who is not in the contact list (which the
 /// UI renders as a message-request prompt). Only a new conversation is
-/// classified: an existing one keeps its stored `accepted`. Also keep the
-/// conversation's
-/// disappearing-message timer in sync with the incoming message's timer.
+/// classified: an existing one keeps its stored `accepted`.
+///
+/// Also keep a 1:1 chat's disappearing-message timer in sync with the
+/// message's, as Signal does for a message with something in it. A group's
+/// timer belongs to the group (`handle_group_list`), whatever time to live a
+/// member gave their message; one that differs, or a group siggy has not
+/// listed, only means that the list may be out of date.
 ///
 /// Returns the post-mutation `accepted` value -- this is the canonical
 /// snapshot consumers (read-receipt gate, notification policy) should use.
 fn accept_or_create_conversation(app: &mut App, r: &ResolvedMessage) -> bool {
     let accepted = get_or_create_gated(app, &r.conv_id, &r.conv_name, r.is_group, r.is_outgoing);
 
-    if let Some(conv) = app.store.conversations.get_mut(&r.conv_id)
-        && conv.expiration_timer != r.msg_expires_in
+    if !r.is_group {
+        if !r.entries.is_empty() {
+            set_expiration_timer(app, &r.conv_id, r.msg_expires_in);
+        }
+    } else if !app.store.groups.contains_key(&r.conv_id)
+        || app.store.conversations[&r.conv_id].expiration_timer != r.msg_expires_in
     {
-        conv.expiration_timer = r.msg_expires_in;
-        db_warn(
-            app.db.update_expiration_timer(&r.conv_id, r.msg_expires_in),
-            "update_expiration_timer",
-        );
+        app.pending.groups_refresh = true;
     }
 
     accepted
+}
+
+/// Set the disappearing-message timer new messages in `conv_id` get.
+fn set_expiration_timer(app: &mut App, conv_id: &str, seconds: i64) {
+    if let Some(conv) = app.store.conversations.get_mut(conv_id)
+        && conv.expiration_timer != seconds
+    {
+        conv.expiration_timer = seconds;
+        app.db_warn_visible(
+            app.db.update_expiration_timer(conv_id, seconds),
+            "update_expiration_timer",
+        );
+    }
 }
 
 /// The message-request gate (#887), for every wire event that may create
@@ -1098,10 +1115,11 @@ fn evaluate_triggers(app: &mut App, msg: &SignalMessage, resolved: &ResolvedMess
     let Some(body) = msg.body.as_deref().filter(|b| !b.is_empty()) else {
         return;
     };
+    let sender_name = shown_source_name(msg);
     let ctx = crate::trigger::MessageContext {
         body,
         sender_id: &msg.source,
-        sender_name: msg.source_name.as_deref(),
+        sender_name: sender_name.as_deref(),
         conv_id: &resolved.conv_id,
         conv_name: &resolved.conv_name,
         is_group: resolved.is_group,
@@ -1245,10 +1263,19 @@ fn handle_reaction(
     // Pre-resolve names to avoid borrow conflict with app.store.conversations.
     let account = &app.account;
     let target_display = app.store.person_name(target_author).map(str::to_string);
-    // Resolve sender phone number to display name for rendering
+    let target_ids = app.store.account_ids(target_author);
     let is_self = sender == app.account;
+    // Our own reactions (synced from another device) use the same sender key
+    // as a reaction sent from here (`prepare_reaction_send_emoji`), so one
+    // reaction per user holds across devices (#854).
+    let db_sender = if is_self { OUTGOING_SENDER } else { sender };
+    let sender_ids = if is_self {
+        vec![OUTGOING_SENDER.to_string()]
+    } else {
+        app.store.account_ids(sender)
+    };
     let sender_display = if is_self {
-        "you".to_string()
+        OUTGOING_SENDER.to_string()
     } else {
         app.store
             .person_name(sender)
@@ -1260,40 +1287,34 @@ fn handle_reaction(
             let m = &conv.messages[idx];
             let matches = if m.is_outgoing() {
                 target_author == account.as_str()
+            } else if m.sender_id.is_empty() {
+                // An old row has only the name.
+                m.sender == target_author || target_display.as_deref() == Some(m.sender.as_str())
             } else {
-                m.sender_id == target_author
-                    || m.sender == target_author
-                    || target_display.as_deref() == Some(m.sender.as_str())
+                target_ids.contains(&m.sender_id)
             };
             if matches { Some(idx) } else { None }
         });
         if let Some(msg) = found.map(|idx| &mut conv.messages[idx]) {
+            // One reaction per person, whatever they are called.
             if is_remove {
-                // Match by display name or "you" (for own reactions from other devices)
-                msg.reactions.retain(|r| r.sender != sender_display);
+                msg.reactions.retain(|r| !sender_ids.contains(&r.sender_id));
             } else {
-                // One reaction per user — replace or push
-                if let Some(existing) = msg
-                    .reactions
-                    .iter_mut()
-                    .find(|r| r.sender == sender_display)
-                {
+                let theirs = |r: &&mut Reaction| sender_ids.contains(&r.sender_id);
+                if let Some(existing) = msg.reactions.iter_mut().find(theirs) {
                     existing.emoji = emoji.to_string();
                 } else {
                     msg.reactions.push(Reaction {
                         emoji: emoji.to_string(),
                         sender: sender_display,
+                        sender_id: db_sender.to_string(),
                     });
                 }
             }
         }
     }
 
-    // Persist to DB regardless of whether message is in memory. Our own
-    // reactions (synced from another device) use the same sender key as a
-    // reaction sent from here (`prepare_reaction_send_emoji`), so one
-    // reaction per user holds across devices (#854).
-    let db_sender = if is_self { OUTGOING_SENDER } else { sender };
+    // Persist to DB regardless of whether message is in memory.
     if is_self {
         super::undo::changed_elsewhere(app, |undo, store| {
             if let Undo::Reaction {
@@ -1696,7 +1717,7 @@ fn handle_pin_received(
 }
 
 /// Apply what arrived before the poll at `timestamp` was stored under that
-/// timestamp: its votes (already in the DB) and its end.
+/// timestamp: its votes (already in the DB) and its author's end.
 fn apply_early_poll_events(app: &mut App, conv_id: &str, timestamp: i64) {
     match app.db.load_poll_votes(conv_id, timestamp) {
         Ok(votes) => {
@@ -1708,8 +1729,16 @@ fn apply_early_poll_events(app: &mut App, conv_id: &str, timestamp: i64) {
         }
         Err(e) => crate::debug_log::logf(format_args!("load_poll_votes: {e}")),
     }
-    if app.pending.take_poll_end(conv_id, timestamp) {
-        handle_poll_terminated(app, conv_id, timestamp);
+    for sender in app.pending.take_poll_ends(conv_id, timestamp) {
+        end_poll_of(app, conv_id, &sender, timestamp);
+    }
+}
+
+/// Try the kept poll ends that name `timestamp` again, now that it is known
+/// as an edit's (#915). They may still name a poll that is to come.
+pub(super) fn apply_kept_poll_ends(app: &mut App, conv_id: &str, timestamp: i64) {
+    for sender in app.pending.take_poll_ends(conv_id, timestamp) {
+        handle_poll_terminated(app, conv_id, &sender, timestamp);
     }
 }
 
@@ -1786,38 +1815,63 @@ pub(super) fn store_poll_vote(app: &mut App, conv_id: &str, poll_timestamp: i64,
     }
 }
 
-/// End a poll, or open it again. Returns false if none is stored there.
-pub(crate) fn set_poll_closed(app: &mut App, conv_id: &str, timestamp: i64, closed: bool) -> bool {
-    if let Some(conv) = app.store.conversations.get_mut(conv_id)
-        && let Some(msg) = conv.poll_at_mut(timestamp)
-        && let Some(ref mut poll) = msg.poll_data
-    {
-        poll.closed = closed;
+/// End `author`'s poll, or open it again. Returns false if none is stored
+/// there.
+pub(crate) fn set_poll_closed(
+    app: &mut App,
+    conv_id: &str,
+    timestamp: i64,
+    author: &RowAuthor,
+    closed: bool,
+) -> bool {
+    if let Some(conv) = app.store.conversations.get_mut(conv_id) {
+        for msg in conv.message_rows_mut(timestamp, author, false) {
+            if let Some(poll) = &mut msg.poll_data {
+                poll.closed = closed;
+            }
+        }
     }
-    let stored = app.db.set_poll_closed(conv_id, timestamp, closed);
+    let stored = app.db.set_poll_closed(conv_id, timestamp, author, closed);
     let missing = matches!(stored, Ok(false));
     app.db_warn_visible(stored, "set_poll_closed");
     !missing
 }
 
-fn handle_poll_terminated(app: &mut App, conv_id: &str, target_timestamp: i64) {
-    super::undo::changed_elsewhere(app, |undo, _| {
-        if let Undo::PollEnd {
-            conv_id: conv,
-            poll_timestamp,
-            previous,
-        } = undo
-            && conv == conv_id
-            && *poll_timestamp == target_timestamp
-        {
-            *previous = true;
-        }
-    });
-    if !set_poll_closed(app, conv_id, target_timestamp, true) {
+/// End `sender`'s poll that `target_timestamp` names, by any revision (#915).
+/// Only its author ends a poll, as with edits and deletes. Returns false if
+/// no such poll of theirs is stored.
+fn end_poll_of(app: &mut App, conv_id: &str, sender: &str, target_timestamp: i64) -> bool {
+    let author = app.store.row_author(sender, &app.account);
+    let target_timestamp = revisions::original(app, Some(conv_id), target_timestamp, Some(&author));
+    if !sender_may_mutate(app, conv_id, target_timestamp, sender)
+        || !set_poll_closed(app, conv_id, target_timestamp, &author, true)
+    {
+        return false;
+    }
+    if author == RowAuthor::Me {
+        // From another device: an end on its way from here falls back to it.
+        super::undo::changed_elsewhere(app, |undo, _| {
+            if let Undo::PollEnd {
+                conv_id: conv,
+                poll_timestamp,
+                previous,
+            } = undo
+                && conv == conv_id
+                && *poll_timestamp == target_timestamp
+            {
+                *previous = true;
+            }
+        });
+    }
+    true
+}
+
+fn handle_poll_terminated(app: &mut App, conv_id: &str, sender: &str, target_timestamp: i64) {
+    if !end_poll_of(app, conv_id, sender, target_timestamp) {
         crate::debug_log::logf(format_args!(
-            "poll end: poll not stored, kept for later: ts={target_timestamp}"
+            "poll end: no poll of the sender's stored, kept for later: ts={target_timestamp}"
         ));
-        app.pending.keep_poll_end(conv_id, target_timestamp);
+        app.pending.keep_poll_end(conv_id, sender, target_timestamp);
     }
 }
 
@@ -2083,6 +2137,7 @@ fn handle_contact_list(app: &mut App, contacts: Vec<Contact>) {
         let Some(key) = contact.key().map(|k| k.to_string()) else {
             continue;
         };
+        let name = contact.name.as_deref().and_then(|n| shown_name(n, &key));
         // KTD-6 race repair (#642 U11 stage 3): a message that arrived
         // before this sync created a uuid-keyed conversation; the number
         // is now known, so fold it into the canonical E.164 key before
@@ -2094,11 +2149,7 @@ fn handle_contact_list(app: &mut App, contacts: Vec<Contact>) {
             && uuid != &key
             && app.store.conversations.contains_key(uuid.as_str())
         {
-            let display = contact
-                .name
-                .clone()
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| key.clone());
+            let display = name.clone().unwrap_or_else(|| key.clone());
             let was_active = |slot: &Option<String>| slot.as_deref() == Some(uuid.as_str());
             let active = was_active(&app.active_conversation);
             let prev_active = was_active(&app.prev_active_conversation);
@@ -2125,9 +2176,7 @@ fn handle_contact_list(app: &mut App, contacts: Vec<Contact>) {
         // Store name in lookup for future message resolution. A username-only
         // contact with no profile name still gets a displayable identity: the
         // @handle (#612).
-        if let Some(ref name) = contact.name
-            && !name.is_empty()
-        {
+        if let Some(ref name) = name {
             app.store.contact_names.insert(key.clone(), name.clone());
         } else if contact.number.is_none()
             && let Some(ref username) = contact.username
@@ -2148,9 +2197,7 @@ fn handle_contact_list(app: &mut App, contacts: Vec<Contact>) {
         }
         // Build UUID maps for @mention resolution
         if let Some(ref uuid) = contact.uuid {
-            if let Some(ref name) = contact.name
-                && !name.is_empty()
-            {
+            if let Some(ref name) = name {
                 app.store.uuid_to_name.insert(uuid.clone(), name.clone());
             }
             if let Some(ref number) = contact.number {
@@ -2161,8 +2208,7 @@ fn handle_contact_list(app: &mut App, contacts: Vec<Contact>) {
         }
         // Update name on existing conversations only — don't create new ones
         if let Some(conv) = app.store.conversations.get_mut(&key)
-            && let Some(ref contact_name) = contact.name
-            && !contact_name.is_empty()
+            && let Some(ref contact_name) = name
             && conv.name != *contact_name
         {
             conv.name = contact_name.clone();
@@ -2210,11 +2256,9 @@ fn handle_contact_list(app: &mut App, contacts: Vec<Contact>) {
 fn handle_profile_names(app: &mut App, entries: Vec<ProfileNameEntry>) {
     let mut relabels: Vec<(String, Vec<String>, String)> = Vec::new();
     for entry in entries {
-        let name = entry.name.trim();
-        if name.is_empty() {
+        let Some(name) = shown_name(entry.name.trim(), &entry.id) else {
             continue;
-        }
-        let name = name.to_string();
+        };
         let previous = app
             .store
             .profile_names
@@ -2271,6 +2315,11 @@ fn handle_profile_names(app: &mut App, entries: Vec<ProfileNameEntry>) {
 
 fn handle_group_list(app: &mut App, groups: Vec<Group>) {
     for group in groups {
+        if app.store.closed_groups.contains(&group.id)
+            && !app.store.conversations.contains_key(&group.id)
+        {
+            continue;
+        }
         // Store name in lookup for future message resolution
         if !group.name.is_empty() {
             app.store
@@ -2317,6 +2366,9 @@ fn handle_group_list(app: &mut App, groups: Vec<Group>) {
                 conv.accepted = true;
                 db_warn(app.db.update_accepted(&group.id, true), "update_accepted");
             }
+        }
+        if let Some(seconds) = group.expiration_timer {
+            set_expiration_timer(app, &group.id, seconds);
         }
     }
     retry_kept_reads(app);

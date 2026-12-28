@@ -33,6 +33,7 @@ use std::time::SystemTime;
 use image::{DynamicImage, GenericImageView};
 
 use crate::app::App;
+use crate::attachment_path::ReceivedDirs;
 use crate::db::ThumbRow;
 pub use crate::domain::{ThumbEvent, ThumbRecord};
 use crate::image_render;
@@ -296,17 +297,24 @@ fn is_cache_file_name(name: &str) -> bool {
 /// The startup sweep's file work. Given the index `rows` as `(key,
 /// src_path)` at `snapshot`, returns the keys whose rows must go:
 /// (a) the file is missing, or (c) the original no longer exists (its file
-/// is deleted here). Also (b) deletes files in `dir` that no row names,
-/// unless they changed after `snapshot` (a render may have just written one
-/// and not indexed it yet).
-pub fn sweep_files(dir: &Path, rows: &[(String, String)], snapshot: SystemTime) -> Vec<String> {
+/// is deleted here). An original that is neither on this computer nor in
+/// one of the `received` directories counts as gone and is not looked up.
+/// Also (b) deletes files in `dir` that no row names, unless they changed
+/// after `snapshot` (a render may have just written one and not indexed it
+/// yet).
+pub(crate) fn sweep_files(
+    dir: &Path,
+    rows: &[(String, String)],
+    snapshot: SystemTime,
+    received: &ReceivedDirs,
+) -> Vec<String> {
     let mut stale = Vec::new();
     let mut live: HashSet<String> = HashSet::new();
     for (key, src) in rows {
         let file = thumb_file(dir, key);
         if !file.is_file() {
             stale.push(key.clone());
-        } else if !Path::new(src).exists() {
+        } else if !(received.may_use(src, true) && Path::new(src).exists()) {
             let _ = std::fs::remove_file(&file);
             stale.push(key.clone());
         } else {
@@ -541,8 +549,9 @@ impl App {
         let snapshot_ms = now_ms();
         let snapshot = SystemTime::now();
         let tx = self.image.thumbs.tx.clone();
+        let received = ReceivedDirs::new(&self.media.download_dir);
         run_blocking(move || {
-            let stale = sweep_files(&dir, &rows, snapshot);
+            let stale = sweep_files(&dir, &rows, snapshot, &received);
             let _ = tx.send(ThumbEvent::Swept { snapshot_ms, stale });
         });
     }

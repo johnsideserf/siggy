@@ -83,6 +83,10 @@ replayed envelopes (reconnect redelivery) conflict-skip instead of
 duplicating, while outgoing rows stay outside it because the send-confirm
 flow rewrites their `timestamp_ms`.
 
+Only rows with `is_attachment = 1` name a local file, as
+`[image: label](file:///...)`; the body of any other row is plain text. See
+`attachment_path.rs` for where that file may be.
+
 System messages (`is_system = 1`) are used for join/leave notifications and
 are excluded from unread counts.
 

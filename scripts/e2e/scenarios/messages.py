@@ -1,9 +1,12 @@
 """1:1 messages: sending, receiving and everything done to a message."""
 
 import os
+import struct
+import zlib
 
 from records import (
     ALICE,
+    BOB,
     CAROL,
     ME,
     STRANGER,
@@ -358,6 +361,191 @@ def attachment_sent(t):
     # The fake checks that the file exists.
     t.delivered("send", recipient=[ALICE.number], message="your ticket", attachment=[path])
     t.sees("ticket.txt", "your ticket")
+
+
+def _signal_cli_attachment(t, name):
+    """Where signal-cli keeps the attachment it saved as `name`."""
+    folder = os.path.join(t.root, "data", "signal-cli", "attachments")
+    os.makedirs(folder, exist_ok=True)
+    return os.path.join(folder, name)
+
+
+def _save_png(path, side=16):
+    """A square red picture."""
+
+    def chunk(kind, data):
+        checksum = struct.pack(">I", zlib.crc32(kind + data))
+        return struct.pack(">I", len(data)) + kind + data + checksum
+
+    pixels = (b"\0" + b"\xc8\x1e\x1e" * side) * side
+    with open(path, "wb") as file:
+        file.write(b"\x89PNG\r\n\x1a\n")
+        file.write(chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0)))
+        file.write(chunk(b"IDAT", zlib.compress(pixels)))
+        file.write(chunk(b"IEND", b""))
+
+
+def _picture_rows(t):
+    """How many lines of the screen show a part of a picture."""
+    return sum("▀" in line for line in t.pane().splitlines())
+
+
+def image_received(t):
+    """A received picture is still shown after a restart."""
+    _save_png(_signal_cli_attachment(t, "fictional-id.png"))
+    t.start()
+    t.open_chat(ALICE)
+    part = attachment("fictional-id.png", "image/png", "sunset at sea.png", 100)
+    t.receive(message(ALICE, t.timestamp(), "from the boat", **part))
+    t.sees("[image: sunset at sea.png]", "from the boat")
+    rows = t.eventually(lambda: _picture_rows(t), "the picture")
+    t.restart()
+    t.open_chat(ALICE)
+    t.sees("[image: sunset at sea.png]", "from the boat")
+    t.eventually(lambda: _picture_rows(t) == rows, "the picture after a restart")
+
+
+def image_sent(t):
+    """Pictures we send, here or from the phone, stay in the chat."""
+    _save_png(_signal_cli_attachment(t, "fictional-id.png"))
+    _save_png(os.path.join(t.home, "sunset.png"))
+    t.start()
+    t.open_chat(ALICE)
+    t.submit("/attach")
+    t.sees("sunset.png")
+    t.press("Enter")
+    t.sees("sunset.png] >")
+    t.submit("from here")
+    t.delivered("send", message="from here", attachment=[os.path.join(t.home, "sunset.png")])
+    t.sees("[image: sunset.png] from here")
+    rows = t.eventually(lambda: _picture_rows(t), "the picture sent here")
+    part = attachment("fictional-id.png", "image/png", "harbour.png", 100)
+    t.receive(phone_sent(ALICE, t.timestamp(), "from the phone", **part))
+    t.sees("[image: harbour.png]", "from the phone")
+    t.eventually(lambda: _picture_rows(t) == 2 * rows, "both pictures")
+    t.restart()
+    t.open_chat(ALICE)
+    t.sees("[image: sunset.png] from here", "[image: harbour.png]", "from the phone")
+    # Where a file sent from here was is not stored, so only its name is left.
+    t.eventually(lambda: _picture_rows(t) == rows, "the picture sent from the phone")
+
+
+def direct_timer(t):
+    """A 1:1 chat's timer comes with its messages, not with other updates."""
+    timer = "SELECT expiration_timer FROM conversations WHERE id = ?"
+    t.start()
+    t.open_chat(ALICE)
+    received = t.timestamp()
+    t.receive(message(ALICE, received, "see you there", expiresInSeconds=3600))
+    t.stored([(3600,)], timer, ALICE.number)
+    t.receive(message(ALICE, t.timestamp(), **reaction("👍", ALICE, received)))
+    t.receive(message(ALICE, t.timestamp(), isProfileKeyUpdate=True))
+    t.sees_line("👍", "1")
+    t.submit("on my way")
+    t.delivered("send", message="on my way")
+    t.stored([(3600,)], "SELECT expires_in_seconds FROM messages WHERE body = 'on my way'")
+    t.stored([(3600,)], timer, ALICE.number)
+    t.receive(message(ALICE, t.timestamp(), "timer off"))
+    t.stored([(0,)], timer, ALICE.number)
+
+
+def _sent_with(t, text):
+    """The params of the one send request with this text."""
+    [params] = [r["params"] for r in t.rpc("request", "send") if r["params"].get("message") == text]
+    return params
+
+
+def forward_a_file(t):
+    """Forwarding a file sends the file, and no text says where it was."""
+    _save_png(_signal_cli_attachment(t, "fictional-id.png"))
+    t.start()
+    t.open_chat(BOB)
+    t.open_chat(ALICE)
+    part = attachment("fictional-id.png", "image/png", "sunset.png", 100)
+    t.receive(message(ALICE, t.timestamp(), **part))
+    t.sees("[image: sunset.png]")
+    saved = os.path.join(t.downloads, "sunset.png")
+    t.normal_mode()
+    t.press("f")
+    t.sees("Forward")
+    t.type("Bob")
+    t.press("Enter")
+    t.sees("Forwarded to Bob")
+    # The fake checks that the file exists.
+    t.delivered("send", message="[Forwarded]")
+    assert _sent_with(t, "[Forwarded]") == {
+        "account": ME.number,
+        "recipient": [BOB.number],
+        "message": "[Forwarded]",
+        "attachment": [saved],
+    }
+    # The file goes while the picker is open.
+    t.press("f")
+    t.sees("Forward to")
+    os.remove(saved)
+    t.type("Bob")
+    t.press("Enter")
+    t.sees("Can't forward sunset.png: the file isn't available here")
+    t.no_longer_sees("Forward to")
+    # And now the picker doesn't open.
+    t.press("f")
+    t.press("d", "d")
+    t.sees("Delete locally?", "“sunset.png”")
+    t.press("n")
+    t.catch_up(ALICE)
+    assert len(t.rpc("request", "send")) == 1
+
+
+def reply_to_a_file(t):
+    """A reply quotes a file by its name."""
+    _save_png(_signal_cli_attachment(t, "fictional-id.png"))
+    t.start()
+    t.open_chat(ALICE)
+    received = t.timestamp()
+    t.receive(message(ALICE, received, **attachment("fictional-id.png", "image/png", "sunset.png", 100)))
+    t.sees("[image: sunset.png]")
+    t.normal_mode()
+    t.press("q")
+    t.no_longer_sees("Press i to type")
+    t.submit("beautiful")
+    t.delivered("send", message="beautiful")
+    assert _sent_with(t, "beautiful") == {
+        "account": ME.number,
+        "recipient": [ALICE.number],
+        "message": "beautiful",
+        "quoteTimestamp": received,
+        "quoteAuthor": ALICE.number,
+        "quoteMessage": "sunset.png",
+    }
+    t.sees_line("<Alice>", "sunset.png")
+    t.stored([("sunset.png",)], "SELECT quote_body FROM messages WHERE body = 'beautiful'")
+
+
+def text_like_an_attachment(t):
+    """A text that looks like an attachment stays the text it is."""
+    picture = os.path.join(t.home, "look.png")
+    _save_png(picture)
+    _save_png(_signal_cli_attachment(t, "fictional-id.png"))
+    text = f"[image: look.png](file://{picture})"
+    # The long line wraps at its only space.
+    shown = "look.png](file:///"
+    t.start()
+    t.open_chat(ALICE)
+    part = attachment("fictional-id.png", "image/png", "sunset.png", 100)
+    t.receive(message(ALICE, t.timestamp(), **part))
+    rows = t.eventually(lambda: _picture_rows(t), "the picture")
+    t.receive(message(ALICE, t.timestamp(), text))
+    t.stored([(text, 0)], "SELECT body, is_attachment FROM messages WHERE body LIKE '%look.png%'")
+    t.sees(shown)
+    t.catch_up(ALICE)
+    assert _picture_rows(t) == rows
+    t.restart()
+    t.open_chat(ALICE)
+    t.sees(shown, "[image: sunset.png]")
+    # The newest pictures are drawn first, so this one would come last.
+    t.eventually(lambda: _picture_rows(t) >= rows, "the picture after a restart")
+    t.catch_up(ALICE)
+    assert _picture_rows(t) == rows
 
 
 def restart(t):

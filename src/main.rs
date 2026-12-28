@@ -18,6 +18,7 @@ compile_error!(
 
 mod app;
 mod attachment_cleanup;
+mod attachment_path;
 mod audio;
 mod autocomplete;
 mod backend;
@@ -38,6 +39,7 @@ mod keybindings;
 mod link;
 mod list_overlay;
 mod mute;
+mod person_name;
 mod preview;
 mod settings_profile;
 mod setup;
@@ -329,10 +331,14 @@ async fn run_watch(config: &Config) -> Result<()> {
                 };
                 let conv_id = msg.group_id.clone().unwrap_or_else(|| msg.source.clone());
                 let is_group = msg.group_id.is_some();
+                let sender_name = msg
+                    .source_name
+                    .as_deref()
+                    .and_then(|name| person_name::shown_name(name, &msg.source));
                 let ctx = trigger::MessageContext {
                     body,
                     sender_id: &msg.source,
-                    sender_name: msg.source_name.as_deref(),
+                    sender_name: sender_name.as_deref(),
                     conv_id: &conv_id,
                     conv_name: msg.group_name.as_deref().unwrap_or(&conv_id),
                     is_group,
@@ -2022,6 +2028,8 @@ async fn run_app<B: backend::Backend>(
 
         // A new message request may mean a stale contact list (#887)
         backend.refresh_contacts_if_wanted(&mut app).await;
+        // A group changed: its new state is in the group list
+        backend.refresh_groups_if_wanted(&mut app).await;
 
         // Expire stale typing indicators
         if app.typing.cleanup() {

@@ -21,7 +21,7 @@ use uuid::Uuid;
 /// Maximum size of the stderr capture buffer (~1 MB).
 const MAX_STDERR_LEN: usize = 1_000_000;
 
-use super::parse::{OWN_PROFILE, parse_rpc_result, parse_signal_event};
+use super::parse::{OLDER_GROUPS, OWN_PROFILE, parse_rpc_result, parse_signal_event};
 use crate::config::Config;
 use crate::signal::types::*;
 
@@ -395,10 +395,10 @@ impl SignalClient {
         Ok(SendToken::new(id))
     }
 
-    pub async fn list_groups(&self) -> Result<()> {
+    /// Ask for the group list; returns the RPC id, like [`Self::list_contacts`].
+    pub async fn list_groups(&self) -> Result<String> {
         self.send_rpc("listGroups", serde_json::json!({ "account": self.account }))
-            .await?;
-        Ok(())
+            .await
     }
 
     /// Ask for the contact list; returns the RPC id (#887: the contact
@@ -941,6 +941,11 @@ fn handle_stdout_line(
         // Sweep stale entries (signal-cli never responded). An undoable one
         // stays: dropping it would leave a change here that failed.
         map.retain(|_, (method, ts)| is_undoable(method) || ts.elapsed() < PENDING_REQUEST_TTL);
+        if method.as_deref() == Some("updateGroup") && resp.error.is_none() {
+            for (waiting, _) in map.values_mut().filter(|(m, _)| m == "listGroups") {
+                *waiting = OLDER_GROUPS.to_string();
+            }
+        }
         method
     });
 

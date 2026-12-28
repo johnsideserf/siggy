@@ -128,7 +128,11 @@ pub struct IdentityInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reaction {
     pub emoji: String,
+    /// Display name of the person who reacted.
     pub sender: String,
+    /// Who reacted, as the reactions table has it: their wire id, or
+    /// `OUTGOING_SENDER` for this account.
+    pub sender_id: String,
 }
 
 /// Poll data attached to a poll-create message.
@@ -334,6 +338,8 @@ pub enum SignalEvent {
     },
     PollTerminated {
         conv_id: String,
+        /// Who ended it. Only the poll's author can.
+        sender: String,
         target_timestamp: i64,
     },
     /// A system row from the wire (signal-cli only: missed call, safety
@@ -500,10 +506,12 @@ impl SignalEvent {
             ),
             Self::PollTerminated {
                 conv_id,
+                sender,
                 target_timestamp,
             } => format!(
-                "PollTerminated(conv={}, target_ts={target_timestamp})",
+                "PollTerminated(conv={}, sender={}, target_ts={target_timestamp})",
                 mask_phone(conv_id),
+                mask_phone(sender),
             ),
             Self::SystemMessage { conv_id, body, .. } => format!(
                 "SystemMessage(conv={}, body={})",
@@ -754,4 +762,7 @@ pub struct Group {
     pub members: Vec<String>,
     /// (phone, uuid) pairs for members where UUID is known
     pub member_uuids: Vec<(String, String)>,
+    /// The group's disappearing-message timer in seconds, 0 when off. `None`
+    /// if the list doesn't say, or was asked for before the timer changed.
+    pub expiration_timer: Option<i64>,
 }

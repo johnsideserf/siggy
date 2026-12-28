@@ -11,10 +11,11 @@ use chrono::Utc;
 
 use crate::app::App;
 use crate::conversation_store::{Conversation, DisplayMessage, Quote, db_warn};
+use crate::signal::types::Reaction;
 
 pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
     use crate::signal::types::{
-        Group, LinkPreview, MessageStatus, PollData, PollOption, PollVote, Reaction, StyleType,
+        Group, LinkPreview, MessageStatus, PollData, PollOption, PollVote, StyleType,
     };
     use chrono::{Local, TimeZone};
 
@@ -110,7 +111,7 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
         author: "you".to_string(),
         body: "Just getting started, coffee in hand".to_string(),
         timestamp_ms: ts(8, 5).timestamp_millis(),
-        author_id: String::new(),
+        author_id: app.account.clone(),
     });
     alice_msgs.push(alice_reply);
 
@@ -210,7 +211,7 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
         author: "you".to_string(),
         body: "Looks good! Left a few comments on the error handling".to_string(),
         timestamp_ms: ts(10, 12).timestamp_millis(),
-        author_id: String::new(),
+        author_id: app.account.clone(),
     });
 
     let mut bob_lgtm = dm("you", ts(10, 25), "LGTM, approved!");
@@ -515,6 +516,7 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
             name: "Rust Devs".to_string(),
             members: vec![alice_id.clone(), bob_id.clone(), dave_id.clone()],
             member_uuids: vec![],
+            expiration_timer: None,
         },
     );
     app.store.groups.insert(
@@ -524,6 +526,7 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
             name: "Family".to_string(),
             members: vec![mom_id, dad_id],
             member_uuids: vec![],
+            expiration_timer: None,
         },
     );
 
@@ -531,61 +534,43 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
     if let Some(conv) = app.store.conversations.get_mut(&alice_id) {
         // Alice's first message gets a thumbs up from "you"
         if let Some(msg) = conv.messages.get_mut(0) {
-            msg.reactions.push(Reaction {
-                emoji: "\u{1f44d}".to_string(),
-                sender: "you".to_string(),
-            });
+            msg.reactions.push(reaction("\u{1f44d}", "you"));
         }
         // "coffee in hand" gets a heart from Alice
         if let Some(msg) = conv.messages.get_mut(1) {
-            msg.reactions.push(Reaction {
-                emoji: "\u{2764}\u{fe0f}".to_string(),
-                sender: "Alice".to_string(),
-            });
+            msg.reactions.push(reaction("\u{2764}\u{fe0f}", "Alice"));
         }
         // "See you Saturday" gets multiple reactions
         if let Some(msg) = conv.messages.last_mut() {
-            msg.reactions.push(Reaction {
-                emoji: "\u{1f389}".to_string(),
-                sender: "you".to_string(),
-            });
+            msg.reactions.push(reaction("\u{1f389}", "you"));
         }
     }
     if let Some(conv) = app.store.conversations.get_mut("group_rustdevs") {
         // "desugaring docs" message gets multiple reactions
         if let Some(msg) = conv.messages.get_mut(3) {
-            msg.reactions.push(Reaction {
-                emoji: "\u{1f44d}".to_string(),
-                sender: "Alice".to_string(),
-            });
-            msg.reactions.push(Reaction {
-                emoji: "\u{1f44d}".to_string(),
-                sender: "Bob".to_string(),
-            });
-            msg.reactions.push(Reaction {
-                emoji: "\u{2764}\u{fe0f}".to_string(),
-                sender: "Dave".to_string(),
-            });
+            msg.reactions.push(reaction("\u{1f44d}", "Alice"));
+            msg.reactions.push(reaction("\u{1f44d}", "Bob"));
+            msg.reactions.push(reaction("\u{2764}\u{fe0f}", "Dave"));
         }
         // Pinned msg gets a pushpin reaction
         if let Some(msg) = conv.messages.get_mut(0) {
-            msg.reactions.push(Reaction {
-                emoji: "\u{1f4cc}".to_string(),
-                sender: "Dave".to_string(),
-            });
+            msg.reactions.push(reaction("\u{1f4cc}", "Dave"));
         }
     }
     if let Some(conv) = app.store.conversations.get_mut("group_family") {
         // "Count me in!" gets hearts from both parents
         if let Some(msg) = conv.messages.get_mut(2) {
-            msg.reactions.push(Reaction {
-                emoji: "\u{2764}\u{fe0f}".to_string(),
-                sender: "Mom".to_string(),
-            });
-            msg.reactions.push(Reaction {
-                emoji: "\u{2764}\u{fe0f}".to_string(),
-                sender: "Dad".to_string(),
-            });
+            msg.reactions.push(reaction("\u{2764}\u{fe0f}", "Mom"));
+            msg.reactions.push(reaction("\u{2764}\u{fe0f}", "Dad"));
         }
+    }
+}
+
+/// `who` is "you" or a name, which stands in for an id here.
+fn reaction(emoji: &str, who: &str) -> Reaction {
+    Reaction {
+        emoji: emoji.to_string(),
+        sender: who.to_string(),
+        sender_id: who.to_string(),
     }
 }

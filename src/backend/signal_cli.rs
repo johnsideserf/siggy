@@ -165,7 +165,13 @@ fn apply_disconnect(app: &mut App, msg: String) {
 pub struct SignalCliBackend<'a> {
     client: &'a mut SignalClient,
     contact_refresh: ContactRefreshGate,
+    /// When the last `listGroups` went out, and its RPC id.
+    group_refresh: Option<(Instant, Option<String>)>,
 }
+
+/// Shortest gap between two `listGroups` calls that events ask for. Short,
+/// because a group's timer should show soon after somebody changed it.
+const GROUP_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Shortest gap between two `listContacts` calls (#887). Matches the
 /// pending-request TTL, so a refresh still unanswered this long is lost.
@@ -216,7 +222,42 @@ impl<'a> SignalCliBackend<'a> {
         Self {
             client,
             contact_refresh: ContactRefreshGate::default(),
+            group_refresh: None,
         }
+    }
+
+    /// `listGroups`, recorded as the latest one.
+    async fn list_groups_at(&mut self, now: Instant) {
+        let id = self.client.list_groups().await.ok();
+        self.group_refresh = Some((now, id));
+    }
+
+    /// [`Backend::refresh_groups_if_wanted`] at a given time (testable). A
+    /// list still on its way may be from before the change, so the want
+    /// outlasts it, unless its answer is lost ([`CONTACT_REFRESH_INTERVAL`]).
+    /// Our own change is shown right away.
+    async fn refresh_groups_at(&mut self, app: &mut App, now: Instant) {
+        let at_once = std::mem::take(&mut app.pending.groups_refresh_now);
+        if !app.pending.groups_refresh && !at_once {
+            return;
+        }
+        if let Some((sent, id)) = &self.group_refresh
+            && !at_once
+        {
+            let unanswered = id
+                .as_deref()
+                .is_some_and(|id| self.client.is_request_pending(id));
+            let gap = if unanswered {
+                CONTACT_REFRESH_INTERVAL
+            } else {
+                GROUP_REFRESH_INTERVAL
+            };
+            if now.saturating_duration_since(*sent) < gap {
+                return;
+            }
+        }
+        self.list_groups_at(now).await;
+        app.pending.groups_refresh = false;
     }
 
     /// `listContacts`, recorded as the gate's latest refresh.
@@ -521,28 +562,22 @@ impl Backend for SignalCliBackend<'_> {
                 undo::settle(app, sent, undo);
             }
             SendRequest::CreateGroup { name } => {
+                // Once a group change is done, `handlers::undo` asks for the
+                // group list. One sent now could be from before it.
                 let sent = self.client.create_group(&name, &[]).await;
-                if undo::settle(app, sent, undo) {
-                    let _ = self.client.list_groups().await;
-                }
+                undo::settle(app, sent, undo);
             }
             SendRequest::AddGroupMembers { group_id, members } => {
                 let sent = self.client.add_group_members(&group_id, &members).await;
-                if undo::settle(app, sent, undo) {
-                    let _ = self.client.list_groups().await;
-                }
+                undo::settle(app, sent, undo);
             }
             SendRequest::RemoveGroupMembers { group_id, members } => {
                 let sent = self.client.remove_group_members(&group_id, &members).await;
-                if undo::settle(app, sent, undo) {
-                    let _ = self.client.list_groups().await;
-                }
+                undo::settle(app, sent, undo);
             }
             SendRequest::RenameGroup { group_id, name } => {
                 let sent = self.client.rename_group(&group_id, &name).await;
-                if undo::settle(app, sent, undo) {
-                    let _ = self.client.list_groups().await;
-                }
+                undo::settle(app, sent, undo);
             }
             SendRequest::LeaveGroup { group_id } => {
                 let sent = self.client.quit_group(&group_id).await;
@@ -715,7 +750,7 @@ impl Backend for SignalCliBackend<'_> {
         app.startup_status = "Loading contacts...".to_string();
         self.list_contacts_at(Instant::now()).await;
         app.startup_status = "Loading groups...".to_string();
-        let _ = self.client.list_groups().await;
+        self.list_groups_at(Instant::now()).await;
         app.startup_status = "Loading identities...".to_string();
         let _ = self.client.list_identities().await;
     }
@@ -765,7 +800,7 @@ impl Backend for SignalCliBackend<'_> {
     async fn resync_after_reconnect(&mut self) {
         let _ = self.client.send_sync_request().await;
         self.list_contacts_at(Instant::now()).await;
-        let _ = self.client.list_groups().await;
+        self.list_groups_at(Instant::now()).await;
         let _ = self.client.list_identities().await;
     }
 
@@ -775,6 +810,10 @@ impl Backend for SignalCliBackend<'_> {
     /// listing). Debounced by [`ContactRefreshGate`].
     async fn refresh_contacts_if_wanted(&mut self, app: &mut App) {
         self.refresh_contacts_at(app, Instant::now()).await;
+    }
+
+    async fn refresh_groups_if_wanted(&mut self, app: &mut App) {
+        self.refresh_groups_at(app, Instant::now()).await;
     }
 }
 
@@ -1233,6 +1272,53 @@ mod tests {
         backend.refresh_contacts_if_wanted(&mut app).await;
         assert!(methods(&mut wire).is_empty());
         assert!(!app.pending.contacts_refresh);
+    }
+
+    // --- A changed group re-reads the group list ---
+
+    /// One list in flight, one per interval. A change that comes while a
+    /// list is on its way gets a list of its own.
+    #[tokio::test]
+    async fn a_changed_group_lists_groups_again() {
+        let mut app = test_app();
+        let (mut client, mut wire) = SignalClient::for_test("+10000000000");
+        let mut backend = SignalCliBackend::new(&mut client);
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        backend.refresh_groups_at(&mut app, t0).await;
+        assert!(methods(&mut wire).is_empty(), "nothing wanted");
+
+        app.pending.groups_refresh = true;
+        backend.refresh_groups_at(&mut app, t0).await;
+        let line = wire.try_recv().expect("a list");
+        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["method"], "listGroups");
+        assert!(!app.pending.groups_refresh);
+
+        app.pending.groups_refresh = true;
+        backend.refresh_groups_at(&mut app, at(30)).await;
+        assert!(methods(&mut wire).is_empty(), "one list in flight");
+        backend
+            .client
+            .answer_for_test(request["id"].as_str().unwrap());
+        backend.refresh_groups_at(&mut app, at(4)).await;
+        assert!(methods(&mut wire).is_empty(), "the last one was just sent");
+        backend.refresh_groups_at(&mut app, at(5)).await;
+        assert_eq!(methods(&mut wire), vec!["listGroups"]);
+        assert!(!app.pending.groups_refresh);
+
+        // An answer that never came doesn't stop the next one for good.
+        app.pending.groups_refresh = true;
+        backend.refresh_groups_at(&mut app, at(65)).await;
+        assert_eq!(methods(&mut wire), vec!["listGroups"]);
+
+        // Our own change waits for nothing, and its list is the last word.
+        app.pending.groups_refresh = true;
+        app.pending.groups_refresh_now = true;
+        backend.refresh_groups_at(&mut app, at(66)).await;
+        assert_eq!(methods(&mut wire), vec!["listGroups"]);
+        backend.refresh_groups_at(&mut app, at(200)).await;
+        assert!(methods(&mut wire).is_empty(), "nothing more wanted");
     }
 
     // --- #912: poll votes, from the vote overlay to signal-cli's answer ---

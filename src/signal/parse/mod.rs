@@ -26,7 +26,7 @@ pub(super) mod poll;
 pub(super) mod rpc;
 
 pub use envelope::parse_signal_event;
-pub use rpc::{OWN_PROFILE, parse_rpc_result};
+pub use rpc::{OLDER_GROUPS, OWN_PROFILE, parse_rpc_result};
 
 #[cfg(test)]
 mod tests {
@@ -1715,8 +1715,11 @@ mod tests {
         }));
         let event = parse_signal_event(&resp, std::path::Path::new("/tmp")).unwrap();
         match event {
-            SignalEvent::PollTerminated { conv_id, .. } => {
+            SignalEvent::PollTerminated {
+                conv_id, sender, ..
+            } => {
                 assert_eq!(conv_id, "+15559876543");
+                assert_eq!(sender, "+15551234567");
             }
             _ => panic!("Expected PollTerminated, got {event:?}"),
         }
@@ -1780,9 +1783,11 @@ mod tests {
         match event {
             SignalEvent::PollTerminated {
                 conv_id,
+                sender,
                 target_timestamp,
             } => {
                 assert_eq!(conv_id, "+15551234567");
+                assert_eq!(sender, "+15551234567");
                 assert_eq!(target_timestamp, 1700000000000);
             }
             _ => panic!("Expected PollTerminated, got {event:?}"),

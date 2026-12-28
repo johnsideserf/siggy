@@ -113,10 +113,11 @@ pub(super) fn parse_poll_terminate(
     let conv_id = group_id
         .map(|g| g.to_string())
         .or(destination)
-        .unwrap_or(sender);
+        .unwrap_or_else(|| sender.clone());
 
     Some(SignalEvent::PollTerminated {
         conv_id,
+        sender,
         target_timestamp,
     })
 }
