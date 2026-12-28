@@ -692,6 +692,7 @@ fn try_send_edit(
     // replaced (#867). The raw body keeps the prefix, as on send.
     let raw =
         (!wire.mentions.is_empty()).then(|| raw_with_prefix(&display_body[..prefix_len], &wire));
+    let mut sent = None;
     let conv = app.store.conversations.get_mut(&edit_conv_id)?;
     for m in conv.message_rows_mut(edit_ts, &RowAuthor::Me, true) {
         m.body = display_body.clone();
@@ -700,6 +701,7 @@ fn try_send_edit(
         m.body_raw = raw.as_ref().map(|(b, _)| b.clone());
         m.mentions = raw.as_ref().map(|(_, ms)| ms.clone()).unwrap_or_default();
         m.is_edited = true;
+        sent = Some(MessageText::of(m));
     }
     let is_group = conv.is_group;
     app.db_warn_visible(
@@ -714,12 +716,14 @@ fn try_send_edit(
         "update_message_body",
     );
     let local_ts_ms = Utc::now().timestamp_millis();
-    if let Ok(Some(row)) = app.db.revised_row(&edit_conv_id, edit_ts, &RowAuthor::Me) {
+    if let Some(sent) = sent
+        && let Ok(Some(row)) = app.db.revised_row(&edit_conv_id, edit_ts, &RowAuthor::Me)
+    {
         let edit = PendingEdit {
             row,
             timestamp_ms: edit_ts,
             before,
-            sent: display_body,
+            sent,
             typed: text.to_string(),
             picks,
         };

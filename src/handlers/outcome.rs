@@ -111,7 +111,7 @@ fn undo_edit(app: &mut App, conv_id: &str, local_ts: i64, edit: PendingEdit) {
     }
     // Changed or deleted elsewhere since.
     let shown = own_row(app, conv_id, edit.timestamp_ms);
-    if shown.is_none_or(|m| m.is_deleted || m.body != edit.sent) {
+    if shown.is_none_or(|m| m.is_deleted || !edit.sent.is_shown_by(m)) {
         return;
     }
     let before = &edit.before;
@@ -135,6 +135,10 @@ fn undo_edit(app: &mut App, conv_id: &str, local_ts: i64, edit: PendingEdit) {
         ),
         "undo edit",
     );
+    if !before.mentions.is_empty() {
+        // Someone mentioned may have another name by now.
+        app.store.rebuild_mention_display(&app.db);
+    }
     let free = app.input.buffer.is_empty()
         && app.editing_message.is_none()
         && app.reply_target.is_none()

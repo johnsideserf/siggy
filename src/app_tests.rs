@@ -18363,3 +18363,135 @@ fn failed_edits_are_undone(mut app: App, #[case] answers: &[(usize, bool)], #[ca
         assert_eq!(message.status, Some(MessageStatus::Sent));
     }
 }
+
+// --- A number that becomes known while something is on its way (#972) ---
+
+/// A send and an edit still find their message once its chat is keyed by
+/// number.
+#[rstest]
+#[case::sent(false, true, "hello", Some(MessageStatus::Sent))]
+#[case::failed(false, false, "hello", Some(MessageStatus::Failed))]
+#[case::edited(true, true, "hello you", Some(MessageStatus::Sent))]
+#[case::failed_edit(true, false, "hello", Some(MessageStatus::Sent))]
+fn answers_find_a_chat_that_moved_to_its_number(
+    #[case] edit: bool,
+    #[case] works: bool,
+    #[case] shown: &str,
+    #[case] status: Option<MessageStatus>,
+) {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    app.handle_signal_event(SignalEvent::MessageReceived(uuid_keyed_message(ts, "hi")));
+    app.active_conversation = Some(RACE_UUID.to_string());
+    if edit {
+        push_outgoing(&mut app, RACE_UUID, "hello", MessageStatus::Sent, ts + 1);
+        app.editing_message = Some(EditTarget {
+            timestamp_ms: ts + 1,
+            conv_id: RACE_UUID.to_string(),
+            original: "hello".to_string(),
+        });
+    }
+    app.input.buffer = if edit { "hello you" } else { "hello" }.to_string();
+    app.input.cursor = app.input.buffer.len();
+    let local_ts = match app.handle_input() {
+        Some(SendRequest::Message { local_ts_ms, .. } | SendRequest::Edit { local_ts_ms, .. }) => {
+            local_ts_ms
+        }
+        _ => panic!("nothing sent"),
+    };
+    let token = SendToken::new("rpc-972");
+    app.pending
+        .sends
+        .insert(token.clone(), (RACE_UUID.to_string(), local_ts));
+
+    app.handle_signal_event(SignalEvent::ContactList(vec![race_contact()]));
+    app.handle_signal_event(if works {
+        SignalEvent::SendTimestamp {
+            token,
+            server_ts: local_ts + 5,
+        }
+    } else {
+        SignalEvent::SendFailed {
+            token,
+            why: Default::default(),
+        }
+    });
+
+    let stored = reload_messages(&db_path, RACE_NUMBER);
+    for messages in [&app.store.conversations[RACE_NUMBER].messages, &stored] {
+        let ours = messages.iter().find(|m| m.is_outgoing()).unwrap();
+        assert_eq!(ours.body, shown);
+        assert_eq!(ours.status, status);
+    }
+    assert!(app.pending.edits.is_empty());
+}
+
+/// A failed edit is undone although someone it mentions got another name.
+#[rstest]
+fn a_failed_edit_is_undone_after_a_rename(mut app: App) {
+    let bob = |name: &str| {
+        SignalEvent::ContactList(vec![Contact {
+            number: Some("+2".to_string()),
+            uuid: Some("u-bob".to_string()),
+            name: Some(name.to_string()),
+            username: None,
+        }])
+    };
+    app.handle_signal_event(bob("Bob"));
+    push_outgoing(&mut app, "+1", "ask", MessageStatus::Sent, 1000);
+    app.active_conversation = Some("+1".to_string());
+    app.editing_message = Some(EditTarget {
+        timestamp_ms: 1000,
+        conv_id: "+1".to_string(),
+        original: "ask".to_string(),
+    });
+    app.input.buffer = "ask @Bob".to_string();
+    app.input.cursor = app.input.buffer.len();
+    app.autocomplete.pending_mentions = vec![("Bob".to_string(), Some("u-bob".to_string()))];
+    let Some(SendRequest::Edit { local_ts_ms, .. }) = app.handle_input() else {
+        panic!("expected Edit");
+    };
+    let token = SendToken::new("rpc-972");
+    app.pending
+        .sends
+        .insert(token.clone(), ("+1".to_string(), local_ts_ms));
+    app.handle_signal_event(bob("Robert"));
+    assert_eq!(
+        app.store.conversations["+1"].messages[0].body,
+        "ask @Robert"
+    );
+
+    app.handle_signal_event(SignalEvent::SendFailed {
+        token,
+        why: Default::default(),
+    });
+    let stored = app.db.load_messages_page("+1", 10, 0).unwrap();
+    for message in [&app.store.conversations["+1"].messages[0], &stored[0]] {
+        assert_eq!(message.body, "ask");
+        assert!(!message.is_edited);
+    }
+}
+
+/// `/join @name` opens the chat under the person's number, also if they were
+/// a group member before it was known.
+#[rstest]
+fn a_username_finds_the_number_not_the_uuid(mut app: App) {
+    for person in [RACE_UUID, RACE_NUMBER] {
+        app.store
+            .number_to_uuid
+            .insert(person.to_string(), RACE_UUID.to_string());
+    }
+    // The map's order is random, so one try could be luck.
+    for _ in 0..40 {
+        app.store.number_to_uuid = app.store.number_to_uuid.drain().collect();
+        app.store.username_to_id.clear();
+        app.pending.username_resolve = Some("ada.42".to_string());
+        app.handle_signal_event(SignalEvent::UserStatusList(vec![UserStatus {
+            recipient: "ada.42".to_string(),
+            username: Some("ada.42".to_string()),
+            uuid: Some(RACE_UUID.to_string()),
+            registered: true,
+        }]));
+        assert_eq!(app.store.username_to_id["ada.42"], RACE_NUMBER);
+    }
+}

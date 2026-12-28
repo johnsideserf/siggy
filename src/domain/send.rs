@@ -84,6 +84,23 @@ pub enum Undo {
     },
 }
 
+impl Undo {
+    /// The 1:1 or group it is about, unless only a group can be.
+    pub fn conv_id_mut(&mut self) -> Option<&mut String> {
+        match self {
+            Self::PollVote { conv_id, .. }
+            | Self::Reaction { conv_id, .. }
+            | Self::Pin { conv_id, .. }
+            | Self::PollEnd { conv_id, .. }
+            | Self::Block { conv_id, .. }
+            | Self::Accept { conv_id }
+            | Self::Delete { conv_id, .. }
+            | Self::Timer { conv_id, .. } => Some(conv_id),
+            Self::Rename { .. } | Self::Leave { .. } | Self::Report { .. } => None,
+        }
+    }
+}
+
 /// A request on its way whose outcome matters here.
 pub struct InFlight {
     pub token: SendToken,

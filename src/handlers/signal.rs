@@ -2090,7 +2090,9 @@ fn handle_user_status_list(app: &mut App, statuses: Vec<crate::signal::types::Us
         .store
         .number_to_uuid
         .iter()
-        .find(|(_, u)| u.as_str() == uuid)
+        // Someone met before their number was known also has an entry
+        // under the uuid itself.
+        .find(|(number, u)| u.as_str() == uuid && number.as_str() != uuid)
         .map(|(number, _)| number.clone())
         .unwrap_or_else(|| uuid.to_string());
     // Remember the resolution so future /join hits skip the round-trip
@@ -2184,6 +2186,7 @@ fn handle_contact_list(app: &mut App, contacts: Vec<Contact>) {
             let on_screen = active || app.active_conversation.as_ref() == Some(&key);
             let focused = app.focused_target();
             app.store.rekey_conversation(&app.db, uuid, &key, &display);
+            app.pending.rekey(uuid, &key);
             if active {
                 app.active_conversation = Some(key.clone());
             }
