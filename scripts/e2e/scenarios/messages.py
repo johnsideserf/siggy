@@ -304,6 +304,41 @@ def delete_box_outlives_its_message(t):
     assert not t.rpc("request", "remoteDelete")
 
 
+def actions_after_scrolling(t):
+    """After scrolling up, actions apply to the highlighted message on screen."""
+    t.start()
+    t.open_chat(ALICE)
+    sent = {}
+    for number in range(100, 160):
+        sent[f"note {number}"] = t.timestamp()
+        t.receive(message(ALICE, sent[f"note {number}"], f"note {number}"))
+    t.sees("note 159")
+    t.normal_mode()
+    for keys in (["PPage"] * 3, ["C-u"], ["g", "g"]):
+        t.press(*keys)
+        t.no_longer_sees("note 159")
+        on_screen = [body for body in sent if body in t.pane()]
+        t.press("q")
+        t.sees(f"replying: {on_screen[-1]}")
+        t.press("Escape")
+        t.no_longer_sees("replying:")
+        t.press("G")
+        t.sees("note 159")
+
+    t.press(*["PPage"] * 3)
+    t.no_longer_sees("note 159")
+    newest, before = [body for body in sent if body in t.pane()][:-3:-1]
+    t.press("r")
+    t.sees("React")
+    t.press("1")
+    t.delivered("sendReaction", emoji="👍", targetTimestamp=sent[newest])
+    t.sees_line(newest)
+    # `k` goes on from there, not from the end of the chat.
+    t.press("k")
+    t.press("q")
+    t.sees(f"replying: {before}")
+
+
 def reaction_picker_stays_on_its_message(t):
     """A reaction goes to the message the picker was opened on."""
     t.start()
