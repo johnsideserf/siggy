@@ -22,6 +22,7 @@ pub(super) fn open(app: &mut App) -> SendRequest {
     app.open_overlay(OverlayKind::Profile);
     app.profile.index = 0;
     app.profile.editing = false;
+    app.profile.confirming_close = false;
     app.profile.current = None;
     app.profile.load = None;
     SendRequest::LoadProfile
@@ -85,6 +86,19 @@ pub fn handle_key(app: &mut App, code: KeyCode) -> Option<SendRequest> {
         return None;
     }
 
+    if std::mem::take(&mut app.profile.confirming_close) {
+        match code {
+            KeyCode::Enter => return save(app),
+            KeyCode::Esc => {
+                app.status_message = "Profile changes discarded".to_string();
+                discard(app);
+            }
+            // Any other key goes back to the editor.
+            _ => {}
+        }
+        return None;
+    }
+
     let action = classify_list_key(code, false);
     if apply_nav(&action, &mut app.profile.index, SAVE_INDEX + 1) {
         return None;
@@ -92,11 +106,14 @@ pub fn handle_key(app: &mut App, code: KeyCode) -> Option<SendRequest> {
     let field = app.profile.index;
     let saving = app.profile.save.is_some();
     match code {
+        // The edits stay until the save on its way is answered.
+        _ if action == ListKeyAction::Close && saving => app.close_overlay(),
         _ if action == ListKeyAction::Close => {
-            if !saving {
-                app.profile.edits = Default::default();
+            if app.profile.has_changes() {
+                app.profile.confirming_close = true;
+            } else {
+                discard(app);
             }
-            app.close_overlay();
         }
         _ if saving => {}
         KeyCode::Enter if field == SAVE_INDEX => return save(app),
@@ -117,6 +134,12 @@ pub fn handle_key(app: &mut App, code: KeyCode) -> Option<SendRequest> {
         _ => {}
     }
     None
+}
+
+/// Close the editor without saving.
+fn discard(app: &mut App) {
+    app.profile.edits = Default::default();
+    app.close_overlay();
 }
 
 /// Take over what was typed into the selected field.
