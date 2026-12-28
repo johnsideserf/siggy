@@ -62,6 +62,15 @@ impl MessageText {
         }
     }
 
+    /// Whether `message` still has this text. Its mentions may show other
+    /// names by now.
+    pub fn is_shown_by(&self, message: &DisplayMessage) -> bool {
+        match (&self.body_raw, &message.body_raw) {
+            (Some(sent), Some(shown)) => sent == shown && self.mentions == message.mentions,
+            _ => self.body == message.body,
+        }
+    }
+
     pub fn put_back(&self, message: &mut DisplayMessage) {
         message.body = self.body.clone();
         message.style_ranges = self.style_ranges.clone();
@@ -79,8 +88,8 @@ pub struct PendingEdit {
     pub row: i64,
     pub timestamp_ms: i64,
     pub before: MessageText,
-    /// The body it shows now.
-    pub sent: String,
+    /// What it shows now.
+    pub sent: MessageText,
     /// What was typed, with the mentions picked in it.
     pub typed: String,
     pub picks: Vec<(String, Option<String>)>,
@@ -269,6 +278,37 @@ impl PendingState {
         self.edits
             .retain(|edit, _| sends.values().any(|send| send == edit));
         self.edits.insert((conv_id.to_string(), local_ts_ms), edit);
+    }
+
+    /// The conversation `from` is `to` now, as its number became known. What
+    /// is on its way has to find its message there.
+    pub fn rekey(&mut self, from: &str, to: &str) {
+        let follow = |conv_id: &mut String| {
+            if conv_id == from {
+                *conv_id = to.to_string();
+            }
+        };
+        self.sends
+            .values_mut()
+            .for_each(|(conv_id, _)| follow(conv_id));
+        for ((mut conv_id, at), edit) in std::mem::take(&mut self.edits) {
+            follow(&mut conv_id);
+            self.edits.insert((conv_id, at), edit);
+        }
+        self.undos
+            .iter_mut()
+            .filter_map(|request| request.undo.conv_id_mut())
+            .for_each(follow);
+        self.unmatched_poll_ends
+            .iter_mut()
+            .for_each(|(conv_id, _, _)| follow(conv_id));
+        for change in &mut self.early_changes {
+            if let SignalEvent::EditReceived { conv_id, .. }
+            | SignalEvent::RemoteDeleteReceived { conv_id, .. } = change
+            {
+                follow(conv_id);
+            }
+        }
     }
 
     /// When the newest edit of a message that is still on its way was made
