@@ -17942,3 +17942,32 @@ mod attachment_rows {
         assert!(links.is_empty(), "{links:?}");
     }
 }
+
+// --- The vote menu shows our current vote ---
+
+#[rstest]
+#[case::no_vote_yet(None, [false, false])]
+#[case::ours(Some((ME_913, 1)), [false, true])]
+#[case::only_someone_elses(Some((NUMBERED_913, 1)), [false, false])]
+fn the_vote_menu_opens_with_our_vote_ticked(
+    #[case] vote: Option<(Peer913, i64)>,
+    #[case] ticked: [bool; 2],
+) {
+    let (mut app, _db_path) = app_914();
+    alice_is_a_contact_910(&mut app);
+    receive_910(&mut app, NUMBERED_913, true, T0_913, poll_910());
+    if let Some((voter, option)) = vote {
+        app.handle_signal_event(SignalEvent::PollVoteReceived {
+            conv_id: G1_914.to_string(),
+            target_timestamp: T0_913,
+            voter: voter.key().to_string(),
+            voter_name: None,
+            option_indexes: vec![option],
+            vote_count: 1,
+        });
+    }
+    app.join_conversation(G1_914);
+    app.execute_action_by_hint(ActionMenuHint::Vote);
+    assert!(app.is_overlay(OverlayKind::PollVote));
+    assert_eq!(app.poll_vote.selections, ticked);
+}

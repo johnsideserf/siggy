@@ -285,6 +285,17 @@ def poll_create(question, *options, multiple=True):
     return {"pollCreate": {"question": question, "allowMultiple": multiple, "options": list(options)}}
 
 
+def poll_vote(author, target, options, count):
+    """JsonPollVote: a vote on `author`'s poll."""
+    record = {
+        **_address("author", author),
+        "targetSentTimestamp": target,
+        "optionIndexes": list(options),
+        "voteCount": count,
+    }
+    return {"pollVote": record}
+
+
 def poll_terminate(target):
     """JsonPollTerminate"""
     return {"pollTerminate": {"targetSentTimestamp": target}}

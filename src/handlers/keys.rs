@@ -417,9 +417,12 @@ pub fn handle_poll_vote_key(app: &mut App, code: KeyCode) -> Option<SendRequest>
                 .map(|(i, _)| i as i64)
                 .collect();
             if selected.is_empty() {
+                app.status_message = "Pick an option with Space first".to_string();
                 return None;
             }
             let pending = app.poll_vote.pending.take()?;
+            // An unchanged vote is sent too: the ones cast before v1.18.1
+            // never reached anyone, and voting again is how to send them.
             act_on_opened(app, |app| Some(cast_poll_vote(app, pending, selected)))
         }
         KeyCode::Esc => {
@@ -429,6 +432,16 @@ pub fn handle_poll_vote_key(app: &mut App, code: KeyCode) -> Option<SendRequest>
         }
         _ => None,
     }
+}
+
+/// The options our vote on a poll stands for, in order. Empty if we haven't
+/// voted.
+pub(crate) fn voted_options(app: &App, conv_id: &str, poll_timestamp: i64) -> Vec<i64> {
+    let vote = super::signal::own_poll_vote(app, conv_id, poll_timestamp);
+    let mut options = vote.map_or_else(Vec::new, |v| v.option_indexes);
+    options.sort_unstable();
+    options.dedup();
+    options
 }
 
 /// Show our vote at once and build its request, which undoes it if it fails

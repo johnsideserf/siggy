@@ -191,7 +191,7 @@ counts and percentages.
 
 Press Enter on a poll message in Normal mode and choose Vote. Select options
 with Space, then press Enter to vote. Vote again to change your choice; the
-list always opens with nothing ticked. Your votes sync across devices. If a
+list opens with your current vote ticked. Your votes sync across devices. If a
 vote can't be sent, siggy puts your previous one back and says so in the
 status bar.
 
