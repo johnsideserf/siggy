@@ -129,10 +129,11 @@ class Session:
 
     # --- Setup, before start() ---
 
-    def account(self, contacts=(ALICE, BOB, CAROL), groups=(CLUB,), strangers=(), profile=None):
+    def account(self, contacts=(ALICE, BOB, CAROL), groups=(CLUB,), strangers=(), profile=None, version=None):
         """Replace the default account state behind the fake."""
         state = new_state(ME, contacts, groups, strangers)
         state["profile"].update(profile or {})
+        state["version"] = version or state["version"]
         stored = {"account": state, "rules": [], "exit_on_start": None, "inbox_read": 0}
         self._write(os.path.join(self.fake_dir, "state.json"), json.dumps(stored))
 

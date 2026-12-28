@@ -477,3 +477,18 @@ def signal_cli_keeps_dying(t):
     t.sees("● connected")
     first, second, third = _start_gaps(t)
     assert first < 2 <= second < 4 <= third, (first, second, third)
+
+
+def outdated_signal_cli(t):
+    """An old signal-cli connects as usual, so siggy says that it is outdated."""
+    t.account(version="0.14.0")
+    t.start()
+    t.sees_line("● connected", "signal-cli 0.14.0 is outdated: update it to 0.14.5 or newer")
+
+
+def current_signal_cli(t):
+    """A recent signal-cli isn't warned about."""
+    t.start()
+    t.eventually(lambda: t.rpc("reply", "version"), "siggy asks for the version")
+    t.open_chat(CLUB)
+    assert "outdated" not in t.pane()

@@ -121,6 +121,10 @@ pub fn parse_rpc_result(
                 .collect();
             Some(SignalEvent::ContactList(contacts))
         }
+        "version" => {
+            let version = str_field(result, "version")?.to_string();
+            Some(SignalEvent::EngineVersion(version))
+        }
         OWN_PROFILE => {
             let profile = result.get(0)?.get("profile")?;
             let fields = ["givenName", "familyName", "about", "aboutEmoji"]

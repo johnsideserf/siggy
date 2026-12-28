@@ -333,6 +333,7 @@ COMMANDS = {
         + optional("flag", "all-recipients", "blocked", "detailed", "internal"),
     ),
     "listGroups": Command("ListGroupsCommand", optional("strings", "group-id") + optional("flag", "detailed")),
+    "version": Command("VersionCommand"),
     "listIdentities": Command("ListIdentitiesCommand", optional("string", "number")),
     "getUserStatus": Command("GetUserStatusCommand", optional("strings", "recipient", "username"), offline="io"),
 }
