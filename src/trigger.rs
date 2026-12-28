@@ -126,6 +126,33 @@ struct RuleToml {
     strangers: bool,
 }
 
+impl Rule {
+    /// Its sender, chat and text are what the rule asks for.
+    fn applies(&self, ctx: &MessageContext<'_>, body_lower: &str) -> bool {
+        let from = self
+            .from
+            .as_deref()
+            .is_none_or(|from| from == ctx.sender_id);
+        let conversation = self
+            .conversation
+            .as_deref()
+            .is_none_or(|conv| conv == ctx.conv_id || conv == ctx.conv_name);
+        from && conversation
+            && match self.match_mode {
+                MatchMode::Substring => body_lower.contains(&self.match_text),
+                MatchMode::Exact => body_lower.trim() == self.match_text,
+                MatchMode::Prefix => body_lower.starts_with(&self.match_text),
+            }
+    }
+
+    /// The rule also answers this chat if it isn't accepted. A rule that
+    /// names the person or chat means them. A chat's name doesn't count: a
+    /// stranger's is the one they chose.
+    fn means_strangers(&self, ctx: &MessageContext<'_>) -> bool {
+        self.strangers || self.from.is_some() || self.conversation.as_deref() == Some(ctx.conv_id)
+    }
+}
+
 impl TriggerEngine {
     /// The path rules are loaded from: `<config dir>/siggy/triggers.toml`.
     pub fn rules_path() -> Option<std::path::PathBuf> {
@@ -231,44 +258,34 @@ impl TriggerEngine {
         self.rules.len()
     }
 
+    /// Whether what [`Self::evaluate`] does depends on the chat being
+    /// accepted: a rule applies, and doesn't mean strangers.
+    pub fn acceptance_matters(&self, ctx: &MessageContext<'_>) -> bool {
+        let body_lower = ctx.body.to_lowercase();
+        self.may_fire(ctx)
+            && self
+                .rules
+                .iter()
+                .any(|rule| rule.applies(ctx, &body_lower) && !rule.means_strangers(ctx))
+    }
+
+    /// The safety rails that no rule can lift.
+    fn may_fire(&self, ctx: &MessageContext<'_>) -> bool {
+        !ctx.is_outgoing && !ctx.body.is_empty() && ctx.timestamp_ms >= self.armed_since_ms
+    }
+
     /// Evaluate an incoming message against every rule, applying the safety
     /// rails, and return the actions the host must execute. `now` is passed
     /// in (rather than read from the clock) so rate limiting is testable.
     pub fn evaluate(&mut self, ctx: &MessageContext<'_>, now: Instant) -> Vec<TriggerAction> {
         let mut actions = Vec::new();
-        if self.rules.is_empty()
-            || ctx.is_outgoing
-            || ctx.body.is_empty()
-            || ctx.timestamp_ms < self.armed_since_ms
-        {
+        if !self.may_fire(ctx) {
             return actions;
         }
         let body_lower = ctx.body.to_lowercase();
 
         for (i, rule) in self.rules.iter().enumerate() {
-            if let Some(from) = &rule.from
-                && from != ctx.sender_id
-            {
-                continue;
-            }
-            if let Some(conv) = &rule.conversation
-                && conv != ctx.conv_id
-                && conv != ctx.conv_name
-            {
-                continue;
-            }
-            // A rule that names this person or chat means them. A chat's name
-            // doesn't count: a stranger's is the one they chose.
-            let named = rule.from.is_some() || rule.conversation.as_deref() == Some(ctx.conv_id);
-            if !(ctx.accepted || rule.strangers || named) {
-                continue;
-            }
-            let matched = match rule.match_mode {
-                MatchMode::Substring => body_lower.contains(&rule.match_text),
-                MatchMode::Exact => body_lower.trim() == rule.match_text,
-                MatchMode::Prefix => body_lower.starts_with(&rule.match_text),
-            };
-            if !matched {
+            if !rule.applies(ctx, &body_lower) || !(ctx.accepted || rule.means_strangers(ctx)) {
                 continue;
             }
             // Cooldown per (rule, conversation): the loop-guard against two
