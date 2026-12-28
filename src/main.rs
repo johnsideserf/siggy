@@ -332,14 +332,29 @@ async fn run_watch(config: &Config) -> Result<()> {
     watch(&mut client, &mut engine).await
 }
 
-/// The loop of [`run_watch`]. A message from someone who isn't known to be a
-/// contact waits for a fresh contact list, as rules only fire for strangers
-/// if they say so (#945). A group counts as accepted: nothing here tells.
+/// How long `--watch` waits for the contact list.
+const CONTACTS_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The loop of [`run_watch`]. Rules only fire for strangers if they say so
+/// (#945). If that matters for a message, and its sender isn't known to be a
+/// contact, it waits for a fresh contact list. Without one, they count as a
+/// stranger. A group counts as accepted: nothing here tells.
 async fn watch<H: Headless>(client: &mut H, engine: &mut trigger::TriggerEngine) -> Result<()> {
     let mut contacts = std::collections::HashSet::new();
-    let mut waiting = Vec::new();
+    let mut waiting: Vec<signal::types::SignalMessage> = Vec::new();
+    let mut deadline = tokio::time::Instant::now();
     loop {
-        match client.next_event().await {
+        let event = if waiting.is_empty() {
+            client.next_event().await
+        } else {
+            match tokio::time::timeout_at(deadline, client.next_event()).await {
+                Ok(event) => event,
+                Err(_) => Some(signal::types::SignalEvent::Error(
+                    "listContacts: no answer".to_string(),
+                )),
+            }
+        };
+        match event {
             Some(
                 signal::types::SignalEvent::MessageReceived(msg)
                 | signal::types::SignalEvent::PollCreated { message: msg, .. },
@@ -347,13 +362,21 @@ async fn watch<H: Headless>(client: &mut H, engine: &mut trigger::TriggerEngine)
                 let known = msg.is_outgoing
                     || msg.group_id.is_some()
                     || contacts.contains(&msg.source)
-                    || msg.body.as_deref().is_none_or(str::is_empty);
+                    || !with_trigger_context(&msg, false, |ctx| engine.acceptance_matters(ctx));
                 if known {
+                    // Unless acceptance doesn't matter, they are accepted.
                     fire_triggers(client, engine, &msg, true).await;
                     continue;
                 }
+                if !waiting.is_empty() {
+                    waiting.push(msg); // the list is on its way
+                    continue;
+                }
                 match client.request_contacts().await {
-                    Ok(true) => waiting.push(msg),
+                    Ok(true) => {
+                        deadline = tokio::time::Instant::now() + CONTACTS_TIMEOUT;
+                        waiting.push(msg);
+                    }
                     Ok(false) => fire_triggers(client, engine, &msg, true).await,
                     Err(e) => {
                         eprintln!("can't read the contacts: {e}");
@@ -372,6 +395,14 @@ async fn watch<H: Headless>(client: &mut H, engine: &mut trigger::TriggerEngine)
                     fire_triggers(client, engine, &msg, accepted).await;
                 }
             }
+            Some(signal::types::SignalEvent::Error(e))
+                if !waiting.is_empty() && e.starts_with("listContacts:") =>
+            {
+                eprintln!("can't read the contacts, so new senders count as strangers: {e}");
+                for msg in std::mem::take(&mut waiting) {
+                    fire_triggers(client, engine, &msg, false).await;
+                }
+            }
             None => break,
             Some(_) => {}
         }
@@ -382,6 +413,30 @@ async fn watch<H: Headless>(client: &mut H, engine: &mut trigger::TriggerEngine)
     }
 }
 
+/// What the rules see of a message.
+fn with_trigger_context<T>(
+    msg: &signal::types::SignalMessage,
+    accepted: bool,
+    f: impl FnOnce(&trigger::MessageContext<'_>) -> T,
+) -> T {
+    let conv_id = msg.group_id.as_deref().unwrap_or(&msg.source);
+    let sender_name = msg
+        .source_name
+        .as_deref()
+        .and_then(|name| person_name::shown_name(name, &msg.source));
+    f(&trigger::MessageContext {
+        body: msg.body.as_deref().unwrap_or_default(),
+        sender_id: &msg.source,
+        sender_name: sender_name.as_deref(),
+        conv_id,
+        conv_name: msg.group_name.as_deref().unwrap_or(conv_id),
+        is_group: msg.group_id.is_some(),
+        is_outgoing: msg.is_outgoing,
+        accepted,
+        timestamp_ms: msg.timestamp.timestamp_millis(),
+    })
+}
+
 /// Run the rules on a message and do what they say, with one line per action.
 async fn fire_triggers<H: Headless>(
     client: &mut H,
@@ -390,26 +445,8 @@ async fn fire_triggers<H: Headless>(
     accepted: bool,
 ) {
     use std::io::Write;
-    let Some(body) = msg.body.as_deref().filter(|b| !b.is_empty()) else {
-        return;
-    };
-    let conv_id = msg.group_id.clone().unwrap_or_else(|| msg.source.clone());
-    let sender_name = msg
-        .source_name
-        .as_deref()
-        .and_then(|name| person_name::shown_name(name, &msg.source));
-    let ctx = trigger::MessageContext {
-        body,
-        sender_id: &msg.source,
-        sender_name: sender_name.as_deref(),
-        conv_id: &conv_id,
-        conv_name: msg.group_name.as_deref().unwrap_or(&conv_id),
-        is_group: msg.group_id.is_some(),
-        is_outgoing: msg.is_outgoing,
-        accepted,
-        timestamp_ms: msg.timestamp.timestamp_millis(),
-    };
-    for action in engine.evaluate(&ctx, Instant::now()) {
+    let actions = with_trigger_context(msg, accepted, |ctx| engine.evaluate(ctx, Instant::now()));
+    for action in actions {
         let now_ms = chrono::Utc::now().timestamp_millis();
         match action {
             trigger::TriggerAction::Reply {
@@ -2309,10 +2346,12 @@ mod tests {
             };
             SignalEvent::ContactList(ids.iter().map(contact).collect())
         };
-        for (extra, expected) in [
-            ("", vec!["club", "+1", "u-2", "+3"]),
-            ("strangers = true", vec!["club", "+1", "u-2", "+9", "+3"]),
-            ("from = \"+9\"", vec!["+9"]),
+        for (extra, expected, requests) in [
+            ("", vec!["club", "+1", "u-2", "+3"], 2),
+            // Whether they are contacts doesn't matter here.
+            ("strangers = true", vec!["club", "+1", "u-2", "+9", "+3"], 0),
+            ("from = \"+9\"", vec!["+9"], 0),
+            ("match_mode = \"exact\"\nfrom = \"+8\"", vec![], 0),
         ] {
             let mut client = ScriptedEngine::new(vec![
                 ping("+9", Some("club")),
@@ -2331,8 +2370,46 @@ mod tests {
                 answered.retain(|to| *to != "club");
             }
             assert_eq!(answered, expected, "{extra}");
-            assert_eq!(client.contact_requests, 4);
+            assert_eq!(client.contact_requests, requests, "{extra}");
         }
+    }
+
+    /// Without a contact list, a message isn't dropped: its sender counts as
+    /// a stranger, and the next one asks again.
+    #[tokio::test]
+    async fn watch_goes_on_when_the_contacts_cannot_be_read() {
+        let rules = "[[trigger]]\nmatch = \"ping\"\nreply = \"contacts only\"\n\
+                     [[trigger]]\nmatch = \"ping\"\nreply = \"anyone\"\nstrangers = true";
+        let mut engine = trigger::TriggerEngine::from_toml_str(rules, 0);
+        let mut client = ScriptedEngine::new(vec![
+            ping("+1", None),
+            SignalEvent::Error("sendTyping: unrelated".to_string()),
+            ping("+2", None),
+            SignalEvent::Error("listContacts: failed".to_string()),
+            ping("+3", None),
+            SignalEvent::ContactList(vec![signal::types::Contact {
+                number: Some("+3".to_string()),
+                uuid: None,
+                name: None,
+                username: None,
+            }]),
+        ]);
+        watch(&mut client, &mut engine).await.unwrap();
+        let sent: Vec<_> = client
+            .sent
+            .iter()
+            .map(|(to, text, _)| (to.as_str(), text.as_str()))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                ("+1", "anyone"),
+                ("+2", "anyone"),
+                ("+3", "contacts only"),
+                ("+3", "anyone")
+            ]
+        );
+        assert_eq!(client.contact_requests, 2);
     }
 
     #[tokio::test]
