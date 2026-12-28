@@ -59,6 +59,43 @@ def read_receipt(t):
     t.delivered("sendReceipt", type="read", targetTimestamp=[received])
 
 
+def read_receipt_in_a_chat_read_before(t):
+    """A new message in a chat that was all read before gets a receipt too."""
+    t.start()
+    first = t.timestamp()
+    t.receive(message(ALICE, first, "first"))
+    t.stored([("first",)], "SELECT body FROM messages")
+    t.open_chat(ALICE)
+    t.delivered("sendReceipt", type="read", targetTimestamp=[first])
+    t.open_chat(BOB)
+    second = t.timestamp()
+    t.receive(message(ALICE, second, "second"))
+    t.stored([("first",), ("second",)], "SELECT body FROM messages ORDER BY timestamp_ms")
+    t.open_chat(ALICE)
+    t.delivered("sendReceipt", type="read", targetTimestamp=[second])
+    t.sees("new messages")
+
+
+def read_receipt_after_a_forward(t):
+    """A message is still unread after we forward one to its chat and restart."""
+    t.start()
+    received = t.timestamp()
+    t.receive(message(BOB, received, "read me"))
+    t.stored([("read me",)], "SELECT body FROM messages")
+    t.open_chat(ALICE)
+    t.receive(message(ALICE, t.timestamp(), "pass it on"))
+    t.sees("pass it on")
+    t.normal_mode()
+    t.press("f")
+    t.sees("Forward to")
+    t.type("Bob")
+    t.press("Enter")
+    t.delivered("send", recipient=[BOB.number])
+    t.restart()
+    t.open_chat(BOB)
+    t.delivered("sendReceipt", type="read", targetTimestamp=[received])
+
+
 def read_receipt_without_number(t):
     """The same for a sender known only by uuid."""
     t.start()

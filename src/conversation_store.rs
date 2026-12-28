@@ -608,6 +608,11 @@ impl DisplayMessage {
             || (self.sender_id.is_empty() && !self.is_system && self.sender == OUTGOING_SENDER)
     }
 
+    /// A message from someone else, as `UNREAD_ROW_SQL` counts them.
+    pub fn counts_as_unread(&self) -> bool {
+        !self.is_system && !self.is_outgoing()
+    }
+
     /// A group message whose envelope named no sender (#896 follow-up): an
     /// empty `sender_id` under the [`UNKNOWN_SENDER`] placeholder, or a row
     /// stored before #904 under [`PRE_904_UNKNOWN_SENDER_ID`]

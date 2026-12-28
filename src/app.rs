@@ -183,6 +183,7 @@ impl App {
         let expiration_start_ms = msg.expiration_start_ms;
         let style_ranges = msg.style_ranges.clone();
         let is_attachment = msg.is_attachment;
+        let counts_as_unread = msg.counts_as_unread();
 
         if !self.store.conversations.contains_key(conv_id) {
             return None;
@@ -260,9 +261,11 @@ impl App {
             db_warn(self.db.set_archived(conv_id, false), "set_archived");
         }
 
-        // Bump the read marker when the message lands before it.
+        // Bump the read marker when the message lands before it. At the
+        // marker, a message from someone else is the first unread one: when
+        // everything is read, that is where the next one lands.
         if let Some(read_idx) = self.store.last_read_index.get_mut(conv_id)
-            && insert_idx <= *read_idx
+            && (insert_idx < *read_idx || (insert_idx == *read_idx && !counts_as_unread))
         {
             *read_idx += 1;
         }
@@ -2554,7 +2557,17 @@ impl App {
         for mut conv in conv_data {
             let id = conv.id.clone();
             let msg_count = conv.messages.len();
-            let unread = conv.unread;
+            // The first unread message. Our own can come after it, e.g. one
+            // we forwarded to this chat without opening it.
+            let read_index = match conv.unread.checked_sub(1) {
+                None => msg_count,
+                Some(earlier) => {
+                    let mut unread = (0..msg_count)
+                        .rev()
+                        .filter(|&i| conv.messages[i].counts_as_unread());
+                    unread.nth(earlier).unwrap_or(0)
+                }
+            };
 
             // Demote stale Sending messages to Failed. A row stuck in Sending
             // means no SendTimestamp ever confirmed it: the app exited before
@@ -2579,9 +2592,7 @@ impl App {
                 self.store.has_more_messages.insert(id.clone());
             }
             self.store.conversations.insert(id.clone(), conv);
-            // Derive last_read_index from unread count
             if msg_count > 0 {
-                let read_index = msg_count.saturating_sub(unread);
                 self.store.last_read_index.insert(id, read_index);
             }
         }
