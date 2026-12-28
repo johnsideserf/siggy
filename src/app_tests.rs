@@ -3832,6 +3832,16 @@ fn emoji_shortcode_keeps_text_after_cursor(mut app: App) {
     assert_eq!(app.input.buffer, "hi 😂y there");
 }
 
+#[rstest]
+fn emoji_popup_stays_closed_inside_a_finished_shortcode(mut app: App) {
+    app.input.buffer = "x :heart: y".to_string();
+    for cursor in ["x :he".len(), "x :heart".len()] {
+        app.input.cursor = cursor;
+        app.update_autocomplete();
+        assert!(!app.is_overlay(OverlayKind::Autocomplete));
+    }
+}
+
 /// Enter inserts from the popup, so a smiley must not open it.
 #[rstest]
 #[case::smiley("nice :DD", None)]

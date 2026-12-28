@@ -3777,10 +3777,14 @@ impl App {
         if after.chars().count() < 2 {
             return None;
         }
-        if !after
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '+')
-        {
+        // Inside a finished `:shortcode:`, which is replaced on sending.
+        // Completing it here would leave its closing colon behind.
+        let is_code_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+');
+        let rest = self.input.buffer[self.input.cursor..].trim_start_matches(is_code_char);
+        if rest.starts_with(':') {
+            return None;
+        }
+        if !after.chars().all(is_code_char) {
             return None;
         }
         Some(colon_pos)
