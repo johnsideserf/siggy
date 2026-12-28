@@ -1383,9 +1383,12 @@ mod tests {
         app.scroll.focused_index = app.store.conversations[conv_id].find_msg_idx(POLL_912);
         let menu = app.execute_action_by_hint(crate::app::ActionMenuHint::Vote);
         assert!(menu.is_none());
-        for &option in options {
-            app.poll_vote.index = option;
-            app.handle_poll_vote_key(KeyCode::Char(' '));
+        // The menu opens with our current vote ticked.
+        for option in 0..app.poll_vote.selections.len() {
+            if app.poll_vote.selections[option] != options.contains(&option) {
+                app.poll_vote.index = option;
+                app.handle_poll_vote_key(KeyCode::Char(' '));
+            }
         }
         app.handle_poll_vote_key(KeyCode::Enter)
     }

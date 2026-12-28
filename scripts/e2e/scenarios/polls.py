@@ -1,6 +1,6 @@
 """Polls."""
 
-from records import ALICE, BOB, CAROL, CLUB, message, phone_sent, poll_create, poll_terminate
+from records import ALICE, BOB, CAROL, CLUB, message, phone_sent, poll_create, poll_terminate, poll_vote
 
 
 def create_poll(t):
@@ -82,12 +82,49 @@ def vote_in_poll(t):
 
 def _vote(t, *keys):
     """Vote on the selected poll; `keys` move and tick in the overlay."""
+    _open_vote_menu(t)
+    t.press(*keys)
+    t.press("Enter")
+
+
+def vote_menu_shows_my_vote(t):
+    """The vote menu opens with my current vote ticked, also one from my phone."""
+    t.start()
+    t.open_chat(CLUB)
+    asked = t.timestamp()
+    t.receive(message(ALICE, asked, group=CLUB, **poll_create("Pizza night?", "Friday", "Saturday", multiple=False)))
+    t.sees("Pizza night?", "Friday", "Saturday")
+    t.normal_mode()
+    _open_vote_menu(t)
+    t.sees("[ ] Friday", "[ ] Saturday")
+    t.press("Enter")
+    t.sees("Pick an option with Space first", "[ ] Friday")
+    t.press("j", "Space")
+    t.press("Enter")
+    t.delivered("sendPollVote", pollTimestamp=asked, option=[1], voteCount=1)
+
+    t.restart()
+    t.open_chat(CLUB)
+    t.normal_mode()
+    _open_vote_menu(t)
+    t.sees("[ ] Friday", "[x] Saturday")
+    # The same vote can be sent again: before v1.18.1 none reached anyone.
+    t.press("Enter")
+    t.delivered("sendPollVote", pollTimestamp=asked, option=[1], voteCount=2)
+
+    _vote(t, "Space")
+    t.delivered("sendPollVote", pollTimestamp=asked, option=[0], voteCount=3)
+    t.receive(phone_sent(CLUB, t.timestamp(), **poll_vote(ALICE, asked, [1], 4)))
+    t.stored([("[1]",)], "SELECT option_indexes FROM poll_votes WHERE poll_timestamp = ?", asked)
+    _open_vote_menu(t)
+    t.sees("[ ] Friday", "[x] Saturday")
+
+
+def _open_vote_menu(t):
     t.press("Enter")
     t.sees("Actions", "Vote")
     t.press("v")
     t.no_longer_sees("Actions")
-    t.press(*keys)
-    t.press("Enter")
 
 
 def vote_while_signal_cli_is_down(t):
