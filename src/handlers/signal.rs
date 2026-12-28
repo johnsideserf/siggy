@@ -281,6 +281,12 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
         SignalEvent::ProfileNames(entries) => handle_profile_names(app, entries),
         SignalEvent::GroupList(groups) => handle_group_list(app, groups),
         SignalEvent::IdentityList(identities) => handle_identity_list(app, identities),
+        SignalEvent::EngineVersion(version) => {
+            crate::debug_log::logf(format_args!("signal-cli version {version}"));
+            if let Some(warning) = crate::engine_version::warning(&version) {
+                app.status_message = warning;
+            }
+        }
         SignalEvent::UserStatusList(statuses) => handle_user_status_list(app, statuses),
         SignalEvent::Error(ref err) => {
             crate::debug_log::logf(format_args!("signal event error: {err}"));

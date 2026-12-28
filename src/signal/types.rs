@@ -381,6 +381,8 @@ pub enum SignalEvent {
     ProfileNames(Vec<ProfileNameEntry>),
     GroupList(Vec<Group>),
     IdentityList(Vec<IdentityInfo>),
+    /// The version signal-cli says it is.
+    EngineVersion(String),
     /// getUserStatus response: registration status per queried recipient,
     /// used for username → uuid resolution (#612).
     UserStatusList(Vec<UserStatus>),
@@ -532,6 +534,7 @@ impl SignalEvent {
             Self::ProfileNames(names) => format!("ProfileNames(count={})", names.len()),
             Self::GroupList(groups) => format!("GroupList(count={})", groups.len()),
             Self::IdentityList(ids) => format!("IdentityList(count={})", ids.len()),
+            Self::EngineVersion(version) => format!("EngineVersion({version})"),
             Self::UserStatusList(statuses) => {
                 format!("UserStatusList(count={})", statuses.len())
             }

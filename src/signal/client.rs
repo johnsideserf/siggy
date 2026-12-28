@@ -411,6 +411,12 @@ impl SignalClient {
         .await
     }
 
+    /// Ask signal-cli for its version ([`SignalEvent::EngineVersion`]).
+    pub async fn version(&self) -> Result<()> {
+        self.send_rpc("version", serde_json::json!({})).await?;
+        Ok(())
+    }
+
     pub async fn list_identities(&self) -> Result<()> {
         self.send_rpc(
             "listIdentities",

@@ -54,6 +54,19 @@ the install script uses the native signal-cli build which does not require Java.
    signal-cli -a +15551234567 receive
    ```
 
+## Status bar says "signal-cli is outdated"
+
+**Symptom:** after starting, the status bar says that your signal-cli is
+outdated. siggy still shows `connected`, but messages, votes or edits can go
+missing.
+
+**Why:** Signal changes its servers from time to time, and old versions of
+signal-cli stop working properly without reporting an error.
+
+**Fix:** update signal-cli the way you installed it (with Homebrew:
+`brew upgrade signal-cli`), then restart siggy. `siggy --check` shows the
+installed version and the same warning.
+
 ## Status bar says "reconnecting" or "signal-cli stopped"
 
 **Symptom:** the status bar shows `error:` with a reason and

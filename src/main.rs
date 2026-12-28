@@ -29,6 +29,7 @@ mod db;
 mod debug_log;
 mod demo;
 mod domain;
+mod engine_version;
 mod export;
 mod fs_migrate;
 mod handlers;
@@ -423,6 +424,7 @@ async fn run_check(config: &Config, resolved_config_path: &std::path::Path) -> i
             "(not set)"
         }
     );
+    let outdated = found.then(|| engine_version::warning(&location)).flatten();
     println!(
         "signal-cli:   {}",
         if found {
@@ -453,6 +455,9 @@ async fn run_check(config: &Config, resolved_config_path: &std::path::Path) -> i
         "status:       {}",
         if exit_code == 0 { "ready" } else { "not ready" }
     );
+    if let Some(outdated) = outdated {
+        eprintln!("{outdated}");
+    }
     if let Some(hint) = hint {
         eprintln!("{hint}");
     }

@@ -48,6 +48,7 @@ def new_state(me, contacts, groups, strangers=(), unsynced=()):
 
     everyone = {me, *contacts, *strangers, *unsynced, *(m for g in groups for m in g.members)}
     return {
+        "version": "0.14.10",
         "me": me.uuid,
         "people": {p.uuid: person(p) for p in everyone},
         "contacts": {p.uuid: {"blocked": False, "expiration": 0} for p in contacts},
@@ -261,6 +262,9 @@ class Account:
 
     def _listIdentities(self, p):
         return []
+
+    def _version(self, p):
+        return {"version": self.state["version"]}
 
     def _getUserStatus(self, p):
         """GetUserStatusCommand.JsonUserStatus; number and username are NON_NULL."""

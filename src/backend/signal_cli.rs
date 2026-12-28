@@ -753,6 +753,7 @@ impl Backend for SignalCliBackend<'_> {
         self.list_groups_at(Instant::now()).await;
         app.startup_status = "Loading identities...".to_string();
         let _ = self.client.list_identities().await;
+        let _ = self.client.version().await;
     }
 
     fn drain_events(&mut self, app: &mut App) -> bool {
