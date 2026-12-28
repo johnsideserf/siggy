@@ -24,7 +24,7 @@ use crate::db::RowAuthor;
 use crate::domain::{
     EmojiPickerAction, EmojiPickerSource, MessageTarget, PaletteItem, PollVotePending, Undo,
 };
-use crate::handlers::input::{outgoing_attachment_prefix, outgoing_caption};
+use crate::handlers::input::{outgoing_attachment_prefix, outgoing_caption, send_plain};
 use crate::input::{next_char_pos, prev_char_pos};
 use crate::keybindings::{self, BindingMode, KeyAction};
 use crate::list_overlay::{ListKeyAction, classify_list_key};
@@ -2194,31 +2194,12 @@ pub fn handle_forward_key(app: &mut App, code: KeyCode) -> Option<SendRequest> {
     match action {
         ListKeyAction::Select => {
             if let Some((conv_id, name)) = app.forward.filtered.get(app.forward.index).cloned() {
-                let is_group = app
-                    .store
-                    .conversations
-                    .get(&conv_id)
-                    .map(|c| c.is_group)
-                    .unwrap_or(false);
                 return act_on_opened(app, |app| {
                     let (text, attachment) = forward_selected(app)?;
                     let body = format!("[Forwarded]\n{text}").trim_end().to_string();
-                    let local_ts_ms = chrono::Utc::now().timestamp_millis();
+                    let request = send_plain(app, conv_id, body, attachment)?;
                     app.status_message = format!("Forwarded to {name}");
-                    app.store.move_conversation_to_top(&conv_id);
-                    Some(SendRequest::Message {
-                        recipient: conv_id,
-                        body,
-                        is_group,
-                        local_ts_ms,
-                        mentions: Vec::new(),
-                        text_styles: Vec::new(),
-                        attachment,
-                        preview: None,
-                        quote_timestamp: None,
-                        quote_author: None,
-                        quote_body: None,
-                    })
+                    Some(request)
                 });
             }
         }
