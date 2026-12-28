@@ -13,24 +13,36 @@
 //! `SendFailed` - and a timed-out future is deliberately NOT dropped: a
 //! late `Ok` still emits `SendTimestamp`, which upgrades the message
 //! Failed → Sent through the dedicated status route (the #486 lesson).
+//!
+//! U16 adds the silent sends: typing indicators (serialized through one
+//! queue so a STOP never overtakes its START) and read receipts. None is
+//! tracked; the outcome only reaches the debug log (`drive_silent`).
+//! Delivery receipts are not sent from here: presage sends them itself
+//! from its receive loop (#777). U16 PR B adds the
+//! 1:1 disappearing-timer change (fire-and-forget like reactions, failures
+//! reported) and stamps edits with the thread's stored timer, which
+//! presage leaves off EditMessages.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use presage::libsignal_service::content::DataMessage;
+use presage::libsignal_service::content::{ContentBody, DataMessage};
 use presage::libsignal_service::prelude::{Uuid, phonenumber};
 use presage::libsignal_service::proto;
 use presage::libsignal_service::protocol::{Aci, ServiceId};
+use presage::libsignal_service::sender::AttachmentSpec;
 use presage::libsignal_service::zkgroup::GroupMasterKeyBytes;
 use presage::manager::{Manager, Registered};
 use presage::model::identity::OnNewIdentity;
-use presage::store::ContentsStore;
+use presage::store::{ContentsStore, Thread};
 use presage_store_sqlite::SqliteStore;
 use tokio::sync::mpsc;
 
 use crate::debug_log;
 use crate::signal::types::{SendToken, SignalEvent, UserStatus};
 
+use super::outgoing::{self, RichBody, WireRich};
 use super::supervisor::EngineEvent;
 
 /// KTD-4: native has no eventually-answering RPC peer; a hung websocket
@@ -38,7 +50,7 @@ use super::supervisor::EngineEvent;
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The adapter → engine send vocabulary (U12: 1:1 messages and username
-/// resolution; U13 adds group sends; attachments U14, rich bodies U15).
+/// resolution; U13 adds group sends; U14 attachments; U15 rich bodies).
 pub enum SendCommand {
     Message {
         token: SendToken,
@@ -47,6 +59,11 @@ pub enum SendCommand {
         body: String,
         /// Wire timestamp, already uniqueness-adjusted by the adapter.
         timestamp_ms: u64,
+        /// File to upload and link into the DataMessage; the body doubles
+        /// as its caption (U14).
+        attachment: Option<PathBuf>,
+        /// Mentions, styles, quote and link preview (U15).
+        rich: RichBody,
     },
     GroupMessage {
         token: SendToken,
@@ -56,10 +73,177 @@ pub enum SendCommand {
         body: String,
         /// Wire timestamp, already uniqueness-adjusted by the adapter.
         timestamp_ms: u64,
+        /// File to upload and link into the DataMessage; the body doubles
+        /// as its caption (U14).
+        attachment: Option<PathBuf>,
+        /// Mentions, styles, quote and link preview (U15).
+        rich: RichBody,
     },
     ResolveUsername {
         username: String,
     },
+    /// Emoji reaction or its removal, 1:1 or group (U15).
+    Reaction(OutgoingReaction),
+    /// Edit of an own message, 1:1 or group (U15).
+    Edit(OutgoingEdit),
+    /// Remote delete ("delete for everyone") of an own message (U15).
+    RemoteDelete(OutgoingDelete),
+    /// Typing START/STOP, 1:1 or group (U16). Sent one at a time through
+    /// the typing queue so a STOP never overtakes its START.
+    Typing(OutgoingTyping),
+    /// Read receipt for one sender's messages (U16), queued by the app only
+    /// when `send_read_receipts` is on.
+    ReadReceipt {
+        /// The messages' author: conversation key (E.164 or ACI uuid).
+        sender: String,
+        /// Wire timestamps of the messages read.
+        timestamps: Vec<u64>,
+        /// Wire timestamp of the receipt itself, uniqueness-adjusted.
+        timestamp_ms: u64,
+    },
+    /// Read sync to our own devices (#861): which messages were read here,
+    /// so the phone clears them too. Queued by the app whatever
+    /// `send_read_receipts` says (it goes to us, not to the contacts).
+    ReadSync {
+        /// `(author, timestamp)` per message read: the author as a
+        /// conversation key (E.164 or ACI uuid), the message's wire
+        /// timestamp.
+        messages: Vec<(String, u64)>,
+        /// Wire timestamp of the sync itself, uniqueness-adjusted.
+        timestamp_ms: u64,
+    },
+    /// 1:1 disappearing-message timer change (U16). Group timers need a
+    /// GroupChange (group admin) and are gated app-side before this.
+    ExpirationTimer(OutgoingTimer),
+    /// Accept or delete a message request (U16 PR C): a sync message to our
+    /// own devices so the phone mirrors the choice.
+    MessageRequestResponse(OutgoingRequestResponse),
+}
+
+/// The responses siggy offers to a message request: the two signal-cli's
+/// `sendMessageRequestResponse --type` takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestResponse {
+    Accept,
+    Delete,
+}
+
+impl RequestResponse {
+    /// The app's `response_type` string (`"accept"` / `"delete"`).
+    pub fn parse(response_type: &str) -> Option<Self> {
+        match response_type {
+            "accept" => Some(Self::Accept),
+            "delete" => Some(Self::Delete),
+            _ => None,
+        }
+    }
+
+    fn wire(self) -> proto::sync_message::message_request_response::Type {
+        use proto::sync_message::message_request_response::Type;
+        match self {
+            Self::Accept => Type::Accept,
+            Self::Delete => Type::Delete,
+        }
+    }
+}
+
+/// One outgoing message-request response (U16 PR C). Fire-and-forget like
+/// signal-cli's `sendMessageRequestResponse`: the app already accepted or
+/// deleted the conversation locally, nothing is rolled back, and a failure
+/// only reaches the status bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingRequestResponse {
+    /// The requesting peer's conversation key (E.164 or ACI uuid), or with
+    /// `is_group` the base64 group id.
+    pub recipient: String,
+    pub is_group: bool,
+    pub response: RequestResponse,
+    /// Wire timestamp, already uniqueness-adjusted by the adapter.
+    pub timestamp_ms: u64,
+}
+
+/// One outgoing 1:1 timer change (U16). Fire-and-forget like signal-cli's
+/// `updateContact --expiration`: the app already set the local timer and
+/// the DB, nothing is rolled back, and a failure only reaches the status
+/// bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingTimer {
+    /// Conversation key (E.164 or ACI uuid).
+    pub recipient: String,
+    /// New timer in seconds; 0 turns disappearing messages off.
+    pub seconds: u32,
+    /// Wire timestamp, already uniqueness-adjusted by the adapter.
+    pub timestamp_ms: u64,
+}
+
+/// One outgoing typing indicator (U16). Fire-and-forget and silent:
+/// success and failure only reach the debug log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingTyping {
+    /// Conversation key (E.164 or ACI uuid), or with `is_group` the base64
+    /// group id.
+    pub conv_id: String,
+    pub is_group: bool,
+    /// STOPPED rather than STARTED.
+    pub stop: bool,
+    /// Wire timestamp, already uniqueness-adjusted by the adapter.
+    pub timestamp_ms: u64,
+}
+
+/// One outgoing edit as the adapter hands it to the engine (U15). Tracked
+/// by its wire-timestamp token exactly like signal-cli tracks the edit's
+/// `send` RPC id (same `pending.sends` entry, same KTD-4 SendTimestamp /
+/// SendFailed / late-Ok contract as messages).
+#[derive(Debug, Clone)]
+pub struct OutgoingEdit {
+    pub token: SendToken,
+    /// Conversation key (E.164 or ACI uuid), or with `is_group` the base64
+    /// group id.
+    pub recipient: String,
+    pub is_group: bool,
+    /// Wire timestamp of the message being edited: its latest revision's
+    /// (#915).
+    pub target_timestamp: u64,
+    /// Replacement body (composer wire form: mention placeholders, markup
+    /// stripped).
+    pub body: String,
+    /// Mentions, styles and the original quote; edits carry no preview.
+    pub rich: RichBody,
+    /// Wire timestamp of the edit itself, already uniqueness-adjusted.
+    pub timestamp_ms: u64,
+}
+
+/// One outgoing remote delete (U15). Fire-and-forget like signal-cli's
+/// `remoteDelete`: no send token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingDelete {
+    /// Conversation key (E.164 or ACI uuid), or with `is_group` the base64
+    /// group id.
+    pub recipient: String,
+    pub is_group: bool,
+    /// Wire timestamp of the message to delete.
+    pub target_timestamp: u64,
+    /// Wire timestamp of the delete itself, already uniqueness-adjusted.
+    pub timestamp_ms: u64,
+}
+
+/// One outgoing reaction as the adapter hands it to the engine (U15).
+/// Fire-and-forget like signal-cli's `sendReaction`: no send token, so it
+/// never marks any message Sent or Failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingReaction {
+    /// Conversation key (E.164 or ACI uuid), or with `is_group` the base64
+    /// group id.
+    pub conv_id: String,
+    pub is_group: bool,
+    pub emoji: String,
+    /// Conversation key of the reacted-to message's author; the account's
+    /// own number for the user's own messages.
+    pub target_author: String,
+    pub target_timestamp: u64,
+    pub remove: bool,
+    /// Wire timestamp, already uniqueness-adjusted by the adapter (KTD-4).
+    pub timestamp_ms: u64,
 }
 
 /// How a conversation key converts back to a wire identity (the reverse of
@@ -86,6 +270,8 @@ pub(super) async fn run_send_loop(
     event_tx: mpsc::UnboundedSender<EngineEvent>,
 ) {
     let mut manager: Option<Manager<SqliteStore, Registered>> = None;
+    // Started with the first typing command (it needs the Manager).
+    let mut typing_queue: Option<mpsc::UnboundedSender<OutgoingTyping>> = None;
     while let Some(command) = commands.recv().await {
         let Some(manager) = ensure_manager(&mut manager, &store_file, &command, &event_tx).await
         else {
@@ -97,43 +283,263 @@ pub(super) async fn run_send_loop(
                 recipient,
                 body,
                 timestamp_ms,
+                attachment,
+                rich,
             } => {
                 // Per-send Manager clone: sends are independent tasks, and
                 // one stuck 30s timeout must not serialize the rest.
                 let manager = manager.clone();
                 let event_tx = event_tx.clone();
-                tokio::task::spawn_local(send_one(
-                    manager,
-                    token,
-                    recipient,
+                let message = Outgoing {
                     body,
                     timestamp_ms,
-                    event_tx,
-                ));
+                    attachment,
+                    rich,
+                };
+                tokio::task::spawn_local(send_one(manager, token, recipient, message, event_tx));
             }
             SendCommand::GroupMessage {
                 token,
                 group_id,
                 body,
                 timestamp_ms,
+                attachment,
+                rich,
             } => {
                 // Per-send Manager clone: same isolation as 1:1 - one
                 // stuck 30s timeout must not serialize the rest.
                 let manager = manager.clone();
                 let event_tx = event_tx.clone();
-                tokio::task::spawn_local(send_group_one(
-                    manager,
-                    token,
-                    group_id,
+                let message = Outgoing {
                     body,
                     timestamp_ms,
-                    event_tx,
+                    attachment,
+                    rich,
+                };
+                tokio::task::spawn_local(send_group_one(
+                    manager, token, group_id, message, event_tx,
                 ));
             }
             SendCommand::ResolveUsername { username } => {
                 resolve_username(manager, &username, &event_tx).await;
             }
+            SendCommand::Reaction(reaction) => {
+                // Same per-send isolation as messages.
+                let manager = manager.clone();
+                let event_tx = event_tx.clone();
+                tokio::task::spawn_local(send_reaction(manager, reaction, event_tx));
+            }
+            SendCommand::Edit(edit) => {
+                let manager = manager.clone();
+                let event_tx = event_tx.clone();
+                tokio::task::spawn_local(send_edit(manager, edit, event_tx));
+            }
+            SendCommand::RemoteDelete(delete) => {
+                let manager = manager.clone();
+                let event_tx = event_tx.clone();
+                tokio::task::spawn_local(send_delete(manager, delete, event_tx));
+            }
+            SendCommand::Typing(typing) => {
+                let queue = typing_queue.get_or_insert_with(|| {
+                    let (tx, rx) = mpsc::unbounded_channel();
+                    let manager = manager.clone();
+                    tokio::task::spawn_local(run_typing_queue(rx, move |t| {
+                        send_typing(manager.clone(), t)
+                    }));
+                    tx
+                });
+                if queue.send(typing).is_err() {
+                    debug_log::logf(format_args!("native typing: queue gone"));
+                }
+            }
+            SendCommand::ReadReceipt {
+                sender,
+                timestamps,
+                timestamp_ms,
+            } => {
+                let manager = manager.clone();
+                tokio::task::spawn_local(send_read_receipt(
+                    manager,
+                    sender,
+                    timestamps,
+                    timestamp_ms,
+                ));
+            }
+            SendCommand::ReadSync {
+                messages,
+                timestamp_ms,
+            } => {
+                let manager = manager.clone();
+                tokio::task::spawn_local(send_read_sync(manager, messages, timestamp_ms));
+            }
+            SendCommand::ExpirationTimer(timer) => {
+                let manager = manager.clone();
+                let event_tx = event_tx.clone();
+                tokio::task::spawn_local(send_expiration_timer(manager, timer, event_tx));
+            }
+            SendCommand::MessageRequestResponse(response) => {
+                let manager = manager.clone();
+                let event_tx = event_tx.clone();
+                tokio::task::spawn_local(send_request_response(manager, response, event_tx));
+            }
         }
+    }
+}
+
+/// Serialized typing sends (U16): one at a time, in command order, so a
+/// STOP never overtakes the START before it (a per-send task would let a
+/// fast STOP land first and leave the peer showing "typing"). Ends when
+/// the send loop drops the sender.
+pub(super) async fn run_typing_queue<F, Fut>(
+    mut queue: mpsc::UnboundedReceiver<OutgoingTyping>,
+    mut send: F,
+) where
+    F: FnMut(OutgoingTyping) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    while let Some(typing) = queue.recv().await {
+        send(typing).await;
+    }
+}
+
+/// One typing indicator. Silent by agreement: typing failures are
+/// frequent offline and not actionable, so they only reach the debug log.
+async fn send_typing(mut manager: Manager<SqliteStore, Registered>, typing: OutgoingTyping) {
+    let ts = typing.timestamp_ms;
+    if typing.is_group {
+        let Some((master_key, _)) = resolve_group(&manager, &typing.conv_id).await else {
+            debug_log::logf(format_args!("native typing: group not found"));
+            return;
+        };
+        let Some(identifier) = outgoing::group_identifier(&typing.conv_id) else {
+            debug_log::logf(format_args!("native typing: malformed group id"));
+            return;
+        };
+        let message = outgoing::typing_message(typing.stop, ts, Some(identifier));
+        drive_silent(
+            manager.send_message_to_group(&master_key, message, ts),
+            "typing",
+            SEND_TIMEOUT,
+        )
+        .await;
+    } else {
+        let Some(recipient) = resolve_aci(&manager, &typing.conv_id).await else {
+            debug_log::logf(format_args!(
+                "native typing: no wire identity for {}",
+                debug_log::mask_phone(&typing.conv_id)
+            ));
+            return;
+        };
+        if typing_to_self(recipient, manager.registration_data().service_ids.aci) {
+            debug_log::logf(format_args!("native typing: skipped for own account"));
+            return;
+        }
+        let message = outgoing::typing_message(typing.stop, ts, None);
+        drive_silent(
+            manager.send_message(Aci::from(recipient), message, ts),
+            "typing",
+            SEND_TIMEOUT,
+        )
+        .await;
+    }
+}
+
+/// Whether a 1:1 typing indicator would go to our own account (Note to
+/// Self, keyed by own number or own ACI). Skipped: there is no other
+/// recipient device for a non-sync message, so libsignal fails it with
+/// "no messages were encrypted", and official clients never send it.
+pub(super) fn typing_to_self(recipient: Uuid, own_aci: Uuid) -> bool {
+    recipient == own_aci
+}
+
+/// One read receipt, 1:1 to the messages' author (also for group
+/// messages). Failures only reach the debug log, like the signal-cli
+/// adapter's handling of `sendReceipt`.
+async fn send_read_receipt(
+    mut manager: Manager<SqliteStore, Registered>,
+    sender: String,
+    timestamps: Vec<u64>,
+    timestamp_ms: u64,
+) {
+    let Some(recipient) = resolve_recipient(&manager, &sender).await else {
+        debug_log::logf(format_args!(
+            "native read receipt: no wire identity for {}",
+            debug_log::mask_phone(&sender)
+        ));
+        return;
+    };
+    let message = outgoing::read_receipt(timestamps);
+    drive_silent(
+        manager.send_message(recipient, message, timestamp_ms),
+        "read receipt",
+        SEND_TIMEOUT,
+    )
+    .await;
+}
+
+/// One read sync to our own devices (#861), hand-built like the
+/// message-request sync because presage leaves libsignal-service's sync
+/// sender out of reach. Each author resolves to an ACI the way a receipt's
+/// recipient does; one that does not resolve drops only its own entries
+/// (debug log). Silent like receipts: a lost read sync only leaves the
+/// phone's unread badge up. libsignal-service delivers a sync to our own
+/// ACI twice (Phase A §0); marking read is idempotent, so that is harmless.
+async fn send_read_sync(
+    mut manager: Manager<SqliteStore, Registered>,
+    messages: Vec<(String, u64)>,
+    timestamp_ms: u64,
+) {
+    let mut acis: HashMap<String, Option<Uuid>> = HashMap::new();
+    let mut reads = Vec::with_capacity(messages.len());
+    for (author, ts) in messages {
+        if !acis.contains_key(&author) {
+            let aci = resolve_aci(&manager, &author).await;
+            if aci.is_none() {
+                debug_log::logf(format_args!(
+                    "native read sync: no wire identity for {}",
+                    debug_log::mask_phone(&author)
+                ));
+            }
+            acis.insert(author.clone(), aci);
+        }
+        if let Some(Some(aci)) = acis.get(&author) {
+            reads.push((*aci, ts));
+        }
+    }
+    if reads.is_empty() {
+        return;
+    }
+    let own_aci = manager.registration_data().service_ids.aci;
+    let sync = outgoing::read_sync(&reads, outgoing::sync_padding());
+    drive_silent(
+        manager.send_message(
+            Aci::from(own_aci),
+            ContentBody::SynchronizeMessage(sync),
+            timestamp_ms,
+        ),
+        "read sync",
+        SEND_TIMEOUT,
+    )
+    .await;
+}
+
+/// Drive a silent send (typing, receipts): the outcome only reaches the
+/// debug log, and a send hung past `timeout` is dropped - a stale typing
+/// indicator or receipt is worth nothing, and the typing queue must not
+/// wedge behind it. The success value (presage returns the sent Content)
+/// is not needed.
+async fn drive_silent<F, T, E>(send: F, what: &str, timeout: Duration)
+where
+    F: std::future::Future<Output = Result<T, E>>,
+    E: std::fmt::Display,
+{
+    match tokio::time::timeout(timeout, send).await {
+        Ok(Ok(_)) => debug_log::logf(format_args!("native {what} sent")),
+        Ok(Err(e)) => debug_log::logf(format_args!("native {what} failed: {e}")),
+        Err(_) => debug_log::logf(format_args!(
+            "native {what} timed out after {}s",
+            timeout.as_secs()
+        )),
     }
 }
 
@@ -153,12 +559,19 @@ async fn ensure_manager<'a>(
                 debug_log::logf(format_args!("native send: manager load failed: {e}"));
                 match command {
                     SendCommand::Message { token, .. }
-                    | SendCommand::GroupMessage { token, .. } => {
+                    | SendCommand::GroupMessage { token, .. }
+                    | SendCommand::Edit(OutgoingEdit { token, .. }) => {
                         emit(
                             event_tx,
                             SignalEvent::SendFailed {
                                 token: token.clone(),
                             },
+                        );
+                    }
+                    SendCommand::RemoteDelete(_) => {
+                        emit(
+                            event_tx,
+                            SignalEvent::Error(format!("Delete not sent: {e}")),
                         );
                     }
                     SendCommand::ResolveUsername { .. } => {
@@ -167,6 +580,26 @@ async fn ensure_manager<'a>(
                             SignalEvent::Error(format!("Username lookup failed: {e}")),
                         );
                     }
+                    SendCommand::Reaction(_) => {
+                        emit(
+                            event_tx,
+                            SignalEvent::Error(format!("Reaction not sent: {e}")),
+                        );
+                    }
+                    SendCommand::ExpirationTimer(_) => {
+                        emit(
+                            event_tx,
+                            SignalEvent::Error(format!("{EXPIRATION_TIMER} not sent: {e}")),
+                        );
+                    }
+                    SendCommand::MessageRequestResponse(_) => {
+                        not_sent(event_tx, MESSAGE_REQUEST_RESPONSE, &e.to_string());
+                    }
+                    // Silent sends stay silent: the debug line above is
+                    // their only trace.
+                    SendCommand::Typing(_)
+                    | SendCommand::ReadReceipt { .. }
+                    | SendCommand::ReadSync { .. } => {}
                 }
                 return None;
             }
@@ -175,7 +608,9 @@ async fn ensure_manager<'a>(
     slot.as_mut()
 }
 
-async fn load_manager(store_file: &Path) -> anyhow::Result<Manager<SqliteStore, Registered>> {
+pub(super) async fn load_manager(
+    store_file: &Path,
+) -> anyhow::Result<Manager<SqliteStore, Registered>> {
     // Already held via supervisor::spawn; kept so no store open bypasses
     // the single-instance guard (#685).
     super::store::lock_store(store_file)?;
@@ -186,13 +621,107 @@ async fn load_manager(store_file: &Path) -> anyhow::Result<Manager<SqliteStore, 
     Ok(Manager::load_registered(store).await?)
 }
 
+/// Upload spec for an outgoing file. The basename passes the shared
+/// sanitizer (paste temp files and user paths are trusted less than they
+/// look; parity with the receive side costs nothing).
+pub(super) fn attachment_spec(path: &Path, len: usize) -> AttachmentSpec {
+    let content_type = crate::signal::parse::helpers::ext_to_mime(path);
+    let base = path.file_name().and_then(|n| n.to_str());
+    let file_name = Some(crate::signal::parse::helpers::sanitize_attachment_name(
+        base,
+        "outgoing",
+        &content_type,
+    ));
+    AttachmentSpec {
+        content_type,
+        length: len,
+        file_name,
+        preview: None,
+        voice_note: None,
+        borderless: None,
+        width: None,
+        height: None,
+        caption: None,
+        blur_hash: None,
+    }
+}
+
+/// Read + upload one attachment with the KTD-4 timeout; errors surface
+/// as strings so the caller fails the send honestly.
+async fn prepare_attachment(
+    manager: &Manager<SqliteStore, Registered>,
+    path: &Path,
+) -> Result<proto::AttachmentPointer, String> {
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    let spec = attachment_spec(path, bytes.len());
+    let uploads = tokio::time::timeout(
+        SEND_TIMEOUT,
+        manager.upload_attachments(vec![(spec, bytes)]),
+    )
+    .await
+    .map_err(|_| "attachment upload timed out".to_string())?
+    .map_err(|e| e.to_string())?;
+    uploads
+        .into_iter()
+        .next()
+        .ok_or_else(|| "upload returned no pointer".to_string())?
+        .map_err(|e| e.to_string())
+}
+
+/// The message half of a send command, carried into its task.
+struct Outgoing {
+    body: String,
+    timestamp_ms: u64,
+    attachment: Option<PathBuf>,
+    rich: RichBody,
+}
+
+/// Resolve a [`RichBody`]'s conversation keys to ACIs (the same lookup the
+/// recipient goes through) and upload its preview thumbnail, then build
+/// the wire fields. Never fails the send: an unresolvable key drops only
+/// its own range or the quote, and a failed thumbnail upload drops only the
+/// image (the preview keeps its text).
+async fn wire_rich(manager: &Manager<SqliteStore, Registered>, rich: &RichBody) -> WireRich {
+    let mut acis = HashMap::new();
+    for key in rich.identity_keys() {
+        if let Some(aci) = resolve_aci(manager, key).await {
+            acis.insert(key.to_string(), aci);
+        }
+    }
+    let preview_image = match rich.preview_image() {
+        Some(path) => match prepare_attachment(manager, path).await {
+            Ok(pointer) => Some(pointer),
+            Err(e) => {
+                debug_log::logf(format_args!(
+                    "native send: preview image dropped, upload failed: {e}"
+                ));
+                None
+            }
+        },
+        None => None,
+    };
+    outgoing::resolve_rich(rich, |key| acis.get(key).copied(), preview_image)
+}
+
+/// Upload the optional attachment; `Err` fails the send honestly.
+async fn attachment_pointers(
+    manager: &Manager<SqliteStore, Registered>,
+    attachment: Option<&Path>,
+) -> Result<Vec<proto::AttachmentPointer>, String> {
+    match attachment {
+        Some(path) => Ok(vec![prepare_attachment(manager, path).await?]),
+        None => Ok(Vec::new()),
+    }
+}
+
 /// One send, one task: resolve → send with the KTD-4 timeout contract.
 async fn send_one(
     mut manager: Manager<SqliteStore, Registered>,
     token: SendToken,
     recipient_key: String,
-    body: String,
-    timestamp_ms: u64,
+    outgoing: Outgoing,
     event_tx: mpsc::UnboundedSender<EngineEvent>,
 ) {
     let Some(recipient) = resolve_recipient(&manager, &recipient_key).await else {
@@ -203,11 +732,17 @@ async fn send_one(
         emit(&event_tx, SignalEvent::SendFailed { token });
         return;
     };
-    let message = DataMessage {
-        body: Some(body),
-        timestamp: Some(timestamp_ms),
-        ..Default::default()
+    let attachments = match attachment_pointers(&manager, outgoing.attachment.as_deref()).await {
+        Ok(pointers) => pointers,
+        Err(e) => {
+            debug_log::logf(format_args!("native send: attachment failed: {e}"));
+            emit(&event_tx, SignalEvent::SendFailed { token });
+            return;
+        }
     };
+    let rich = wire_rich(&manager, &outgoing.rich).await;
+    let timestamp_ms = outgoing.timestamp_ms;
+    let message = outgoing::data_message(outgoing.body, timestamp_ms, attachments, rich);
 
     drive_send(
         manager.send_message(recipient, message, timestamp_ms),
@@ -222,13 +757,13 @@ async fn send_one(
 /// `Err` or 30s timeout -> `SendFailed` - and a timed-out future keeps
 /// driving so a late `Ok` still upgrades Failed -> Sent exactly once via
 /// the dedicated status route (#486).
-async fn drive_send<F, E>(
+async fn drive_send<F, T, E>(
     send: F,
     token: SendToken,
     timestamp_ms: u64,
     event_tx: mpsc::UnboundedSender<EngineEvent>,
 ) where
-    F: std::future::Future<Output = Result<(), E>>,
+    F: std::future::Future<Output = Result<T, E>>,
     E: std::fmt::Display,
 {
     tokio::pin!(send);
@@ -236,8 +771,9 @@ async fn drive_send<F, E>(
         result = &mut send => match result {
             // Spike finding (#639 question 2): Ok means server-accepted;
             // the local timestamp IS the wire timestamp, so the #480
-            // rewrite dance no-ops.
-            Ok(()) => emit(&event_tx, SignalEvent::SendTimestamp {
+            // rewrite dance no-ops. (The sent Content presage returns
+            // since #481 is not needed.)
+            Ok(_) => emit(&event_tx, SignalEvent::SendTimestamp {
                 token,
                 server_ts: timestamp_ms as i64,
             }),
@@ -252,7 +788,7 @@ async fn drive_send<F, E>(
             // dedicated status route (#486).
             emit(&event_tx, SignalEvent::SendFailed { token: token.clone() });
             match send.await {
-                Ok(()) => emit(&event_tx, SignalEvent::SendTimestamp {
+                Ok(_) => emit(&event_tx, SignalEvent::SendTimestamp {
                     token,
                     server_ts: timestamp_ms as i64,
                 }),
@@ -295,26 +831,23 @@ async fn resolve_group(
     )
 }
 
-/// Outgoing group DataMessage. presage's send_message_to_group fans the
-/// content body out to members as-is, so the group_v2 context must be set
-/// here or recipients render the message as a 1:1 (final-review finding,
-/// #643).
+/// Outgoing group DataMessage: the shared builder plus the group context.
+/// presage's send_message_to_group fans the content body out to members
+/// as-is, so the group_v2 context must be set here or recipients render
+/// the message as a 1:1 (final-review finding, #643).
 fn group_data_message(
     body: String,
     timestamp_ms: u64,
     master_key: &GroupMasterKeyBytes,
     revision: u32,
+    attachments: Vec<proto::AttachmentPointer>,
+    rich: WireRich,
 ) -> DataMessage {
-    DataMessage {
-        body: Some(body),
-        timestamp: Some(timestamp_ms),
-        group_v2: Some(proto::GroupContextV2 {
-            master_key: Some(master_key.to_vec()),
-            revision: Some(revision),
-            ..Default::default()
-        }),
-        ..Default::default()
-    }
+    outgoing::with_group_context(
+        outgoing::data_message(body, timestamp_ms, attachments, rich),
+        master_key,
+        revision,
+    )
 }
 
 /// One group send, one task: resolve the master key and revision, then
@@ -323,8 +856,7 @@ async fn send_group_one(
     mut manager: Manager<SqliteStore, Registered>,
     token: SendToken,
     group_id: String,
-    body: String,
-    timestamp_ms: u64,
+    outgoing: Outgoing,
     event_tx: mpsc::UnboundedSender<EngineEvent>,
 ) {
     let Some((master_key, revision)) = resolve_group(&manager, &group_id).await else {
@@ -334,7 +866,24 @@ async fn send_group_one(
         emit(&event_tx, SignalEvent::SendFailed { token });
         return;
     };
-    let message = group_data_message(body, timestamp_ms, &master_key, revision);
+    let attachments = match attachment_pointers(&manager, outgoing.attachment.as_deref()).await {
+        Ok(pointers) => pointers,
+        Err(e) => {
+            debug_log::logf(format_args!("native group send: attachment failed: {e}"));
+            emit(&event_tx, SignalEvent::SendFailed { token });
+            return;
+        }
+    };
+    let rich = wire_rich(&manager, &outgoing.rich).await;
+    let timestamp_ms = outgoing.timestamp_ms;
+    let message = group_data_message(
+        outgoing.body,
+        timestamp_ms,
+        &master_key,
+        revision,
+        attachments,
+        rich,
+    );
     drive_send(
         manager.send_message_to_group(&master_key, message, timestamp_ms),
         token,
@@ -344,23 +893,373 @@ async fn send_group_one(
     .await;
 }
 
+/// One reaction, one task (U15). Mirrors signal-cli's fire-and-forget
+/// `sendReaction`: the app already applied the reaction locally and in the
+/// DB before dispatch, nothing is rolled back, and a failure surfaces only
+/// as an `Error` event (status bar), like signal-cli's RPC error path.
+async fn send_reaction(
+    mut manager: Manager<SqliteStore, Registered>,
+    reaction: OutgoingReaction,
+    event_tx: mpsc::UnboundedSender<EngineEvent>,
+) {
+    let Some(target_aci) = resolve_aci(&manager, &reaction.target_author).await else {
+        debug_log::logf(format_args!(
+            "native reaction: no ACI for target author {}",
+            debug_log::mask_phone(&reaction.target_author)
+        ));
+        not_sent(
+            &event_tx,
+            REACTION,
+            "no Signal identity for the message's author",
+        );
+        return;
+    };
+    let message = outgoing::reaction_message(
+        &reaction.emoji,
+        reaction.remove,
+        target_aci,
+        reaction.target_timestamp,
+        reaction.timestamp_ms,
+    );
+    let ts = reaction.timestamp_ms;
+    if reaction.is_group {
+        let Some((master_key, revision)) = resolve_group(&manager, &reaction.conv_id).await else {
+            debug_log::logf(format_args!(
+                "native reaction: no master key for group {}",
+                debug_log::mask_phone(&reaction.conv_id)
+            ));
+            not_sent(&event_tx, REACTION, "group not found");
+            return;
+        };
+        let message = outgoing::with_group_context(message, &master_key, revision);
+        drive_fire_and_forget(
+            manager.send_message_to_group(&master_key, message, ts),
+            REACTION,
+            &event_tx,
+        )
+        .await;
+    } else {
+        let Some(recipient) = resolve_recipient(&manager, &reaction.conv_id).await else {
+            debug_log::logf(format_args!(
+                "native reaction: no wire identity for {}",
+                debug_log::mask_phone(&reaction.conv_id)
+            ));
+            not_sent(
+                &event_tx,
+                REACTION,
+                "no Signal identity for this conversation",
+            );
+            return;
+        };
+        drive_fire_and_forget(
+            manager.send_message(recipient, message, ts),
+            REACTION,
+            &event_tx,
+        )
+        .await;
+    }
+}
+
+/// Status-bar names of the fire-and-forget operations.
+const REACTION: &str = "Reaction";
+const DELETE: &str = "Delete";
+const EXPIRATION_TIMER: &str = "Disappearing timer";
+pub(super) const MESSAGE_REQUEST_RESPONSE: &str = "Message request response";
+
+/// Report a fire-and-forget operation that did not go out.
+fn not_sent(event_tx: &mpsc::UnboundedSender<EngineEvent>, what: &str, why: &str) {
+    emit(
+        event_tx,
+        SignalEvent::Error(format!("{what} not sent: {why}")),
+    );
+}
+
+/// Drive a fire-and-forget send (reactions, remote deletes) with the KTD-4
+/// timeout. Success is silent (no token to confirm); `Err` reports in the
+/// status bar; a timeout reports that delivery is unconfirmed and keeps
+/// driving, logging the late result.
+async fn drive_fire_and_forget<F, T, E>(
+    send: F,
+    what: &str,
+    event_tx: &mpsc::UnboundedSender<EngineEvent>,
+) where
+    F: std::future::Future<Output = Result<T, E>>,
+    E: std::fmt::Display,
+{
+    tokio::pin!(send);
+    tokio::select! {
+        result = &mut send => match result {
+            Ok(_) => debug_log::logf(format_args!("native {what} sent")),
+            Err(e) => {
+                debug_log::logf(format_args!("native {what} failed: {e}"));
+                not_sent(event_tx, what, &e.to_string());
+            }
+        },
+        _ = tokio::time::sleep(SEND_TIMEOUT) => {
+            emit(
+                event_tx,
+                SignalEvent::Error(format!(
+                    "{what} not confirmed after 30s; it may still be delivered"
+                )),
+            );
+            match send.await {
+                Ok(_) => debug_log::logf(format_args!("native {what} sent after timeout")),
+                Err(e) => debug_log::logf(format_args!(
+                    "native {what} failed after timeout: {e}"
+                )),
+            }
+        }
+    }
+}
+
+/// One edit, one task (U15). Mirrors signal-cli, which sends an edit as a
+/// tracked `send` RPC: the app already rewrote the body locally and in the
+/// DB, the edit's token is in `pending.sends`, and the outcome arrives as
+/// SendTimestamp / SendFailed under the KTD-4 contract (`drive_send`).
+async fn send_edit(
+    mut manager: Manager<SqliteStore, Registered>,
+    edit: OutgoingEdit,
+    event_tx: mpsc::UnboundedSender<EngineEvent>,
+) {
+    let token = edit.token.clone();
+    let ts = edit.timestamp_ms;
+    let rich = wire_rich(&manager, &edit.rich).await;
+    let inner = outgoing::data_message(edit.body, ts, Vec::new(), rich);
+    if edit.is_group {
+        let Some((master_key, revision)) = resolve_group(&manager, &edit.recipient).await else {
+            debug_log::logf(format_args!(
+                "native edit: no master key for group {}",
+                debug_log::mask_phone(&edit.recipient)
+            ));
+            emit(&event_tx, SignalEvent::SendFailed { token });
+            return;
+        };
+        // group_v2 goes INSIDE the edit's data message (Signal clients and
+        // the native receive mapping read it there), and so does the
+        // thread timer, which presage does not stamp on edits.
+        let stored = thread_timer(&manager, &Thread::Group(master_key)).await;
+        let inner = outgoing::with_group_context(
+            outgoing::with_thread_timer(inner, stored),
+            &master_key,
+            revision,
+        );
+        let message = outgoing::edit_message(edit.target_timestamp, inner);
+        drive_send(
+            manager.send_message_to_group(&master_key, message, ts),
+            token,
+            ts,
+            event_tx,
+        )
+        .await;
+    } else {
+        let Some(recipient) = resolve_recipient(&manager, &edit.recipient).await else {
+            debug_log::logf(format_args!(
+                "native edit: no wire identity for {}",
+                debug_log::mask_phone(&edit.recipient)
+            ));
+            emit(&event_tx, SignalEvent::SendFailed { token });
+            return;
+        };
+        let stored = thread_timer(&manager, &Thread::Contact(recipient)).await;
+        let inner = outgoing::with_thread_timer(inner, stored);
+        let message = outgoing::edit_message(edit.target_timestamp, inner);
+        drive_send(
+            manager.send_message(recipient, message, ts),
+            token,
+            ts,
+            event_tx,
+        )
+        .await;
+    }
+}
+
+/// One remote delete, one task (U15). Mirrors signal-cli's fire-and-forget
+/// `remoteDelete`: the app already tombstoned the message locally and in
+/// the DB, nothing is rolled back, and a failure surfaces only as an
+/// `Error` event (status bar).
+async fn send_delete(
+    mut manager: Manager<SqliteStore, Registered>,
+    delete: OutgoingDelete,
+    event_tx: mpsc::UnboundedSender<EngineEvent>,
+) {
+    let ts = delete.timestamp_ms;
+    let message = outgoing::delete_message(delete.target_timestamp, ts);
+    if delete.is_group {
+        let Some((master_key, revision)) = resolve_group(&manager, &delete.recipient).await else {
+            debug_log::logf(format_args!(
+                "native delete: no master key for group {}",
+                debug_log::mask_phone(&delete.recipient)
+            ));
+            not_sent(&event_tx, DELETE, "group not found");
+            return;
+        };
+        let message = outgoing::with_group_context(message, &master_key, revision);
+        drive_fire_and_forget(
+            manager.send_message_to_group(&master_key, message, ts),
+            DELETE,
+            &event_tx,
+        )
+        .await;
+    } else {
+        let Some(recipient) = resolve_recipient(&manager, &delete.recipient).await else {
+            debug_log::logf(format_args!(
+                "native delete: no wire identity for {}",
+                debug_log::mask_phone(&delete.recipient)
+            ));
+            not_sent(
+                &event_tx,
+                DELETE,
+                "no Signal identity for this conversation",
+            );
+            return;
+        };
+        drive_fire_and_forget(
+            manager.send_message(recipient, message, ts),
+            DELETE,
+            &event_tx,
+        )
+        .await;
+    }
+}
+
+/// The thread's stored disappearing timer as presage keeps it:
+/// `(seconds, version)`. presage stamps it on every outgoing bare
+/// DataMessage itself (`restore_thread_timer`) but not inside an
+/// EditMessage, so edits read it here. A failed read stamps nothing, the
+/// same as presage's own `unwrap_or_default`.
+async fn thread_timer(
+    manager: &Manager<SqliteStore, Registered>,
+    thread: &Thread,
+) -> Option<(u32, u32)> {
+    match manager.store().expire_timer(thread).await {
+        Ok(stored) => stored,
+        Err(e) => {
+            debug_log::logf(format_args!("native send: thread timer read failed: {e}"));
+            None
+        }
+    }
+}
+
+/// One 1:1 disappearing-timer change, one task (U16). Mirrors signal-cli's
+/// `updateContact --expiration`: the app already set the local timer and
+/// the DB and showed the optimistic status, nothing is rolled back, and a
+/// failure surfaces only as an `Error` event (status bar).
+///
+/// presage does the version bookkeeping: an explicit `expire_timer` makes
+/// it send stored version + 1 and write the new (timer, version) back to
+/// the thread's `Contact` row after the send. Known edge (Phase A, not
+/// fixed): with no presage `Contact` row for the peer that write-back is a
+/// no-op, so later messages go out without the new timer.
+async fn send_expiration_timer(
+    mut manager: Manager<SqliteStore, Registered>,
+    timer: OutgoingTimer,
+    event_tx: mpsc::UnboundedSender<EngineEvent>,
+) {
+    let Some(recipient) = resolve_recipient(&manager, &timer.recipient).await else {
+        debug_log::logf(format_args!(
+            "native timer: no wire identity for {}",
+            debug_log::mask_phone(&timer.recipient)
+        ));
+        not_sent(
+            &event_tx,
+            EXPIRATION_TIMER,
+            "no Signal identity for this conversation",
+        );
+        return;
+    };
+    let ts = timer.timestamp_ms;
+    let message = outgoing::expiration_timer_update(timer.seconds, ts);
+    drive_fire_and_forget(
+        manager.send_message(recipient, message, ts),
+        EXPIRATION_TIMER,
+        &event_tx,
+    )
+    .await;
+}
+
+/// One message-request response, one task (U16 PR C). Mirrors signal-cli's
+/// fire-and-forget `sendMessageRequestResponse`: the app already accepted
+/// or deleted the conversation and showed the optimistic status, nothing
+/// is rolled back, and a failure surfaces only as an `Error` event.
+///
+/// libsignal-service's own `send_message_request_response` is out of reach
+/// (presage keeps its MessageSender private), so the sync is built by hand
+/// and sent to our own ACI. libsignal-service delivers it to our other
+/// devices twice (as the message, then as its multi-device sync); the
+/// response is idempotent, so that is harmless. No explicit profile-key
+/// update on accept: presage puts our profile key on every outgoing
+/// DataMessage, so the peer gets it with our first reply.
+async fn send_request_response(
+    mut manager: Manager<SqliteStore, Registered>,
+    response: OutgoingRequestResponse,
+    event_tx: mpsc::UnboundedSender<EngineEvent>,
+) {
+    let thread = if response.is_group {
+        let Some(identifier) = outgoing::group_identifier(&response.recipient) else {
+            debug_log::logf(format_args!("native request response: malformed group id"));
+            not_sent(&event_tx, MESSAGE_REQUEST_RESPONSE, "invalid group id");
+            return;
+        };
+        outgoing::RequestThread::Group(identifier)
+    } else {
+        let Some(aci) = resolve_aci(&manager, &response.recipient).await else {
+            debug_log::logf(format_args!(
+                "native request response: no wire identity for {}",
+                debug_log::mask_phone(&response.recipient)
+            ));
+            not_sent(
+                &event_tx,
+                MESSAGE_REQUEST_RESPONSE,
+                "no Signal identity for this conversation",
+            );
+            return;
+        };
+        outgoing::RequestThread::Aci(aci)
+    };
+    let own_aci = manager.registration_data().service_ids.aci;
+    let ts = response.timestamp_ms;
+    let sync = outgoing::message_request_response(
+        &thread,
+        response.response.wire(),
+        outgoing::sync_padding(),
+    );
+    drive_fire_and_forget(
+        manager.send_message(
+            Aci::from(own_aci),
+            ContentBody::SynchronizeMessage(sync),
+            ts,
+        ),
+        MESSAGE_REQUEST_RESPONSE,
+        &event_tx,
+    )
+    .await;
+}
+
 /// Conversation key → wire ServiceId (reverse KTD-6): uuid keys convert
-/// directly; E.164 keys resolve through the store's contact sync. An
-/// unresolvable number means contact sync has not supplied it yet - the
-/// send fails rather than guessing.
+/// directly; E.164 keys resolve through the store's contacts (from the
+/// storage service since #777). An unresolvable number means no sync has
+/// supplied it yet - the send fails rather than guessing.
 /// Note to Self (Tier-3 finding, #642): the account's own number never
 /// appears in the synced contact list, so it must resolve from the
 /// registration data before the contacts walk gets a chance to fail it.
-fn own_aci_for_number(number: &str, own_e164: &str, own_aci: Uuid) -> Option<ServiceId> {
-    (number == own_e164).then(|| Aci::from(own_aci).into())
+pub(super) fn own_aci_for_number(number: &str, own_e164: &str, own_aci: Uuid) -> Option<Uuid> {
+    (number == own_e164).then_some(own_aci)
 }
 
 async fn resolve_recipient(
     manager: &Manager<SqliteStore, Registered>,
     key: &str,
 ) -> Option<ServiceId> {
+    resolve_aci(manager, key)
+        .await
+        .map(|uuid| Aci::from(uuid).into())
+}
+
+/// Conversation key → ACI: the lookup behind both recipients and the
+/// identities inside a rich body (mention targets, quote authors, U15).
+async fn resolve_aci(manager: &Manager<SqliteStore, Registered>, key: &str) -> Option<Uuid> {
     match classify_recipient(key) {
-        RecipientKind::Aci(uuid) => Some(Aci::from(uuid).into()),
+        RecipientKind::Aci(uuid) => Some(uuid),
         RecipientKind::Number(number) => {
             let data = manager.registration_data();
             let own_e164 = data
@@ -380,7 +1279,7 @@ async fn resolve_recipient(
             };
             for contact in contacts.flatten() {
                 if super::supervisor::contact_e164(&contact).as_deref() == Some(number.as_str()) {
-                    return Some(Aci::from(contact.uuid).into());
+                    return Some(contact.uuid);
                 }
             }
             None
@@ -434,7 +1333,7 @@ mod tests {
         let own_aci: Uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".parse().unwrap();
         assert_eq!(
             own_aci_for_number("+15551234567", "+15551234567", own_aci),
-            Some(Aci::from(own_aci).into())
+            Some(own_aci)
         );
     }
 
@@ -495,17 +1394,344 @@ mod tests {
         assert_eq!(find_group([(known, 1)], "bm90LWEta25vd24taWQ="), None);
     }
 
+    #[test]
+    fn attachment_spec_derives_type_and_sanitized_name() {
+        let spec = attachment_spec(
+            std::path::Path::new("/tmp/pics/../holiday photo.JPG"),
+            12345,
+        );
+        assert_eq!(spec.content_type, "image/jpeg");
+        assert_eq!(spec.length, 12345);
+        let name = spec.file_name.expect("file name set");
+        assert!(!name.contains('/') && !name.contains(".."));
+        assert!(name.contains("holiday"));
+    }
+
     /// Final-review finding (#643): presage fans the content body out
     /// as-is, so an outgoing group message without group_v2 renders as a
     /// 1:1 on members' devices.
     #[test]
     fn group_data_message_carries_group_context() {
         let mk: GroupMasterKeyBytes = [7u8; 32];
-        let dm = group_data_message("hi".to_string(), 1_700_000_000_000, &mk, 42);
+        let dm = group_data_message(
+            "hi".to_string(),
+            1_700_000_000_000,
+            &mk,
+            42,
+            Vec::new(),
+            WireRich::default(),
+        );
         let ctx = dm.group_v2.expect("group_v2 must be set");
         assert_eq!(ctx.master_key.as_deref(), Some(&mk[..]));
         assert_eq!(ctx.revision, Some(42));
         assert_eq!(dm.body.as_deref(), Some("hi"));
         assert_eq!(dm.timestamp, Some(1_700_000_000_000));
+        assert!(dm.attachments.is_empty());
+    }
+
+    /// U14: an uploaded pointer must ride the group DataMessage itself -
+    /// presage fans the body out as-is, so anything not on the message is
+    /// silently dropped.
+    #[test]
+    fn group_data_message_carries_attachment_pointers() {
+        let mk: GroupMasterKeyBytes = [7u8; 32];
+        let pointer = proto::AttachmentPointer {
+            content_type: Some("image/png".to_string()),
+            ..Default::default()
+        };
+        let dm = group_data_message(
+            "caption".to_string(),
+            1_700_000_000_000,
+            &mk,
+            42,
+            vec![pointer.clone()],
+            WireRich::default(),
+        );
+        assert_eq!(dm.attachments, vec![pointer]);
+    }
+
+    /// U15 reactions are fire-and-forget like signal-cli's sendReaction:
+    /// success emits nothing (no token, so no Sent/Failed status flips).
+    #[tokio::test]
+    async fn reaction_success_is_silent() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        drive_fire_and_forget(async { Ok::<(), String>(()) }, REACTION, &tx).await;
+        assert!(rx.try_recv().is_err(), "no event for a delivered reaction");
+    }
+
+    /// U15 remote deletes share the fire-and-forget contract, named in the
+    /// status copy.
+    #[tokio::test]
+    async fn delete_failure_reports_an_error_not_a_send_failure() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        drive_fire_and_forget(async { Err::<(), String>("offline".into()) }, DELETE, &tx).await;
+        let event = rx.try_recv().expect("failure reported").event;
+        assert!(
+            matches!(&event, SignalEvent::Error(msg) if msg == "Delete not sent: offline"),
+            "got {event:?}"
+        );
+        assert!(rx.try_recv().is_err(), "exactly one event");
+    }
+
+    /// U15 edits ride the message token path (signal-cli tracks the edit's
+    /// `send` RPC id): Ok confirms the token with the wire timestamp, Err
+    /// fails it - never a status-bar Error.
+    #[tokio::test]
+    async fn edit_outcomes_use_the_send_token_contract() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let token = SendToken::new("1700000060000".to_string());
+        drive_send(
+            async { Ok::<(), String>(()) },
+            token.clone(),
+            1_700_000_060_000,
+            tx.clone(),
+        )
+        .await;
+        assert!(matches!(
+            rx.try_recv().unwrap().event,
+            SignalEvent::SendTimestamp { token: t, server_ts: 1_700_000_060_000 } if t == token
+        ));
+        drive_send(
+            async { Err::<(), String>("rejected".into()) },
+            token.clone(),
+            1_700_000_060_000,
+            tx,
+        )
+        .await;
+        assert!(matches!(
+            rx.try_recv().unwrap().event,
+            SignalEvent::SendFailed { token: t } if t == token
+        ));
+    }
+
+    /// presage's sends return the sent Content since #481 (#777): any
+    /// success value confirms the token, and is otherwise ignored.
+    #[tokio::test]
+    async fn a_send_returning_the_sent_content_still_confirms() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let token = SendToken::new("1700000060000".to_string());
+        drive_send(
+            async { Ok::<_, String>("the sent content") },
+            token.clone(),
+            1_700_000_060_000,
+            tx.clone(),
+        )
+        .await;
+        assert!(matches!(
+            rx.try_recv().unwrap().event,
+            SignalEvent::SendTimestamp { token: t, .. } if t == token
+        ));
+        drive_fire_and_forget(async { Ok::<_, String>(42u8) }, REACTION, &tx).await;
+        drive_silent(async { Ok::<_, String>(42u8) }, "typing", SEND_TIMEOUT).await;
+        assert!(rx.try_recv().is_err(), "silent successes emit nothing");
+    }
+
+    /// A failed reaction reports in the status bar (signal-cli's RPC-error
+    /// path also lands as an Error event) and never as SendFailed.
+    #[tokio::test]
+    async fn reaction_failure_reports_an_error_not_a_send_failure() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        drive_fire_and_forget(
+            async { Err::<(), String>("rate limited".into()) },
+            REACTION,
+            &tx,
+        )
+        .await;
+        let event = rx.try_recv().expect("failure reported").event;
+        assert!(
+            matches!(&event, SignalEvent::Error(msg) if msg == "Reaction not sent: rate limited"),
+            "got {event:?}"
+        );
+        assert!(rx.try_recv().is_err(), "exactly one event");
+    }
+
+    /// U15: mentions, styles, quote and preview ride group sends too - the
+    /// group builder layers group_v2 over the shared one, it does not
+    /// replace it.
+    #[test]
+    fn group_data_message_carries_rich_fields() {
+        let mk: GroupMasterKeyBytes = [7u8; 32];
+        let rich = WireRich {
+            body_ranges: vec![proto::BodyRange {
+                start: Some(0),
+                length: Some(1),
+                associated_value: Some(proto::body_range::AssociatedValue::MentionAci(
+                    "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_string(),
+                )),
+            }],
+            quote: Some(proto::data_message::Quote {
+                id: Some(5),
+                ..Default::default()
+            }),
+            preview: vec![proto::Preview {
+                url: Some("https://example.com".to_string()),
+                ..Default::default()
+            }],
+        };
+        let dm = group_data_message(
+            "\u{FFFC} hi".to_string(),
+            1_700_000_000_000,
+            &mk,
+            42,
+            Vec::new(),
+            rich.clone(),
+        );
+        assert_eq!(dm.body_ranges, rich.body_ranges);
+        assert_eq!(dm.quote, rich.quote);
+        assert_eq!(dm.preview, rich.preview);
+        assert!(dm.group_v2.is_some());
+    }
+
+    // --- U16 PR C: message-request responses ---
+
+    /// The app's two response strings map to the two wire types; anything
+    /// else is refused rather than guessed.
+    #[test]
+    fn request_responses_parse_from_the_app_strings() {
+        use proto::sync_message::message_request_response::Type;
+        assert_eq!(
+            RequestResponse::parse("accept"),
+            Some(RequestResponse::Accept)
+        );
+        assert_eq!(
+            RequestResponse::parse("delete"),
+            Some(RequestResponse::Delete)
+        );
+        assert_eq!(RequestResponse::parse("block"), None);
+        assert_eq!(RequestResponse::Accept.wire(), Type::Accept);
+        assert_eq!(RequestResponse::Delete.wire(), Type::Delete);
+    }
+
+    /// A response that fails reports honestly with the agreed copy, never
+    /// as a SendFailed; a delivered one is silent (the optimistic status
+    /// was already shown on enqueue).
+    #[tokio::test]
+    async fn request_response_outcomes_report_like_signal_cli() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        drive_fire_and_forget(
+            async { Ok::<(), String>(()) },
+            MESSAGE_REQUEST_RESPONSE,
+            &tx,
+        )
+        .await;
+        assert!(rx.try_recv().is_err(), "success is silent");
+
+        drive_fire_and_forget(
+            async { Err::<(), String>("offline".into()) },
+            MESSAGE_REQUEST_RESPONSE,
+            &tx,
+        )
+        .await;
+        let event = rx.try_recv().expect("failure reported").event;
+        assert!(
+            matches!(&event, SignalEvent::Error(msg) if msg == "Message request response not sent: offline"),
+            "got {event:?}"
+        );
+    }
+
+    // --- U16: typing queue ---
+
+    fn typing(stop: bool, timestamp_ms: u64) -> OutgoingTyping {
+        OutgoingTyping {
+            conv_id: "+15550001111".into(),
+            is_group: false,
+            stop,
+            timestamp_ms,
+        }
+    }
+
+    /// A STOP must never overtake its START: with one task per send (the
+    /// U15 pattern) a slow START lands after a fast STOP and the peer shows
+    /// "typing" until their own timeout. The queue sends one at a time, in
+    /// command order, even when the earlier send is the slower one.
+    #[tokio::test]
+    async fn typing_start_then_stop_are_sent_in_order() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(typing(false, 1)).unwrap();
+        tx.send(typing(true, 2)).unwrap();
+        tx.send(typing(false, 3)).unwrap();
+        drop(tx); // queue drains, then ends
+
+        let log: Rc<RefCell<Vec<(&'static str, u64)>>> = Rc::default();
+        let sink = log.clone();
+        run_typing_queue(rx, move |t: OutgoingTyping| {
+            let sink = sink.clone();
+            async move {
+                let what = if t.stop { "stop" } else { "start" };
+                sink.borrow_mut().push((what, t.timestamp_ms));
+                if !t.stop {
+                    // A START that takes longer than the STOP behind it.
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                sink.borrow_mut().push(("done", t.timestamp_ms));
+            }
+        })
+        .await;
+
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                ("start", 1),
+                ("done", 1),
+                ("stop", 2),
+                ("done", 2),
+                ("start", 3),
+                ("done", 3),
+            ],
+            "each typing send completes before the next begins"
+        );
+    }
+
+    /// Note to Self (live finding, U16 PR A): typing to our own account has
+    /// no other recipient device, so libsignal fails it with "no messages
+    /// were encrypted" - and official clients never send it. Both ways a
+    /// 1:1 key can name us (own number, own ACI) must skip; a peer sends.
+    #[test]
+    fn typing_to_own_account_is_skipped_but_a_peer_still_sends() {
+        let own_aci: Uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".parse().unwrap();
+        let own_e164 = "+15551234567";
+
+        // Own number: resolves through the registration data to own ACI.
+        let via_number = own_aci_for_number(own_e164, own_e164, own_aci).unwrap();
+        assert!(typing_to_self(via_number, own_aci), "own number skips");
+
+        // Own ACI as the conversation key (uuid-keyed Note to Self).
+        let RecipientKind::Aci(via_uuid) = classify_recipient(&own_aci.to_string()) else {
+            panic!("uuid key classifies as ACI");
+        };
+        assert!(typing_to_self(via_uuid, own_aci), "own ACI skips");
+
+        // A peer, by uuid key.
+        let peer: Uuid = "0f0f0f0f-1111-2222-3333-444444444444".parse().unwrap();
+        let RecipientKind::Aci(via_peer) = classify_recipient(&peer.to_string()) else {
+            panic!("uuid key classifies as ACI");
+        };
+        assert!(!typing_to_self(via_peer, own_aci), "a peer still sends");
+    }
+
+    /// Typing and receipt sends are silent (debug log only, the adapter's
+    /// choice for receipts and the agreed one for typing): success, failure
+    /// and timeout alike emit no event, so nothing reaches the status bar.
+    #[tokio::test]
+    async fn silent_sends_finish_on_every_outcome() {
+        let quick = Duration::from_millis(10);
+        drive_silent(async { Ok::<(), String>(()) }, "typing", quick).await;
+        drive_silent(
+            async { Err::<(), String>("offline".into()) },
+            "read receipt",
+            quick,
+        )
+        .await;
+        // A hung send gives up at its timeout instead of wedging the
+        // typing queue behind it (production passes the KTD-4 30s).
+        drive_silent(
+            std::future::pending::<Result<(), String>>(),
+            "typing",
+            quick,
+        )
+        .await;
     }
 }

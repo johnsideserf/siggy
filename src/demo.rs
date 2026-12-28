@@ -11,10 +11,11 @@ use chrono::Utc;
 
 use crate::app::App;
 use crate::conversation_store::{Conversation, DisplayMessage, Quote, db_warn};
+use crate::signal::types::Reaction;
 
 pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
     use crate::signal::types::{
-        Group, LinkPreview, MessageStatus, PollData, PollOption, PollVote, Reaction, StyleType,
+        Group, LinkPreview, MessageStatus, PollData, PollOption, PollVote, StyleType,
     };
     use chrono::{Local, TimeZone};
 
@@ -58,6 +59,7 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
             is_deleted: false,
             is_pinned: false,
             sender_id: String::new(),
+            is_attachment: false,
             expires_in_seconds: 0,
             expiration_start_ms: 0,
             poll_data: None,
@@ -109,7 +111,7 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
         author: "you".to_string(),
         body: "Just getting started, coffee in hand".to_string(),
         timestamp_ms: ts(8, 5).timestamp_millis(),
-        author_id: String::new(),
+        author_id: app.account.clone(),
     });
     alice_msgs.push(alice_reply);
 
@@ -179,16 +181,16 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
         ts(10, 5),
         "Can you review my PR? It's the auth refactor",
     );
-    // "auth refactor" is bold (bytes 33..47)
-    bob_styled.style_ranges = vec![(33, 47, StyleType::Bold)];
+    // "auth refactor" is bold (bytes 31..44)
+    bob_styled.style_ranges = vec![(31, 44, StyleType::Bold)];
 
     let mut bob_code = dm(
         "Bob",
         ts(10, 8),
         "The key change is in verify_token() — switched from HMAC to Ed25519",
     );
-    // "verify_token()" is monospace (bytes 22..36)
-    bob_code.style_ranges = vec![(22, 36, StyleType::Monospace)];
+    // "verify_token()" is monospace (bytes 21..35)
+    bob_code.style_ranges = vec![(21, 35, StyleType::Monospace)];
 
     let mut bob_reply = dm(
         "you",
@@ -209,13 +211,13 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
         author: "you".to_string(),
         body: "Looks good! Left a few comments on the error handling".to_string(),
         timestamp_ms: ts(10, 12).timestamp_millis(),
-        author_id: String::new(),
+        author_id: app.account.clone(),
     });
 
     let mut bob_lgtm = dm("you", ts(10, 25), "LGTM, approved!");
     bob_lgtm.status = Some(MessageStatus::Delivered);
 
-    // Italicize LGTM
+    // Bold LGTM
     bob_lgtm.style_ranges = vec![(0, 4, StyleType::Bold)];
 
     let bob = Conversation {
@@ -286,7 +288,7 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
         archived: false,
     };
 
-    // --- #Rust Devs: group discussion with @mentions, poll, pinned msg ---
+    // --- Rust Devs: group discussion with @mentions, poll, pinned msg ---
     let rust_id = "group_rustdevs".to_string();
 
     let mut pinned_msg = dm(
@@ -301,8 +303,8 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
         ts(10, 32),
         "Yeah, it's so much cleaner than the pin-based approach",
     );
-    // "so much cleaner" in italic (bytes 9..24)
-    bob_group.style_ranges = vec![(9, 24, StyleType::Italic)];
+    // "so much cleaner" in italic (bytes 11..26)
+    bob_group.style_ranges = vec![(11, 26, StyleType::Italic)];
 
     let dave_group = dm("Dave", ts(10, 35), "I'm still wrapping my head around it");
 
@@ -379,7 +381,7 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
     ];
 
     let rust_group = Conversation {
-        name: "#Rust Devs".to_string(),
+        name: "Rust Devs".to_string(),
         id: rust_id.clone(),
         messages: vec![
             pinned_msg,
@@ -397,7 +399,7 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
         archived: false,
     };
 
-    // --- #Family: group with unread and quote reply ---
+    // --- Family: group with unread and quote reply ---
     let family_id = "group_family".to_string();
     let mom_id = "+15550005555".to_string();
     let dad_id = "+15550006666".to_string();
@@ -419,7 +421,7 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
     });
 
     let family_group = Conversation {
-        name: "#Family".to_string(),
+        name: "Family".to_string(),
         id: family_id.clone(),
         messages: vec![mom_dinner, dad_grill, you_family, mom_dessert, dad_reply],
         unread: 2,
@@ -511,18 +513,20 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
         rust_id.clone(),
         Group {
             id: rust_id,
-            name: "#Rust Devs".to_string(),
+            name: "Rust Devs".to_string(),
             members: vec![alice_id.clone(), bob_id.clone(), dave_id.clone()],
             member_uuids: vec![],
+            expiration_timer: None,
         },
     );
     app.store.groups.insert(
         family_id.clone(),
         Group {
             id: family_id,
-            name: "#Family".to_string(),
+            name: "Family".to_string(),
             members: vec![mom_id, dad_id],
             member_uuids: vec![],
+            expiration_timer: None,
         },
     );
 
@@ -530,61 +534,43 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
     if let Some(conv) = app.store.conversations.get_mut(&alice_id) {
         // Alice's first message gets a thumbs up from "you"
         if let Some(msg) = conv.messages.get_mut(0) {
-            msg.reactions.push(Reaction {
-                emoji: "\u{1f44d}".to_string(),
-                sender: "you".to_string(),
-            });
+            msg.reactions.push(reaction("\u{1f44d}", "you"));
         }
         // "coffee in hand" gets a heart from Alice
         if let Some(msg) = conv.messages.get_mut(1) {
-            msg.reactions.push(Reaction {
-                emoji: "\u{2764}\u{fe0f}".to_string(),
-                sender: "Alice".to_string(),
-            });
+            msg.reactions.push(reaction("\u{2764}\u{fe0f}", "Alice"));
         }
         // "See you Saturday" gets multiple reactions
         if let Some(msg) = conv.messages.last_mut() {
-            msg.reactions.push(Reaction {
-                emoji: "\u{1f389}".to_string(),
-                sender: "you".to_string(),
-            });
+            msg.reactions.push(reaction("\u{1f389}", "you"));
         }
     }
     if let Some(conv) = app.store.conversations.get_mut("group_rustdevs") {
         // "desugaring docs" message gets multiple reactions
         if let Some(msg) = conv.messages.get_mut(3) {
-            msg.reactions.push(Reaction {
-                emoji: "\u{1f44d}".to_string(),
-                sender: "Alice".to_string(),
-            });
-            msg.reactions.push(Reaction {
-                emoji: "\u{1f44d}".to_string(),
-                sender: "Bob".to_string(),
-            });
-            msg.reactions.push(Reaction {
-                emoji: "\u{2764}\u{fe0f}".to_string(),
-                sender: "Dave".to_string(),
-            });
+            msg.reactions.push(reaction("\u{1f44d}", "Alice"));
+            msg.reactions.push(reaction("\u{1f44d}", "Bob"));
+            msg.reactions.push(reaction("\u{2764}\u{fe0f}", "Dave"));
         }
         // Pinned msg gets a pushpin reaction
         if let Some(msg) = conv.messages.get_mut(0) {
-            msg.reactions.push(Reaction {
-                emoji: "\u{1f4cc}".to_string(),
-                sender: "Dave".to_string(),
-            });
+            msg.reactions.push(reaction("\u{1f4cc}", "Dave"));
         }
     }
     if let Some(conv) = app.store.conversations.get_mut("group_family") {
         // "Count me in!" gets hearts from both parents
         if let Some(msg) = conv.messages.get_mut(2) {
-            msg.reactions.push(Reaction {
-                emoji: "\u{2764}\u{fe0f}".to_string(),
-                sender: "Mom".to_string(),
-            });
-            msg.reactions.push(Reaction {
-                emoji: "\u{2764}\u{fe0f}".to_string(),
-                sender: "Dad".to_string(),
-            });
+            msg.reactions.push(reaction("\u{2764}\u{fe0f}", "Mom"));
+            msg.reactions.push(reaction("\u{2764}\u{fe0f}", "Dad"));
         }
+    }
+}
+
+/// `who` is "you" or a name, which stands in for an id here.
+fn reaction(emoji: &str, who: &str) -> Reaction {
+    Reaction {
+        emoji: emoji.to_string(),
+        sender: who.to_string(),
+        sender_id: who.to_string(),
     }
 }

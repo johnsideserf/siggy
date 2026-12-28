@@ -1,0 +1,9 @@
+<script>
+    // siggy: pick light/dark before first paint (siggy-docs.js keeps it in sync).
+    (function () {
+        var v = null;
+        try { v = localStorage.getItem('irc-dark-mode'); } catch (e) { }
+        var dark = v === 'true' || (v === null && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        document.documentElement.setAttribute('data-irc-mode', dark ? 'dark' : 'light');
+    })();
+</script>

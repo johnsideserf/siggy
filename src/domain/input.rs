@@ -21,8 +21,8 @@ pub struct InputState {
     pub history_index: Option<usize>,
     /// Saves in-progress input when browsing history.
     pub history_draft: String,
-    /// `/quit` (or the quit key) pressed once; the next press confirms.
-    pub quit_confirm: bool,
+    /// Quit key pressed once while a draft is present. The next press clears it.
+    pub clear_confirm: bool,
 }
 
 impl InputState {
@@ -31,6 +31,11 @@ impl InputState {
     /// `history` vec is preserved because it's per-session, not
     /// per-conversation.
     pub fn reset_for_conv_switch(&mut self) {
+        self.clear_draft();
+    }
+
+    /// Drop the in-progress composer text, cursor, and history browse.
+    pub fn clear_draft(&mut self) {
         self.buffer.clear();
         self.cursor = 0;
         self.history_index = None;

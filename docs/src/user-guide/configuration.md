@@ -301,7 +301,7 @@ with `-c work.toml` are saved to `work.keybindings.toml` next to it, and only
 that config loads them. The default `config.toml` keeps using
 `keybindings.toml`.
 
-**Upgrading.** siggy v1.16.0 and older shared one `keybindings.toml` between
+**Upgrading.** siggy v1.16.1 and older shared one `keybindings.toml` between
 all configs. If you use `-c` and had rebinds there, copy them over once per
 config, since siggy does not fall back to the shared file:
 

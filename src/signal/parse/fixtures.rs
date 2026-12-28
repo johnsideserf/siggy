@@ -286,6 +286,8 @@ fn golden_edit_incoming() {
             sender_name,
             target_timestamp,
             new_body,
+            mentions,
+            text_styles,
             new_timestamp,
             is_outgoing,
         } => {
@@ -294,8 +296,77 @@ fn golden_edit_incoming() {
             assert_eq!(sender_name.as_deref(), Some("Alice"));
             assert_eq!(target_timestamp, 1700000010000);
             assert_eq!(new_body, "fixed typo");
+            assert!(mentions.is_empty());
+            assert!(text_styles.is_empty());
             assert_eq!(new_timestamp, 1700000060000);
             assert!(!is_outgoing);
+        }
+        other => panic!("Expected EditReceived, got {other:?}"),
+    }
+}
+
+// Pins (#868): an edit's dataMessage carries the new body's mentions and
+// text styles in the same shape as a plain message's.
+#[test]
+fn golden_edit_incoming_with_mention_and_style() {
+    let frame = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15551234567","sourceNumber":"+15551234567","sourceUuid":"abcdef12-3456-7890-abcd-ef1234567890","sourceName":"Alice","sourceDevice":2,"timestamp":1700000060000,"editMessage":{"targetSentTimestamp":1700000010000,"dataMessage":{"timestamp":1700000060000,"message":"bold \uFFFC","mentions":[{"name":"+15559876543","number":"+15559876543","uuid":"0f0f0f0f-1111-2222-3333-444444444444","start":5,"length":1}],"textStyles":[{"style":"BOLD","start":0,"length":4}],"expiresInSeconds":0,"viewOnce":false}}},"account":"+15550000000","subscription":0}}"#;
+    match parse_notification(frame) {
+        SignalEvent::EditReceived {
+            new_body,
+            mentions,
+            text_styles,
+            ..
+        } => {
+            assert_eq!(new_body, "bold \u{FFFC}");
+            assert_eq!(
+                mentions,
+                vec![Mention {
+                    start: 5,
+                    length: 1,
+                    uuid: BOB_UUID.to_string(),
+                }]
+            );
+            assert_eq!(
+                text_styles,
+                vec![TextStyle {
+                    start: 0,
+                    length: 4,
+                    style: StyleType::Bold,
+                }]
+            );
+        }
+        other => panic!("Expected EditReceived, got {other:?}"),
+    }
+}
+
+// Pins (#868): a synced edit of our own message carries its ranges too.
+#[test]
+fn golden_edit_sent_sync_with_mention_and_style() {
+    let frame = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15550000000","sourceNumber":"+15550000000","sourceUuid":"99999999-8888-7777-6666-555555555555","sourceDevice":1,"timestamp":1700000061000,"syncMessage":{"sentMessage":{"destination":"+15559876543","destinationNumber":"+15559876543","destinationUuid":"0f0f0f0f-1111-2222-3333-444444444444","timestamp":1700000061000,"expiresInSeconds":0,"viewOnce":false,"editMessage":{"targetSentTimestamp":1700000020000,"dataMessage":{"timestamp":1700000061000,"message":"hi \uFFFC now","mentions":[{"uuid":"abcdef12-3456-7890-abcd-ef1234567890","start":3,"length":1}],"textStyles":[{"style":"ITALIC","start":5,"length":3}],"expiresInSeconds":0,"viewOnce":false}}}}},"account":"+15550000000","subscription":0}}"#;
+    match parse_notification(frame) {
+        SignalEvent::EditReceived {
+            mentions,
+            text_styles,
+            is_outgoing,
+            ..
+        } => {
+            assert!(is_outgoing);
+            assert_eq!(
+                mentions,
+                vec![Mention {
+                    start: 3,
+                    length: 1,
+                    uuid: ALICE_UUID.to_string(),
+                }]
+            );
+            assert_eq!(
+                text_styles,
+                vec![TextStyle {
+                    start: 5,
+                    length: 3,
+                    style: StyleType::Italic,
+                }]
+            );
         }
         other => panic!("Expected EditReceived, got {other:?}"),
     }
@@ -344,6 +415,26 @@ fn golden_remote_delete_incoming() {
     }
 }
 
+// Pins: a group admin's delete of a member's message arrives as
+// dataMessage.adminDelete naming that member, who becomes the event's
+// sender (#921).
+#[test]
+fn golden_admin_delete_incoming() {
+    let frame = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15551234567","sourceNumber":"+15551234567","sourceUuid":"abcdef12-3456-7890-abcd-ef1234567890","sourceName":"Alice","sourceDevice":2,"timestamp":1700000070000,"dataMessage":{"timestamp":1700000070000,"message":null,"expiresInSeconds":0,"viewOnce":false,"adminDelete":{"targetAuthor":"+15559876543","targetAuthorNumber":"+15559876543","targetAuthorUuid":"99999999-8888-7777-6666-555555555555","targetTimestamp":1700000010000,"targetSentTimestamp":1700000010000},"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":7,"type":"DELIVER"}}},"account":"+15550000000","subscription":0}}"#;
+    match parse_notification(frame) {
+        SignalEvent::RemoteDeleteReceived {
+            conv_id,
+            sender,
+            target_timestamp,
+        } => {
+            assert_eq!(conv_id, "dGVzdGdyb3VwaWQ=");
+            assert_eq!(sender, "+15559876543");
+            assert_eq!(target_timestamp, 1700000010000);
+        }
+        other => panic!("Expected RemoteDeleteReceived, got {other:?}"),
+    }
+}
+
 // Pins: a bodyless groupInfo type=UPDATE frame becomes the "Group updated"
 // system message keyed by the group id.
 #[test]
@@ -352,16 +443,115 @@ fn golden_group_update_system_message() {
     match parse_notification(frame) {
         SignalEvent::SystemMessage {
             conv_id,
+            is_group,
             body,
             timestamp_ms,
             ..
         } => {
             assert_eq!(conv_id, GROUP_ID);
+            assert!(is_group, "a group's system row says so (#892)");
             assert_eq!(body, "Group updated");
             assert_eq!(timestamp_ms, 1700000080000);
         }
         other => panic!("Expected SystemMessage, got {other:?}"),
     }
+}
+
+// --- #892: a timer update says which way it went ---
+//
+// Frames in signal-cli v0.14.10's shape (JsonMessageEnvelope,
+// JsonDataMessage, JsonSyncDataMessage): a pure timer update carries
+// `"message":null` and `"isExpirationUpdate":true`; the booleans are
+// always written; a sync transcript unwraps the same data-message fields
+// next to the destination fields.
+
+/// (conv_id, is_group, is_outgoing, seconds, body, timestamp_ms) of a
+/// timer frame.
+fn timer_fields(frame: &str) -> (String, bool, bool, i64, String, i64) {
+    match parse_notification(frame) {
+        SignalEvent::ExpirationTimerChanged {
+            conv_id,
+            is_group,
+            is_outgoing,
+            seconds,
+            body,
+            timestamp_ms,
+            ..
+        } => (conv_id, is_group, is_outgoing, seconds, body, timestamp_ms),
+        other => panic!("Expected ExpirationTimerChanged, got {other:?}"),
+    }
+}
+
+// Pins: a peer's timer update, as the first envelope from a stranger who
+// shares their profile (sourceName is their profile name), is incoming.
+#[test]
+fn golden_incoming_expiration_update_1to1() {
+    let frame = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15551234567","sourceNumber":"+15551234567","sourceUuid":"abcdef12-3456-7890-abcd-ef1234567890","sourceName":"Alice","sourceDevice":1,"timestamp":1700000090000,"serverReceivedTimestamp":1700000090050,"serverDeliveredTimestamp":1700000090100,"dataMessage":{"timestamp":1700000090000,"message":null,"expiresInSeconds":3600,"isExpirationUpdate":true,"viewOnce":false,"isEndSession":false,"isProfileKeyUpdate":false,"hasProfileKey":true}},"account":"+15550000000","subscription":0}}"#;
+    assert_eq!(
+        timer_fields(frame),
+        (
+            ALICE_NUMBER.to_string(),
+            false,
+            false,
+            3600,
+            "Disappearing messages set to 1 hour".to_string(),
+            1700000090000,
+        )
+    );
+}
+
+// Pins: the same from a stranger with no profile name to show
+// (`sourceName` null): still incoming, keyed by number.
+#[test]
+fn golden_incoming_expiration_update_1to1_nameless() {
+    let frame = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15551234567","sourceNumber":"+15551234567","sourceUuid":"abcdef12-3456-7890-abcd-ef1234567890","sourceName":null,"sourceDevice":1,"timestamp":1700000090500,"serverReceivedTimestamp":1700000090550,"serverDeliveredTimestamp":1700000090600,"dataMessage":{"timestamp":1700000090500,"message":null,"expiresInSeconds":0,"isExpirationUpdate":true,"viewOnce":false,"isEndSession":false,"isProfileKeyUpdate":false,"hasProfileKey":false}},"account":"+15550000000","subscription":0}}"#;
+    assert_eq!(
+        timer_fields(frame),
+        (
+            ALICE_NUMBER.to_string(),
+            false,
+            false,
+            0,
+            "Disappearing messages disabled".to_string(),
+            1700000090500,
+        )
+    );
+}
+
+// Pins: our own timer change from another device (sync sentMessage) is
+// outgoing and keyed by the destination, not by our own number.
+#[test]
+fn golden_sent_sync_expiration_update_1to1() {
+    let frame = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15550000000","sourceNumber":"+15550000000","sourceUuid":"99999999-8888-7777-6666-555555555555","sourceName":"Me","sourceDevice":1,"timestamp":1700000092000,"serverReceivedTimestamp":1700000092050,"serverDeliveredTimestamp":1700000092100,"syncMessage":{"sentMessage":{"destination":"+15559876543","destinationNumber":"+15559876543","destinationUuid":"0f0f0f0f-1111-2222-3333-444444444444","timestamp":1700000092000,"message":null,"expiresInSeconds":604800,"isExpirationUpdate":true,"viewOnce":false,"isEndSession":false,"isProfileKeyUpdate":false,"hasProfileKey":true}}},"account":"+15550000000","subscription":0}}"#;
+    assert_eq!(
+        timer_fields(frame),
+        (
+            BOB_NUMBER.to_string(),
+            false,
+            true,
+            604800,
+            "Disappearing messages set to 1 week".to_string(),
+            1700000092000,
+        )
+    );
+}
+
+// Pins: a timer frame in a group context is keyed by the group and says
+// it is a group, in both directions (a sync has null destinations).
+#[test]
+fn golden_expiration_update_group_both_directions() {
+    let incoming = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15551234567","sourceNumber":"+15551234567","sourceUuid":"abcdef12-3456-7890-abcd-ef1234567890","sourceName":"Alice","sourceDevice":1,"timestamp":1700000093000,"serverReceivedTimestamp":1700000093050,"serverDeliveredTimestamp":1700000093100,"dataMessage":{"timestamp":1700000093000,"message":null,"expiresInSeconds":3600,"isExpirationUpdate":true,"viewOnce":false,"isEndSession":false,"isProfileKeyUpdate":false,"hasProfileKey":true,"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":8,"type":"DELIVER"}}},"account":"+15550000000","subscription":0}}"#;
+    let sync = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15550000000","sourceNumber":"+15550000000","sourceUuid":"99999999-8888-7777-6666-555555555555","sourceName":"Me","sourceDevice":1,"timestamp":1700000094000,"serverReceivedTimestamp":1700000094050,"serverDeliveredTimestamp":1700000094100,"syncMessage":{"sentMessage":{"destination":null,"destinationNumber":null,"destinationUuid":null,"timestamp":1700000094000,"message":null,"expiresInSeconds":3600,"isExpirationUpdate":true,"viewOnce":false,"isEndSession":false,"isProfileKeyUpdate":false,"hasProfileKey":true,"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":9,"type":"DELIVER"}}}},"account":"+15550000000","subscription":0}}"#;
+    let (conv, is_group, is_outgoing, ..) = timer_fields(incoming);
+    assert_eq!(
+        (conv.as_str(), is_group, is_outgoing),
+        (GROUP_ID, true, false)
+    );
+    let (conv, is_group, is_outgoing, ..) = timer_fields(sync);
+    assert_eq!(
+        (conv.as_str(), is_group, is_outgoing),
+        (GROUP_ID, true, true)
+    );
 }
 
 // Pins: syncMessage.readMessages maps to ReadSyncReceived as
@@ -383,21 +573,189 @@ fn golden_sync_read_messages() {
     }
 }
 
+// --- #902 / #903: polls ---
+//
+// Frames in signal-cli v0.14.10's shape: JsonPollCreate writes `options`
+// as a plain string list (the proto's `repeated string`), and a vote's
+// `optionIndexes` index into that list. JsonPollVote.from fills
+// `author`/`authorNumber`/`authorUuid` from `targetAuthor()`, the author
+// of the poll being voted on; the voter is the envelope's source.
+// JsonPollTerminate carries only the target timestamp.
+
+/// (question, allow_multiple, [(id, text)]) of a poll-create frame, plus
+/// its conversation. Its author and body are checked here too (#910).
+fn poll_create_fields(frame: &str) -> (String, String, bool, Vec<(i64, String)>) {
+    match parse_notification(frame) {
+        SignalEvent::PollCreated { message, poll_data } => (
+            {
+                assert_eq!(message.body, Some(poll_data.message_body()));
+                let author = if message.is_outgoing {
+                    ACCOUNT
+                } else {
+                    ALICE_NUMBER
+                };
+                assert_eq!(message.source, author);
+                message
+                    .group_id
+                    .or(message.destination)
+                    .unwrap_or(message.source)
+            },
+            poll_data.question,
+            poll_data.allow_multiple,
+            poll_data
+                .options
+                .into_iter()
+                .map(|o| (o.id, o.text))
+                .collect(),
+        ),
+        other => panic!("Expected PollCreated, got {other:?}"),
+    }
+}
+
+/// (conv_id, target_timestamp, voter, voter_name, option_indexes) of a
+/// vote frame.
+fn poll_vote_fields(frame: &str) -> (String, i64, String, Option<String>, Vec<i64>) {
+    match parse_notification(frame) {
+        SignalEvent::PollVoteReceived {
+            conv_id,
+            target_timestamp,
+            voter,
+            voter_name,
+            option_indexes,
+            ..
+        } => (conv_id, target_timestamp, voter, voter_name, option_indexes),
+        other => panic!("Expected PollVoteReceived, got {other:?}"),
+    }
+}
+
+fn options(texts: &[&str]) -> Vec<(i64, String)> {
+    texts
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (i as i64, t.to_string()))
+        .collect()
+}
+
+// Pins (#902): a received poll keeps its options, ids by position.
+#[test]
+fn golden_incoming_poll_create_1to1() {
+    let frame = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15551234567","sourceNumber":"+15551234567","sourceUuid":"abcdef12-3456-7890-abcd-ef1234567890","sourceName":"Alice","sourceDevice":1,"timestamp":1700000300000,"serverReceivedTimestamp":1700000300050,"serverDeliveredTimestamp":1700000300100,"dataMessage":{"timestamp":1700000300000,"message":null,"expiresInSeconds":0,"isExpirationUpdate":false,"viewOnce":false,"isEndSession":false,"isProfileKeyUpdate":false,"hasProfileKey":true,"pollCreate":{"question":"What for lunch?","allowMultiple":true,"options":["Pizza","Sushi","Tacos"]}}},"account":"+15550000000","subscription":0}}"#;
+    assert_eq!(
+        poll_create_fields(frame),
+        (
+            ALICE_NUMBER.to_string(),
+            "What for lunch?".to_string(),
+            true,
+            options(&["Pizza", "Sushi", "Tacos"]),
+        )
+    );
+}
+
+// Pins (#902): our own poll from another device, in a group, keeps its
+// options too.
+#[test]
+fn golden_sent_sync_poll_create_group() {
+    let frame = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15550000000","sourceNumber":"+15550000000","sourceUuid":"99999999-8888-7777-6666-555555555555","sourceName":"Me","sourceDevice":2,"timestamp":1700000301000,"serverReceivedTimestamp":1700000301050,"serverDeliveredTimestamp":1700000301100,"syncMessage":{"sentMessage":{"destination":null,"destinationNumber":null,"destinationUuid":null,"timestamp":1700000301000,"message":null,"expiresInSeconds":0,"isExpirationUpdate":false,"viewOnce":false,"isEndSession":false,"isProfileKeyUpdate":false,"hasProfileKey":true,"pollCreate":{"question":"Friday?","allowMultiple":false,"options":["yes","no"]},"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":7,"type":"DELIVER"}}}},"account":"+15550000000","subscription":0}}"#;
+    assert_eq!(
+        poll_create_fields(frame),
+        (
+            GROUP_ID.to_string(),
+            "Friday?".to_string(),
+            false,
+            options(&["yes", "no"]),
+        )
+    );
+}
+
+// Pins (#903): Bob votes on Alice's poll in a group. `authorNumber` names
+// Alice (the poll's author); the vote is Bob's.
+#[test]
+fn golden_incoming_poll_vote_is_the_senders() {
+    let frame = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15559876543","sourceNumber":"+15559876543","sourceUuid":"0f0f0f0f-1111-2222-3333-444444444444","sourceName":"Bob","sourceDevice":1,"timestamp":1700000302000,"serverReceivedTimestamp":1700000302050,"serverDeliveredTimestamp":1700000302100,"dataMessage":{"timestamp":1700000302000,"message":null,"expiresInSeconds":0,"isExpirationUpdate":false,"viewOnce":false,"isEndSession":false,"isProfileKeyUpdate":false,"hasProfileKey":true,"pollVote":{"author":"+15551234567","authorNumber":"+15551234567","authorUuid":"abcdef12-3456-7890-abcd-ef1234567890","targetSentTimestamp":1700000300000,"optionIndexes":[0,2],"voteCount":1},"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":7,"type":"DELIVER"}}},"account":"+15550000000","subscription":0}}"#;
+    assert_eq!(
+        poll_vote_fields(frame),
+        (
+            GROUP_ID.to_string(),
+            1700000300000,
+            BOB_NUMBER.to_string(),
+            Some("Bob".to_string()),
+            vec![0, 2],
+        )
+    );
+}
+
+// Pins (#903): a voter who shares no number is keyed by their uuid, not
+// by the poll author's number.
+#[test]
+fn golden_incoming_poll_vote_from_uuid_only_sender() {
+    let frame = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"0f0f0f0f-1111-2222-3333-444444444444","sourceNumber":null,"sourceUuid":"0f0f0f0f-1111-2222-3333-444444444444","sourceName":"Bob","sourceDevice":1,"timestamp":1700000303000,"serverReceivedTimestamp":1700000303050,"serverDeliveredTimestamp":1700000303100,"dataMessage":{"timestamp":1700000303000,"message":null,"expiresInSeconds":0,"isExpirationUpdate":false,"viewOnce":false,"isEndSession":false,"isProfileKeyUpdate":false,"hasProfileKey":true,"pollVote":{"author":"+15551234567","authorNumber":"+15551234567","authorUuid":"abcdef12-3456-7890-abcd-ef1234567890","targetSentTimestamp":1700000300000,"optionIndexes":[1],"voteCount":2},"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":7,"type":"DELIVER"}}},"account":"+15550000000","subscription":0}}"#;
+    let (conv, _, voter, _, indexes) = poll_vote_fields(frame);
+    assert_eq!(
+        (conv.as_str(), voter.as_str(), indexes),
+        (GROUP_ID, BOB_UUID, vec![1])
+    );
+}
+
+// Pins (#903): our own vote on Bob's 1:1 poll, sent from another device,
+// is ours (the envelope source), filed under Bob's conversation. The
+// local-vote path records `app.account` as the voter, so the two agree.
+#[test]
+fn golden_sent_sync_poll_vote_is_ours() {
+    let frame = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15550000000","sourceNumber":"+15550000000","sourceUuid":"99999999-8888-7777-6666-555555555555","sourceName":"Me","sourceDevice":2,"timestamp":1700000304000,"serverReceivedTimestamp":1700000304050,"serverDeliveredTimestamp":1700000304100,"syncMessage":{"sentMessage":{"destination":"+15559876543","destinationNumber":"+15559876543","destinationUuid":"0f0f0f0f-1111-2222-3333-444444444444","timestamp":1700000304000,"message":null,"expiresInSeconds":0,"isExpirationUpdate":false,"viewOnce":false,"isEndSession":false,"isProfileKeyUpdate":false,"hasProfileKey":true,"pollVote":{"author":"+15559876543","authorNumber":"+15559876543","authorUuid":"0f0f0f0f-1111-2222-3333-444444444444","targetSentTimestamp":1700000299000,"optionIndexes":[1],"voteCount":1}}}},"account":"+15550000000","subscription":0}}"#;
+    assert_eq!(
+        poll_vote_fields(frame),
+        (
+            BOB_NUMBER.to_string(),
+            1700000299000,
+            ACCOUNT.to_string(),
+            Some("Me".to_string()),
+            vec![1],
+        )
+    );
+}
+
+// Pins: a poll end names only its target; its sender is the envelope's, and
+// it is filed under the conversation, incoming or from our own other device.
+#[test]
+fn golden_poll_terminate_both_directions() {
+    let incoming = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15551234567","sourceNumber":"+15551234567","sourceUuid":"abcdef12-3456-7890-abcd-ef1234567890","sourceName":"Alice","sourceDevice":1,"timestamp":1700000305000,"serverReceivedTimestamp":1700000305050,"serverDeliveredTimestamp":1700000305100,"dataMessage":{"timestamp":1700000305000,"message":null,"expiresInSeconds":0,"isExpirationUpdate":false,"viewOnce":false,"isEndSession":false,"isProfileKeyUpdate":false,"hasProfileKey":true,"pollTerminate":{"targetSentTimestamp":1700000300000},"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":7,"type":"DELIVER"}}},"account":"+15550000000","subscription":0}}"#;
+    let sync = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15550000000","sourceNumber":"+15550000000","sourceUuid":"99999999-8888-7777-6666-555555555555","sourceName":"Me","sourceDevice":2,"timestamp":1700000306000,"serverReceivedTimestamp":1700000306050,"serverDeliveredTimestamp":1700000306100,"syncMessage":{"sentMessage":{"destination":"+15559876543","destinationNumber":"+15559876543","destinationUuid":"0f0f0f0f-1111-2222-3333-444444444444","timestamp":1700000306000,"message":null,"expiresInSeconds":0,"isExpirationUpdate":false,"viewOnce":false,"isEndSession":false,"isProfileKeyUpdate":false,"hasProfileKey":true,"pollTerminate":{"targetSentTimestamp":1700000301500}}}},"account":"+15550000000","subscription":0}}"#;
+    for (frame, conv, from, target) in [
+        (incoming, GROUP_ID, "+15551234567", 1700000300000),
+        (sync, BOB_NUMBER, ACCOUNT, 1700000301500),
+    ] {
+        match parse_notification(frame) {
+            SignalEvent::PollTerminated {
+                conv_id,
+                sender,
+                target_timestamp,
+            } => assert_eq!(
+                (conv_id.as_str(), sender.as_str(), target_timestamp),
+                (conv, from, target)
+            ),
+            other => panic!("Expected PollTerminated, got {other:?}"),
+        }
+    }
+}
+
 // --- Correlated RPC results (matched by id via pending_requests) ---
 
 // Pins: listContacts result including uuid and username fields; a
 // null-number (username-only) contact is kept with its uuid key.
 #[test]
 fn golden_rpc_list_contacts() {
-    let frame = r#"{"jsonrpc":"2.0","result":[{"number":"+15551234567","uuid":"abcdef12-3456-7890-abcd-ef1234567890","username":"alice.42","name":"Alice Cell","profileName":"Alice","givenName":"Alice","familyName":null,"isBlocked":false,"messageExpirationTime":0},{"number":null,"uuid":"0f0f0f0f-1111-2222-3333-444444444444","username":"carol.99","profileName":"Carol","isBlocked":false,"messageExpirationTime":0}],"id":"c0ffee00-0000-4000-8000-000000000010"}"#;
+    // JsonContact as signal-cli 0.14.10 writes it: contact name `name`,
+    // profile nested under `profile`, no top-level profile name (#887).
+    let frame = r#"{"jsonrpc":"2.0","result":[{"number":"+15551234567","uuid":"abcdef12-3456-7890-abcd-ef1234567890","username":"alice.42","name":"Alice Cell","givenName":"Alice Cell","familyName":null,"nickName":null,"nickGivenName":null,"nickFamilyName":null,"note":null,"color":null,"isArchived":false,"isBlocked":false,"isHidden":false,"messageExpirationTime":0,"profileSharing":true,"unregistered":false,"profile":{"lastUpdateTimestamp":1700000000000,"givenName":"Alice","familyName":null,"about":null,"aboutEmoji":null,"hasAvatar":false,"mobileCoinAddress":null,"badges":[]}},{"number":null,"uuid":"0f0f0f0f-1111-2222-3333-444444444444","username":"carol.99","name":"","givenName":null,"familyName":null,"nickName":null,"nickGivenName":null,"nickFamilyName":null,"note":null,"color":null,"isArchived":false,"isBlocked":false,"isHidden":false,"messageExpirationTime":0,"profileSharing":true,"unregistered":false,"profile":{"lastUpdateTimestamp":1700000000000,"givenName":"Carol","familyName":null,"about":null,"aboutEmoji":null,"hasAvatar":false,"mobileCoinAddress":null,"badges":[]}}],"id":"c0ffee00-0000-4000-8000-000000000010"}"#;
     match parse_correlated(frame, "listContacts") {
         SignalEvent::ContactList(contacts) => {
             assert_eq!(contacts.len(), 2);
             assert_eq!(contacts[0].number.as_deref(), Some(ALICE_NUMBER));
             assert_eq!(contacts[0].uuid.as_deref(), Some(ALICE_UUID));
             assert_eq!(contacts[0].username.as_deref(), Some("alice.42"));
-            // profileName wins over name (priority pinned in super::tests).
-            assert_eq!(contacts[0].name.as_deref(), Some("Alice"));
+            // The contact name wins over the profile name (#887; priority
+            // pinned in super::tests).
+            assert_eq!(contacts[0].name.as_deref(), Some("Alice Cell"));
             assert_eq!(contacts[1].number, None);
             assert_eq!(contacts[1].uuid.as_deref(), Some(BOB_UUID));
             assert_eq!(contacts[1].username.as_deref(), Some("carol.99"));

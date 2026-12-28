@@ -26,7 +26,7 @@ pub(super) mod poll;
 pub(super) mod rpc;
 
 pub use envelope::parse_signal_event;
-pub use rpc::parse_rpc_result;
+pub use rpc::{OLDER_GROUPS, OWN_PROFILE, parse_rpc_result};
 
 #[cfg(test)]
 mod tests {
@@ -52,8 +52,8 @@ mod tests {
     #[test]
     fn parse_list_contacts_basic() {
         let result = json!([
-            {"number": "+15551234567", "profileName": "Alice"},
-            {"number": "+15559876543", "contactName": "Bob"}
+            {"number": "+15551234567", "name": "Alice"},
+            {"number": "+15559876543", "name": "Bob"}
         ]);
         let event = parse_rpc_result("listContacts", &result, None).unwrap();
         match event {
@@ -68,24 +68,76 @@ mod tests {
         }
     }
 
-    // --- Test 4: Contact names resolve correctly (profileName > contactName > name) ---
+    // --- Test 4: Contact names resolve correctly (#887) ---
+    //
+    // signal-cli 0.14.10's listContacts entry (JsonContact) carries the
+    // contact-assigned name as `name` (given + family), the nickname as
+    // `nickGivenName`/`nickFamilyName`, and the Signal profile nested under
+    // `profile`. Same precedence as its own envelope `sourceName`
+    // (ManagerImpl.getContactOrProfileName): nickname, contact name, then
+    // profile name.
 
     #[test]
     fn parse_list_contacts_name_priority() {
         let result = json!([
-            {"number": "+1", "profileName": "Profile", "contactName": "Contact", "name": "Name"},
-            {"number": "+2", "contactName": "Contact", "name": "Name"},
-            {"number": "+3", "name": "Name"},
-            {"number": "+4"}
+            {"number": "+1", "nickGivenName": "Nick", "nickFamilyName": "N", "name": "Contact",
+             "profileSharing": true, "profile": {"givenName": "Profile", "familyName": "P"}},
+            {"number": "+2", "nickGivenName": "Nick", "name": "Contact"},
+            {"number": "+3", "name": "Contact",
+             "profileSharing": true, "profile": {"givenName": "Profile", "familyName": "P"}},
+            {"number": "+4", "name": "", "profileSharing": true,
+             "profile": {"givenName": "Profile", "familyName": "P"}},
+            {"number": "+5", "name": "", "profileSharing": true,
+             "profile": {"givenName": null, "familyName": "Fam"}},
+            {"number": "+6", "name": "", "profileSharing": true, "profile": null}
         ]);
         let event = parse_rpc_result("listContacts", &result, None).unwrap();
         match event {
             SignalEvent::ContactList(contacts) => {
-                assert_eq!(contacts.len(), 4);
-                assert_eq!(contacts[0].name.as_deref(), Some("Profile"));
-                assert_eq!(contacts[1].name.as_deref(), Some("Contact"));
-                assert_eq!(contacts[2].name.as_deref(), Some("Name"));
-                assert_eq!(contacts[3].name, None); // no name fields
+                assert_eq!(contacts.len(), 6);
+                assert_eq!(contacts[0].name.as_deref(), Some("Nick N"));
+                assert_eq!(contacts[1].name.as_deref(), Some("Nick"));
+                assert_eq!(
+                    contacts[2].name.as_deref(),
+                    Some("Contact"),
+                    "the contact-assigned name beats the profile name"
+                );
+                assert_eq!(
+                    contacts[3].name.as_deref(),
+                    Some("Profile P"),
+                    "the profile name is the fallback"
+                );
+                assert_eq!(contacts[4].name.as_deref(), Some("Fam"));
+                assert_eq!(contacts[5].name, None); // no name anywhere
+            }
+            _ => panic!("Expected ContactList"),
+        }
+    }
+
+    /// signal-cli lists more than contacts: anyone with a disappearing
+    /// timer, a colour, a block or an archive flag passes its contact
+    /// filter (RecipientStore.SQL_IS_CONTACT). A stranger who sent one
+    /// timed message is such an entry. Without a contact-assigned name or
+    /// profile sharing (an accepted chat) it is not a contact, so it must
+    /// not reach the contact list, or the next sync accepts their request
+    /// (#887).
+    #[test]
+    fn parse_list_contacts_drops_non_contacts() {
+        let result = json!([
+            {"number": "+1", "name": "", "profileSharing": false, "messageExpirationTime": 604800,
+             "profile": {"givenName": "Mallory", "familyName": null}},
+            {"number": "+2", "name": "", "isBlocked": true,
+             "profile": {"givenName": "Eve"}},
+            {"uuid": "u-u-i-d", "username": "trent.7", "name": "", "profileSharing": false},
+            {"number": "+3", "name": "Alice", "profileSharing": false},
+            {"number": "+4", "name": "", "profileSharing": true,
+             "profile": {"givenName": "Bob"}}
+        ]);
+        let event = parse_rpc_result("listContacts", &result, None).unwrap();
+        match event {
+            SignalEvent::ContactList(contacts) => {
+                let numbers: Vec<_> = contacts.iter().map(|c| c.number.as_deref()).collect();
+                assert_eq!(numbers, vec![Some("+3"), Some("+4")]);
             }
             _ => panic!("Expected ContactList"),
         }
@@ -94,8 +146,8 @@ mod tests {
     #[test]
     fn parse_list_contacts_skips_no_number() {
         let result = json!([
-            {"profileName": "Ghost"},
-            {"number": "+1", "profileName": "Valid"}
+            {"name": "Ghost"},
+            {"number": "+1", "name": "Valid"}
         ]);
         let event = parse_rpc_result("listContacts", &result, None).unwrap();
         match event {
@@ -110,7 +162,7 @@ mod tests {
     #[test]
     fn parse_list_contacts_empty_name_becomes_none() {
         let result = json!([
-            {"number": "+1", "profileName": ""}
+            {"number": "+1", "name": "", "profileSharing": true, "profile": {"givenName": ""}}
         ]);
         let event = parse_rpc_result("listContacts", &result, None).unwrap();
         match event {
@@ -578,8 +630,8 @@ mod tests {
     #[test]
     fn parse_list_contacts_with_uuid() {
         let result = json!([
-            {"number": "+15551234567", "profileName": "Alice", "uuid": "abc-def-123"},
-            {"number": "+15559876543", "contactName": "Bob"}
+            {"number": "+15551234567", "name": "Alice", "uuid": "abc-def-123"},
+            {"number": "+15559876543", "name": "Bob"}
         ]);
         let event = parse_rpc_result("listContacts", &result, None).unwrap();
         match event {
@@ -594,8 +646,8 @@ mod tests {
     #[test]
     fn parse_list_contacts_with_username() {
         let result = json!([
-            {"number": "+15551234567", "profileName": "Alice", "uuid": "abc-def-123", "username": "alice.42"},
-            {"number": "+15559876543", "contactName": "Bob"}
+            {"number": "+15551234567", "name": "Alice", "uuid": "abc-def-123", "username": "alice.42"},
+            {"number": "+15559876543", "name": "Bob"}
         ]);
         let event = parse_rpc_result("listContacts", &result, None).unwrap();
         match event {
@@ -612,7 +664,8 @@ mod tests {
         // Username-only contacts (phone-number-privacy users) have no "number"
         // field but do carry a uuid; they must not be dropped (#612).
         let result = json!([
-            {"uuid": "u-u-i-d", "username": "carol.99", "profileName": "Carol"}
+            {"uuid": "u-u-i-d", "username": "carol.99", "name": "", "profileSharing": true,
+             "profile": {"givenName": "Carol"}}
         ]);
         let event = parse_rpc_result("listContacts", &result, None).unwrap();
         match event {
@@ -671,8 +724,14 @@ mod tests {
         }));
         let event = parse_signal_event(&resp, std::path::Path::new("/tmp")).unwrap();
         match event {
-            SignalEvent::SystemMessage { conv_id, body, .. } => {
+            SignalEvent::SystemMessage {
+                conv_id,
+                is_group,
+                body,
+                ..
+            } => {
                 assert_eq!(conv_id, "+15551234567");
+                assert!(!is_group, "a call offer is 1:1 (#892)");
                 assert_eq!(body, expected_body);
             }
             _ => panic!("Expected SystemMessage, got {:?}", event),
@@ -724,12 +783,458 @@ mod tests {
         };
         let event = parse_signal_event(&resp, std::path::Path::new("/tmp")).unwrap();
         match event {
-            SignalEvent::SystemMessage { conv_id, body, .. } => {
+            SignalEvent::SystemMessage {
+                conv_id,
+                is_group,
+                body,
+                ..
+            } => {
                 assert_eq!(conv_id, "+15551234567");
+                assert!(!is_group, "a safety number is a person's (#892)");
                 assert!(body.contains("Safety number changed"));
             }
             _ => panic!("Expected SystemMessage, got {:?}", event),
         }
+    }
+
+    /// The exception's own `sender` names the person when the envelope
+    /// has no source.
+    #[test]
+    fn parse_untrusted_identity_falls_back_to_exception_sender() {
+        let resp = make_resp(json!({
+            "exception": {
+                "type": "UntrustedIdentityException",
+                "message": "Untrusted identity",
+                "sender": "+15551234567"
+            },
+            "envelope": { "timestamp": 1700000000000_i64 }
+        }));
+        let event = parse_signal_event(&resp, std::path::Path::new("/tmp")).unwrap();
+        match event {
+            SignalEvent::SystemMessage { conv_id, .. } => assert_eq!(conv_id, "+15551234567"),
+            _ => panic!("Expected SystemMessage, got {:?}", event),
+        }
+    }
+
+    /// #896: a safety-number frame naming nobody has no conversation to
+    /// land in. It is dropped, not filed under a made-up "unknown" chat.
+    #[rstest]
+    #[case::no_envelope(json!({
+        "exception": { "type": "UntrustedIdentityException", "message": "Untrusted identity" }
+    }))]
+    #[case::envelope_without_source(json!({
+        "exception": { "type": "UntrustedIdentityException", "message": "Untrusted identity" },
+        "envelope": { "timestamp": 1700000000000_i64 }
+    }))]
+    #[case::empty_ids(json!({
+        "exception": {
+            "type": "UntrustedIdentityException",
+            "message": "Untrusted identity",
+            "sender": ""
+        },
+        "envelope": { "sourceNumber": "", "sourceUuid": "", "timestamp": 1700000000000_i64 }
+    }))]
+    fn parse_untrusted_identity_without_sender_is_dropped(#[case] params: serde_json::Value) {
+        let resp = make_resp(params);
+        let event = parse_signal_event(&resp, std::path::Path::new("/tmp"));
+        assert!(event.is_none(), "expected no event, got {event:?}");
+    }
+
+    /// #896: a missed call from an envelope with no source has no
+    /// conversation either.
+    #[test]
+    fn parse_call_message_without_sender_is_dropped() {
+        let resp = make_resp(json!({
+            "envelope": {
+                "timestamp": 1700000000000_i64,
+                "callMessage": { "offerMessage": { "type": "AUDIO_CALL", "id": 1 } }
+            }
+        }));
+        let event = parse_signal_event(&resp, std::path::Path::new("/tmp"));
+        assert!(event.is_none(), "expected no event, got {event:?}");
+    }
+
+    // --- Envelopes that name no sender (#896 follow-up) ---
+    //
+    // signal-cli 0.14.10 (`JsonMessageEnvelope.from`) writes every source
+    // field as an explicit null when the envelope has no source address,
+    // so the frames below carry `null`s, not missing keys.
+
+    const NO_SENDER_GROUP: &str = "dGVzdGdyb3VwaWQ=";
+
+    /// A `receive` frame whose envelope names nobody, with `payload` (one
+    /// or more `"key": value` members) after the timestamps.
+    fn no_sender_frame(payload: &str) -> JsonRpcResponse {
+        let frame = format!(
+            r#"{{"jsonrpc":"2.0","method":"receive","params":{{"envelope":{{"source":null,"sourceNumber":null,"sourceUuid":null,"sourceName":null,"sourceDevice":null,"timestamp":1700000200000,"serverReceivedTimestamp":1700000200050,"serverDeliveredTimestamp":1700000200100,{payload}}},"account":"+15550000000","subscription":0}}}}"#
+        );
+        serde_json::from_str(&frame).expect("valid JSON-RPC frame")
+    }
+
+    /// Every event that needs a person (a 1:1 conversation, or an author
+    /// to attribute or target) is dropped when the envelope names nobody,
+    /// never filed under a made-up "unknown" sender.
+    #[rstest]
+    #[case::data_message_1to1(
+        r#""dataMessage":{"timestamp":1700000200000,"message":"hi","expiresInSeconds":0,"viewOnce":false}"#
+    )]
+    #[case::sticker_1to1(
+        r#""dataMessage":{"timestamp":1700000200000,"message":null,"expiresInSeconds":0,"viewOnce":false,"sticker":{"packId":"aa","stickerId":1,"emoji":"x"}}"#
+    )]
+    #[case::typing_1to1(r#""typingMessage":{"action":"STARTED","timestamp":1700000200000}"#)]
+    #[case::typing_group(
+        r#""typingMessage":{"action":"STARTED","timestamp":1700000200000,"groupId":"dGVzdGdyb3VwaWQ="}"#
+    )]
+    #[case::receipt(
+        r#""receiptMessage":{"when":1700000200000,"isDelivery":true,"isRead":false,"isViewed":false,"timestamps":[1700000020000]}"#
+    )]
+    #[case::reaction_1to1(
+        r#""dataMessage":{"timestamp":1700000200000,"expiresInSeconds":0,"viewOnce":false,"reaction":{"emoji":"👍","targetAuthor":"+15550000000","targetAuthorNumber":"+15550000000","targetAuthorUuid":null,"targetSentTimestamp":1700000020000,"isRemove":false}}"#
+    )]
+    #[case::reaction_group(
+        r#""dataMessage":{"timestamp":1700000200000,"expiresInSeconds":0,"viewOnce":false,"reaction":{"emoji":"👍","targetAuthor":"+15550000000","targetAuthorNumber":"+15550000000","targetAuthorUuid":null,"targetSentTimestamp":1700000020000,"isRemove":false},"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":7,"type":"DELIVER"}}"#
+    )]
+    #[case::edit_1to1(
+        r#""editMessage":{"targetSentTimestamp":1700000010000,"dataMessage":{"timestamp":1700000200000,"message":"fixed","expiresInSeconds":0,"viewOnce":false}}"#
+    )]
+    #[case::edit_group(
+        r#""editMessage":{"targetSentTimestamp":1700000010000,"dataMessage":{"timestamp":1700000200000,"message":"fixed","expiresInSeconds":0,"viewOnce":false,"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":7,"type":"DELIVER"}}}"#
+    )]
+    #[case::remote_delete_1to1(
+        r#""dataMessage":{"timestamp":1700000200000,"expiresInSeconds":0,"viewOnce":false,"remoteDelete":{"targetTimestamp":1700000010000,"timestamp":1700000010000}}"#
+    )]
+    #[case::remote_delete_group(
+        r#""dataMessage":{"timestamp":1700000200000,"expiresInSeconds":0,"viewOnce":false,"remoteDelete":{"targetTimestamp":1700000010000,"timestamp":1700000010000},"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":7,"type":"DELIVER"}}"#
+    )]
+    #[case::admin_delete_group(
+        r#""dataMessage":{"timestamp":1700000200000,"expiresInSeconds":0,"viewOnce":false,"adminDelete":{"targetAuthor":"+15551234567","targetAuthorNumber":"+15551234567","targetAuthorUuid":null,"targetTimestamp":1700000010000,"targetSentTimestamp":1700000010000},"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":7,"type":"DELIVER"}}"#
+    )]
+    #[case::pin_1to1(
+        r#""dataMessage":{"timestamp":1700000200000,"expiresInSeconds":0,"viewOnce":false,"pinMessage":{"targetAuthor":"+15551234567","targetAuthorNumber":"+15551234567","targetAuthorUuid":null,"targetSentTimestamp":1700000010000,"pinDurationSeconds":0}}"#
+    )]
+    #[case::pin_group(
+        r#""dataMessage":{"timestamp":1700000200000,"expiresInSeconds":0,"viewOnce":false,"pinMessage":{"targetAuthor":"+15551234567","targetAuthorNumber":"+15551234567","targetAuthorUuid":null,"targetSentTimestamp":1700000010000,"pinDurationSeconds":0},"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":7,"type":"DELIVER"}}"#
+    )]
+    #[case::unpin_group(
+        r#""dataMessage":{"timestamp":1700000200000,"expiresInSeconds":0,"viewOnce":false,"unpinMessage":{"targetAuthor":"+15551234567","targetAuthorNumber":"+15551234567","targetAuthorUuid":null,"targetSentTimestamp":1700000010000},"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":7,"type":"DELIVER"}}"#
+    )]
+    #[case::poll_create_1to1(
+        r#""dataMessage":{"timestamp":1700000200000,"expiresInSeconds":0,"viewOnce":false,"pollCreate":{"question":"Lunch?","allowMultiple":false,"options":["yes","no"]}}"#
+    )]
+    #[case::poll_vote_group(
+        r#""dataMessage":{"timestamp":1700000200000,"expiresInSeconds":0,"viewOnce":false,"pollVote":{"author":"+15551234567","authorNumber":"+15551234567","authorUuid":null,"targetSentTimestamp":1700000010000,"optionIndexes":[0],"voteCount":1},"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":7,"type":"DELIVER"}}"#
+    )]
+    #[case::poll_terminate_group(
+        r#""dataMessage":{"timestamp":1700000200000,"expiresInSeconds":0,"viewOnce":false,"pollTerminate":{"targetSentTimestamp":1700000010000},"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":7,"type":"DELIVER"}}"#
+    )]
+    #[case::expiration_update_1to1(
+        r#""dataMessage":{"timestamp":1700000200000,"message":null,"expiresInSeconds":3600,"isExpirationUpdate":true,"viewOnce":false}"#
+    )]
+    // Our own reaction or edit transcript records us as its author: with
+    // no source there is no author to record.
+    #[case::sent_reaction(
+        r#""syncMessage":{"sentMessage":{"destination":"+15559876543","destinationNumber":"+15559876543","destinationUuid":null,"timestamp":1700000200000,"expiresInSeconds":0,"viewOnce":false,"reaction":{"emoji":"👍","targetAuthor":"+15559876543","targetAuthorNumber":"+15559876543","targetAuthorUuid":null,"targetSentTimestamp":1700000010000,"isRemove":false}}}"#
+    )]
+    #[case::sent_edit(
+        r#""syncMessage":{"sentMessage":{"destination":"+15559876543","destinationNumber":"+15559876543","destinationUuid":null,"timestamp":1700000200000,"expiresInSeconds":0,"viewOnce":false,"editMessage":{"targetSentTimestamp":1700000020000,"dataMessage":{"timestamp":1700000200000,"message":"edited","expiresInSeconds":0,"viewOnce":false}}}}"#
+    )]
+    fn no_sender_event_is_dropped(#[case] payload: &str) {
+        let event = parse_signal_event(&no_sender_frame(payload), std::path::Path::new("/tmp"));
+        assert!(event.is_none(), "expected no event, got {event:?}");
+    }
+
+    /// Our own admin delete from another device names its author by uuid
+    /// when no number is known. Outside a group, or with no author, there is
+    /// nothing to delete, and no empty message either (#921).
+    #[test]
+    fn admin_delete_needs_a_group_and_an_author() {
+        let parse = |group: serde_json::Value, uuid: serde_json::Value| {
+            let resp = make_resp(json!({
+                "envelope": {
+                    "source": "+15550000000", "sourceNumber": "+15550000000",
+                    "timestamp": 1700000200000_i64,
+                    "syncMessage": { "sentMessage": {
+                        "destination": null,
+                        "timestamp": 1700000200000_i64,
+                        "message": null,
+                        "groupInfo": group,
+                        "adminDelete": {
+                            "targetAuthorNumber": null,
+                            "targetAuthorUuid": uuid,
+                            "targetTimestamp": 1700000010000_i64
+                        }
+                    }}
+                }
+            }));
+            parse_signal_event(&resp, std::path::Path::new("/tmp"))
+        };
+        let group = json!({ "groupId": "dGVzdGdyb3VwaWQ=", "type": "DELIVER" });
+        match parse(group.clone(), json!("author-uuid")) {
+            Some(SignalEvent::RemoteDeleteReceived {
+                conv_id,
+                sender,
+                target_timestamp,
+            }) => {
+                assert_eq!(conv_id, "dGVzdGdyb3VwaWQ=");
+                assert_eq!(sender, "author-uuid");
+                assert_eq!(target_timestamp, 1700000010000);
+            }
+            other => panic!("Expected RemoteDeleteReceived, got {other:?}"),
+        }
+        assert!(parse(group, json!(null)).is_none());
+        assert!(parse(json!(null), json!("author-uuid")).is_none());
+    }
+
+    /// signal-cli 0.14.0 to 0.14.8 name the target `targetSentTimestamp`
+    /// only; `targetTimestamp` came with 0.14.9.
+    #[test]
+    fn admin_delete_from_an_older_signal_cli() {
+        let resp = make_resp(json!({
+            "envelope": {
+                "source": "admin-uuid", "sourceUuid": "admin-uuid",
+                "timestamp": 1700000200000_i64,
+                "dataMessage": {
+                    "timestamp": 1700000200000_i64,
+                    "message": null,
+                    "groupInfo": { "groupId": "dGVzdGdyb3VwaWQ=", "type": "DELIVER" },
+                    "adminDelete": {
+                        "targetAuthor": "author-uuid",
+                        "targetAuthorNumber": null,
+                        "targetAuthorUuid": "author-uuid",
+                        "targetSentTimestamp": 1700000010000_i64
+                    }
+                }
+            }
+        }));
+        let event = parse_signal_event(&resp, std::path::Path::new("/tmp"));
+        assert!(
+            matches!(
+                &event,
+                Some(SignalEvent::RemoteDeleteReceived { sender, target_timestamp: 1700000010000, .. })
+                    if sender == "author-uuid"
+            ),
+            "got {event:?}"
+        );
+    }
+
+    /// Empty-string ids name nobody either.
+    #[test]
+    fn empty_source_ids_name_nobody() {
+        let resp = make_resp(json!({
+            "envelope": {
+                "source": "", "sourceNumber": "", "sourceUuid": "",
+                "timestamp": 1700000200000_i64,
+                "typingMessage": { "action": "STARTED", "timestamp": 1700000200000_i64 }
+            }
+        }));
+        let event = parse_signal_event(&resp, std::path::Path::new("/tmp"));
+        assert!(event.is_none(), "expected no event, got {event:?}");
+    }
+
+    /// A group message with no sender keeps its group: the message is real
+    /// and its conversation is known (KTD-2). The sender is left empty, the
+    /// marker for an author siggy cannot name, never "unknown".
+    #[test]
+    fn no_sender_group_message_is_kept_without_a_sender() {
+        let resp = no_sender_frame(
+            r#""dataMessage":{"timestamp":1700000200000,"message":"hello group","expiresInSeconds":0,"viewOnce":false,"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":7,"type":"DELIVER"}}"#,
+        );
+        match parse_signal_event(&resp, std::path::Path::new("/tmp")) {
+            Some(SignalEvent::MessageReceived(msg)) => {
+                assert_eq!(msg.group_id.as_deref(), Some(NO_SENDER_GROUP));
+                assert_eq!(msg.body.as_deref(), Some("hello group"));
+                assert_eq!(msg.source, "", "no sender, no made-up id");
+                assert_eq!(msg.source_name, None);
+                assert_eq!(msg.source_uuid, None);
+                assert!(!msg.is_outgoing);
+            }
+            other => panic!("Expected MessageReceived, got {other:?}"),
+        }
+    }
+
+    /// A group's timer change and a group update name no author: the group
+    /// is enough.
+    #[test]
+    fn no_sender_group_timer_change_is_kept() {
+        let resp = no_sender_frame(
+            r#""dataMessage":{"timestamp":1700000200000,"message":null,"expiresInSeconds":3600,"isExpirationUpdate":true,"viewOnce":false,"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":7,"type":"DELIVER"}}"#,
+        );
+        match parse_signal_event(&resp, std::path::Path::new("/tmp")) {
+            Some(SignalEvent::ExpirationTimerChanged {
+                conv_id, is_group, ..
+            }) => {
+                assert_eq!(conv_id, NO_SENDER_GROUP);
+                assert!(is_group);
+            }
+            other => panic!("Expected ExpirationTimerChanged, got {other:?}"),
+        }
+    }
+
+    /// A poll from nobody is kept like a message from nobody, wherever its
+    /// conversation is known without the sender: in a group (the source
+    /// stays empty), or on our own transcript to a destination. Dropping
+    /// it would lose the question and options (KTD-2).
+    #[rstest]
+    #[case::group(
+        r#""dataMessage":{"timestamp":1700000200000,"expiresInSeconds":0,"viewOnce":false,"pollCreate":{"question":"Lunch?","allowMultiple":false,"options":["yes","no"]},"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":7,"type":"DELIVER"}}"#,
+        NO_SENDER_GROUP
+    )]
+    #[case::sent_1to1(
+        r#""syncMessage":{"sentMessage":{"destination":"+15559876543","destinationNumber":"+15559876543","destinationUuid":null,"timestamp":1700000200000,"expiresInSeconds":0,"viewOnce":false,"pollCreate":{"question":"Lunch?","allowMultiple":false,"options":["yes","no"]}}}"#,
+        "+15559876543"
+    )]
+    fn no_sender_poll_create_is_kept_where_its_conversation_is_known(
+        #[case] payload: &str,
+        #[case] conv: &str,
+    ) {
+        match parse_signal_event(&no_sender_frame(payload), std::path::Path::new("/tmp")) {
+            Some(SignalEvent::PollCreated { message, poll_data }) => {
+                assert_eq!(message.source, "");
+                assert_eq!(message.group_id.or(message.destination).unwrap(), conv);
+                assert_eq!(message.timestamp.timestamp_millis(), 1700000200000);
+                assert_eq!(poll_data.question, "Lunch?");
+            }
+            other => panic!("Expected PollCreated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn no_sender_group_update_is_kept() {
+        let resp = no_sender_frame(
+            r#""dataMessage":{"timestamp":1700000200000,"expiresInSeconds":0,"viewOnce":false,"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":8,"type":"UPDATE"}}"#,
+        );
+        match parse_signal_event(&resp, std::path::Path::new("/tmp")) {
+            Some(SignalEvent::SystemMessage {
+                conv_id, is_group, ..
+            }) => {
+                assert_eq!(conv_id, NO_SENDER_GROUP);
+                assert!(is_group);
+            }
+            other => panic!("Expected SystemMessage, got {other:?}"),
+        }
+    }
+
+    /// A group UPDATE with no groupId has no group to update: dropped, not
+    /// filed under a group called "unknown". (signal-cli 0.14.10 always
+    /// writes groupId; this is defence against another version.)
+    #[rstest]
+    #[case::with_sender(
+        r#"{"sourceNumber":"+15551234567","timestamp":1700000200000,"dataMessage":{"timestamp":1700000200000,"expiresInSeconds":0,"viewOnce":false,"groupInfo":{"groupName":"Test Group","revision":8,"type":"UPDATE"}}}"#
+    )]
+    #[case::null_group_id(
+        r#"{"sourceNumber":"+15551234567","timestamp":1700000200000,"dataMessage":{"timestamp":1700000200000,"expiresInSeconds":0,"viewOnce":false,"groupInfo":{"groupId":null,"groupName":"Test Group","revision":8,"type":"UPDATE"}}}"#
+    )]
+    #[case::empty_group_id(
+        r#"{"sourceNumber":"+15551234567","timestamp":1700000200000,"dataMessage":{"timestamp":1700000200000,"expiresInSeconds":0,"viewOnce":false,"groupInfo":{"groupId":"","groupName":"Test Group","revision":8,"type":"UPDATE"}}}"#
+    )]
+    fn group_update_without_group_id_is_dropped(#[case] envelope: &str) {
+        let envelope: serde_json::Value = serde_json::from_str(envelope).unwrap();
+        let resp = make_resp(json!({ "envelope": envelope }));
+        let event = parse_signal_event(&resp, std::path::Path::new("/tmp"));
+        assert!(event.is_none(), "expected no event, got {event:?}");
+    }
+
+    /// Our own sent transcripts route by destination or group, not by the
+    /// envelope source, so one with no source still lands (KTD-2).
+    #[rstest]
+    #[case::one_to_one(
+        r#""syncMessage":{"sentMessage":{"destination":"+15559876543","destinationNumber":"+15559876543","destinationUuid":"0f0f0f0f-1111-2222-3333-444444444444","timestamp":1700000200000,"message":"outbound hello","expiresInSeconds":0,"viewOnce":false}}"#,
+        "+15559876543",
+        false
+    )]
+    #[case::group(
+        r#""syncMessage":{"sentMessage":{"timestamp":1700000200000,"message":"outbound to group","expiresInSeconds":0,"viewOnce":false,"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","type":"DELIVER"}}}"#,
+        NO_SENDER_GROUP,
+        true
+    )]
+    fn no_sender_sent_transcript_is_kept(
+        #[case] payload: &str,
+        #[case] conv: &str,
+        #[case] is_group: bool,
+    ) {
+        match parse_signal_event(&no_sender_frame(payload), std::path::Path::new("/tmp")) {
+            Some(SignalEvent::MessageReceived(msg)) => {
+                assert!(msg.is_outgoing);
+                if is_group {
+                    assert_eq!(msg.group_id.as_deref(), Some(conv));
+                } else {
+                    assert_eq!(msg.destination.as_deref(), Some(conv));
+                }
+            }
+            other => panic!("Expected MessageReceived, got {other:?}"),
+        }
+    }
+
+    /// A sent transcript's timer change routes by destination too.
+    #[test]
+    fn no_sender_sent_timer_change_is_kept() {
+        let resp = no_sender_frame(
+            r#""syncMessage":{"sentMessage":{"destination":"+15559876543","destinationNumber":"+15559876543","destinationUuid":"0f0f0f0f-1111-2222-3333-444444444444","timestamp":1700000200000,"message":null,"expiresInSeconds":604800,"isExpirationUpdate":true,"viewOnce":false}}"#,
+        );
+        match parse_signal_event(&resp, std::path::Path::new("/tmp")) {
+            Some(SignalEvent::ExpirationTimerChanged {
+                conv_id,
+                is_outgoing,
+                ..
+            }) => {
+                assert_eq!(conv_id, "+15559876543");
+                assert!(is_outgoing);
+            }
+            other => panic!("Expected ExpirationTimerChanged, got {other:?}"),
+        }
+    }
+
+    /// Our own 1:1 transcript that names no usable recipient is dropped,
+    /// whatever it carries: the envelope's source is this account, so
+    /// falling back to it would file the event under our own number (#913).
+    /// A `PNI:` id alone counts as none: an incoming message is never keyed
+    /// by one, so it would open a second chat for the same person.
+    #[rstest]
+    fn sent_transcript_without_a_destination_is_dropped(
+        #[values(
+            r#""destination":null,"destinationNumber":null,"destinationUuid":null"#,
+            r#""destination":"","destinationNumber":"","destinationUuid":"""#,
+            r#""destination":"PNI:0f0f0f0f-1111-2222-3333-444444444444","destinationNumber":null,"destinationUuid":null"#
+        )]
+        destination: &str,
+        #[values(
+            r#""message":"hi""#,
+            r#""editMessage":{"targetSentTimestamp":1700000020000,"dataMessage":{"timestamp":1700000200000,"message":"edited","expiresInSeconds":0}}"#,
+            r#""message":null,"remoteDelete":{"targetTimestamp":1700000010000,"timestamp":1700000010000}"#,
+            r#""message":null,"reaction":{"emoji":"👍","targetAuthor":"+15559876543","targetAuthorNumber":"+15559876543","targetAuthorUuid":null,"targetSentTimestamp":1700000010000,"isRemove":false}"#,
+            r#""message":null,"pinMessage":{"targetAuthor":"+15559876543","targetAuthorNumber":"+15559876543","targetAuthorUuid":null,"targetSentTimestamp":1700000010000,"pinDurationSeconds":-1}"#,
+            r#""message":null,"unpinMessage":{"targetAuthor":"+15559876543","targetAuthorNumber":"+15559876543","targetAuthorUuid":null,"targetSentTimestamp":1700000010000}"#,
+            r#""message":null,"pollCreate":{"question":"Lunch?","allowMultiple":false,"options":["yes","no"]}"#,
+            r#""message":null,"pollVote":{"author":"+15559876543","authorNumber":"+15559876543","authorUuid":null,"targetSentTimestamp":1700000010000,"optionIndexes":[0],"voteCount":1}"#,
+            r#""message":null,"pollTerminate":{"targetSentTimestamp":1700000010000}"#,
+            r#""message":null,"isExpirationUpdate":true"#
+        )]
+        payload: &str,
+    ) {
+        let envelope = format!(
+            r#"{{"source":"+15550000000","sourceNumber":"+15550000000","sourceUuid":"99999999-8888-7777-6666-555555555555","sourceName":"Me","sourceDevice":1,"timestamp":1700000200000,"syncMessage":{{"sentMessage":{{{destination},"timestamp":1700000200000,"expiresInSeconds":3600,{payload}}}}}}}"#
+        );
+        let envelope: serde_json::Value = serde_json::from_str(&envelope).unwrap();
+        let resp = make_resp(json!({ "envelope": envelope }));
+        let event = parse_signal_event(&resp, std::path::Path::new("/tmp"));
+        assert!(event.is_none(), "expected no event, got {event:?}");
+    }
+
+    /// `JsonMention.uuid` is written as null when signal-cli knows no uuid:
+    /// that must not hide the legacy key.
+    #[test]
+    fn null_mention_uuid_falls_through_to_the_legacy_key() {
+        let data = json!({
+            "mentions": [
+                { "uuid": null, "mentionUuid": "abcdef12", "start": 0, "length": 1 },
+                { "name": "+15551234567", "number": "+15551234567", "uuid": null, "start": 2, "length": 1 }
+            ]
+        });
+        let uuids: Vec<String> = helpers::parse_mentions(&data)
+            .into_iter()
+            .map(|m| m.uuid)
+            .collect();
+        assert_eq!(uuids, ["abcdef12"]);
     }
 
     #[test]
@@ -756,8 +1261,14 @@ mod tests {
         };
         let event = parse_signal_event(&resp, std::path::Path::new("/tmp")).unwrap();
         match event {
-            SignalEvent::SystemMessage { conv_id, body, .. } => {
+            SignalEvent::SystemMessage {
+                conv_id,
+                is_group,
+                body,
+                ..
+            } => {
                 assert_eq!(conv_id, "group123");
+                assert!(is_group);
                 assert_eq!(body, "Group updated");
             }
             _ => panic!("Expected SystemMessage, got {:?}", event),
@@ -783,11 +1294,15 @@ mod tests {
         match event {
             SignalEvent::ExpirationTimerChanged {
                 conv_id,
+                is_group,
+                is_outgoing,
                 seconds,
                 body,
                 ..
             } => {
                 assert_eq!(conv_id, "+15551234567");
+                assert!(!is_group);
+                assert!(!is_outgoing, "a peer's update is incoming (#892)");
                 assert_eq!(seconds, expire_seconds);
                 assert_eq!(body, expected_body);
             }
@@ -1097,24 +1612,19 @@ mod tests {
                     "pollCreate": {
                         "question": "What for lunch?",
                         "allowMultiple": true,
-                        "options": [
-                            {"id": 0, "optionText": "Pizza"},
-                            {"id": 1, "optionText": "Sushi"},
-                            {"id": 2, "optionText": "Tacos"}
-                        ]
+                        "options": ["Pizza", "Sushi", "Tacos"]
                     }
                 }
             }
         }));
         let event = parse_signal_event(&resp, std::path::Path::new("/tmp")).unwrap();
         match event {
-            SignalEvent::PollCreated {
-                conv_id,
-                timestamp,
-                poll_data,
-            } => {
-                assert_eq!(conv_id, "+15551234567");
-                assert_eq!(timestamp, 1700000000000);
+            SignalEvent::PollCreated { message, poll_data } => {
+                assert_eq!(message.source, "+15551234567");
+                assert_eq!(message.source_name.as_deref(), Some("Alice"));
+                assert_eq!(message.group_id, None);
+                assert!(!message.is_outgoing);
+                assert_eq!(message.timestamp.timestamp_millis(), 1700000000000);
                 assert_eq!(poll_data.question, "What for lunch?");
                 assert!(poll_data.allow_multiple);
                 assert_eq!(poll_data.options.len(), 3);
@@ -1142,10 +1652,7 @@ mod tests {
                         "pollCreate": {
                             "question": "Lunch?",
                             "allowMultiple": false,
-                            "options": [
-                                {"id": 0, "optionText": "Yes"},
-                                {"id": 1, "optionText": "No"}
-                            ]
+                            "options": ["Yes", "No"]
                         }
                     }
                 }
@@ -1153,8 +1660,9 @@ mod tests {
         }));
         let event = parse_signal_event(&resp, std::path::Path::new("/tmp")).unwrap();
         match event {
-            SignalEvent::PollCreated { conv_id, .. } => {
-                assert_eq!(conv_id, "+15559876543");
+            SignalEvent::PollCreated { message, .. } => {
+                assert!(message.is_outgoing);
+                assert_eq!(message.destination.as_deref(), Some("+15559876543"));
             }
             _ => panic!("Expected PollCreated, got {event:?}"),
         }
@@ -1207,8 +1715,11 @@ mod tests {
         }));
         let event = parse_signal_event(&resp, std::path::Path::new("/tmp")).unwrap();
         match event {
-            SignalEvent::PollTerminated { conv_id, .. } => {
+            SignalEvent::PollTerminated {
+                conv_id, sender, ..
+            } => {
                 assert_eq!(conv_id, "+15559876543");
+                assert_eq!(sender, "+15551234567");
             }
             _ => panic!("Expected PollTerminated, got {event:?}"),
         }
@@ -1224,7 +1735,8 @@ mod tests {
                 "dataMessage": {
                     "timestamp": 1700000001000i64,
                     "pollVote": {
-                        "authorNumber": "+15559876543",
+                        // The poll's author, not the voter (#903).
+                        "authorNumber": "+15551234567",
                         "targetSentTimestamp": 1700000000000i64,
                         "optionIndexes": [0, 2],
                         "voteCount": 1
@@ -1271,9 +1783,11 @@ mod tests {
         match event {
             SignalEvent::PollTerminated {
                 conv_id,
+                sender,
                 target_timestamp,
             } => {
                 assert_eq!(conv_id, "+15551234567");
+                assert_eq!(sender, "+15551234567");
                 assert_eq!(target_timestamp, 1700000000000);
             }
             _ => panic!("Expected PollTerminated, got {event:?}"),

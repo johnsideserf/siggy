@@ -4,25 +4,33 @@
 //! and voting in polls. They sit alongside `handlers/input.rs` (composer text
 //! dispatch) and `handlers/signal.rs` (signal-cli event dispatch). Splitting
 //! them out lets `handlers::signal::handle_system_message` and
-//! `handlers::signal::handle_poll_vote` return to private visibility -- those
+//! `handlers::signal::store_poll_vote` stay inside `handlers` -- those
 //! calls are now internal to `handlers::keys` rather than crossing the
 //! `app.rs` boundary.
 
+use std::path::PathBuf;
 use std::time::Instant;
 
-use chrono::Utc;
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use crate::app::{
     ActionMenuHint, App, GroupMenuHint, GroupMenuState, InputMode, OverlayKind, PIN_DURATIONS,
-    PinPending, QUICK_REACTIONS, SETTINGS, SETTINGS_VISUAL_ORDER, SendRequest, floor_char_boundary,
-    is_in_rect,
+    QUICK_REACTIONS, SETTINGS, SETTINGS_VISUAL_ORDER, SendRequest, floor_char_boundary, is_in_rect,
 };
+use crate::attachment_path::{self, ReceivedDirs};
 use crate::autocomplete::AutocompleteMode;
-use crate::domain::{EmojiPickerAction, EmojiPickerSource, PaletteItem};
+use crate::conversation_store::DisplayMessage;
+use crate::db::RowAuthor;
+use crate::domain::{
+    EmojiPickerAction, EmojiPickerSource, MessageTarget, PaletteItem, PollVotePending, Undo,
+};
+use crate::handlers::input::{outgoing_attachment_prefix, outgoing_caption};
 use crate::input::{next_char_pos, prev_char_pos};
 use crate::keybindings::{self, BindingMode, KeyAction};
 use crate::list_overlay::{ListKeyAction, classify_list_key};
+use crate::signal::types::{MessageStatus, PollVote};
+
+use super::revisions;
 
 // ---------------------------------------------------------------------------
 // Shared message actions (#493)
@@ -40,38 +48,167 @@ use crate::list_overlay::{ListKeyAction, classify_list_key};
 // idempotent no-op, which is why one implementation serves all three sites.
 // ---------------------------------------------------------------------------
 
+/// Run `act` on `target`, whatever is focused or newest by now (#944). When
+/// that message is gone, do nothing and say so.
+fn act_on(
+    app: &mut App,
+    target: MessageTarget,
+    act: impl FnOnce(&mut App) -> Option<SendRequest>,
+) -> Option<SendRequest> {
+    app.close_overlay();
+    if app.find_target(&target).is_none() {
+        app.status_message = "nothing done: that message is gone".to_string();
+        return None;
+    }
+    app.scroll.opened_on = Some(target);
+    let request = act(app);
+    // An overlay that `act` opened is about the same message.
+    if !app.has_overlay() {
+        app.scroll.opened_on = None;
+    }
+    request
+}
+
+/// Close the overlay and run `act` on the message it was opened on.
+fn act_on_opened(
+    app: &mut App,
+    act: impl FnOnce(&mut App) -> Option<SendRequest>,
+) -> Option<SendRequest> {
+    let target = app.scroll.opened_on.take();
+    app.close_overlay();
+    act_on(app, target?, act)
+}
+
+/// Wire id of the focused message's author, for an action addressed to
+/// them; `None` when it can't be named
+/// ([`ConversationStore::message_author_id`](crate::conversation_store::ConversationStore::message_author_id)).
+pub(crate) fn focused_author(app: &App) -> Option<String> {
+    let conv_id = app.active_conversation.as_deref()?;
+    let msg = app.selected_message()?;
+    app.store.message_author_id(conv_id, msg, &app.account)
+}
+
+/// Refuse `action` on the focused message when its author can't be named:
+/// a sender the envelope left out (#896 follow-up), or a pre-schema-v6
+/// group row whose display name matches nobody or several people (#904
+/// follow-up). Says so on the status line. True when refused.
+pub(crate) fn refuse_unknown_sender(app: &mut App, action: &str) -> bool {
+    if app.selected_message().is_some() && focused_author(app).is_none() {
+        app.status_message = DisplayMessage::unknown_sender_refusal(action);
+        return true;
+    }
+    false
+}
+
 /// Start a quoted reply to the focused message and enter the composer.
 pub(crate) fn execute_reply(app: &mut App) -> Option<SendRequest> {
+    if refuse_unknown_sender(app, "reply") {
+        return None;
+    }
     if let Some(msg) = app.selected_message()
         && !msg.is_system
         && !msg.is_deleted
+        && let Some(phone) = focused_author(app)
+        && let Some(target) = app.selected_target()
     {
-        let phone = msg.route_author(&app.account).to_string();
-        let snippet: String = if msg.body.chars().count() > 50 {
-            format!("{}…", msg.body.chars().take(50).collect::<String>())
+        // A file is quoted by its name.
+        let text = crate::attachment_path::quote_text(&msg.body);
+        let snippet: String = if text.chars().count() > 50 {
+            format!("{}…", text.chars().take(50).collect::<String>())
         } else {
-            msg.body.clone()
+            text.to_string()
         };
-        let ts = msg.timestamp_ms;
-        app.reply_target = Some((phone, snippet, ts));
+        app.reply_target = Some((phone, snippet, target));
         app.mode = InputMode::Insert;
     }
     None
 }
 
 /// Start editing the focused message (own, non-deleted messages only) with
-/// its body pre-loaded into the composer.
+/// its body pre-loaded into the composer and its mentions restored as
+/// picked mentions, so the edit keeps every mention whose `@Name` it still
+/// contains, and its styles written back as markup (#880), so an unchanged
+/// edit keeps them. When markup can't write them losslessly the text loads
+/// plain and the status line says so.
 pub(crate) fn execute_edit(app: &mut App) -> Option<SendRequest> {
+    // Already impossible (only our own messages are editable), but said.
+    if refuse_unknown_sender(app, "edit") {
+        return None;
+    }
+    // A file sent from another device has a row of its own, without text.
+    if app
+        .selected_message()
+        .is_some_and(|m| m.is_outgoing() && attachment_path::is_file(m) && !m.is_deleted)
+    {
+        app.status_message = "A file can't be edited, only text".to_string();
+        return None;
+    }
     if let Some(msg) = app.selected_message()
         && msg.is_outgoing()
         && !msg.is_deleted
         && !msg.is_system
     {
         let ts = msg.timestamp_ms;
-        let body = msg.body.clone();
+        // The caption only: an attachment prefix is not part of the text
+        // the edit replaces, and the edit keeps it (#875).
+        let caption =
+            crate::handlers::input::outgoing_caption(&msg.body, msg.image_path.as_deref());
+        let caption_start = msg.body.len() - caption.len();
+        // Each shown mention becomes a pick of the name it shows, which the
+        // send path binds back to its `@Name` (#876). Picks left from a
+        // draft the edit replaces are dropped with it.
+        let shown: Vec<(usize, usize, &str)> = crate::conversation_store::shown_mentions(
+            &msg.body,
+            msg.body_raw.as_deref(),
+            &msg.mentions,
+            &msg.mention_ranges,
+            &app.store.uuid_to_name,
+        )
+        .into_iter()
+        .filter(|&(start, end, _)| start >= caption_start && end > start + 1)
+        .collect();
+        let picks: Vec<(String, Option<String>)> = shown
+            .iter()
+            .map(|&(start, end, uuid)| {
+                (msg.body[start + 1..end].to_string(), Some(uuid.to_string()))
+            })
+            .collect();
+        // Where they sit in the caption, for the markup to bind them there.
+        let shown: Vec<(usize, usize)> = shown
+            .iter()
+            .map(|&(start, end, _)| (start - caption_start, end - caption_start))
+            .collect();
+        // The caption's styles, written back as markup (#880). A range
+        // reaching into the attachment prefix (or a malformed one) can't be.
+        let ranges: Option<Vec<_>> = msg
+            .style_ranges
+            .iter()
+            .map(|&(s, e, st)| {
+                (s >= caption_start && e >= s).then(|| (s - caption_start, e - caption_start, st))
+            })
+            .collect();
+        let caption = caption.to_string();
         if let Some(ref conv_id) = app.active_conversation {
             let conv_id = conv_id.clone();
-            app.editing_message = Some((ts, conv_id));
+            app.autocomplete.pending_mentions = picks;
+            let body = match ranges
+                .and_then(|r| crate::handlers::input::edit_markup(app, &caption, &r, &shown))
+            {
+                Some(marked) => marked,
+                None => {
+                    // Plain text: what sending it does to the styles is
+                    // what the status line warns of.
+                    app.status_message =
+                        "editing: this message's styles can't be written as markup, so sending may change them"
+                            .to_string();
+                    caption
+                }
+            };
+            app.editing_message = Some(crate::app::EditTarget {
+                timestamp_ms: ts,
+                conv_id,
+                original: body.clone(),
+            });
             app.input.buffer = body;
             app.input.cursor = app.input.buffer.len();
             app.mode = InputMode::Insert;
@@ -82,6 +219,9 @@ pub(crate) fn execute_edit(app: &mut App) -> Option<SendRequest> {
 
 /// Open the reaction picker for the focused message.
 pub(crate) fn execute_react(app: &mut App) -> Option<SendRequest> {
+    if refuse_unknown_sender(app, "react") {
+        return None;
+    }
     if app.selected_message().is_some_and(|m| !m.is_system) {
         app.open_overlay(OverlayKind::ReactionPicker);
         app.reactions.picker_index = 0;
@@ -89,13 +229,54 @@ pub(crate) fn execute_react(app: &mut App) -> Option<SendRequest> {
     None
 }
 
-/// Open the forward-to-conversation picker for the focused message.
-pub(crate) fn execute_forward(app: &mut App) -> Option<SendRequest> {
-    if let Some(msg) = app.selected_message()
-        && !msg.is_system
-        && !msg.is_deleted
+/// The text and the file a forward of `msg` sends, or the name of its file
+/// if that isn't here. The text never has a path in it: that means nothing
+/// on another device.
+fn forwarded(app: &App, msg: &DisplayMessage) -> Result<(String, Option<PathBuf>), String> {
+    let image = msg.image_path.as_deref();
+    if msg.is_attachment {
+        let dirs = ReceivedDirs::new(&app.media.download_dir);
+        return match attachment_path::file_to_send(msg, &app.account, &dirs) {
+            Some(file) => Ok((String::new(), Some(file))),
+            None => Err(attachment_path::quote_text(&msg.body).to_string()),
+        };
+    }
+    if attachment_path::is_unmarked_file(msg) {
+        return Err(attachment_path::quote_text(&msg.body).to_string());
+    }
+    // Sent from here: the caption follows the file's label. Only an image's
+    // path is known, and only until siggy is closed.
+    if msg.is_outgoing()
+        && let Some(label) = outgoing_attachment_prefix(&msg.body, image)
     {
-        app.forward.body = msg.body.clone();
+        return match image.map(PathBuf::from).filter(|path| path.is_file()) {
+            Some(file) => Ok((outgoing_caption(&msg.body, image).to_string(), Some(file))),
+            None => Err(label.to_string()),
+        };
+    }
+    Ok((msg.body.clone(), None))
+}
+
+/// What a forward of the selected message sends now ([`forwarded`]). Says so
+/// if its file isn't here.
+fn forward_selected(app: &mut App) -> Option<(String, Option<PathBuf>)> {
+    match forwarded(app, app.selected_message()?) {
+        Ok(content) => Some(content),
+        Err(name) => {
+            app.status_message = format!("Can't forward {name}: the file isn't available here");
+            None
+        }
+    }
+}
+
+/// Open the forward-to-conversation picker for the focused message. What is
+/// sent is looked up again once a chat is picked.
+pub(crate) fn execute_forward(app: &mut App) -> Option<SendRequest> {
+    if app
+        .selected_message()
+        .is_some_and(|m| !m.is_system && !m.is_deleted)
+    {
+        forward_selected(app)?;
         app.open_forward_picker();
     }
     None
@@ -133,56 +314,51 @@ pub(crate) fn execute_open_action_menu(app: &mut App) -> Option<SendRequest> {
 /// this runs the local update immediately. For pinning, it opens the duration
 /// picker overlay and defers the actual pin until the user selects a duration.
 pub(crate) fn execute_pin_toggle(app: &mut App) -> Option<SendRequest> {
+    if refuse_unknown_sender(app, "pin") {
+        return None;
+    }
     let msg = app.selected_message()?;
     if msg.is_system || msg.is_deleted {
         return None;
     }
-    let was_pinned = msg.is_pinned;
-    let target_timestamp = msg.timestamp_ms;
-    let target_author = msg.route_author(&app.account).to_string();
-    let conv_id = app.active_conversation.clone()?;
-    let is_group = app
-        .store
-        .conversations
-        .get(&conv_id)
-        .map(|c| c.is_group)
-        .unwrap_or(false);
-
-    if was_pinned {
+    if msg.is_pinned {
         // Unpin immediately -- no duration needed.
-        if let Some(conv) = app.store.conversations.get_mut(&conv_id)
-            && let Some(idx) = conv.find_msg_idx(target_timestamp)
-        {
-            conv.messages[idx].is_pinned = false;
-        }
-        app.db_warn_visible(
-            app.db.set_message_pinned(&conv_id, target_timestamp, false),
-            "set_message_pinned",
-        );
-        app.scroll.offset = 0;
-        app.scroll.focused_index = None;
-        let body = "you unpinned a message";
-        let now = Utc::now();
-        let now_ms = now.timestamp_millis();
-        super::signal::handle_system_message(app, &conv_id, body, now, now_ms);
-        Some(SendRequest::Unpin {
-            recipient: conv_id,
-            is_group,
-            target_author,
-            target_timestamp,
-        })
-    } else {
-        // Open pin duration picker.
-        app.pin_duration.pending = Some(PinPending {
-            conv_id,
-            is_group,
-            target_author,
-            target_timestamp,
-        });
-        app.open_overlay(OverlayKind::PinDuration);
-        app.pin_duration.index = 0;
-        None
+        return pin_selected(app, None);
     }
+    app.open_overlay(OverlayKind::PinDuration);
+    app.pin_duration.index = 0;
+    None
+}
+
+/// Pin the selected message for `duration`, or unpin it (`None`).
+fn pin_selected(app: &mut App, duration: Option<i64>) -> Option<SendRequest> {
+    let target_timestamp = app.selected_message()?.timestamp_ms;
+    let target_author = focused_author(app)?;
+    let recipient = app.active_conversation.clone()?;
+    let is_group = app.store.conversations.get(&recipient)?.is_group;
+
+    // Optimistically (un)pin.
+    super::signal::set_pinned(app, &recipient, target_timestamp, duration.is_some());
+    app.scroll.offset = 0;
+    app.scroll.focused_index = None;
+
+    let author = app.store.row_author(&target_author, &app.account);
+    let target_timestamp = revisions::latest(app, &recipient, target_timestamp, &author);
+    Some(match duration {
+        Some(pin_duration) => SendRequest::Pin {
+            recipient,
+            is_group,
+            target_author,
+            target_timestamp,
+            pin_duration,
+        },
+        None => SendRequest::Unpin {
+            recipient,
+            is_group,
+            target_author,
+            target_timestamp,
+        },
+    })
 }
 
 /// Handle a key press while the pin duration picker overlay is open.
@@ -194,38 +370,10 @@ pub fn handle_pin_duration_key(app: &mut App, code: KeyCode) -> Option<SendReque
     match action {
         ListKeyAction::Select => {
             let duration = PIN_DURATIONS[app.pin_duration.index].0;
-            app.close_overlay();
-            let pending = app.pin_duration.pending.take()?;
-
-            // Optimistically pin.
-            if let Some(conv) = app.store.conversations.get_mut(&pending.conv_id)
-                && let Some(idx) = conv.find_msg_idx(pending.target_timestamp)
-            {
-                conv.messages[idx].is_pinned = true;
-            }
-            app.db_warn_visible(
-                app.db
-                    .set_message_pinned(&pending.conv_id, pending.target_timestamp, true),
-                "set_message_pinned",
-            );
-            app.scroll.offset = 0;
-            app.scroll.focused_index = None;
-            let body = "you pinned a message";
-            let now = Utc::now();
-            let now_ms = now.timestamp_millis();
-            super::signal::handle_system_message(app, &pending.conv_id, body, now, now_ms);
-
-            Some(SendRequest::Pin {
-                recipient: pending.conv_id,
-                is_group: pending.is_group,
-                target_author: pending.target_author,
-                target_timestamp: pending.target_timestamp,
-                pin_duration: duration,
-            })
+            act_on_opened(app, |app| pin_selected(app, Some(duration)))
         }
         ListKeyAction::Close => {
             app.close_overlay();
-            app.pin_duration.pending = None;
             None
         }
         _ => None,
@@ -272,28 +420,7 @@ pub fn handle_poll_vote_key(app: &mut App, code: KeyCode) -> Option<SendRequest>
                 return None;
             }
             let pending = app.poll_vote.pending.take()?;
-            app.close_overlay();
-
-            // Optimistic local vote.
-            let voter = app.account.clone();
-            super::signal::handle_poll_vote(
-                app,
-                &pending.conv_id,
-                pending.poll_timestamp,
-                &voter,
-                None,
-                &selected,
-                1,
-            );
-
-            Some(SendRequest::PollVote {
-                recipient: pending.conv_id,
-                is_group: pending.is_group,
-                poll_author: pending.poll_author,
-                poll_timestamp: pending.poll_timestamp,
-                option_indexes: selected,
-                vote_count: 1,
-            })
+            act_on_opened(app, |app| Some(cast_poll_vote(app, pending, selected)))
         }
         KeyCode::Esc => {
             app.close_overlay();
@@ -301,6 +428,44 @@ pub fn handle_poll_vote_key(app: &mut App, code: KeyCode) -> Option<SendRequest>
             None
         }
         _ => None,
+    }
+}
+
+/// Show our vote at once and build its request, which undoes it if it fails
+/// (#912). Its count is above that of every vote of ours on this poll seen
+/// so far, here or from the phone: other clients drop a vote whose count is
+/// not.
+fn cast_poll_vote(app: &mut App, poll: PollVotePending, option_indexes: Vec<i64>) -> SendRequest {
+    use super::signal::{own_poll_vote, store_poll_vote};
+
+    let previous = own_poll_vote(app, &poll.conv_id, poll.poll_timestamp);
+    let spent = app
+        .poll_vote
+        .spent_counts
+        .entry((poll.conv_id.clone(), poll.poll_timestamp))
+        .or_insert(0);
+    *spent = previous.as_ref().map_or(0, |v| v.vote_count).max(*spent) + 1;
+    let sent = PollVote {
+        voter: app.account.clone(),
+        voter_name: None,
+        option_indexes: option_indexes.clone(),
+        vote_count: *spent,
+    };
+    store_poll_vote(app, &poll.conv_id, poll.poll_timestamp, sent.clone());
+
+    SendRequest::PollVote {
+        recipient: poll.conv_id.clone(),
+        is_group: poll.is_group,
+        poll_author: poll.poll_author,
+        poll_timestamp: poll.poll_timestamp,
+        option_indexes,
+        vote_count: sent.vote_count,
+        undo: Undo::PollVote {
+            conv_id: poll.conv_id,
+            poll_timestamp: poll.poll_timestamp,
+            sent,
+            previous,
+        },
     }
 }
 
@@ -423,6 +588,7 @@ pub fn handle_insert_key(
     modifiers: KeyModifiers,
     code: KeyCode,
 ) -> Option<SendRequest> {
+    dismiss_clear_confirm(app);
     match app
         .keybindings
         .resolve(modifiers, code, BindingMode::Insert)
@@ -448,7 +614,7 @@ pub fn handle_insert_key(
                 && app
                     .active_conversation
                     .as_ref()
-                    .is_some_and(|id| !app.blocked_conversations.contains(id))
+                    .is_some_and(|id| !app.blocked.conversations.contains(id))
             {
                 app.typing.sent = true;
                 return app.build_typing_request(false);
@@ -466,10 +632,7 @@ pub fn handle_insert_key(
                 None
             }
         }
-        Some(KeyAction::DeleteWordBack) => {
-            app.delete_word_back();
-            None
-        }
+        Some(KeyAction::DeleteWordBack) => delete_word_back(app),
         // Actions that alternative profiles (Emacs/Minimal) may bind in Insert mode
         Some(KeyAction::ScrollDown) => {
             app.sync.user_scrolled = true;
@@ -536,6 +699,10 @@ pub fn handle_insert_key(
             None
         }
         _ => {
+            // Ctrl+Backspace arrives as Ctrl+H or Backspace+Ctrl (#816).
+            if is_ctrl_backspace(modifiers, code) {
+                return delete_word_back(app);
+            }
             let needs_ac_update = matches!(
                 code,
                 KeyCode::Backspace | KeyCode::Delete | KeyCode::Char(_)
@@ -560,7 +727,7 @@ pub fn handle_insert_key(
                     && app
                         .active_conversation
                         .as_ref()
-                        .is_some_and(|id| !app.blocked_conversations.contains(id))
+                        .is_some_and(|id| !app.blocked.conversations.contains(id))
                 {
                     app.typing.sent = true;
                     return app.build_typing_request(false);
@@ -571,6 +738,42 @@ pub fn handle_insert_key(
     }
 }
 
+/// Ctrl+Backspace. Legacy terminals send BS (`0x08`), which crossterm turns
+/// into `Ctrl+h`. The Kitty protocol sends `Backspace` with CONTROL instead.
+fn is_ctrl_backspace(modifiers: KeyModifiers, code: KeyCode) -> bool {
+    if !modifiers.contains(KeyModifiers::CONTROL) || modifiers.contains(KeyModifiers::ALT) {
+        return false;
+    }
+    matches!(
+        code,
+        KeyCode::Backspace | KeyCode::Char('h') | KeyCode::Char('\u{8}')
+    )
+}
+
+/// Delete the word before the cursor and refresh autocomplete / typing.
+fn delete_word_back(app: &mut App) -> Option<SendRequest> {
+    app.delete_word_back();
+    app.update_autocomplete();
+    app.typing.last_keypress = Some(Instant::now());
+    if app.input.buffer.is_empty() && app.typing.sent {
+        app.typing.sent = false;
+        app.typing.last_keypress = None;
+        return app.build_typing_request(true);
+    }
+    if !app.typing.sent
+        && !app.input.buffer.is_empty()
+        && !app.input.buffer.starts_with('/')
+        && app
+            .active_conversation
+            .as_ref()
+            .is_some_and(|id| !app.blocked.conversations.contains(id))
+    {
+        app.typing.sent = true;
+        return app.build_typing_request(false);
+    }
+    None
+}
+
 /// Handle a Normal-mode key. Dispatches to scroll, cursor/edit, or message
 /// action sub-behaviors, and tracks the `g`/`d` prefix for `gg`/`dd` sequences.
 pub fn handle_normal_key(
@@ -578,6 +781,7 @@ pub fn handle_normal_key(
     modifiers: KeyModifiers,
     code: KeyCode,
 ) -> Option<SendRequest> {
+    dismiss_clear_confirm(app);
     // Handle pending prefix key (gg, dd sequences)
     if let Some(prev) = app.pending_normal_key.take() {
         match (prev, code) {
@@ -592,8 +796,9 @@ pub fn handle_normal_key(
                 return None;
             }
             ('d', KeyCode::Char('d')) => {
-                // dd = delete message
-                return execute_delete_confirm(app);
+                // dd = delete the message selected at the first d (#944)
+                let target = app.scroll.dd_on.take()?;
+                return act_on(app, target, execute_delete_confirm);
             }
             (_, KeyCode::Esc) => {
                 // Esc cancels pending prefix
@@ -797,13 +1002,25 @@ pub fn handle_normal_key(
         }
         _ => {
             // Handle prefix keys that aren't in the binding map
-            if let KeyCode::Char(c @ ('g' | 'd')) = code
+            if let KeyCode::Char(c) = code
                 && modifiers.is_empty()
+                && crate::keybindings::NORMAL_SEQUENCES
+                    .iter()
+                    .any(|&(prefix, _)| prefix == c)
             {
                 app.pending_normal_key = Some(c);
+                app.scroll.dd_on = app.selected_target();
             }
             None
         }
+    }
+}
+
+/// Drop a pending "clear the draft" warning after any key other than quit.
+fn dismiss_clear_confirm(app: &mut App) {
+    if app.input.clear_confirm {
+        app.input.clear_confirm = false;
+        app.update_status();
     }
 }
 
@@ -820,9 +1037,8 @@ pub fn handle_global_key(app: &mut App, modifiers: KeyModifiers, code: KeyCode) 
     let action = app
         .keybindings
         .resolve(modifiers, code, BindingMode::Global);
-    if app.input.quit_confirm && !matches!(action, Some(KeyAction::Quit)) {
-        app.input.quit_confirm = false;
-        app.update_status();
+    if !matches!(action, Some(KeyAction::Quit)) {
+        dismiss_clear_confirm(app);
     }
     // An open overlay owns Tab/Shift+Tab (emoji categories, settings,
     // autocomplete, ... - #733). Exempt: MessageRequest auto-opens on
@@ -855,10 +1071,24 @@ pub fn handle_global_key(app: &mut App, modifiers: KeyModifiers, code: KeyCode) 
             false
         }
         Some(KeyAction::Quit) => {
-            if app.input.buffer.is_empty() || app.input.quit_confirm {
+            // Three steps when a draft is present (#808): warn, clear, quit.
+            // An empty composer quits on the first press.
+            if app.input.buffer.is_empty() {
+                app.input.clear_confirm = false;
                 app.should_quit = true;
+            } else if !app.input.clear_confirm {
+                app.input.clear_confirm = true;
+                app.status_message =
+                    "Unsent message. Press quit again to clear the draft.".to_string();
             } else {
-                app.input.quit_confirm = true;
+                app.input.clear_confirm = false;
+                app.input.clear_draft();
+                app.autocomplete.pending_mentions.clear();
+                app.autocomplete.clear();
+                if app.is_overlay(OverlayKind::Autocomplete) {
+                    app.close_overlay();
+                }
+                app.status_message = "Draft cleared".to_string();
             }
             true
         }
@@ -979,25 +1209,27 @@ pub fn handle_overlay_key(app: &mut App, code: KeyCode) -> (bool, Option<SendReq
             EmojiPickerAction::Select(emoji) => {
                 let source = app.emoji_picker.source;
                 app.emoji_picker.close();
-                app.close_overlay();
                 match source {
                     EmojiPickerSource::Input => {
+                        app.close_overlay();
                         app.input.buffer.insert_str(app.input.cursor, &emoji);
                         app.input.cursor += emoji.len();
                         (true, None)
                     }
                     EmojiPickerSource::Reaction => {
-                        let send = app.prepare_reaction_send_emoji(&emoji);
-                        (true, send)
+                        let react = |app: &mut App| app.prepare_reaction_send_emoji(&emoji);
+                        (true, act_on_opened(app, react))
                     }
                 }
             }
             EmojiPickerAction::Close => {
                 let was_reaction = app.emoji_picker.source == EmojiPickerSource::Reaction;
                 app.emoji_picker.close();
-                app.close_overlay();
                 if was_reaction {
+                    // Not closed in between: it stays on its message (#944).
                     app.open_overlay(OverlayKind::ReactionPicker);
+                } else {
+                    app.close_overlay();
                 }
                 (true, None)
             }
@@ -1677,8 +1909,8 @@ pub fn handle_customize_key(app: &mut App, code: KeyCode) {
 pub fn handle_action_menu_key(app: &mut App, code: KeyCode) -> Option<SendRequest> {
     let item_count = app.action_menu_items().len();
     if item_count == 0 {
-        app.close_overlay();
-        return None;
+        // Its message is gone, and this says so.
+        return act_on_opened(app, |_| None);
     }
     let action = classify_list_key(code, false);
     if crate::list_overlay::apply_nav(&action, &mut app.action_menu.index, item_count) {
@@ -1689,8 +1921,7 @@ pub fn handle_action_menu_key(app: &mut App, code: KeyCode) -> Option<SendReques
             let items = app.action_menu_items();
             if let Some(action) = items.get(app.action_menu.index) {
                 let hint = action.key_hint;
-                app.close_overlay();
-                app.execute_action_by_hint(hint)
+                act_on_opened(app, |app| app.execute_action_by_hint(hint))
             } else {
                 app.close_overlay();
                 None
@@ -1708,8 +1939,7 @@ pub fn handle_action_menu_key(app: &mut App, code: KeyCode) -> Option<SendReques
             let hint = ActionMenuHint::from_char(c)?;
             let items = app.action_menu_items();
             if items.iter().any(|a| a.key_hint == hint) {
-                app.close_overlay();
-                app.execute_action_by_hint(hint)
+                act_on_opened(app, |app| app.execute_action_by_hint(hint))
             } else {
                 None
             }
@@ -1935,16 +2165,12 @@ pub fn handle_reaction_picker_key(app: &mut App, code: KeyCode) -> Option<SendRe
             let idx = (c as u8 - b'1') as usize;
             if idx < QUICK_REACTIONS.len() {
                 app.reactions.picker_index = idx;
-                app.close_overlay();
-                app.prepare_reaction_send()
+                act_on_opened(app, App::prepare_reaction_send)
             } else {
                 None
             }
         }
-        KeyCode::Enter | KeyCode::Char(' ') => {
-            app.close_overlay();
-            app.prepare_reaction_send()
-        }
+        KeyCode::Enter | KeyCode::Char(' ') => act_on_opened(app, App::prepare_reaction_send),
         KeyCode::Char('e') | KeyCode::Char('/') => {
             // Open full emoji picker from reaction context
             app.emoji_picker.open(EmojiPickerSource::Reaction, None);
@@ -1974,23 +2200,25 @@ pub fn handle_forward_key(app: &mut App, code: KeyCode) -> Option<SendRequest> {
                     .get(&conv_id)
                     .map(|c| c.is_group)
                     .unwrap_or(false);
-                let body = format!("[Forwarded]\n{}", app.forward.body);
-                let local_ts_ms = chrono::Utc::now().timestamp_millis();
-                app.close_overlay();
-                app.status_message = format!("Forwarded to {name}");
-                app.store.move_conversation_to_top(&conv_id);
-                return Some(SendRequest::Message {
-                    recipient: conv_id,
-                    body,
-                    is_group,
-                    local_ts_ms,
-                    mentions: Vec::new(),
-                    text_styles: Vec::new(),
-                    attachment: None,
-                    preview: None,
-                    quote_timestamp: None,
-                    quote_author: None,
-                    quote_body: None,
+                return act_on_opened(app, |app| {
+                    let (text, attachment) = forward_selected(app)?;
+                    let body = format!("[Forwarded]\n{text}").trim_end().to_string();
+                    let local_ts_ms = chrono::Utc::now().timestamp_millis();
+                    app.status_message = format!("Forwarded to {name}");
+                    app.store.move_conversation_to_top(&conv_id);
+                    Some(SendRequest::Message {
+                        recipient: conv_id,
+                        body,
+                        is_group,
+                        local_ts_ms,
+                        mentions: Vec::new(),
+                        text_styles: Vec::new(),
+                        attachment,
+                        preview: None,
+                        quote_timestamp: None,
+                        quote_author: None,
+                        quote_body: None,
+                    })
                 });
             }
         }
@@ -2118,69 +2346,62 @@ pub fn handle_palette_key(app: &mut App, code: KeyCode) -> Option<SendRequest> {
 /// Handle a key press in the message delete confirmation overlay.
 pub fn handle_delete_confirm_key(app: &mut App, code: KeyCode) -> Option<SendRequest> {
     match code {
-        KeyCode::Char('y') => {
-            app.close_overlay();
-            let conv_id = app.active_conversation.clone()?;
-            let conv = app.store.conversations.get(&conv_id)?;
-            let is_group = conv.is_group;
-            let index = app
-                .scroll
-                .focused_index
-                .unwrap_or_else(|| conv.messages.len().saturating_sub(1));
-            let msg = conv.messages.get(index)?;
-            let is_outgoing = msg.is_outgoing();
-            let target_timestamp = msg.timestamp_ms;
-
-            // Apply local delete
-            let conv = app.store.conversations.get_mut(&conv_id)?;
-            let msg = conv.messages.get_mut(index)?;
-            msg.is_deleted = true;
-            msg.body = "[deleted]".to_string();
-            msg.reactions.clear();
-            app.db_warn_visible(
-                app.db.mark_message_deleted(&conv_id, target_timestamp),
-                "mark_message_deleted",
-            );
-
-            // Send remote delete only for outgoing messages
-            if is_outgoing {
-                return Some(SendRequest::RemoteDelete {
-                    recipient: conv_id,
-                    is_group,
-                    target_timestamp,
-                });
-            }
-            None
-        }
-        KeyCode::Char('l') => {
-            // Local-only delete (for outgoing messages)
-            app.close_overlay();
-            let conv_id = app.active_conversation.clone()?;
-            let conv = app.store.conversations.get(&conv_id)?;
-            let index = app
-                .scroll
-                .focused_index
-                .unwrap_or_else(|| conv.messages.len().saturating_sub(1));
-            let msg = conv.messages.get(index)?;
-            let target_timestamp = msg.timestamp_ms;
-
-            let conv = app.store.conversations.get_mut(&conv_id)?;
-            let msg = conv.messages.get_mut(index)?;
-            msg.is_deleted = true;
-            msg.body = "[deleted]".to_string();
-            msg.reactions.clear();
-            app.db_warn_visible(
-                app.db.mark_message_deleted(&conv_id, target_timestamp),
-                "mark_message_deleted",
-            );
-            None
-        }
+        KeyCode::Char('y') => act_on_opened(app, |app| delete_selected(app, true)),
+        // Local-only delete (for outgoing messages)
+        KeyCode::Char('l') => act_on_opened(app, |app| delete_selected(app, false)),
         KeyCode::Char('n') | KeyCode::Esc => {
             app.close_overlay();
             None
         }
         _ => None,
     }
+}
+
+/// Delete the selected message here, or ours for everyone if asked to.
+fn delete_selected(app: &mut App, for_everyone: bool) -> Option<SendRequest> {
+    let conv_id = app.active_conversation.clone()?;
+    let is_group = app.store.conversations.get(&conv_id)?.is_group;
+    let msg = app.selected_message()?;
+    let target_timestamp = msg.timestamp_ms;
+    let author = RowAuthor::of_row(msg);
+    if !for_everyone || !msg.is_outgoing() {
+        delete_message_locally(app, &conv_id, target_timestamp, &author);
+        return None;
+    }
+    // Others know it by the timestamp it gets once it is sent.
+    if msg.status == Some(MessageStatus::Sending) {
+        app.status_message =
+            "can't delete for everyone: this message is still being sent".to_string();
+        return None;
+    }
+    // Ours stays until the request has worked (`handlers::undo`).
+    Some(SendRequest::RemoteDelete {
+        is_group,
+        target_timestamp: revisions::latest(app, &conv_id, target_timestamp, &author),
+        recipient: conv_id,
+    })
+}
+
+/// Tombstone every row of the focused message (text + attachments) in
+/// memory and in the DB, the same rows on both sides: another sender's
+/// message in the same millisecond stays (#866). Also what a "delete for
+/// me" synced from the phone does (#860).
+pub(crate) fn delete_message_locally(
+    app: &mut App,
+    conv_id: &str,
+    target_timestamp: i64,
+    author: &RowAuthor,
+) {
+    if let Some(conv) = app.store.conversations.get_mut(conv_id) {
+        for m in conv.message_rows_mut(target_timestamp, author, false) {
+            m.tombstone();
+        }
+    }
+    app.db_warn_visible(
+        app.db
+            .mark_message_deleted(conv_id, target_timestamp, author),
+        "mark_message_deleted",
+    );
 }
 
 /// Handle a key press in the delete-conversation confirmation overlay.
@@ -2238,70 +2459,6 @@ pub fn handle_verify_key(app: &mut App, code: KeyCode) -> Option<SendRequest> {
         }
     } else {
         app.verify.confirming = false;
-    }
-    None
-}
-
-/// Handle a key press while the profile editor overlay is open.
-pub fn handle_profile_key(app: &mut App, code: KeyCode) -> Option<SendRequest> {
-    const FIELD_COUNT: usize = 4;
-    const SAVE_INDEX: usize = FIELD_COUNT;
-
-    if app.profile.editing {
-        // Editing a field
-        match code {
-            KeyCode::Esc => {
-                // Cancel edit, discard buffer
-                app.profile.editing = false;
-            }
-            KeyCode::Enter => {
-                // Confirm edit, write buffer back to field
-                app.profile.fields[app.profile.index] = app.profile.edit_buffer.clone();
-                app.profile.editing = false;
-            }
-            KeyCode::Backspace => {
-                app.profile.edit_buffer.pop();
-            }
-            KeyCode::Char(c) => {
-                app.profile.edit_buffer.push(c);
-            }
-            _ => {}
-        }
-        return None;
-    }
-
-    // Navigation mode
-    let action = classify_list_key(code, false);
-    // The list is the editable fields plus the Save button (SAVE_INDEX).
-    if crate::list_overlay::apply_nav(&action, &mut app.profile.index, SAVE_INDEX + 1) {
-        return None;
-    }
-    match code {
-        KeyCode::Enter => {
-            if app.profile.index < FIELD_COUNT {
-                // Start editing the selected field
-                app.profile.editing = true;
-                app.profile.edit_buffer = app.profile.fields[app.profile.index].clone();
-            } else {
-                // Save button
-                let [given_name, family_name, about, about_emoji] = app.profile.fields.clone();
-                if given_name.trim().is_empty() {
-                    app.status_message = "Given name is required".to_string();
-                    return None;
-                }
-                app.close_overlay();
-                return Some(SendRequest::UpdateProfile {
-                    given_name,
-                    family_name,
-                    about,
-                    about_emoji,
-                });
-            }
-        }
-        KeyCode::Esc => {
-            app.close_overlay();
-        }
-        _ => {}
     }
     None
 }

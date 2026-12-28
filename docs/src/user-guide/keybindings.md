@@ -101,7 +101,7 @@ The tables below show the Default profile bindings.
 
 | Key | Action |
 |---|---|
-| `Ctrl+C` | Quit |
+| `Ctrl+C` | With a draft: warn, then clear, then quit. Empty composer quits |
 | `Ctrl+P` | Command palette (fuzzy finder over conversations and commands) |
 | `F12` | Scramble the display immediately |
 | `Tab` / `Shift+Tab` | Next / previous conversation (when no popup is open) |
@@ -117,8 +117,8 @@ changes in the status bar.
 
 | Key | Action |
 |---|---|
-| `j` / `k` | Scroll down / up 1 line |
-| `J` / `K` | Jump to previous / next message |
+| `j` / `k` | Focus next / previous message |
+| `Ctrl+E` / `Ctrl+Y` | Scroll down / up 1 line |
 | `Ctrl+D` / `Ctrl+U` | Scroll down / up half page |
 | `g` / `G` | Scroll to top / bottom |
 
@@ -133,7 +133,7 @@ changes in the status bar.
 | `q` | Reply to focused message (quote reply) |
 | `e` | Edit own outgoing message |
 | `f` | Forward focused message |
-| `d` | Delete focused message |
+| `dd` | Delete focused message |
 | `p` | Pin / unpin focused message |
 | `s` | Filter sidebar conversations |
 | `Q` | Jump to quoted message |
@@ -178,7 +178,7 @@ Insert mode is the default on startup. You can type messages and commands direct
 | `Esc` | Switch to Normal mode |
 | `Enter` | Send message or execute command |
 | `Alt+Enter` / `Shift+Enter` | Insert newline (multi-line input) |
-| `Ctrl+W` | Delete word back |
+| `Ctrl+W` / `Ctrl+Backspace` | Delete word back |
 | `Backspace` / `Delete` | Delete characters |
 | `Up` / `Down` | Recall input history |
 | `Left` / `Right` | Move cursor |

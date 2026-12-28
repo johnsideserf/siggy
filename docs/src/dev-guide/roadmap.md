@@ -1,5 +1,9 @@
 # Roadmap
 
+<!-- Docsite only: siggy-docs.js folds each section below into a
+     collapsible one with its item count; "Future" starts open. -->
+<div class="siggy-accordion" data-open="future" data-count></div>
+
 ## Completed
 
 - [x] Send and receive plain text messages (1:1 and group)
@@ -85,7 +89,7 @@
 - [x] Scheduled messages via the OS scheduler (documented pattern)
 - [x] Side-by-side accounts via `db_path` config override
 - [x] Supervised signal-cli reconnect with backoff
-- [x] README translations (11 languages)
+- [x] README translations (23 languages, linked from the docsite landing page)
 - [x] Voice message playback (inline via a detected CLI player, `audio_player` override)
 - [x] Voice message duration + live playback progress (`o` toggles stop)
 - [x] Compose text formatting (`*bold*`, `_italic_`, `~strike~`, `` `mono` ``, `||spoiler||`)

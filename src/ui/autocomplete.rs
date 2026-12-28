@@ -117,7 +117,7 @@ pub(super) fn draw_autocomplete(frame: &mut Frame, app: &App, input_area: Rect) 
             for (i, (glyph, shortcode)) in app.autocomplete.emoji_candidates.iter().enumerate() {
                 let left = format!("  {glyph}");
                 let right = format!("  :{shortcode}:");
-                let total_len = left.len() + right.len() + 2;
+                let total_len = Span::raw(&left).width() + Span::raw(&right).width() + 2;
                 if total_len > max_content_width {
                     max_content_width = total_len;
                 }

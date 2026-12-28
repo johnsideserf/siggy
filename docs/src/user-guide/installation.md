@@ -12,7 +12,7 @@ updated on each release.
 
 ## From crates.io
 
-Requires **Rust 1.70+**.
+Requires **Rust 1.90+**.
 
 ```sh
 cargo install siggy
@@ -39,7 +39,7 @@ Both install scripts download the latest release binary and check for signal-cli
 
 ## Build from source
 
-Requires **Rust 1.70+**.
+Requires **Rust 1.90+**.
 
 Install directly from the repository:
 

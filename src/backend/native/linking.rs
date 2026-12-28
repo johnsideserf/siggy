@@ -105,8 +105,13 @@ pub async fn start_link_session(config: &Config) -> Result<(String, NativeLinkSe
         {
             // The manager drops here by design: U10 only proves the link and
             // persists registration to the store. U11's receive supervisor
-            // owns a long-lived Manager.
-            Ok(_manager) => Ok(()),
+            // owns a long-lived Manager. presage has synced from the
+            // storage service before returning; the marker spares the
+            // supervisor's first session a second sync (#895).
+            Ok(_manager) => {
+                super::profiles::note_link_sync(&store_file, std::time::SystemTime::now());
+                Ok(())
+            }
             Err(e) => Err(e.to_string()),
         }
     })

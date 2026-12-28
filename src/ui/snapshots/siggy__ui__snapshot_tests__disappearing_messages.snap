@@ -1,12 +1,12 @@
 ---
-source: src/ui.rs
+source: src/ui/mod.rs
 expression: output
 ---
  Chats               │╭ Dave ⏱ 1d ─────────────────────────────────────────────────────────────────╮
   ? +15550007777 (1) ││  Disappearing messages set to 1 day                                        │
-  • ##Family (2)     ││⏱ [08:00] <Dave> Meetup is at the usual place, 7pm                          │
+  • #Family (2)      ││⏱ [08:00] <Dave> Meetup is at the usual place, 7pm                          │
   • Carol (1)        ││● ⏱ [08:05] <you> Got it, I'll be there                                     │
-    ##Rust Devs      ││⏱ [08:06] <Dave> Bring your laptop if you want to hack on stuff             │
+    #Rust Devs       ││⏱ [08:06] <Dave> Bring your laptop if you want to hack on stuff             │
     Bob              ││                                                                            │
     Alice            ││                                                                            │
 ▸   Dave             ││                                                                            │

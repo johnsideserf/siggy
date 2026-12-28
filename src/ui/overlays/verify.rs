@@ -69,9 +69,8 @@ pub(in crate::ui) fn draw_verify(frame: &mut Frame, app: &App, area: Rect) {
             let number = identity.number.as_deref().unwrap_or("unknown");
             let name = app
                 .store
-                .contact_names
-                .get(number)
-                .cloned()
+                .person_name(number)
+                .map(str::to_string)
                 .unwrap_or_else(|| number.to_string());
             let (badge, badge_color) = match identity.trust_level {
                 TrustLevel::TrustedVerified => ("\u{2713}", theme.accent),
@@ -142,9 +141,8 @@ pub(in crate::ui) fn draw_verify(frame: &mut Frame, app: &App, area: Rect) {
         let number = identity.number.as_deref().unwrap_or("unknown");
         let name = app
             .store
-            .contact_names
-            .get(number)
-            .cloned()
+            .person_name(number)
+            .map(str::to_string)
             .unwrap_or_else(|| number.to_string());
 
         lines.push(Line::from(Span::styled(

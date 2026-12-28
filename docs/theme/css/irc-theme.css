@@ -1,856 +1,1421 @@
 /* ═══════════════════════════════════════════════════════════════
- *  siggy docs — brand theme
- *  Retro IRC aesthetic with siggy brand palette (navy + blue).
- *  Overrides ALL mdBook themes — we force a single look.
+ *  siggy docs: brand theme
+ *
+ *  An IRC client, cleaned up: the sidebar is a channel list, headings
+ *  carry a "#", code blocks are terminal panes (light panes in light
+ *  mode), and each page ends on a status line. Brand palette: siggy navy (#222840, the logo
+ *  background) and siggy blue (#3966ae, the bubble).
+ *
+ *  Prose is set in IBM Plex Sans for readability; navigation, headings,
+ *  code and UI chrome use IBM Plex Mono. Both are self-hosted from
+ *  src/assets/fonts (SIL OFL 1.1), so the site makes no third-party
+ *  font requests.
+ *
+ *  Overrides every mdBook theme: the site has one light and one dark
+ *  look, switched by data-irc-mode on <html> (see js/siggy-docs.js).
  * ═══════════════════════════════════════════════════════════════ */
 
-@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:ital,wght@0,400;0,500;0,600;0,700;1,400&display=swap');
+/* ── fonts ─────────────────────────────────────────────── */
+@font-face { font-family: 'IBM Plex Sans'; font-style: normal; font-weight: 400; font-display: swap;
+    src: url('../../assets/fonts/ibm-plex-sans-latin-400-normal.woff2') format('woff2'); }
+@font-face { font-family: 'IBM Plex Sans'; font-style: italic; font-weight: 400; font-display: swap;
+    src: url('../../assets/fonts/ibm-plex-sans-latin-400-italic.woff2') format('woff2'); }
+@font-face { font-family: 'IBM Plex Sans'; font-style: normal; font-weight: 600; font-display: swap;
+    src: url('../../assets/fonts/ibm-plex-sans-latin-600-normal.woff2') format('woff2'); }
+@font-face { font-family: 'IBM Plex Sans'; font-style: normal; font-weight: 700; font-display: swap;
+    src: url('../../assets/fonts/ibm-plex-sans-latin-700-normal.woff2') format('woff2'); }
+@font-face { font-family: 'IBM Plex Mono'; font-style: normal; font-weight: 400; font-display: swap;
+    src: url('../../assets/fonts/ibm-plex-mono-latin-400-normal.woff2') format('woff2'); }
+@font-face { font-family: 'IBM Plex Mono'; font-style: italic; font-weight: 400; font-display: swap;
+    src: url('../../assets/fonts/ibm-plex-mono-latin-400-italic.woff2') format('woff2'); }
+@font-face { font-family: 'IBM Plex Mono'; font-style: normal; font-weight: 500; font-display: swap;
+    src: url('../../assets/fonts/ibm-plex-mono-latin-500-normal.woff2') format('woff2'); }
+@font-face { font-family: 'IBM Plex Mono'; font-style: normal; font-weight: 600; font-display: swap;
+    src: url('../../assets/fonts/ibm-plex-mono-latin-600-normal.woff2') format('woff2'); }
+@font-face { font-family: 'IBM Plex Mono'; font-style: normal; font-weight: 700; font-display: swap;
+    src: url('../../assets/fonts/ibm-plex-mono-latin-700-normal.woff2') format('woff2'); }
 
-/* ── palette (light — blue-tinted) ─────────────────────── */
+/* ── tokens: light ─────────────────────────────────────── */
 :root {
-    --irc-bg:         #edf0f5;
-    --irc-bg-alt:     #e2e7f0;
-    --irc-sidebar-bg: #d8dfe9;
-    --irc-code-bg:    #dce2ec;
-    --irc-panel-bg:   #c8d0dc;
+    --s-font-sans: 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
+    --s-font-mono: 'IBM Plex Mono', 'Cascadia Code', Consolas, 'Courier New', monospace;
 
-    --irc-text:       #1e2640;
-    --irc-text-dim:   #4a5570;
-    --irc-text-light: #6b7590;
+    /* brand */
+    --s-navy:        #222840;
+    --s-navy-deep:   #1a1f33;
+    --s-blue:        #3966ae;
 
-    /* accent palette — siggy brand + mIRC classics */
-    --irc-blue:       #5b7ec0;
-    --irc-green:      #2d8a4e;
-    --irc-red:        #c03030;
-    --irc-brown:      #7b5804;
-    --irc-purple:     #6b44aa;
-    --irc-teal:       #1a7a7a;
-    --irc-navy:       #2c3553;
-    --irc-magenta:    #aa3399;
+    /* surfaces */
+    --s-bg:          #ffffff;
+    --s-bg-sidebar:  #f4f6fa;
+    --s-bg-subtle:   #f1f4f9;
+    --s-bg-hover:    #e8edf6;
+    --s-bg-active:   #e1e9f7;
+    --s-border:      #dfe4ee;
+    --s-border-strong: #c9d1e0;
 
-    /* UI borders — Win95-style bevels */
-    --bevel-light:    #ffffff;
-    --bevel-dark:     #8090a8;
-    --bevel-shadow:   #4a5570;
-    --border-mid:     #a8b2c4;
+    /* ink. --s-muted and --s-faint are used as text, so both clear
+       4.5:1 (WCAG 1.4.3) on every surface they sit on:
+         muted #646d88: bg 5.14, sidebar 4.75, subtle 4.66, pane 4.84, pane bar 4.54
+         faint #666e8b: bg 5.04, sidebar 4.66, subtle 4.57 */
+    --s-ink:         #1b2034;
+    --s-ink-soft:    #3d4560;
+    --s-muted:       #646d88;
+    --s-faint:       #666e8b;
 
-    --link-blue:      #3a5eaa;
-    --link-visited:   #6644aa;
+    /* accent */
+    --s-accent:      #3966ae;
+    --s-accent-ink:  #2c5597;
+    --s-link:        #2c5597;
+    --s-link-hover:  #1b3c75;
+    --s-mark:        #fff1b8;
+
+    /* inline code */
+    --s-code-ink:    #2c4a86;
+    --s-code-bg:     #eef2f8;
+
+    /* terminal panes (dark in both modes: they are the TUI itself, i.e.
+       the landing page's screenshot frame) */
+    --s-term-bg:     #1b2036;
+    --s-term-bar:    #232a45;
+    --s-term-border: #2e3657;
+    --s-term-ink:    #d6dcec;
+    /* text: 4.98 on the light-mode bar #232a45, 6.03 on the dark bar #161b2e */
+    --s-term-dim:    #8f99b8;
+
+    /* title bar: light in light mode, navy in dark */
+    --s-chrome-bg:         #ffffff;   /* = mdBook's theme-color (the page bg) */
+    --s-chrome-border:     var(--s-border);
+    --s-chrome-text:       var(--s-ink-soft);
+    --s-chrome-ink:        var(--s-navy);
+    --s-chrome-icon:       var(--s-muted);
+    --s-chrome-icon-hover: var(--s-ink);
+    --s-chrome-crumb:      var(--s-muted);
+    --s-chrome-crumb-chan: var(--s-accent-ink);
+
+    /* code blocks: light panes in light mode, terminal panes in dark */
+    --s-pane-bg:     #f6f8fc;
+    --s-pane-bar:    #edf1f8;
+    --s-pane-border: var(--s-border);
+    --s-pane-ink:    var(--s-ink);
+    --s-pane-dim:    var(--s-muted);
+    --s-pane-scroll: var(--s-border-strong);
+
+    /* syntax colours on --s-pane-bg #f6f8fc (GitHub-light-like; all >= 4.5:1):
+       comment 4.84, keyword 5.04, string 12.05, addition 6.95, number 7.14,
+       attr 6.95, title 4.75, deletion 9.88, punct 6.01 */
+    --s-syn-comment:  var(--s-muted);
+    --s-syn-keyword:  #cf222e;
+    --s-syn-string:   #0a3069;
+    --s-syn-addition: #116329;
+    --s-syn-number:   #0550ae;
+    --s-syn-attr:     #953800;
+    --s-syn-title:    #8250df;
+    --s-syn-deletion: #82071e;
+    --s-syn-punct:    #57606a;
+
+    /* landing hero: a light tinted panel in light mode, navy in dark */
+    --s-hero-bg:          linear-gradient(180deg, #f3f6fc 0%, #e9eef8 100%);
+    --s-hero-border:      var(--s-border);
+    --s-hero-text:        var(--s-ink-soft);
+    --s-hero-title:       var(--s-navy);
+    --s-hero-lede:        var(--s-ink-soft);
+    --s-hero-link:        var(--s-link);
+    --s-hero-link-line:   color-mix(in srgb, var(--s-link) 35%, transparent);
+    --s-hero-link-hover:  var(--s-link-hover);
+    --s-hero-link-hover-line: currentColor;
+    --s-hero-install-bg:     var(--s-pane-bg);
+    --s-hero-install-border: var(--s-pane-border);
+    --s-hero-install-ink:    var(--s-pane-ink);
+    /* text ("$" prompt, translations note): 5.58 on the install box,
+       5.10 on the hero gradient's darkest stop #e9eef8 */
+    --s-hero-install-prompt: #5b6380;
+    --s-hero-btn-ink:          var(--s-navy);
+    --s-hero-btn-border:       var(--s-border-strong);
+    --s-hero-btn-hover-bg:     var(--s-bg-hover);
+    --s-hero-btn-hover-border: var(--s-border-strong);
+
+    /* status colours */
+    --s-green:       #2f8f57;
+    --s-yellow:      #9a6b00;
+    --s-red:         #c23a4e;
+
+    --s-radius:      6px;
+    --s-content-max: 780px;
+
+    /* keyboard focus ring (WCAG 2.4.7 / 1.4.11): the accent, 5.27-5.70
+       on the light surfaces it can sit next to, 5.23-7.23 in dark */
+    --s-focus:       var(--s-accent);
+    --s-focus-width: 2px;
+
+    /* the sticky title bar (mdBook's 50px + 1px border) plus breathing
+       room: focused elements and #anchor jumps stop below it (2.4.11) */
+    --s-scroll-pad:  calc(var(--menu-bar-height, 50px) + 1px + 12px);
 }
 
-/* ── force our theme on ALL mdBook theme classes ───────── */
-.coal, .light, .ayu, .navy, .rust,
-html:not(.js) {
-    --bg:                 var(--irc-bg);
-    --fg:                 var(--irc-text);
-    --sidebar-bg:         var(--irc-sidebar-bg);
-    --sidebar-fg:         var(--irc-text);
-    --sidebar-active:     var(--irc-blue);
-    --sidebar-non-existant: var(--irc-text-light);
-    --sidebar-spacer:     var(--border-mid);
-    --links:              var(--link-blue);
-    --inline-code-color:  var(--irc-teal);
-    --theme-popup-bg:     var(--irc-bg);
-    --theme-popup-border: var(--border-mid);
-    --theme-hover:        var(--irc-bg-alt);
-    --icons:              var(--irc-text-dim);
-    --icons-hover:        var(--irc-text);
-    --scrollbar:          var(--border-mid);
-    --quote-bg:           var(--irc-bg-alt);
-    --quote-border:       var(--border-mid);
-    --table-border-color: var(--border-mid);
-    --table-header-bg:    var(--irc-panel-bg);
-    --table-alternate-bg: #e4e8f0;
-    --searchbar-border-color: var(--border-mid);
-    --searchbar-bg:       #ffffff;
-    --searchbar-fg:       var(--irc-text);
-    --searchbar-shadow-color: var(--bevel-dark);
-    --searchresults-header-fg: var(--irc-text-dim);
-    --searchresults-border-color: var(--border-mid);
-    --searchresults-li-bg: var(--irc-bg-alt);
-    --search-mark-bg:     #d4e0ff;
-    --warning-border:     #e07030;
-    --color-scheme:       light;
-    --sidebar-header-border-color: var(--irc-blue);
+/* ── tokens: dark ──────────────────────────────────────── */
+html[data-irc-mode="dark"] {
+    --s-bg:          #161a2b;
+    --s-bg-sidebar:  #121626;
+    --s-bg-subtle:   #1c2135;
+    --s-bg-hover:    #20263d;
+    --s-bg-active:   #26304f;
+    --s-border:      #272e48;
+    --s-border-strong: #343d5e;
 
-    --copy-button-filter: invert(45.49%);
-    --copy-button-filter-hover: invert(30%) sepia(60%) saturate(1200%) hue-rotate(195deg) brightness(90%) contrast(95%);
-    --overlay-bg: rgba(180, 190, 210, 0.5);
+    /* muted #8d96b2: bg 5.87, sidebar 6.11, subtle 5.41, hover 5.08
+       faint #8089a8: bg 4.98, sidebar 5.19, subtle 4.60, pane 5.33 */
+    --s-ink:         #e1e6f2;
+    --s-ink-soft:    #c2c9dc;
+    --s-muted:       #8d96b2;
+    --s-faint:       #8089a8;
+
+    --s-accent:      #7fa2e6;
+    --s-accent-ink:  #9db8ee;
+    --s-link:        #8fb0ee;
+    --s-link-hover:  #b8cdf5;
+    --s-mark:        #4a4220;
+
+    --s-code-ink:    #a9c3f3;
+    --s-code-bg:     #20273f;
+
+    --s-term-bg:     #0f1322;
+    --s-term-bar:    #161b2e;
+    --s-term-border: #262d47;
+
+    --s-chrome-bg:         var(--s-navy-deep);
+    --s-chrome-border:     #272e48;
+    --s-chrome-text:       #c9d1e6;
+    --s-chrome-ink:        #ffffff;
+    --s-chrome-icon:       #9aa5c4;
+    --s-chrome-icon-hover: #ffffff;
+    --s-chrome-crumb:      #8792b3;
+    --s-chrome-crumb-chan: #a9bff0;
+
+    --s-pane-bg:     var(--s-term-bg);
+    --s-pane-bar:    var(--s-term-bar);
+    --s-pane-border: var(--s-term-border);
+    --s-pane-ink:    var(--s-term-ink);
+    --s-pane-dim:    var(--s-term-dim);
+    --s-pane-scroll: var(--s-term-border);
+
+    /* siggy's default TUI palette */
+    --s-syn-comment:  #7a84a3;
+    --s-syn-keyword:  #cba6f7;
+    --s-syn-string:   #a6e3a1;
+    --s-syn-addition: #a6e3a1;
+    --s-syn-number:   #fab387;
+    --s-syn-attr:     #89b4fa;
+    --s-syn-title:    #f9e2af;
+    --s-syn-deletion: #f38ba8;
+    --s-syn-punct:    #a6adc8;
+
+    /* same navy as the logo's own background, so the PNG doesn't show a box */
+    --s-hero-bg:          var(--s-navy);
+    --s-hero-border:      var(--s-border-strong);
+    --s-hero-text:        #c9d1e6;
+    --s-hero-title:       #ffffff;
+    --s-hero-lede:        #aeb8d4;
+    --s-hero-link:        #c7d6f7;
+    --s-hero-link-line:   #5c6a94;
+    --s-hero-link-hover:  #c7d6f7;
+    --s-hero-link-hover-line: #5c6a94;
+    --s-hero-install-bg:     #141829;
+    --s-hero-install-border: #343c5c;
+    --s-hero-install-ink:    #e1e6f2;
+    /* 6.70 on the install box #141829, 5.53 on the hero navy */
+    --s-hero-install-prompt: #959fbf;
+    --s-hero-btn-ink:          #dbe2f3;
+    --s-hero-btn-border:       #3d4668;
+    --s-hero-btn-hover-bg:     #2b3352;
+    --s-hero-btn-hover-border: #4d5780;
+
+    --s-green:       #a6e3a1;
+    --s-yellow:      #f9e2af;
+    --s-red:         #f38ba8;
 }
 
-/* ── hide theme picker & hamburger ─────────────────────── */
+/* ── map onto mdBook's variables, whatever theme class is set ── */
+html.light, html.coal, html.navy, html.ayu, html.rust, html:not(.js) {
+    --bg:                     var(--s-bg);
+    --fg:                     var(--s-ink);
+    --sidebar-bg:             var(--s-bg-sidebar);
+    --sidebar-fg:             var(--s-ink-soft);
+    --sidebar-active:         var(--s-accent-ink);
+    --sidebar-non-existant:   var(--s-faint);
+    --sidebar-spacer:         var(--s-border);
+    --sidebar-header-border-color: var(--s-accent);
+    --links:                  var(--s-link);
+    --inline-code-color:      var(--s-code-ink);
+    --theme-popup-bg:         var(--s-bg);
+    --theme-popup-border:     var(--s-border);
+    --theme-hover:            var(--s-bg-hover);
+    --icons:                  var(--s-muted);
+    --icons-hover:            var(--s-ink);
+    --scrollbar:              var(--s-border-strong);
+    --quote-bg:               var(--s-bg-subtle);
+    --quote-border:           var(--s-border);
+    --table-border-color:     var(--s-border);
+    --table-header-bg:        var(--s-bg-subtle);
+    --table-alternate-bg:     transparent;
+    --searchbar-border-color: var(--s-border-strong);
+    --searchbar-bg:           var(--s-bg);
+    --searchbar-fg:           var(--s-ink);
+    --searchbar-shadow-color: transparent;
+    --searchresults-header-fg: var(--s-muted);
+    --searchresults-border-color: var(--s-border);
+    --searchresults-li-bg:    var(--s-bg-subtle);
+    --search-mark-bg:         var(--s-mark);
+    --warning-border:         var(--s-yellow);
+    --color-scheme:           light;
+    --copy-button-filter:     invert(45%);
+    --copy-button-filter-hover: invert(15%);
+    --overlay-bg:             rgba(20, 24, 40, 0.35);
+    --mono-font:              var(--s-font-mono);
+    --code-font-size:         0.875em;
+}
+
+html[data-irc-mode="dark"].light, html[data-irc-mode="dark"].coal,
+html[data-irc-mode="dark"].navy, html[data-irc-mode="dark"].ayu,
+html[data-irc-mode="dark"].rust, html[data-irc-mode="dark"]:not(.js) {
+    --color-scheme: dark;
+    --overlay-bg:   rgba(0, 0, 0, 0.5);
+    --copy-button-filter:       invert(60%);
+    --copy-button-filter-hover: invert(90%);
+}
+
+html {
+    background-color: var(--s-bg) !important;
+    color-scheme: light;
+    /* keep focus and #anchor targets clear of the sticky title bar;
+       scrollIntoView (the accordion's deep links) honours it too */
+    scroll-padding-top: var(--s-scroll-pad);
+}
+html[data-irc-mode="dark"] { color-scheme: dark; }
+
+/* mdBook's own :target offset would stack on top of the padding */
+:target {
+    scroll-margin-top: 0;
+}
+
+/* ═══════════════════════════════════════════════════════════
+ *  KEYBOARD FOCUS (WCAG 2.4.7, 1.4.11): one ring everywhere,
+ *  keyboard only (:focus-visible), both modes
+ * ═══════════════════════════════════════════════════════════ */
+a:focus-visible,
+button:focus-visible,
+summary:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+label[role="button"]:focus-visible,
+[tabindex]:focus-visible {
+    outline: var(--s-focus-width) solid var(--s-focus);
+    outline-offset: 2px;
+}
+
+/* keep the browser from also drawing its own ring on a mouse click */
+a:focus:not(:focus-visible),
+button:focus:not(:focus-visible),
+summary:focus:not(:focus-visible),
+[tabindex]:focus:not(:focus-visible) {
+    outline: none;
+}
+
+/* the skip link's target: focus lands here, nothing to draw */
+#mdbook-content main:focus {
+    outline: none;
+}
+
+/* title-bar icons: the ring sits inside the 50px bar */
+#mdbook-menu-bar .icon-button:focus-visible,
+#mdbook-menu-bar .right-buttons a:focus-visible {
+    outline-offset: -4px;
+}
+
+/* ── skip link (WCAG 2.4.1), added by siggy-docs.js ───── */
+.siggy-skip:not(:focus) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+}
+
+.siggy-skip:focus {
+    position: fixed;
+    top: 0.8rem;
+    left: 0.8rem;
+    z-index: 2000;
+    padding: 0.5em 1em;
+    font-family: var(--s-font-mono);
+    font-size: 1.4rem;
+    font-weight: 600;
+    color: var(--s-accent-ink);
+    background: var(--s-bg);
+    border: 1px solid var(--s-border-strong);
+    border-radius: var(--s-radius);
+    box-shadow: 0 2px 10px rgba(20, 24, 40, 0.18);
+    text-decoration: none;
+}
+
+/* the theme picker is replaced by our light/dark toggle */
 #mdbook-theme-toggle,
 #mdbook-theme-list {
     display: none !important;
 }
 
-/* ── global typography ─────────────────────────────────── */
-body,
-.content,
-.sidebar,
-code,
-pre,
-pre > code,
-input,
-textarea {
-    font-family: 'IBM Plex Mono', 'Cascadia Code', 'Consolas', 'Courier New', monospace !important;
-}
-
-html {
-    background-color: var(--irc-bg) !important;
-}
-
+/* ═══════════════════════════════════════════════════════════
+ *  TYPOGRAPHY
+ * ═══════════════════════════════════════════════════════════ */
 body {
-    color: var(--irc-text);
-    font-size: 14px;
+    font-family: var(--s-font-sans);
+    font-size: 1.6rem;           /* mdBook's root is 62.5%, so 16px */
     line-height: 1.7;
+    color: var(--s-ink);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
 }
 
-/* ═══════════════════════════════════════════════════════════
- *  MENU BAR — styled as IRC status/title bar
- * ═══════════════════════════════════════════════════════════ */
-#mdbook-menu-bar,
-#mdbook-menu-bar.bordered {
-    background-color: var(--irc-panel-bg) !important;
-    border-bottom: 2px solid var(--bevel-dark) !important;
-    border-top: 1px solid var(--bevel-light) !important;
+code, pre, kbd, samp,
+.sidebar, .menu-bar, #mdbook-searchbar, .siggy-status,
+.content table th {
+    font-family: var(--s-font-mono);
 }
 
-.menu-bar .icon-button {
-    color: var(--irc-text-dim);
+.content main {
+    max-width: var(--s-content-max);
+    padding-bottom: 1rem;
 }
 
-.menu-bar .icon-button:hover {
-    color: var(--irc-text);
+.content p, .content li {
+    text-wrap: pretty;
 }
 
-/* title in menu bar — replace text with logo */
-.menu-bar h1.menu-title {
-    font-size: 0;
-    color: transparent !important;
-    background: url('../src/siggy-icon.png') no-repeat left center;
-    background-size: 22px 22px;
-    height: var(--menu-bar-height);
-    min-width: 28px;
-    padding-left: 28px;
-    display: flex;
-    align-items: center;
-}
-
-.menu-bar h1.menu-title::after {
-    content: 'siggy';
-    font-size: 14px;
-    font-weight: 700;
-    color: var(--irc-navy);
-    letter-spacing: 0.02em;
-    line-height: 1;
-}
-
-/* ═══════════════════════════════════════════════════════════
- *  SIDEBAR — IRC channel list
- * ═══════════════════════════════════════════════════════════ */
-.sidebar {
-    background-color: var(--irc-sidebar-bg) !important;
-    border-right: 2px solid var(--bevel-dark);
-}
-
-.sidebar .sidebar-scrollbox {
-    background-color: var(--irc-sidebar-bg) !important;
-}
-
-/* section headers = IRC network names */
-.sidebar .chapter li.part-title {
-    color: var(--irc-navy);
-    text-transform: uppercase;
-    font-size: 0.72em;
-    font-weight: 700;
-    letter-spacing: 0.1em;
-    padding: 0.9em 0 0.35em 10px;
-    margin-top: 0.3em;
-    border-top: 1px solid var(--border-mid);
-    border-bottom: 1px solid var(--border-mid);
-    background-color: var(--irc-panel-bg);
-}
-
-/* chapter links */
-.sidebar .chapter a {
-    color: var(--irc-text);
-    border-left: 3px solid transparent;
-    padding: 0.25em 0.8em;
-    display: block;
-    transition: background-color 0.1s ease;
-    font-size: 0.9em;
-}
-
-.sidebar .chapter a:hover {
-    color: var(--irc-blue);
-    background-color: var(--irc-bg-alt);
-    border-left-color: var(--irc-blue);
-}
-
-.sidebar .chapter li.chapter-item.expanded > a,
-.sidebar .chapter a.active {
-    color: #ffffff;
-    background-color: var(--irc-blue);
-    border-left-color: var(--irc-blue);
+.content h1, .content h2, .content h3,
+.content h4, .content h5, .content h6 {
+    font-family: var(--s-font-mono);
+    color: var(--s-ink);
     font-weight: 600;
+    letter-spacing: -0.01em;
+    line-height: 1.3;
+    text-wrap: balance;
 }
 
-/* resize handle */
-.sidebar-resize-handle {
-    border-right-color: var(--border-mid) !important;
-}
-
-/* ═══════════════════════════════════════════════════════════
- *  HEADINGS
- * ═══════════════════════════════════════════════════════════ */
 .content h1 {
-    color: var(--irc-navy);
-    font-size: 1.5em;
+    font-size: 2.9rem;
     font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    border-bottom: 2px solid var(--irc-navy);
-    padding-bottom: 0.3em;
-    margin-bottom: 0.8em;
+    margin: 0.4em 0 0.7em;
+    padding-bottom: 0.5em;
+    border-bottom: 1px solid var(--s-border);
 }
 
 .content h2 {
-    color: var(--irc-green);
-    font-size: 1.2em;
-    font-weight: 700;
-    border-bottom: 1px solid var(--border-mid);
-    padding-bottom: 0.25em;
-    margin-top: 1.8em;
+    font-size: 2.15rem;
+    margin-top: 2.2em;
+    margin-bottom: 0.6em;
+}
+
+/* channel sign: ## headings read like IRC channels */
+.content h2 > a.header::before {
+    content: '#';
+    color: var(--s-accent);
+    font-weight: 500;
+    margin-right: 0.45em;
+    opacity: 0.85;
 }
 
 .content h3 {
-    color: var(--irc-brown);
-    font-size: 1.05em;
-    font-weight: 600;
+    font-size: 1.75rem;
+    margin-top: 1.8em;
 }
 
 .content h4 {
-    color: var(--irc-purple);
-    font-size: 0.95em;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.03em;
+    font-size: 1.5rem;
+    color: var(--s-ink-soft);
 }
 
-.content h5,
-.content h6 {
-    color: var(--irc-text-dim);
-    font-weight: 600;
+.content h5, .content h6 {
+    font-size: 1.4rem;
+    color: var(--s-muted);
 }
 
-/* ═══════════════════════════════════════════════════════════
- *  LINKS — classic blue underline
- * ═══════════════════════════════════════════════════════════ */
-.content a {
-    color: var(--link-blue);
-    text-decoration: underline;
-}
-
-.content a:visited {
-    color: var(--link-visited);
-}
-
-.content a:hover {
-    color: var(--irc-red);
-}
-
-/* header anchor links: no underline */
-.content a.header {
-    text-decoration: none;
+.content a.header,
+.content a.header:visited {
     color: inherit;
+    text-decoration: none;
 }
 
 .content a.header:hover {
-    color: inherit;
+    color: var(--s-accent-ink);
+}
+
+/* ── links ─────────────────────────────────────────────── */
+.content a,
+.content a:visited {
+    color: var(--s-link);
     text-decoration: underline;
+    text-decoration-color: color-mix(in srgb, var(--s-link) 35%, transparent);
+    text-decoration-thickness: 1px;
+    text-underline-offset: 0.2em;
+    transition: color 0.12s ease, text-decoration-color 0.12s ease;
+}
+
+.content a:hover {
+    color: var(--s-link-hover);
+    text-decoration-color: currentColor;
+}
+
+.content strong {
+    font-weight: 600;
+    color: var(--s-ink);
+}
+
+/* ── inline code ───────────────────────────────────────── */
+.content :not(pre) > code {
+    color: var(--s-code-ink);
+    background: var(--s-code-bg);
+    border-radius: 4px;
+    padding: 0.12em 0.38em;
+    font-size: 0.86em;
+}
+
+.content a > code {
+    color: inherit;
+}
+
+/* ── keys ──────────────────────────────────────────────── */
+kbd, .content kbd {
+    font-family: var(--s-font-mono);
+    font-size: 0.82em;
+    color: var(--s-ink);
+    background: var(--s-bg);
+    border: 1px solid var(--s-border-strong);
+    border-bottom-width: 2px;
+    border-radius: 4px;
+    padding: 0.08em 0.4em;
 }
 
 /* ═══════════════════════════════════════════════════════════
- *  INLINE CODE
- * ═══════════════════════════════════════════════════════════ */
-.content code {
-    color: var(--irc-teal);
-    background-color: var(--irc-code-bg);
-    border: 1px solid var(--border-mid);
-    border-radius: 2px;
-    padding: 0.1em 0.35em;
-    font-size: 0.9em;
-}
-
-/* ═══════════════════════════════════════════════════════════
- *  CODE BLOCKS — Win95 sunken panel + title bar
+ *  CODE BLOCKS: light panes in light mode, terminal panes in dark
  * ═══════════════════════════════════════════════════════════ */
 .content pre {
-    background-color: #ffffff !important;
-    border: 2px solid;
-    border-color: var(--bevel-dark) var(--bevel-light) var(--bevel-light) var(--bevel-dark);
-    border-radius: 0;
-    padding: 0.8em 1em;
     position: relative;
+    background: var(--s-pane-bg) !important;
+    color: var(--s-pane-ink);
+    border: 1px solid var(--s-pane-border);
+    border-radius: var(--s-radius);
+    padding: 1.1em 1.25em;
+    margin: 1.2em 0 1.5em;
     overflow-x: auto;
-    margin-top: 0;
+    font-size: 1.45rem;
+    line-height: 1.6;
 }
 
-/* title bar on code blocks */
-.content pre::before {
-    content: ' Terminal';
-    display: block;
-    background: linear-gradient(90deg, var(--irc-navy), #3a4a6e);
-    color: #ffffff;
-    font-size: 0.75em;
-    font-weight: 700;
-    letter-spacing: 0.04em;
-    padding: 0.2em 0.6em;
-    margin: -0.8em -1em 0.6em -1em;
-    border-bottom: 1px solid var(--bevel-dark);
+/* title bar, labelled by siggy-docs.js from the code block's language */
+.content pre[data-lang] {
+    padding-top: calc(2.4em + 0.75em);
 }
 
-.content pre > code {
-    color: var(--irc-text);
-    background: none;
-    border: none;
-    padding: 0;
-    font-size: 0.92em;
+.content pre[data-lang]::before {
+    content: attr(data-lang);
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 2.4em;
+    line-height: 2.4em;
+    padding: 0 1.1em;
+    background: var(--s-pane-bar);
+    border-bottom: 1px solid var(--s-pane-border);
+    color: var(--s-pane-dim);
+    font-size: 0.8em;
+    letter-spacing: 0.03em;
 }
+
+.content pre > code,
+.content pre > code.hljs {
+    background: none !important;
+    color: var(--s-pane-ink);
+    padding: 0 !important;
+    font-size: inherit;
+}
+
+/* copy button sits in the title bar */
+.content pre > .buttons {
+    top: 0.2em;
+    right: 0.4em;
+    z-index: 1;
+}
+
+.content pre:not([data-lang]) > .buttons {
+    top: 0.5em;
+}
+
+/* syntax colours: --s-syn-* (light palette / siggy's default TUI palette) */
+.content pre .hljs-comment,
+.content pre .hljs-quote,
+.content pre .hljs-meta            { color: var(--s-syn-comment); font-style: italic; }
+.content pre .hljs-keyword,
+.content pre .hljs-selector-tag,
+.content pre .hljs-built_in,
+.content pre .hljs-type            { color: var(--s-syn-keyword); }
+.content pre .hljs-string,
+.content pre .hljs-regexp          { color: var(--s-syn-string); }
+.content pre .hljs-addition        { color: var(--s-syn-addition); }
+.content pre .hljs-number,
+.content pre .hljs-literal,
+.content pre .hljs-symbol          { color: var(--s-syn-number); }
+.content pre .hljs-attr,
+.content pre .hljs-attribute,
+.content pre .hljs-property,
+.content pre .hljs-variable,
+.content pre .hljs-template-variable { color: var(--s-syn-attr); }
+.content pre .hljs-title,
+.content pre .hljs-section,
+.content pre .hljs-name,
+.content pre .hljs-function        { color: var(--s-syn-title); }
+.content pre .hljs-deletion        { color: var(--s-syn-deletion); }
+.content pre .hljs-punctuation,
+.content pre .hljs-operator        { color: var(--s-syn-punct); }
+.content pre .hljs-emphasis        { font-style: italic; }
+.content pre .hljs-strong          { font-weight: 700; }
 
 /* ═══════════════════════════════════════════════════════════
- *  BLOCKQUOTES
+ *  TABLES
  * ═══════════════════════════════════════════════════════════ */
-.content blockquote {
-    border-left: 3px solid var(--irc-green);
-    background-color: var(--irc-bg-alt);
-    color: var(--irc-text-dim);
-    padding: 0.6em 1em;
-    margin: 1em 0;
+.content .table-wrapper {
+    margin: 1.2em 0 1.6em;
+    border: 1px solid var(--s-border);
+    border-radius: var(--s-radius);
+    overflow-x: auto;
 }
 
-/* ═══════════════════════════════════════════════════════════
- *  TABLES — Win95 grid with header bar
- * ═══════════════════════════════════════════════════════════ */
 .content table {
     border-collapse: collapse;
     width: 100%;
-    margin: 1em 0;
-    border: 2px solid;
-    border-color: var(--bevel-dark) var(--bevel-light) var(--bevel-light) var(--bevel-dark);
+    margin: 0;
+    font-size: 0.94em;
+    border: none;
+}
+
+.content table thead,
+.content table thead tr,
+.content table thead th {
+    background: var(--s-bg-subtle);
 }
 
 .content table th {
-    color: #ffffff;
-    background: linear-gradient(90deg, var(--irc-navy), #3a4a6e);
-    border: 1px solid var(--bevel-dark);
-    padding: 0.4em 0.8em;
-    text-align: left;
+    color: var(--s-muted);
+    font-size: 0.78em;
+    font-weight: 600;
     text-transform: uppercase;
-    font-size: 0.8em;
-    font-weight: 700;
     letter-spacing: 0.06em;
+    text-align: left;
+    padding: 0.7em 1em;
+    border: none;
+    border-bottom: 1px solid var(--s-border);
 }
 
 .content table td {
-    border: 1px solid var(--border-mid);
-    padding: 0.4em 0.8em;
-    font-size: 0.93em;
+    padding: 0.6em 1em;
+    border: none;
+    border-top: 1px solid var(--s-border);
+    vertical-align: top;
 }
 
-.content table tr:nth-child(even) {
-    background-color: #e4e8f0;
+.content table tbody tr:first-child td {
+    border-top: none;
 }
 
-.content table tr:hover {
-    background-color: #d0d8ee;
+.content table tbody tr,
+.content table tbody tr:nth-child(2n) {
+    background: transparent;
+}
+
+.content table tbody tr:hover {
+    background: var(--s-bg-subtle);
 }
 
 /* ═══════════════════════════════════════════════════════════
- *  LISTS
+ *  BLOCKQUOTES, NOTES, RULES
  * ═══════════════════════════════════════════════════════════ */
+.content blockquote {
+    margin: 1.4em 0;
+    padding: 0.8em 1.2em;
+    color: var(--s-ink-soft);
+    background: var(--s-bg-subtle);
+    border: 1px solid var(--s-border);
+    border-radius: var(--s-radius);
+}
+
+.content blockquote > :first-child { margin-top: 0; }
+.content blockquote > :last-child  { margin-bottom: 0; }
+
+.content .warning {
+    color: var(--s-ink-soft);
+    background: color-mix(in srgb, var(--s-yellow) 10%, var(--s-bg));
+    border: 1px solid color-mix(in srgb, var(--s-yellow) 35%, var(--s-bg));
+    border-radius: var(--s-radius);
+}
+
+.content hr {
+    border: none;
+    border-top: 1px solid var(--s-border);
+    margin: 2.4em 0;
+}
+
+.content img {
+    max-width: 100%;
+    border-radius: var(--s-radius);
+}
+
 .content li {
-    margin-bottom: 0.15em;
+    margin-bottom: 0.3em;
 }
 
 .content li > input[type="checkbox"] {
-    accent-color: var(--irc-green);
+    accent-color: var(--s-accent);
+}
+
+::selection {
+    background: color-mix(in srgb, var(--s-accent) 30%, transparent);
 }
 
 /* ═══════════════════════════════════════════════════════════
- *  HORIZONTAL RULES
+ *  MENU BAR: the client's title bar (--s-chrome-*: light / navy)
  * ═══════════════════════════════════════════════════════════ */
-.content hr {
+#mdbook-menu-bar,
+#mdbook-menu-bar.bordered {
+    background: var(--s-chrome-bg) !important;
+    border-bottom: 1px solid var(--s-chrome-border) !important;
+    color: var(--s-chrome-text);
+}
+
+#mdbook-menu-bar .icon-button,
+#mdbook-menu-bar .right-buttons a {
+    color: var(--s-chrome-icon);
+    transition: color 0.12s ease;
+}
+
+#mdbook-menu-bar .icon-button:hover,
+#mdbook-menu-bar .right-buttons a:hover {
+    color: var(--s-chrome-icon-hover);
+}
+
+#mdbook-menu-bar .fa-svg svg {
+    fill: currentColor;
+}
+
+/* target size (WCAG 2.5.8): the right-hand links are inline, so their
+   box was the 20px text line; as flex boxes they take the icon span's
+   full 50px line, like the left-hand buttons already do */
+#mdbook-menu-bar .right-buttons a {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 24px;
+    min-height: 24px;
+    vertical-align: top;
+}
+
+#mdbook-menu-bar .icon-button {
+    min-width: 24px;
+    min-height: 24px;
+}
+
+/* logo + wordmark + current channel, built by siggy-docs.js */
+.menu-bar h1.menu-title {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.7em;
+    font-size: 1.5rem;
+    font-weight: 600;
+    color: var(--s-chrome-ink);
+    letter-spacing: 0.01em;
+}
+
+.menu-title .siggy-brand,
+.menu-title .siggy-brand:visited {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.55em;
+    color: var(--s-chrome-ink);
+    text-decoration: none;
+}
+
+/* the icon has a navy background baked in: rounded, it reads as an
+   app-icon tile on the light bar */
+.menu-title .siggy-brand img {
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
+}
+
+.menu-title .siggy-crumb {
+    color: var(--s-chrome-crumb);
+    font-weight: 400;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.menu-title .siggy-crumb b {
+    color: var(--s-chrome-crumb-chan);
+    font-weight: 500;
+}
+
+/* light/dark toggle */
+.irc-dark-toggle {
+    cursor: pointer;
+}
+
+.irc-dark-toggle svg {
+    width: 17px;
+    height: 17px;
+    vertical-align: middle;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+
+/* ═══════════════════════════════════════════════════════════
+ *  SIDEBAR: the channel list
+ * ═══════════════════════════════════════════════════════════ */
+.sidebar {
+    background: var(--s-bg-sidebar) !important;
+    border-right: 1px solid var(--s-border);
+    font-size: 1.4rem;
+}
+
+.sidebar .sidebar-scrollbox {
+    background: var(--s-bg-sidebar) !important;
+    padding: 1.4rem 1rem 3rem;
+}
+
+.sidebar-resize-handle .sidebar-resize-indicator {
+    opacity: 0.4;
+}
+
+.sidebar ol.chapter li.spacer {
+    height: 0;
+    margin: 0.9rem 0 0;
     border: none;
-    height: 2px;
-    border-top: 1px solid var(--bevel-dark);
-    border-bottom: 1px solid var(--bevel-light);
-    margin: 1.5em 0;
+    background: none;
+}
+
+/* "networks" */
+.sidebar .chapter li.part-title {
+    color: var(--s-faint);
+    font-size: 1.15rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.12em;
+    margin: 1rem 0 0.4rem;
+    padding: 0 0.8rem;
+}
+
+.sidebar .chapter li.chapter-item {
+    margin-top: 0;
+    line-height: 1.5;
+}
+
+.sidebar .chapter a,
+.sidebar .chapter a:visited {
+    display: block;
+    color: var(--s-ink-soft);
+    padding: 0.38rem 0.8rem;
+    border-radius: 5px;
+    text-decoration: none;
+    transition: background-color 0.1s ease, color 0.1s ease;
+}
+
+/* channel names: "#installation"; chapter numbers are noise here */
+.sidebar .chapter li.chapter-item > .chapter-link-wrapper > a > strong {
+    display: none;
+}
+
+.sidebar .chapter li.chapter-item > .chapter-link-wrapper > a::before {
+    content: '#';
+    color: var(--s-faint);
+    margin-right: 0.5em;
+}
+
+.sidebar .chapter a:hover {
+    color: var(--s-ink);
+    background: var(--s-bg-hover);
+    text-decoration: none;
+}
+
+.sidebar .chapter a.active {
+    color: var(--s-accent-ink);
+    background: var(--s-bg-active);
+    font-weight: 600;
+}
+
+.sidebar .chapter li.chapter-item > .chapter-link-wrapper > a.active::before {
+    color: var(--s-accent);
+}
+
+/* on-this-page headings under the current chapter */
+.sidebar .on-this-page {
+    margin: 0.25rem 0 0.5rem 1.4rem;
+    padding-left: 0.8rem;
+    border-left: 1px solid var(--s-border-strong);
+}
+
+.sidebar .on-this-page ol.section {
+    padding-left: 0;
+}
+
+.sidebar .on-this-page ol.section ol.section {
+    padding-left: 0.9rem;
+}
+
+.sidebar .on-this-page a,
+.sidebar .on-this-page a:visited {
+    color: var(--s-muted);
+    font-size: 0.93em;
+    padding: 0.22rem 0.6rem;
+}
+
+.sidebar .on-this-page a.current-header {
+    color: var(--s-accent-ink);
+    background: transparent;
+    font-weight: 500;
+}
+
+/* every page: sub-headings show only under the h2 being read
+   (li.siggy-open, set by siggy-docs.js from toc.js's current header) */
+.sidebar .on-this-page > ol.section > li.header-item:not(.siggy-open) > ol.section {
+    display: none;
+}
+
+/* long accordion pages: entries past the first few fold under "N more" */
+.sidebar .on-this-page > ol.siggy-foldable:not(.siggy-more-open) > li.siggy-folded {
+    display: none;
+}
+
+.sidebar .on-this-page .siggy-more-toggle {
+    display: flex;
+    align-items: center;
+    gap: 0.55em;
+    width: 100%;
+    margin: 0;
+    padding: 0.22rem 0.6rem;
+    font: inherit;
+    font-size: 0.93em;
+    text-align: left;
+    color: var(--s-faint);
+    background: none;
+    border: none;
+    border-radius: 5px;
+    cursor: pointer;
+    transition: background-color 0.1s ease, color 0.1s ease;
+}
+
+.sidebar .on-this-page .siggy-more-toggle:hover {
+    color: var(--s-ink);
+    background: var(--s-bg-hover);
+}
+
+.sidebar .on-this-page .siggy-more-toggle:focus-visible {
+    outline: var(--s-focus-width) solid var(--s-focus);
+    outline-offset: 1px;
+}
+
+.siggy-more-chev {
+    display: inline-block;
+    font-size: 0.85em;
+    opacity: 0.8;
+    transition: transform 0.2s ease;
+}
+
+.on-this-page > ol.siggy-more-open .siggy-more-chev {
+    transform: rotate(90deg);
 }
 
 /* ═══════════════════════════════════════════════════════════
- *  STRONG / EMPHASIS
+ *  ACCORDION SECTIONS (opt-in: <div class="siggy-accordion">)
  * ═══════════════════════════════════════════════════════════ */
-.content strong {
-    color: var(--irc-text);
-    font-weight: 700;
+/* the expand / collapse all bar, built into the marker div */
+.siggy-accordion:empty {
+    display: none;
+}
+
+.siggy-accordion {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5em 0.8em;
+    margin: 1.6em 0 1em;
+    font-family: var(--s-font-mono);
+    font-size: 1.25rem;
+    color: var(--s-muted);
+}
+
+.siggy-acc-info {
+    margin-right: auto;
+}
+
+/* the two buttons never split across lines; the count wraps above them */
+.siggy-acc-buttons {
+    display: flex;
+    flex-wrap: nowrap;
+    gap: 0.8em;
+    white-space: nowrap;
+}
+
+.siggy-acc-btn {
+    font: inherit;
+    color: var(--s-ink-soft);
+    background: var(--s-bg);
+    border: 1px solid var(--s-border-strong);
+    border-radius: 4px;
+    padding: 0.25em 0.75em;
+    cursor: pointer;
+    transition: border-color 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+}
+
+.siggy-acc-btn:hover {
+    color: var(--s-accent-ink);
+    border-color: var(--s-accent);
+    background: var(--s-bg-subtle);
+}
+
+.siggy-acc-btn:focus-visible {
+    outline: var(--s-focus-width) solid var(--s-focus);
+    outline-offset: 2px;
+}
+
+/* sections: a compact list of rows while folded */
+.content details.siggy-section {
+    border-bottom: 1px solid var(--s-border);
+}
+
+.content details.siggy-section:first-of-type {
+    border-top: 1px solid var(--s-border);
+}
+
+.content details.siggy-section[open] {
+    padding-bottom: 1.4em;
+}
+
+.content details.siggy-section > summary {
+    display: flex;
+    align-items: baseline;
+    gap: 0.6em;
+    list-style: none;
+    cursor: pointer;
+    padding: 0.55em 0.5em;
+    border-radius: 5px;
+    transition: background-color 0.1s ease;
+}
+
+.content details.siggy-section > summary::-webkit-details-marker {
+    display: none;
+}
+
+.content details.siggy-section > summary > h2 {
+    flex: 0 1 auto;
+    min-width: 0;
+    margin: 0;
+    overflow-wrap: anywhere;
+}
+
+/* siggy-docs.js unwraps the heading link (a link inside <summary> is
+   nested-interactive): the "#" channel sign moves onto the h2 itself */
+.content details.siggy-section > summary > h2::before {
+    content: '#';
+    color: var(--s-accent);
+    font-weight: 500;
+    margin-right: 0.45em;
+    opacity: 0.85;
+}
+
+/* until the unwrap runs, the link must not swallow the click */
+.content details.siggy-section > summary > h2 > a.header {
+    pointer-events: none;
+}
+
+.content details.siggy-section > summary > h2 > a.header::before {
+    content: none;
+}
+
+.siggy-section-count {
+    font-family: var(--s-font-mono);
+    font-size: 1.4rem;
+    color: var(--s-muted);
+    white-space: nowrap;
+}
+
+/* disclosure chevron, right-aligned so the "#" channel sign stays put */
+.content details.siggy-section > summary::after {
+    content: '\2771';
+    flex: none;
+    align-self: center;
+    margin-left: auto;
+    font-size: 1.2rem;
+    color: var(--s-faint);
+    transition: transform 0.2s ease, color 0.1s ease;
+}
+
+.content details.siggy-section[open] > summary::after {
+    transform: rotate(90deg);
+}
+
+.content details.siggy-section > summary:hover {
+    background: var(--s-bg-subtle);
+}
+
+.content details.siggy-section > summary:hover > h2,
+.content details.siggy-section > summary:hover::after {
+    color: var(--s-accent-ink);
+}
+
+/* the row spans the column: draw the ring just inside it */
+.content details.siggy-section > summary:focus-visible {
+    outline: var(--s-focus-width) solid var(--s-focus);
+    outline-offset: -2px;
+}
+
+.content details.siggy-section[open] > summary {
+    margin-bottom: 0.4em;
+}
+
+/* the first heading inside an open section needs no extra lead-in */
+.content details.siggy-section > summary + * {
+    margin-top: 0.4em;
 }
 
 /* ═══════════════════════════════════════════════════════════
  *  SEARCH
  * ═══════════════════════════════════════════════════════════ */
-#searchbar {
-    background-color: #ffffff !important;
-    border: 2px solid !important;
-    border-color: var(--bevel-dark) var(--bevel-light) var(--bevel-light) var(--bevel-dark) !important;
-    color: var(--irc-text) !important;
-    font-family: 'IBM Plex Mono', monospace !important;
-}
-
-#searchbar:focus {
-    border-color: var(--irc-blue) !important;
+#mdbook-searchbar {
+    background: var(--s-bg) !important;
+    color: var(--s-ink) !important;
+    border: 1px solid var(--s-border-strong) !important;
+    border-radius: var(--s-radius);
+    padding: 0.7em 1em;
+    font-size: 1.45rem;
     box-shadow: none;
-    outline: 1px dotted var(--irc-navy);
+}
+
+#mdbook-searchbar:focus {
+    outline: var(--s-focus-width) solid var(--s-focus);
     outline-offset: 1px;
+    border-color: var(--s-accent) !important;
 }
 
-#searchresults a {
-    color: var(--link-blue);
+.searchresults-header {
+    font-family: var(--s-font-mono);
+    font-size: 1.3rem;
 }
 
-#searchresults .teaser {
-    color: var(--irc-text-dim);
+#mdbook-searchresults a {
+    color: var(--s-link);
 }
 
-/* ═══════════════════════════════════════════════════════════
- *  NAVIGATION ARROWS
- * ═══════════════════════════════════════════════════════════ */
-.nav-chapters {
-    color: var(--irc-text-dim);
-    transition: color 0.1s ease;
-}
-
-.nav-chapters:hover {
-    color: var(--irc-blue);
+#mdbook-searchresults .teaser {
+    color: var(--s-muted);
 }
 
 /* ═══════════════════════════════════════════════════════════
- *  HELP POPUP
+ *  PAGE NAVIGATION
  * ═══════════════════════════════════════════════════════════ */
-#mdbook-help-popup {
-    background-color: var(--irc-bg) !important;
-    border: 2px solid;
-    border-color: var(--bevel-light) var(--bevel-dark) var(--bevel-dark) var(--bevel-light) !important;
+/* the big side arrows give way to prev/next links under the page
+   (built by siggy-docs.js; mdBook's own links stay as the no-JS fallback) */
+html.siggy-js .nav-wide-wrapper,
+html.siggy-js .nav-wrapper {
+    display: none !important;
 }
 
-#mdbook-help-popup h2 {
-    color: var(--irc-navy);
+.siggy-pager {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 1.2rem;
+    margin: 4rem 0 0;
 }
 
-#mdbook-help-popup kbd {
-    background-color: var(--irc-panel-bg);
-    border: 2px solid;
-    border-color: var(--bevel-light) var(--bevel-dark) var(--bevel-dark) var(--bevel-light);
-    color: var(--irc-text);
-    font-family: 'IBM Plex Mono', monospace;
-    border-radius: 2px;
-    padding: 0.1em 0.4em;
+.content .siggy-pager a,
+.content .siggy-pager a:visited {
+    display: flex;
+    flex-direction: column;
+    gap: 0.15em;
+    padding: 1rem 1.3rem;
+    border: 1px solid var(--s-border);
+    border-radius: var(--s-radius);
+    color: var(--s-ink);
+    text-decoration: none;
+    transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+
+.content .siggy-pager a:hover {
+    border-color: var(--s-accent);
+    background: var(--s-bg-subtle);
+}
+
+.siggy-pager .next {
+    grid-column: 2;
+    text-align: right;
+}
+
+.siggy-pager small {
+    font-family: var(--s-font-mono);
+    font-size: 1.2rem;
+    color: var(--s-muted);
+}
+
+.siggy-pager span {
+    font-family: var(--s-font-mono);
+    font-weight: 600;
+    color: var(--s-accent-ink);
+}
+
+/* ── status line: the client's status bar, closing each page ── */
+.siggy-status {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3em 1.4em;
+    align-items: center;
+    margin: 2.4rem 0 0;
+    padding: 0.5rem 1rem;
+    border-radius: 5px;
+    background: var(--s-bg-subtle);
+    border: 1px solid var(--s-border);
+    color: var(--s-muted);
+    font-size: 1.25rem;
+}
+
+.siggy-status .mode {
+    color: var(--s-accent-ink);
+    font-weight: 600;
+}
+
+.siggy-status .dot {
+    color: var(--s-green);
+}
+
+.siggy-status .chan {
+    color: var(--s-ink-soft);
+}
+
+.content .siggy-status a,
+.content .siggy-status a:visited {
+    margin-left: auto;
+    color: var(--s-muted);
+    text-decoration: none;
+}
+
+.content .siggy-status a:hover {
+    color: var(--s-accent-ink);
 }
 
 /* ═══════════════════════════════════════════════════════════
- *  WARNINGS / ADMONITIONS
+ *  LANDING PAGE (introduction.md)
  * ═══════════════════════════════════════════════════════════ */
-.content .warning {
-    border-left-color: var(--irc-red);
-    background-color: #f5e8e8;
+.siggy-hero {
+    margin: 2.4rem 0 2.4rem;
+    padding: 3.2rem 3.2rem 3rem;
+    background: var(--s-hero-bg);
+    color: var(--s-hero-text);
+    border: 1px solid var(--s-hero-border);
+    border-radius: 10px;
 }
 
-/* ═══════════════════════════════════════════════════════════
- *  SELECTION
- * ═══════════════════════════════════════════════════════════ */
-::selection {
-    background-color: var(--irc-blue);
-    color: #ffffff;
-}
-
-/* ═══════════════════════════════════════════════════════════
- *  SCROLLBAR
- * ═══════════════════════════════════════════════════════════ */
-::-webkit-scrollbar {
-    width: 16px;
-    height: 16px;
-}
-
-::-webkit-scrollbar-track {
-    background: var(--irc-bg-alt);
-    border: 1px solid var(--border-mid);
-}
-
-::-webkit-scrollbar-thumb {
-    background: var(--irc-panel-bg);
-    border: 2px solid;
-    border-color: var(--bevel-light) var(--bevel-dark) var(--bevel-dark) var(--bevel-light);
-}
-
-::-webkit-scrollbar-thumb:hover {
-    background: #b8b8b8;
-}
-
-::-webkit-scrollbar-button {
+.content .siggy-hero img.siggy-hero-logo {
     display: block;
-    height: 16px;
-    width: 16px;
-    background: var(--irc-panel-bg);
-    border: 2px solid;
-    border-color: var(--bevel-light) var(--bevel-dark) var(--bevel-dark) var(--bevel-light);
+    width: 250px;
+    max-width: 70%;
+    margin: 0 0 1.8rem -8px;
+    border-radius: 0;
 }
 
-/* ═══════════════════════════════════════════════════════════
- *  FOOTER / STATUS BAR FEEL
- * ═══════════════════════════════════════════════════════════ */
-
-/* bottom of the content area — subtle status-bar border */
-#mdbook-content.content main {
-    border-bottom: 2px solid;
-    border-bottom-color: var(--bevel-dark);
-    padding-bottom: 2em;
-    margin-bottom: 1em;
+/* two logos, one shown per mode: siggy-logo.png has the navy
+   background baked in, siggy-logo-light.png is transparent. Light is
+   the default, so with JS off (no data-irc-mode) the light one shows. */
+.content .siggy-hero img.siggy-logo-dark {
+    display: none;
 }
 
-/* ═══════════════════════════════════════════════════════════
- *  RESPONSIVE
- * ═══════════════════════════════════════════════════════════ */
-@media (max-width: 768px) {
-    body {
-        font-size: 13px;
-    }
-
-    .content h1 {
-        font-size: 1.3em;
-    }
-
-    .content h2 {
-        font-size: 1.05em;
-    }
-
-    /* simpler code blocks on mobile */
-    .content pre::before {
-        font-size: 0.7em;
-        padding: 0.15em 0.5em;
-    }
+html[data-irc-mode="dark"] .content .siggy-hero img.siggy-logo-dark {
+    display: block;
 }
 
-/* ═══════════════════════════════════════════════════════════
- *  DARK MODE TOGGLE BUTTON
- * ═══════════════════════════════════════════════════════════ */
-.irc-dark-toggle {
-    cursor: pointer;
-    line-height: var(--menu-bar-height);
-    padding: 0 8px;
+html[data-irc-mode="dark"] .content .siggy-hero img.siggy-logo-light {
+    display: none;
 }
 
-.irc-dark-toggle .toggle-icon {
-    font-size: 1.2em;
+.siggy-hero .tagline {
+    font-family: var(--s-font-mono);
+    font-size: 2.1rem;
+    line-height: 1.4;
+    color: var(--s-hero-title);
+    margin: 0 0 0.6em;
+    font-weight: 600;
+    max-width: 34ch;
 }
 
-/* ═══════════════════════════════════════════════════════════
- *  DARK MODE — irssi / terminal IRC aesthetic
- *  Activated via data-irc-mode="dark" on <html>
- * ═══════════════════════════════════════════════════════════ */
-html[data-irc-mode="dark"] {
-    --irc-bg:         #1e2640;
-    --irc-bg-alt:     #252e4a;
-    --irc-sidebar-bg: #181f35;
-    --irc-code-bg:    #151c30;
-    --irc-panel-bg:   #2c3553;
-
-    --irc-text:       #d8dde8;
-    --irc-text-dim:   #8090a8;
-    --irc-text-light: #5a6a84;
-
-    --irc-blue:       #6b8ed0;
-    --irc-green:      #4dbb6a;
-    --irc-red:        #e05555;
-    --irc-brown:      #cc9944;
-    --irc-purple:     #aa77dd;
-    --irc-teal:       #44bbbb;
-    --irc-navy:       #8ba5d5;
-    --irc-magenta:    #dd66cc;
-
-    --bevel-light:    #3a4a6a;
-    --bevel-dark:     #0e1525;
-    --bevel-shadow:   #000000;
-    --border-mid:     #354060;
-
-    --link-blue:      #7099dd;
-    --link-visited:   #9988cc;
+.siggy-hero .lede {
+    font-size: 1.6rem;
+    color: var(--s-hero-lede);
+    margin: 0 0 1.8em;
+    max-width: 58ch;
 }
 
-/* override mdBook theme vars in dark mode */
-html[data-irc-mode="dark"] .coal,
-html[data-irc-mode="dark"] .light,
-html[data-irc-mode="dark"] .ayu,
-html[data-irc-mode="dark"] .navy,
-html[data-irc-mode="dark"] .rust,
-html[data-irc-mode="dark"]:not(.js) {
-    --bg:                 var(--irc-bg);
-    --fg:                 var(--irc-text);
-    --sidebar-bg:         var(--irc-sidebar-bg);
-    --sidebar-fg:         var(--irc-text-dim);
-    --sidebar-active:     var(--irc-blue);
-    --sidebar-non-existant: var(--irc-text-light);
-    --sidebar-spacer:     var(--border-mid);
-    --links:              var(--link-blue);
-    --inline-code-color:  var(--irc-teal);
-    --theme-popup-bg:     var(--irc-bg);
-    --theme-popup-border: var(--border-mid);
-    --theme-hover:        var(--irc-bg-alt);
-    --icons:              var(--irc-text-dim);
-    --icons-hover:        var(--irc-text);
-    --scrollbar:          var(--border-mid);
-    --quote-bg:           var(--irc-bg-alt);
-    --quote-border:       var(--border-mid);
-    --table-border-color: var(--border-mid);
-    --table-header-bg:    var(--irc-panel-bg);
-    --table-alternate-bg: #222a44;
-    --searchbar-border-color: var(--border-mid);
-    --searchbar-bg:       #151c30;
-    --searchbar-fg:       var(--irc-text);
-    --searchbar-shadow-color: #0e1525;
-    --searchresults-header-fg: var(--irc-text-dim);
-    --searchresults-border-color: var(--border-mid);
-    --searchresults-li-bg: var(--irc-bg-alt);
-    --search-mark-bg:     #3a4a70;
-    --warning-border:     #ff8e00;
-    --color-scheme:       dark;
-    --sidebar-header-border-color: var(--irc-blue);
-
-    --copy-button-filter: invert(55%);
-    --copy-button-filter-hover: invert(75%);
-    --overlay-bg: rgba(0, 0, 0, 0.5);
+.content .siggy-hero .lede a,
+.content .siggy-hero .lede a:visited {
+    color: var(--s-hero-link);
+    text-decoration-color: var(--s-hero-link-line);
 }
 
-/* ── dark: page background ─────────────────────────────── */
-html[data-irc-mode="dark"] {
-    background-color: var(--irc-bg) !important;
+.content .siggy-hero .lede a:hover {
+    color: var(--s-hero-link-hover);
+    text-decoration-color: var(--s-hero-link-hover-line);
 }
 
-html[data-irc-mode="dark"] body {
-    color: var(--irc-text);
+.siggy-hero .install {
+    display: flex;
+    align-items: center;
+    gap: 0.8em;
+    font-family: var(--s-font-mono);
+    font-size: 1.45rem;
+    background: var(--s-hero-install-bg);
+    border: 1px solid var(--s-hero-install-border);
+    border-radius: var(--s-radius);
+    padding: 0.75em 1em;
+    color: var(--s-hero-install-ink);
+    margin-bottom: 1.8rem;
+    overflow-x: auto;
+    white-space: nowrap;
 }
 
-/* ── dark: menu bar ────────────────────────────────────── */
-html[data-irc-mode="dark"] #mdbook-menu-bar,
-html[data-irc-mode="dark"] #mdbook-menu-bar.bordered {
-    background-color: var(--irc-panel-bg) !important;
-    border-bottom-color: var(--bevel-dark) !important;
-    border-top-color: var(--bevel-light) !important;
+.siggy-hero .install .p {
+    color: var(--s-hero-install-prompt);
+    user-select: none;
 }
 
-html[data-irc-mode="dark"] .menu-bar h1.menu-title::after {
-    color: var(--irc-navy);
+.siggy-hero .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1rem;
 }
 
-html[data-irc-mode="dark"] .menu-bar .icon-button {
-    color: var(--irc-text-dim);
+.content .siggy-hero .actions a {
+    display: inline-flex;
+    align-items: center;
+    font-family: var(--s-font-mono);
+    font-size: 1.4rem;
+    font-weight: 600;
+    padding: 0.6em 1.15em;
+    border-radius: var(--s-radius);
+    text-decoration: none;
+    transition: background-color 0.12s ease, border-color 0.12s ease;
 }
 
-html[data-irc-mode="dark"] .menu-bar .icon-button:hover {
-    color: var(--irc-text);
-}
-
-/* ── dark: sidebar ─────────────────────────────────────── */
-html[data-irc-mode="dark"] .sidebar {
-    background-color: var(--irc-sidebar-bg) !important;
-    border-right-color: var(--bevel-dark);
-}
-
-html[data-irc-mode="dark"] .sidebar .sidebar-scrollbox {
-    background-color: var(--irc-sidebar-bg) !important;
-}
-
-html[data-irc-mode="dark"] .sidebar .chapter li.part-title {
-    color: var(--irc-navy);
-    background-color: var(--irc-panel-bg);
-    border-color: var(--border-mid);
-}
-
-html[data-irc-mode="dark"] .sidebar .chapter a {
-    color: var(--irc-text-dim);
-}
-
-html[data-irc-mode="dark"] .sidebar .chapter a:hover {
-    color: var(--irc-blue);
-    background-color: var(--irc-bg-alt);
-}
-
-html[data-irc-mode="dark"] .sidebar .chapter li.chapter-item.expanded > a,
-html[data-irc-mode="dark"] .sidebar .chapter a.active {
+.content .siggy-hero .actions a.primary,
+.content .siggy-hero .actions a.primary:visited {
+    background: var(--s-blue);
     color: #ffffff;
-    background-color: var(--irc-blue);
+    border: 1px solid #4a78c2;
 }
 
-/* ── dark: headings ────────────────────────────────────── */
-html[data-irc-mode="dark"] .content h1 {
-    color: var(--irc-navy);
-    border-bottom-color: var(--irc-navy);
+.content .siggy-hero .actions a.primary:hover {
+    background: #4473bd;
 }
 
-html[data-irc-mode="dark"] .content h2 {
-    color: var(--irc-green);
-    border-bottom-color: var(--border-mid);
+.content .siggy-hero .actions a.secondary,
+.content .siggy-hero .actions a.secondary:visited {
+    color: var(--s-hero-btn-ink);
+    border: 1px solid var(--s-hero-btn-border);
 }
 
-html[data-irc-mode="dark"] .content h3 {
-    color: var(--irc-brown);
+.content .siggy-hero .actions a.secondary:hover {
+    background: var(--s-hero-btn-hover-bg);
+    border-color: var(--s-hero-btn-hover-border);
 }
 
-html[data-irc-mode="dark"] .content h4 {
-    color: var(--irc-purple);
+/* README translations row at the foot of the hero */
+.siggy-hero .langs {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.35em 1.1em;
+    margin: 2.2rem 0 0;
+    padding-top: 1.6rem;
+    border-top: 1px solid var(--s-hero-install-border);
+    font-size: 1.35rem;
+    color: var(--s-hero-lede);
 }
 
-/* ── dark: code ────────────────────────────────────────── */
-html[data-irc-mode="dark"] .content code {
-    color: var(--irc-teal);
-    background-color: var(--irc-code-bg);
-    border-color: var(--border-mid);
+.siggy-hero .langs .langs-label,
+.siggy-hero .langs .langs-note {
+    font-family: var(--s-font-mono);
+    font-size: 1.25rem;
 }
 
-html[data-irc-mode="dark"] .content pre {
-    background-color: #121828 !important;
-    border-color: var(--bevel-dark) var(--bevel-light) var(--bevel-light) var(--bevel-dark);
+.siggy-hero .langs .langs-label {
+    color: var(--s-hero-lede);
+    margin-right: 0.2em;
 }
 
-html[data-irc-mode="dark"] .content pre::before {
-    background: linear-gradient(90deg, #252e4a, #354068);
+.siggy-hero .langs .langs-note {
+    flex-basis: 100%;
+    color: var(--s-hero-install-prompt);
 }
 
-html[data-irc-mode="dark"] .content pre > code {
-    color: var(--irc-text);
+.content .siggy-hero .langs a,
+.content .siggy-hero .langs a:visited {
+    color: var(--s-hero-link);
+    text-decoration: none;
+    border-bottom: 1px solid transparent;
 }
 
-/* ── dark: tables ──────────────────────────────────────── */
-html[data-irc-mode="dark"] .content table {
-    border-color: var(--bevel-dark) var(--bevel-light) var(--bevel-light) var(--bevel-dark);
+.content .siggy-hero .langs a:hover,
+.content .siggy-hero .langs a:focus-visible {
+    color: var(--s-hero-title);
+    border-bottom-color: var(--s-hero-link-line);
 }
 
-html[data-irc-mode="dark"] .content table th {
-    background: linear-gradient(90deg, #252e4a, #354068);
-    border-color: var(--bevel-dark);
+/* the screenshot, framed as a terminal window: dark in both modes,
+   since it is the real TUI */
+.siggy-shot {
+    margin: 0 0 2.4rem;
+    border: 1px solid var(--s-term-border);
+    border-radius: var(--s-radius);
+    overflow: hidden;
+    background: var(--s-term-bg);
 }
 
-html[data-irc-mode="dark"] .content table td {
-    border-color: var(--border-mid);
+.siggy-shot .bar {
+    font-family: var(--s-font-mono);
+    font-size: 1.2rem;
+    color: var(--s-term-dim);
+    background: var(--s-term-bar);
+    border-bottom: 1px solid var(--s-term-border);
+    padding: 0.45em 1em;
 }
 
-html[data-irc-mode="dark"] .content table tr:nth-child(even) {
-    background-color: #222a44;
-}
-
-html[data-irc-mode="dark"] .content table tr:hover {
-    background-color: #2a3558;
-}
-
-/* ── dark: links ───────────────────────────────────────── */
-html[data-irc-mode="dark"] .content a {
-    color: var(--link-blue);
-}
-
-html[data-irc-mode="dark"] .content a:visited {
-    color: var(--link-visited);
-}
-
-html[data-irc-mode="dark"] .content a:hover {
-    color: var(--irc-red);
-}
-
-/* ── dark: blockquotes ─────────────────────────────────── */
-html[data-irc-mode="dark"] .content blockquote {
-    background-color: var(--irc-bg-alt);
-    border-left-color: var(--irc-green);
-    color: var(--irc-text-dim);
-}
-
-/* ── dark: strong ──────────────────────────────────────── */
-html[data-irc-mode="dark"] .content strong {
-    color: var(--irc-text);
-}
-
-/* ── dark: search ──────────────────────────────────────── */
-html[data-irc-mode="dark"] #searchbar {
-    background-color: #151c30 !important;
-    border-color: var(--bevel-dark) var(--bevel-light) var(--bevel-light) var(--bevel-dark) !important;
-    color: var(--irc-text) !important;
-}
-
-/* ── dark: hr ──────────────────────────────────────────── */
-html[data-irc-mode="dark"] .content hr {
-    border-top-color: var(--bevel-dark);
-    border-bottom-color: var(--bevel-light);
-}
-
-/* ── dark: help popup ──────────────────────────────────── */
-html[data-irc-mode="dark"] #mdbook-help-popup {
-    background-color: var(--irc-bg) !important;
-    border-color: var(--bevel-light) var(--bevel-dark) var(--bevel-dark) var(--bevel-light) !important;
-}
-
-html[data-irc-mode="dark"] #mdbook-help-popup h2 {
-    color: var(--irc-navy);
-}
-
-html[data-irc-mode="dark"] #mdbook-help-popup kbd {
-    background-color: var(--irc-panel-bg);
-    border-color: var(--bevel-light) var(--bevel-dark) var(--bevel-dark) var(--bevel-light);
-    color: var(--irc-text);
-}
-
-/* ── dark: warnings ────────────────────────────────────── */
-html[data-irc-mode="dark"] .content .warning {
-    background-color: #2a1e30;
-}
-
-/* ── dark: selection ───────────────────────────────────── */
-html[data-irc-mode="dark"] ::selection {
-    background-color: var(--irc-blue);
-    color: #ffffff;
-}
-
-/* ── dark: scrollbar ───────────────────────────────────── */
-html[data-irc-mode="dark"] ::-webkit-scrollbar-track {
-    background: #151c30;
-    border-color: var(--border-mid);
-}
-
-html[data-irc-mode="dark"] ::-webkit-scrollbar-thumb {
-    background: var(--irc-panel-bg);
-    border-color: var(--bevel-light) var(--bevel-dark) var(--bevel-dark) var(--bevel-light);
-}
-
-html[data-irc-mode="dark"] ::-webkit-scrollbar-thumb:hover {
-    background: #3a4a6a;
-}
-
-html[data-irc-mode="dark"] ::-webkit-scrollbar-button {
-    background: var(--irc-panel-bg);
-    border-color: var(--bevel-light) var(--bevel-dark) var(--bevel-dark) var(--bevel-light);
-}
-
-/* ── dark: status bar ──────────────────────────────────── */
-html[data-irc-mode="dark"] #mdbook-content.content main {
-    border-bottom-color: var(--bevel-dark);
+.content .siggy-shot img {
+    display: block;
+    width: 100%;
+    border-radius: 0;
 }
 
 /* ═══════════════════════════════════════════════════════════
- *  MERMAID DIAGRAMS
+ *  MERMAID
  * ═══════════════════════════════════════════════════════════ */
 .mermaid-diagram {
-    background-color: var(--irc-bg-alt);
-    border: 2px solid;
-    border-color: var(--bevel-dark) var(--bevel-light) var(--bevel-light) var(--bevel-dark);
-    padding: 1.2em 1em;
-    margin: 1em 0;
+    background: var(--s-bg-subtle);
+    border: 1px solid var(--s-border);
+    border-radius: var(--s-radius);
+    padding: 1.6em 1em;
+    margin: 1.2em 0 1.6em;
     overflow-x: auto;
     text-align: center;
 }
@@ -861,14 +1426,90 @@ html[data-irc-mode="dark"] #mdbook-content.content main {
 }
 
 /* ═══════════════════════════════════════════════════════════
- *  PRINT — strip decorative elements
+ *  HELP POPUP
+ * ═══════════════════════════════════════════════════════════ */
+#mdbook-help-popup {
+    background: var(--s-bg) !important;
+    color: var(--s-ink);
+    border: 1px solid var(--s-border-strong) !important;
+    border-radius: var(--s-radius);
+}
+
+#mdbook-help-popup h2 {
+    font-family: var(--s-font-mono);
+    color: var(--s-ink);
+}
+
+/* ═══════════════════════════════════════════════════════════
+ *  SCROLLBARS
+ * ═══════════════════════════════════════════════════════════ */
+html {
+    scrollbar-color: var(--s-border-strong) transparent;
+}
+
+.content pre {
+    scrollbar-color: var(--s-pane-scroll) transparent;
+}
+
+/* ═══════════════════════════════════════════════════════════
+ *  RESPONSIVE
+ * ═══════════════════════════════════════════════════════════ */
+@media (max-width: 760px) {
+    body {
+        font-size: 1.55rem;
+    }
+
+    .content h1 { font-size: 2.4rem; }
+    .content h2 { font-size: 1.9rem; }
+
+    .content pre {
+        font-size: 1.3rem;
+    }
+
+    .siggy-hero {
+        padding: 2.2rem 1.8rem;
+        border-radius: 8px;
+    }
+
+    .siggy-hero .tagline { font-size: 1.8rem; }
+
+    .menu-title .siggy-crumb { display: none; }
+
+    .siggy-pager { grid-template-columns: 1fr; }
+    .siggy-pager .next { grid-column: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition: none !important; }
+    html { scroll-behavior: auto !important; }
+}
+
+/* ═══════════════════════════════════════════════════════════
+ *  PRINT
  * ═══════════════════════════════════════════════════════════ */
 @media print {
-    .content pre::before {
+    .irc-dark-toggle,
+    .siggy-pager,
+    .siggy-status,
+    .siggy-accordion,
+    .content details.siggy-section > summary::after {
         display: none !important;
     }
 
-    .irc-dark-toggle {
-        display: none !important;
+    .content pre {
+        background: #f4f6fa !important;
+        color: #1b2034;
+        border-color: #c9d1e0;
+    }
+
+    .content pre code,
+    .content pre code span {
+        color: #1b2034 !important;
+    }
+
+    .siggy-hero {
+        background: none;
+        color: #1b2034;
+        border: 1px solid #c9d1e0;
     }
 }
