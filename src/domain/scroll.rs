@@ -35,6 +35,8 @@ pub struct ScrollState {
     /// actions apply to it. Unlike a focus it doesn't hold the viewport, so
     /// scrolling goes on line by line (#949).
     pub on_screen: Option<super::MessageTarget>,
+    /// [`Self::offset`] when the screen was last drawn.
+    pub drawn_offset: usize,
     /// The message the open overlay is about (#944). While set, it is the
     /// selected one. `App::open_overlay` sets it, `App::close_overlay`
     /// clears it.
@@ -70,6 +72,12 @@ pub struct ScrollState {
 }
 
 impl ScrollState {
+    /// The view has moved since it was drawn, so [`Self::on_screen`] is what
+    /// the user saw before. Draw first, then take the next key.
+    pub fn is_ahead_of_screen(&self) -> bool {
+        self.focused_index.is_none() && self.offset != self.drawn_offset
+    }
+
     /// Keep the focus and the saved places on their messages when those in
     /// `conv_id` move: `moved` tells an old index's new one, `None` if its
     /// message was removed.

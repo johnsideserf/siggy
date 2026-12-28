@@ -374,6 +374,21 @@ def actions_after_scrolling(t):
     t.sees(f"replying: {before}")
 
 
+def action_right_after_scrolling(t):
+    """Keys that come faster than the screen is drawn act on the right message."""
+    t.start()
+    t.open_chat(ALICE)
+    for number in range(100, 160):
+        t.receive(message(ALICE, t.timestamp(), f"note {number}"))
+    t.sees("note 159")
+    t.normal_mode()
+    t.press("PPage", "PPage", "PPage", "PPage", "q")
+    t.sees("replying:")
+    replying = next(line for line in t.pane().splitlines() if "replying:" in line)
+    newest = [f"note {number}" for number in range(100, 160) if f"<Alice> note {number}" in t.pane()][-1]
+    assert newest in replying, f"{newest} is the newest on screen, but: {replying}"
+
+
 def reaction_picker_stays_on_its_message(t):
     """A reaction goes to the message the picker was opened on."""
     t.start()
