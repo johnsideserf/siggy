@@ -2173,6 +2173,10 @@ impl App {
                     let allow_multiple = poll.allow_multiple;
                     let poll_timestamp = msg.timestamp_ms;
                     let option_count = options.len();
+                    let voted = keys::voted_options(self, &conv_id, poll_timestamp);
+                    self.poll_vote.selections = (0..option_count as i64)
+                        .map(|i| voted.contains(&i))
+                        .collect();
                     self.poll_vote.pending = Some(PollVotePending {
                         conv_id,
                         is_group,
@@ -2181,7 +2185,6 @@ impl App {
                         allow_multiple,
                         options,
                     });
-                    self.poll_vote.selections = vec![false; option_count];
                     self.poll_vote.index = 0;
                     self.open_overlay(OverlayKind::PollVote);
                 }
