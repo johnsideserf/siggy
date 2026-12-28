@@ -149,7 +149,8 @@ part of their number or id, as in "You (+1***0123)". So is anyone called
 ### Forward messages
 
 Press `f` in Normal mode on a focused message to forward it to another
-conversation. A filterable picker overlay lets you choose the destination.
+conversation. A filterable picker overlay lets you choose the destination. The
+forwarded message then appears in that chat, like any other you send.
 
 Forwarding a photo or another attachment sends the file itself. The caption of
 a received file is a message of its own in siggy, so forward it separately. A
@@ -176,6 +177,21 @@ menu. Available actions depend on the message type:
 
 Navigate with `j`/`k`, press Enter to execute, or press the shortcut key
 directly. Press `Esc` to close.
+
+### Messages that aren't sent
+
+A message that couldn't be sent is marked `✗`, and the status bar says why. Open
+the action menu on it and press `s` to resend it as it was, with its styles,
+mentions and file. If the file is no longer where it was, siggy says so and sends
+only the text, or nothing if there is none.
+
+If a group message reached only some of the members, the status bar says how many
+it missed, whom, and why. Members who are no longer on Signal aren't counted as
+missed. If the reason is a changed safety number, check it with `/verify`.
+
+If an edit can't be sent, the old text comes back, because that is what everyone
+else still sees. What you typed returns to the input if that is empty, so you can
+press Enter to try again.
 
 ### Pinned messages
 
@@ -825,7 +841,7 @@ Safety rails, because message bodies are controlled by whoever messages you:
   initial sync (only messages newer than engine start).
 - Each rule is rate limited per conversation, so two auto-responders cannot
   reply to each other forever.
-- Rules don't answer strangers: they wait until you have accepted the sender's
+- Since v1.19.0, rules don't answer strangers: they wait until you have accepted the sender's
   message request, because an answer shows that your account is active. A rule
   answers a stranger only if its `from` or `conversation` is their number or
   id, or if it sets `strangers = true`. In `--watch` mode, the people in your
