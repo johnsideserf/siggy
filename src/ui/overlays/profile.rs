@@ -93,16 +93,26 @@ pub(in crate::ui) fn draw_profile(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         Style::default().fg(theme.fg_secondary)
     };
+    let unsaved = !saving && app.profile.has_changes();
     let save_label = if saving {
         "  [ Saving... ]"
     } else {
         "  [ Save ]"
     };
-    lines.push(Line::from(Span::styled(save_label, save_style)));
+    let mut save_line = vec![Span::styled(save_label, save_style)];
+    if unsaved {
+        save_line.push(Span::styled(
+            "  not saved yet",
+            Style::default().fg(theme.warning),
+        ));
+    }
+    lines.push(Line::from(save_line));
 
     // Footer
     lines.push(Line::from(""));
-    let footer = if app.profile.editing {
+    let footer = if app.profile.confirming_close {
+        "  Save changes? Enter save | Esc discard"
+    } else if app.profile.editing {
         "  Type to edit | Enter confirm | Esc cancel"
     } else if saving {
         "  Esc close"

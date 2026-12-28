@@ -251,9 +251,16 @@ pub struct ProfileOverlayState {
     /// The update that is on its way. `edits` don't change until it is
     /// answered, because it may fail.
     pub save: Option<SendToken>,
+    /// Closing would drop changes, so the editor asks first.
+    pub confirming_close: bool,
 }
 
 impl ProfileOverlayState {
+    /// Whether Save would send anything.
+    pub fn has_changes(&self) -> bool {
+        (0..self.edits.len()).any(|field| self.change(field).is_some())
+    }
+
     /// The current value of `field`, if it is known.
     pub fn known(&self, field: usize) -> Option<&str> {
         self.current.as_ref().map(|fields| fields[field].as_str())

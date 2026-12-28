@@ -2228,7 +2228,8 @@ mod tests {
         }
     }
 
-    /// Esc drops the edits, unless they are being saved: that can still fail.
+    /// Discarding drops the edits, unless they are being saved: that can still
+    /// fail.
     #[tokio::test]
     async fn closing_the_profile_while_it_saves_keeps_a_failed_edit() {
         let mut profile = Profile917::open_loaded().await;
@@ -2249,8 +2250,44 @@ mod tests {
         assert_eq!(profile.shown()[GIVEN], "Robin");
 
         profile.press(KeyCode::Esc).await;
+        assert!(profile.is_open(), "asks first");
+        profile.press(KeyCode::Esc).await;
         profile.reopen().await;
         assert_eq!(profile.shown()[GIVEN], "(unchanged)");
+    }
+
+    /// Esc with unsaved changes asks first. Only Enter saves them, and any
+    /// key but Esc keeps them.
+    #[tokio::test]
+    async fn closing_the_profile_asks_about_unsaved_changes() {
+        let mut profile = Profile917::open_loaded().await;
+        profile.edit(ABOUT, "Sailing").await;
+        profile.press(KeyCode::Esc).await;
+        assert!(profile.is_open());
+
+        // `x` would clear the field, but it only answers the question.
+        profile.press(KeyCode::Char('x')).await;
+        assert!(profile.is_open());
+        assert_eq!(profile.shown()[ABOUT], "Sailing");
+        assert_eq!(profile.requests(), Vec::<serde_json::Value>::new());
+
+        profile.press(KeyCode::Esc).await;
+        profile.press(KeyCode::Enter).await;
+        let requests = profile.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["params"]["about"], "Sailing");
+        profile.answer(&requests[0], "result", serde_json::json!({}));
+        assert!(!profile.is_open());
+    }
+
+    /// Text typed and put back as it was is no change to ask about.
+    #[tokio::test]
+    async fn closing_an_unchanged_profile_does_not_ask() {
+        let mut profile = Profile917::open_loaded().await;
+        profile.edit(FAMILY, "Doe").await;
+        profile.edit(FAMILY, "Example").await;
+        profile.press(KeyCode::Esc).await;
+        assert!(!profile.is_open());
     }
 
     fn line_count(wire: &mut mpsc::Receiver<String>) -> usize {

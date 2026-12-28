@@ -481,9 +481,14 @@ siggy loads your current profile when the editor opens. A field shows
 if it really is empty. In an `(unchanged)` field, `x` is the only way to clear:
 leaving the input empty changes nothing.
 
+Enter in a field only confirms what you typed there. Nothing is sent until you
+move down to Save and press Enter; until then the editor shows `not saved yet`.
+If you press Esc with unsaved changes, siggy asks: Enter saves them, Esc
+discards them, and any other key goes back to the editor.
+
 Save sends only the fields you changed. The editor closes once signal-cli
 confirms the update. If it fails, the editor keeps what you typed, so you can
-save again. Esc discards your changes.
+save again.
 
 Versions before v1.18.1 sent all four fields, always starting out empty. Saving
 there cleared every field you didn't retype, so check your profile if you used
