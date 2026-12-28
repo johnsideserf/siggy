@@ -809,6 +809,11 @@ match = "garage"
 conversation = "Home"       # conversation id or exact name
 run = ["C:/scripts/garage.ps1"]   # argv array - never a shell string
 rate_limit_secs = 60        # per rule per conversation (default 30)
+
+[[trigger]]
+match = "opening hours"
+reply = "We're open 9 to 5."
+strangers = true            # also answer people you haven't accepted
 ```
 
 Safety rails, because message bodies are controlled by whoever messages you:
@@ -820,6 +825,12 @@ Safety rails, because message bodies are controlled by whoever messages you:
   initial sync (only messages newer than engine start).
 - Each rule is rate limited per conversation, so two auto-responders cannot
   reply to each other forever.
+- Rules don't answer strangers: they wait until you have accepted the sender's
+  message request, because an answer shows that your account is active. A rule
+  answers a stranger only if its `from` or `conversation` is their number or
+  id, or if it sets `strangers = true`. In `--watch` mode, the people in your
+  contact list count as accepted, and so does every group.
+- Rules never answer someone you blocked.
 - Rules with no `from`/`conversation` filter load with a warning.
 
 A received poll counts as a message with the text `📊 <question>`, so an
