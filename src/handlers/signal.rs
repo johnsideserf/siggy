@@ -1121,20 +1121,72 @@ fn handle_message(app: &mut App, msg: SignalMessage, poll_data: Option<PollData>
 /// Run the message through the trigger engine (#615). Replies queue on
 /// `pending.trigger_sends` (drained into the normal send path by the main
 /// loop); `run` actions spawn immediately, fire-and-forget.
+///
+/// A contact's first message can arrive before the contact list, and then
+/// looks like a stranger's. Rules that this matters to wait a while for the
+/// list (#972).
 fn evaluate_triggers(
     app: &mut App,
     msg: &SignalMessage,
     resolved: &ResolvedMessage,
     accepted: bool,
 ) {
-    if app.triggers.rule_count() == 0 || app.blocked.conversations.contains(&resolved.conv_id) {
+    if app.triggers.rule_count() == 0 {
+        return;
+    }
+    if !accepted && !resolved.is_group {
+        app.pending.keep_for_triggers(msg.clone());
+    }
+    run_triggers(
+        app,
+        msg,
+        &resolved.conv_id,
+        &resolved.conv_name,
+        resolved.is_group,
+        Turn::First { accepted },
+    );
+}
+
+/// When [`run_triggers`] sees a message.
+enum Turn {
+    First {
+        accepted: bool,
+    },
+    /// Its chat has just been accepted.
+    Late,
+}
+
+/// The contact list says that `conv_id` is a contact: run the rules that
+/// waited for that on the messages that just came in.
+fn run_late_triggers(app: &mut App, conv_id: &str) {
+    let store = &app.store;
+    let late = app
+        .pending
+        .take_for_triggers(|sender| store.same_account(sender, conv_id));
+    let Some(conv_name) = store.conversations.get(conv_id).map(|c| c.name.clone()) else {
+        return;
+    };
+    for msg in late {
+        run_triggers(app, &msg, conv_id, &conv_name, false, Turn::Late);
+    }
+}
+
+fn run_triggers(
+    app: &mut App,
+    msg: &SignalMessage,
+    conv_id: &str,
+    conv_name: &str,
+    is_group: bool,
+    turn: Turn,
+) {
+    if app.blocked.conversations.contains(conv_id) {
         return;
     }
     // Its sender deleted it, and the delete came first.
     let author = app.store.row_author(&msg.source, &app.account);
-    let conv = app.store.conversations.get_mut(&resolved.conv_id);
+    let conv = app.store.conversations.get_mut(conv_id);
     if conv.is_some_and(|conv| {
-        conv.message_rows_mut(resolved.msg_ts_ms, &author, false)
+        conv.message_rows_mut(msg.timestamp.timestamp_millis(), &author, false)
             .any(|m| m.is_deleted)
     }) {
         return;
@@ -1147,14 +1199,18 @@ fn evaluate_triggers(
         body,
         sender_id: &msg.source,
         sender_name: sender_name.as_deref(),
-        conv_id: &resolved.conv_id,
-        conv_name: &resolved.conv_name,
-        is_group: resolved.is_group,
+        conv_id,
+        conv_name,
+        is_group,
         is_outgoing: msg.is_outgoing,
-        accepted,
+        accepted: !matches!(turn, Turn::First { accepted: false }),
         timestamp_ms: msg.timestamp.timestamp_millis(),
     };
-    let actions = app.triggers.evaluate(&ctx, std::time::Instant::now());
+    let now = std::time::Instant::now();
+    let actions = match turn {
+        Turn::First { .. } => app.triggers.evaluate(&ctx, now),
+        Turn::Late => app.triggers.evaluate_late(&ctx, now),
+    };
     for action in actions {
         match action {
             crate::trigger::TriggerAction::Reply {
@@ -2261,6 +2317,7 @@ fn handle_contact_list(app: &mut App, contacts: Vec<Contact>) {
             conv.accepted = true;
             db_warn(app.db.update_accepted(&id, true), "update_accepted");
             catch_up_promoted_request(app, &id);
+            run_late_triggers(app, &id);
         }
     }
 

@@ -8,10 +8,13 @@
 //! event loop.
 
 use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
 
 use super::send::{InFlight, SendRequest};
 use crate::conversation_store::DisplayMessage;
-use crate::signal::types::{Mention, ReceiptKind, SendToken, SignalEvent, StyleType};
+use crate::signal::types::{
+    Mention, ReceiptKind, SendToken, SignalEvent, SignalMessage, StyleType,
+};
 
 /// A receipt that arrived before the message it targets was matchable
 /// (typically before the `SendTimestamp` that rewrites the local timestamp
@@ -143,6 +146,10 @@ pub struct PendingState {
     /// Auto-replies queued by message triggers (#615), drained by the main
     /// loop into `Backend::dispatch` like any composer send.
     pub trigger_sends: Vec<SendRequest>,
+    /// Messages in chats that aren't accepted, in case the next contact list
+    /// says that their sender is a contact, and when they came (#972). See
+    /// [`Self::keep_for_triggers`].
+    pub trigger_waits: VecDeque<(Instant, SignalMessage)>,
     /// A new message request was created since the backend last took this
     /// (#887): the contact list may be stale (a contact added mid-session,
     /// or a first message that beat the startup list). The main loop hands
@@ -169,6 +176,33 @@ pub const READ_SYNC_BATCH: usize = 500;
 impl PendingState {
     /// Most entries [`Self::unmatched_reads`] holds (#914).
     pub const MAX_UNMATCHED_READS: usize = 500;
+
+    /// Most entries [`Self::trigger_waits`] holds.
+    pub const MAX_TRIGGER_WAITS: usize = 100;
+
+    /// How long one waits. The contact list is read again within a minute of
+    /// a new request. Nobody expects an automatic answer much later.
+    pub const TRIGGER_WAIT: Duration = Duration::from_secs(120);
+
+    /// Keep a message whose sender may turn out to be a contact.
+    pub fn keep_for_triggers(&mut self, msg: SignalMessage) {
+        self.trigger_waits
+            .retain(|(since, _)| since.elapsed() < Self::TRIGGER_WAIT);
+        if self.trigger_waits.len() >= Self::MAX_TRIGGER_WAITS {
+            self.trigger_waits.pop_front();
+        }
+        self.trigger_waits.push_back((Instant::now(), msg));
+    }
+
+    /// Take the kept messages of a sender, in the order they came.
+    pub fn take_for_triggers(&mut self, sender: impl Fn(&str) -> bool) -> Vec<SignalMessage> {
+        let (taken, kept): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.trigger_waits)
+            .into_iter()
+            .filter(|(since, _)| since.elapsed() < Self::TRIGGER_WAIT)
+            .partition(|(_, msg)| sender(&msg.source));
+        self.trigger_waits = kept;
+        taken.into_iter().map(|(_, msg)| msg).collect()
+    }
 
     /// Keep a read whose message is not stored yet, dropping the oldest
     /// one when full.
