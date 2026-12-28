@@ -39,7 +39,6 @@ def direct_chat(t):
 
 def direct_chat_without_number(t):
     """A 1:1 chat works with a contact known only by uuid."""
-    t.allow_errors("sendReceipt")  # read_receipt_without_number, #920
     t.start()
     t.open_chat(CAROL)
     t.receive(message(CAROL, t.timestamp(), "new phone, who dis?"))
@@ -68,7 +67,6 @@ def read_receipt_without_number(t):
     t.stored([(CAROL.uuid,)], "SELECT id FROM conversations WHERE NOT is_group")
     t.open_chat(CAROL)
     t.requested("sendReceipt", type="read", targetTimestamp=[received])
-    t.xfail(920, rejects=["sendReceipt"])
     t.delivered("sendReceipt", type="read", targetTimestamp=[received])
 
 

@@ -2443,8 +2443,8 @@ pub fn handle_verify_key(app: &mut App, code: KeyCode) -> Option<SendRequest> {
             }
             if app.verify.confirming {
                 // Second press: actually trust with the specific safety number
-                if let Some(ref number) = id.number {
-                    let recipient = number.clone();
+                if let Some(person) = id.person() {
+                    let recipient = person.to_string();
                     let safety_number = id.safety_number.clone();
                     app.verify.confirming = false;
                     return Some(SendRequest::TrustIdentity {

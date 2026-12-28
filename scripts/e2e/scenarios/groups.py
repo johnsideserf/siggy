@@ -1,11 +1,10 @@
 """Group chats."""
 
-from records import ALICE, BOB, CAROL, CLUB, ME, Group, Person, admin_delete, edit, message, reaction, remote_delete
+from records import ALICE, BOB, CAROL, CLUB, ME, Group, Person, admin_delete, edit, message, quote, reaction, remote_delete
 
 
 def group_chat(t):
     """A group works both ways, with and without a known number."""
-    t.allow_errors("sendReceipt")  # read_receipt_without_number, #920
     t.start()
     t.open_chat(CLUB)
     t.receive(message(ALICE, t.timestamp(), "who's in?", CLUB), message(CAROL, t.timestamp(), "me!", CLUB))
@@ -39,7 +38,6 @@ def group_message_changes(t):
 
 def admin_deletes(t):
     """A message a group admin removes disappears, whoever wrote it."""
-    t.allow_errors("sendReceipt")  # read_receipt_without_number, #920
     t.start()
     t.open_chat(CLUB)
     t.submit("my bad joke")
@@ -217,3 +215,47 @@ def leave_group(t):
     t.sees("#Book Club")
     t.catch_up(ALICE)
     assert "#Climbing Club" not in t.pane(), "the chat we left stays closed"
+
+
+def member_without_number(t):
+    """Someone known only by uuid is a group member like any other (#920)."""
+    t.start()
+    t.open_chat(CLUB)
+    t.submit("/group")
+    t.sees("Members")
+    t.press("Enter")
+    t.sees("Alice", "Bob", "Carol")
+    t.press("Escape")
+    t.press("Escape")
+
+    # A mention names her.
+    t.type("ask @Car")
+    t.sees("Carol")
+    t.press("Tab")
+    t.press("Enter")
+    t.requested("send", groupId=CLUB.id)
+    [mention] = t.rpc("request", "send")[-1]["params"]["mention"]
+    assert mention.endswith(CAROL.uuid), mention
+
+    # So does a quote of her message.
+    asked = t.timestamp()
+    t.receive(message(CAROL, asked, "who has the rope?", CLUB))
+    t.receive(message(ALICE, t.timestamp(), "I do", CLUB, **quote(CAROL, asked, "who has the rope?")))
+    t.sees_line("Carol", "who has the rope?")
+    t.stored([(CAROL.uuid,)], "SELECT quote_author FROM messages WHERE body = 'I do'")
+
+
+def verify_without_number(t):
+    """The safety number of someone known only by uuid can be verified."""
+    t.start()
+    t.open_chat(CAROL)
+    t.submit("/verify")
+    t.sees("Carol", "Unverified", "10300")
+    t.press("v")
+    t.sees("press v to confirm")
+    t.press("v")
+    t.delivered("trust", recipient=CAROL.uuid)
+    t.press("Escape")
+    t.submit("/verify")
+    t.sees("Verified")
+    t.no_longer_sees("Unverified")

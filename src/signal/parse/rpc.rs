@@ -2,6 +2,7 @@
 //! (listContacts, listGroups, listIdentities, etc) and dispatches to the
 //! per-method shape converter.
 
+use super::helpers::first_str;
 use crate::signal::types::*;
 
 /// `given family`, either alone, or `None` when both are blank: how
@@ -155,16 +156,14 @@ pub fn parse_rpc_result(
                     let mut member_uuids = Vec::new();
                     if let Some(arr) = obj.get("members").and_then(|v| v.as_array()) {
                         for m in arr {
-                            // signal-cli returns members as objects: {"number": "+1...", "uuid": "..."}
-                            // Fall back to plain string for compatibility
-                            let phone = m
-                                .get("number")
-                                .and_then(|v| v.as_str())
-                                .or_else(|| m.as_str());
-                            if let Some(phone) = phone {
-                                members.push(phone.to_string());
+                            // {"number": "+1..." or null, "uuid": "..."}, or
+                            // a plain string from old versions. A person is
+                            // their number, else their uuid, as everywhere.
+                            let id = first_str(m, &["number", "uuid"]).or_else(|| m.as_str());
+                            if let Some(id) = id {
+                                members.push(id.to_string());
                                 if let Some(uuid) = m.get("uuid").and_then(|v| v.as_str()) {
-                                    member_uuids.push((phone.to_string(), uuid.to_string()));
+                                    member_uuids.push((id.to_string(), uuid.to_string()));
                                 }
                             }
                         }

@@ -442,11 +442,7 @@ impl SignalClient {
     }
 
     pub async fn trust_identity(&self, recipient: &str, safety_number: &str) -> Result<()> {
-        let params = serde_json::json!({
-            "recipient": [recipient],
-            "verifiedSafetyNumber": safety_number,
-            "account": self.account,
-        });
+        let params = build_trust_params(&self.account, recipient, safety_number);
         self.send_rpc("trust", params).await?;
         Ok(())
     }
@@ -796,16 +792,29 @@ fn build_send_reaction_params(
     params
 }
 
-/// Build the params for `sendReceipt` (read receipts). `recipient` is wrapped
-/// in a single-element array; `targetTimestamp` is the array of message
-/// timestamps being acknowledged.
+/// Build the params for `trust`.
+///
+/// `recipient` is a bare string: `trust` and `sendReceipt` take one person and
+/// read it with `getString`, which turns a list into the text `[id]`. A number
+/// survives that, as signal-cli drops all but its digits. A uuid doesn't (#920).
+fn build_trust_params(account: &str, recipient: &str, safety_number: &str) -> serde_json::Value {
+    serde_json::json!({
+        "recipient": recipient,
+        "verifiedSafetyNumber": safety_number,
+        "account": account,
+    })
+}
+
+/// Build the params for `sendReceipt` (read receipts). `recipient` is a bare
+/// string, as in [`build_trust_params`]; `targetTimestamp` is the array of
+/// message timestamps being acknowledged.
 fn build_send_read_receipt_params(
     account: &str,
     recipient: &str,
     timestamps: &[i64],
 ) -> serde_json::Value {
     serde_json::json!({
-        "recipient": [recipient],
+        "recipient": recipient,
         "type": "read",
         "targetTimestamp": timestamps,
         "account": account,
@@ -1586,8 +1595,16 @@ mod wire_tests {
         assert_eq!(params.get("remove"), Some(&json!(true)));
     }
 
-    /// sendReceipt: recipient wrapped in single-element array, targetTimestamp
-    /// is the message-timestamp array, type=read.
+    /// `trust` and `sendReceipt` take one person, so not a list (#920).
+    #[test]
+    fn trust_wire_shape() {
+        let params = build_trust_params("+155****0000", "u-1", "12345");
+        assert_eq!(params["recipient"], json!("u-1"));
+        assert_eq!(params["verifiedSafetyNumber"], json!("12345"));
+    }
+
+    /// sendReceipt: a bare-string recipient, targetTimestamp is the
+    /// message-timestamp array, type=read.
     #[test]
     fn send_read_receipt_wire_shape() {
         let params = build_send_read_receipt_params(
@@ -1599,7 +1616,7 @@ mod wire_tests {
             params,
             json!({
                 "account": "+15550000000",
-                "recipient": ["+15551234567"],
+                "recipient": "+15551234567",
                 "type": "read",
                 "targetTimestamp": [1_700_000_000_000_i64, 1_700_000_000_001_i64],
             })

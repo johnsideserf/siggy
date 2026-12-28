@@ -66,7 +66,7 @@ pub(in crate::ui) fn draw_verify(frame: &mut Frame, app: &App, area: Rect) {
         for (i, identity) in app.verify.identities[scroll_offset..end].iter().enumerate() {
             let actual_idx = scroll_offset + i;
             let is_selected = actual_idx == app.verify.index;
-            let number = identity.number.as_deref().unwrap_or("unknown");
+            let number = identity.person().unwrap_or("unknown");
             let name = app
                 .store
                 .person_name(number)
@@ -126,7 +126,7 @@ pub(in crate::ui) fn draw_verify(frame: &mut Frame, app: &App, area: Rect) {
         lines.push(Line::from(""));
         if app.verify.confirming {
             lines.push(Line::from(Span::styled(
-                "  Compare safety numbers, then press v to confirm",
+                "  Compare the numbers, then press v to confirm",
                 Style::default().fg(theme.warning),
             )));
         } else {
@@ -138,7 +138,7 @@ pub(in crate::ui) fn draw_verify(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         // 1:1 view: single identity with full details
         let identity = &app.verify.identities[0];
-        let number = identity.number.as_deref().unwrap_or("unknown");
+        let number = identity.person().unwrap_or("unknown");
         let name = app
             .store
             .person_name(number)
@@ -191,7 +191,7 @@ pub(in crate::ui) fn draw_verify(frame: &mut Frame, app: &App, area: Rect) {
 
         if app.verify.confirming {
             lines.push(Line::from(Span::styled(
-                "  Compare safety numbers, then press v to confirm",
+                "  Compare the numbers, then press v to confirm",
                 Style::default().fg(theme.warning),
             )));
         } else {

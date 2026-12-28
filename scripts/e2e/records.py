@@ -88,6 +88,25 @@ def contact(person, *, blocked=False, expiration=0, unregistered=False, profile=
     }
 
 
+def safety_number(uuid):
+    """Sixty digits, as Util.formatSafetyNumber writes them. Made up from the uuid."""
+    digits = uuid[-3:] + "00"
+    return " ".join([digits] * 12)
+
+
+def identity(person, verified):
+    """ListIdentitiesCommand.JsonIdentity."""
+    return {
+        "number": person["number"],
+        "uuid": person["uuid"],
+        "fingerprint": "05" * 33,
+        "safetyNumber": safety_number(person["uuid"]),
+        "scannableSafetyNumber": None,
+        "trustLevel": "TRUSTED_VERIFIED" if verified else "TRUSTED_UNVERIFIED",
+        "addedTimestamp": 1700000000000,
+    }
+
+
 def group_listing(group, people):
     """ListGroupsCommand.JsonGroup. `group` is the fake's stored state."""
 
