@@ -5634,6 +5634,42 @@ fn trigger_reply_queues_send_and_echoes_locally(mut app: App) {
     assert_eq!(app.pending.trigger_sends.len(), 1);
 }
 
+/// A contact's first message can beat the contact list. The rules catch up
+/// once, and rules for strangers don't fire twice (#972).
+#[rstest]
+#[case::contact(true, 0, "", 1)]
+#[case::a_stranger_stays_one(false, 0, "", 0)]
+#[case::already_answered(true, 0, "strangers = true", 1)]
+#[case::too_late(true, 121, "", 0)]
+fn triggers_catch_up_with_the_contact_list(
+    mut app: App,
+    #[case] contact: bool,
+    #[case] waited_secs: u64,
+    #[case] extra: &str,
+    #[case] replies: usize,
+) {
+    let rule =
+        format!("[[trigger]]\nmatch = \"ping\"\nreply = \"pong\"\nrate_limit_secs = 0\n{extra}");
+    app.triggers = crate::trigger::TriggerEngine::from_toml_str(&rule, 0);
+    app.handle_signal_event(SignalEvent::MessageReceived(SignalMessage {
+        body: Some("ping".to_string()),
+        ..msg_from("+1")
+    }));
+    for (since, _) in &mut app.pending.trigger_waits {
+        *since -= std::time::Duration::from_secs(waited_secs);
+    }
+    let known = if contact { "+1" } else { "+2" };
+    let list = SignalEvent::ContactList(vec![Contact {
+        number: Some(known.to_string()),
+        uuid: None,
+        name: Some("Alice".to_string()),
+        username: None,
+    }]);
+    app.handle_signal_event(list.clone());
+    app.handle_signal_event(list);
+    assert_eq!(app.pending.trigger_sends.len(), replies);
+}
+
 /// Triggers wait for an accepted message request (#945), and never answer
 /// someone blocked or a message that is already deleted.
 #[rstest]

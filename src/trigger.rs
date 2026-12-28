@@ -278,6 +278,22 @@ impl TriggerEngine {
     /// rails, and return the actions the host must execute. `now` is passed
     /// in (rather than read from the clock) so rate limiting is testable.
     pub fn evaluate(&mut self, ctx: &MessageContext<'_>, now: Instant) -> Vec<TriggerAction> {
+        self.fire(ctx, now, |rule| ctx.accepted || rule.means_strangers(ctx))
+    }
+
+    /// Catch up on a message whose chat turned out to be accepted after
+    /// [`Self::evaluate`] took it for a stranger's: run the rules that waited
+    /// for that. The others have had their turn.
+    pub fn evaluate_late(&mut self, ctx: &MessageContext<'_>, now: Instant) -> Vec<TriggerAction> {
+        self.fire(ctx, now, |rule| !rule.means_strangers(ctx))
+    }
+
+    fn fire(
+        &mut self,
+        ctx: &MessageContext<'_>,
+        now: Instant,
+        allowed: impl Fn(&Rule) -> bool,
+    ) -> Vec<TriggerAction> {
         let mut actions = Vec::new();
         if !self.may_fire(ctx) {
             return actions;
@@ -285,7 +301,7 @@ impl TriggerEngine {
         let body_lower = ctx.body.to_lowercase();
 
         for (i, rule) in self.rules.iter().enumerate() {
-            if !rule.applies(ctx, &body_lower) || !(ctx.accepted || rule.means_strangers(ctx)) {
+            if !rule.applies(ctx, &body_lower) || !allowed(rule) {
                 continue;
             }
             // Cooldown per (rule, conversation): the loop-guard against two
