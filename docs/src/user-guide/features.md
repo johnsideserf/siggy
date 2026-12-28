@@ -16,8 +16,9 @@ linked devices) sync into the TUI automatically.
 ### Multi-line input
 
 Press `Alt+Enter` or `Shift+Enter` in Insert mode to insert a newline. Compose
-multi-line messages before sending with Enter. The input area expands
-automatically to show all lines.
+multi-line messages before sending with Enter. A line that is longer than the
+input wraps onto the next row, and the input area grows to show those rows (up
+to half the chat pane).
 
 ### Text styling
 
