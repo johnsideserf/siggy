@@ -482,6 +482,7 @@ pub enum ActionMenuHint {
     EndPoll,
     OpenAttachment,
     OpenLink,
+    Resend,
 }
 
 impl ActionMenuHint {
@@ -500,6 +501,7 @@ impl ActionMenuHint {
             Self::EndPoll => 'x',
             Self::OpenAttachment => 'o',
             Self::OpenLink => 'l',
+            Self::Resend => 's',
         }
     }
 
@@ -518,6 +520,7 @@ impl ActionMenuHint {
             'x' => Self::EndPoll,
             'o' => Self::OpenAttachment,
             'l' => Self::OpenLink,
+            's' => Self::Resend,
             _ => return None,
         })
     }
@@ -2040,6 +2043,17 @@ impl App {
                 nerd_icon: "\u{f03eb}",
             });
         }
+        if msg.is_outgoing()
+            && !msg.is_system
+            && !msg.is_deleted
+            && msg.status == Some(MessageStatus::Failed)
+        {
+            items.push(ActionMenuItem {
+                label: "Resend",
+                key_hint: ActionMenuHint::Resend,
+                nerd_icon: "\u{f0450}",
+            });
+        }
         if !msg.is_system {
             items.push(ActionMenuItem {
                 label: "React",
@@ -2226,6 +2240,7 @@ impl App {
                 }
                 None
             }
+            ActionMenuHint::Resend => crate::handlers::resend::resend_selected(self),
         }
     }
 

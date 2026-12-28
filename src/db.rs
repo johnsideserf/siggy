@@ -392,6 +392,23 @@ const MIGRATIONS: &[Migration] = &[
             COMMIT;
         ",
     },
+    // The file attached to a message of ours that isn't sent yet (#812), so
+    // that it can be sent again. The body never names it: that is typed text,
+    // and a pasted `file://` URI must not become an attachment. It belongs to
+    // the row and goes with it, and it goes as soon as the message is sent.
+    // Not `attachment_files`, which lists copies siggy made and may delete.
+    Migration {
+        version: 23,
+        sql: "
+            BEGIN;
+            CREATE TABLE outgoing_attachments (
+                message_rowid INTEGER PRIMARY KEY REFERENCES messages(rowid) ON DELETE CASCADE,
+                path          TEXT NOT NULL
+            );
+            UPDATE schema_version SET version = 23;
+            COMMIT;
+        ",
+    },
 ];
 
 /// Which rows at one `(conversation_id, timestamp_ms)` belong to the message
@@ -1306,6 +1323,73 @@ impl Database {
         Ok(())
     }
 
+    /// Flip a failed message of ours back to Sending for a resend (#812).
+    pub fn mark_message_sending(&self, conv_id: &str, timestamp_ms: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET status = ?3
+             WHERE conversation_id = ?1 AND timestamp_ms = ?2 AND status = ?4",
+            params![
+                conv_id,
+                timestamp_ms,
+                MessageStatus::Sending.to_i32(),
+                MessageStatus::Failed.to_i32()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Remember the file attached to a message of ours until it is sent (#812).
+    pub fn record_outgoing_attachment(
+        &self,
+        conv_id: &str,
+        timestamp_ms: i64,
+        path: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            &format!(
+                "INSERT OR REPLACE INTO outgoing_attachments (message_rowid, path)
+                 SELECT rowid, ?3 FROM messages
+                 WHERE conversation_id = ?1 AND timestamp_ms = ?2 AND {OUTGOING_ROW_SQL}"
+            ),
+            params![conv_id, timestamp_ms, path],
+        )?;
+        Ok(())
+    }
+
+    /// The file recorded for a message of ours that isn't sent yet, if any.
+    pub fn outgoing_attachment_path(
+        &self,
+        conv_id: &str,
+        timestamp_ms: i64,
+    ) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        let path = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT path FROM outgoing_attachments
+                     JOIN messages ON messages.rowid = message_rowid
+                     WHERE conversation_id = ?1 AND timestamp_ms = ?2 AND {OUTGOING_ROW_SQL}"
+                ),
+                params![conv_id, timestamp_ms],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(path)
+    }
+
+    fn forget_outgoing_attachment(&self, conv_id: &str, timestamp_ms: i64) -> Result<()> {
+        self.conn.execute(
+            &format!(
+                "DELETE FROM outgoing_attachments WHERE message_rowid IN (
+                     SELECT rowid FROM messages
+                     WHERE conversation_id = ?1 AND timestamp_ms = ?2 AND {OUTGOING_ROW_SQL})"
+            ),
+            params![conv_id, timestamp_ms],
+        )?;
+        Ok(())
+    }
+
     /// Update timestamp_ms and status for an outgoing message when the server assigns
     /// a canonical timestamp (replacing the local one).
     pub fn update_message_timestamp_ms(
@@ -1315,14 +1399,16 @@ impl Database {
         new_ts: i64,
         status: i32,
     ) -> Result<()> {
+        let sent = chrono::DateTime::from_timestamp_millis(new_ts).map(|t| t.to_rfc3339());
         self.conn.execute(
             &format!(
-                "UPDATE messages SET timestamp_ms = ?3, status = ?4
+                "UPDATE messages SET timestamp_ms = ?3, status = ?4,
+                                     timestamp = COALESCE(?5, timestamp)
                  WHERE conversation_id = ?1 AND timestamp_ms = ?2 AND {OUTGOING_ROW_SQL}"
             ),
-            params![conv_id, old_ts, new_ts, status],
+            params![conv_id, old_ts, new_ts, status, sent],
         )?;
-        Ok(())
+        self.forget_outgoing_attachment(conv_id, new_ts)
     }
 
     // --- Read markers ---
@@ -1719,6 +1805,9 @@ impl Database {
         timestamp_ms: i64,
         author: &RowAuthor,
     ) -> Result<()> {
+        if *author == RowAuthor::Me {
+            self.forget_outgoing_attachment(conv_id, timestamp_ms)?;
+        }
         self.update_message_rows(
             "is_deleted = 1, body = '[deleted]', link_preview = NULL, style_ranges = NULL,
              body_raw = NULL, mentions_json = NULL",
@@ -2773,6 +2862,77 @@ mod tests {
         assert!(db.is_newest_revision(row, 1010).unwrap());
         db.record_revision(row, 1010).unwrap();
         assert_eq!(db.latest_timestamp("a", 1000, &alice_915()).unwrap(), 1010);
+    }
+
+    #[test]
+    fn upgrade_from_v22_adds_outgoing_attachments_and_keeps_messages() {
+        let db = db_at_version(22);
+        db.upsert_conversation("a", "a", false).unwrap();
+        let failed = Some(MessageStatus::Failed);
+        db.insert_message(
+            "a",
+            "you",
+            "2026-01-01T00:00:00Z",
+            "v1",
+            false,
+            failed,
+            1000,
+        )
+        .unwrap();
+        db.migrate().unwrap();
+        assert_eq!(db.load_messages_page("a", 10, 0).unwrap()[0].body, "v1");
+        assert_eq!(db.outgoing_attachment_path("a", 1000).unwrap(), None);
+        db.record_outgoing_attachment("a", 1000, "/x/a.png")
+            .unwrap();
+        let path = db.outgoing_attachment_path("a", 1000).unwrap();
+        assert_eq!(path.as_deref(), Some("/x/a.png"));
+    }
+
+    /// The path of a sent file is only kept while the message can still be
+    /// sent again (#812).
+    #[rstest]
+    #[case::failed(|db: &Database| db.mark_message_failed("a", 1000).unwrap(), 1)]
+    #[case::merged(|db: &Database| db.merge_conversation("a", "b").unwrap(), 1)]
+    #[case::sent(|db: &Database| db.update_message_timestamp_ms("a", 1000, 2000, 3).unwrap(), 0)]
+    #[case::sent_same_time(|db: &Database| db.update_message_timestamp_ms("a", 1000, 1000, 3).unwrap(), 0)]
+    #[case::deleted(|db: &Database| db.mark_message_deleted("a", 1000, &RowAuthor::Me).unwrap(), 0)]
+    #[case::chat_deleted(|db: &Database| db.delete_conversation("a").unwrap(), 0)]
+    #[case::expired(|db: &Database| { db.delete_expired_messages(i64::MAX).unwrap(); }, 0)]
+    fn a_recorded_attachment_goes_with_its_reason(
+        db: Database,
+        #[case] then: fn(&Database),
+        #[case] left: i64,
+    ) {
+        for chat in ["a", "b"] {
+            db.upsert_conversation(chat, chat, false).unwrap();
+        }
+        let sending = Some(MessageStatus::Sending);
+        db.insert_message(
+            "a",
+            "you",
+            "2026-01-01T00:00:00Z",
+            "x",
+            false,
+            sending,
+            1000,
+        )
+        .unwrap();
+        db.conn
+            .execute(
+                "UPDATE messages SET expires_in_seconds = 5, expiration_start_ms = 1000",
+                [],
+            )
+            .unwrap();
+        db.record_outgoing_attachment("a", 1000, "/x/a.png")
+            .unwrap();
+        then(&db);
+        let count: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM outgoing_attachments", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, left);
     }
 
     #[test]

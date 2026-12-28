@@ -2288,25 +2288,13 @@ fn send_timestamp_resets_paste_cleanup_deadline(mut app: App) {
 }
 
 #[rstest]
-fn send_failed_resets_paste_cleanup_deadline(mut app: App) {
-    let tmp = std::env::temp_dir().join("test-paste-dummy-fail.png");
+fn a_failed_send_keeps_its_pasted_image(mut app: App) {
+    let token = SendToken::new("rpc-2");
     let sentinel = Instant::now() + std::time::Duration::from_secs(PASTE_CLEANUP_SENTINEL_SECS);
     app.pending_paste_cleanups
-        .insert(SendToken::new("rpc-2"), (tmp.clone(), sentinel));
-
-    app.handle_signal_event(SignalEvent::SendFailed {
-        token: SendToken::new("rpc-2"),
-    });
-
-    let (_, deadline) = app
-        .pending_paste_cleanups
-        .get(&SendToken::new("rpc-2"))
-        .expect("entry should still exist");
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    assert!(
-        remaining <= std::time::Duration::from_secs(PASTE_CLEANUP_DELAY_SECS),
-        "deadline should be reset to ~{PASTE_CLEANUP_DELAY_SECS}s, got {remaining:?}"
-    );
+        .insert(token.clone(), (PathBuf::from("pasted.png"), sentinel));
+    app.handle_signal_event(SignalEvent::SendFailed { token });
+    assert!(app.pending_paste_cleanups.is_empty(), "nothing deletes it");
 }
 
 #[rstest]
@@ -5837,6 +5825,7 @@ fn action_menu_hint_roundtrips_through_char() {
         ActionMenuHint::EndPoll,
         ActionMenuHint::OpenAttachment,
         ActionMenuHint::OpenLink,
+        ActionMenuHint::Resend,
     ];
     for hint in all {
         let c = hint.key_char();
@@ -7541,6 +7530,248 @@ fn action_menu_respects_focused_index(mut app: App) {
         items.iter().any(|a| a.label == "Open link"),
         "focused msg has URL, should show Open link"
     );
+}
+
+fn push_outgoing(app: &mut App, conv_id: &str, body: &str, status: MessageStatus, ts: i64) {
+    app.store
+        .get_or_create_conversation(conv_id, "Alice", false, &app.db);
+    app.active_conversation = Some(conv_id.to_string());
+    app.db
+        .insert_message(
+            conv_id,
+            "you",
+            "2025-01-01T00:00:00Z",
+            body,
+            false,
+            Some(status),
+            ts,
+        )
+        .unwrap();
+    let conv = app.store.conversations.get_mut(conv_id).unwrap();
+    conv.messages.push(DisplayMessage {
+        sender: "you".to_string(),
+        timestamp: chrono::Utc::now(),
+        body: body.to_string(),
+        is_system: false,
+        is_attachment: false,
+        image_lines: None,
+        image_path: None,
+        status: Some(status),
+        timestamp_ms: ts,
+        reactions: Vec::new(),
+        mention_ranges: Vec::new(),
+        style_ranges: Vec::new(),
+        body_raw: None,
+        mentions: Vec::new(),
+        quote: None,
+        is_edited: false,
+        is_deleted: false,
+        is_pinned: false,
+        sender_id: app.account.clone(),
+        expires_in_seconds: 0,
+        expiration_start_ms: 0,
+        poll_data: None,
+        poll_votes: Vec::new(),
+        preview: None,
+        preview_image_lines: None,
+        preview_image_path: None,
+        image_dims: None,
+        preview_image_dims: None,
+    });
+    app.scroll.focused_index = Some(conv.messages.len() - 1);
+}
+
+#[rstest]
+fn action_menu_shows_resend_only_for_failed(mut app: App) {
+    push_outgoing(&mut app, "+1", "hello", MessageStatus::Failed, 1000);
+    assert!(
+        app.action_menu_items()
+            .iter()
+            .any(|a| a.key_hint == ActionMenuHint::Resend)
+    );
+    app.store.conversations.get_mut("+1").unwrap().messages[0].status = Some(MessageStatus::Sent);
+    assert!(
+        !app.action_menu_items()
+            .iter()
+            .any(|a| a.key_hint == ActionMenuHint::Resend)
+    );
+}
+
+#[rstest]
+fn resend_failed_message_flips_status_and_keeps_timestamp(mut app: App) {
+    let ts = 1700000000000_i64;
+    push_outgoing(&mut app, "+1", "hello", MessageStatus::Failed, ts);
+
+    let req = app
+        .execute_action_by_hint(ActionMenuHint::Resend)
+        .expect("resend");
+    match req {
+        SendRequest::Message {
+            recipient,
+            body,
+            local_ts_ms,
+            attachment,
+            ..
+        } => {
+            assert_eq!(recipient, "+1");
+            assert_eq!(body, "hello");
+            assert_eq!(local_ts_ms, ts);
+            assert!(attachment.is_none());
+        }
+        _ => panic!("expected Message"),
+    }
+    assert_eq!(
+        app.store.conversations["+1"].messages[0].status,
+        Some(MessageStatus::Sending)
+    );
+    let reloaded = app.db.load_messages_page("+1", 10, 0).unwrap();
+    assert_eq!(reloaded[0].status, Some(MessageStatus::Sending));
+}
+
+#[rstest]
+fn resend_reattaches_existing_file(mut app: App) {
+    let path = write_tmp_png("again.png");
+    let body = "[image: again.png] caption";
+    push_outgoing(&mut app, "+1", body, MessageStatus::Failed, 42);
+    app.db.record_outgoing_attachment("+1", 42, &path).unwrap();
+    let req = app.execute_action_by_hint(ActionMenuHint::Resend).unwrap();
+    match req {
+        SendRequest::Message {
+            body, attachment, ..
+        } => {
+            assert_eq!(body, "caption");
+            assert_eq!(attachment.unwrap().to_string_lossy(), path);
+        }
+        _ => panic!("expected Message"),
+    }
+}
+
+#[rstest]
+fn resend_ignores_forged_file_uri_in_body(mut app: App) {
+    let path = write_tmp_png("secret.png");
+    let body = format!("[image: x](file://{path}) hi");
+    push_outgoing(&mut app, "+1", &body, MessageStatus::Failed, 43);
+    let req = app.execute_action_by_hint(ActionMenuHint::Resend).unwrap();
+    match req {
+        SendRequest::Message {
+            body: sent,
+            attachment,
+            ..
+        } => {
+            assert_eq!(sent, body);
+            assert!(attachment.is_none());
+        }
+        _ => panic!("expected Message"),
+    }
+}
+
+#[rstest]
+fn resend_refuses_missing_attachment_with_no_caption(mut app: App) {
+    let body = "[attachment: gone.pdf]";
+    push_outgoing(&mut app, "+1", body, MessageStatus::Failed, 7);
+    app.db
+        .record_outgoing_attachment("+1", 7, "/tmp/siggy-does-not-exist-812/gone.pdf")
+        .unwrap();
+    assert!(app.execute_action_by_hint(ActionMenuHint::Resend).is_none());
+    assert_eq!(
+        app.store.conversations["+1"].messages[0].status,
+        Some(MessageStatus::Failed)
+    );
+    assert!(app.status_message.contains("the file is gone"));
+}
+
+/// A label without a recorded file is from before siggy recorded them. It
+/// must not go out as text.
+#[rstest]
+fn resend_refuses_an_attachment_it_has_no_record_of(mut app: App) {
+    push_outgoing(
+        &mut app,
+        "+1",
+        "[image: old.png] look",
+        MessageStatus::Failed,
+        8,
+    );
+    assert!(app.execute_action_by_hint(ActionMenuHint::Resend).is_none());
+    assert_eq!(
+        app.store.conversations["+1"].messages[0].status,
+        Some(MessageStatus::Failed)
+    );
+    assert!(app.status_message.contains("attach the file again"));
+}
+
+/// Whatever was sent first is what a resend sends, also after a restart.
+#[rstest]
+#[case::plain("hello", false, &[])]
+#[case::styled("so *very* good", false, &[])]
+#[case::mention("hi @Bob, _look_ here", false, &[("Bob", "u-bob")])]
+#[case::file("", true, &[])]
+#[case::file_and_caption("the *new* one", true, &[])]
+#[case::everything("👋 @Bob *see* @Eve ||this||", true, &[("Bob", "u-bob"), ("Eve", "u-eve")])]
+fn a_resend_is_the_same_as_the_first_send(
+    mut app: App,
+    #[case] text: &str,
+    #[case] file: bool,
+    #[case] picks: &[(&str, &str)],
+    #[values(false, true)] restarted: bool,
+) {
+    app.store
+        .get_or_create_conversation("+1", "Alice", false, &app.db);
+    app.active_conversation = Some("+1".to_string());
+    // Its name holds what ends a label.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a [1] b.png");
+    std::fs::write(&path, "x").unwrap();
+    app.pending_attachment = file.then(|| path.clone());
+    for (name, uuid) in picks {
+        app.store
+            .uuid_to_name
+            .insert(uuid.to_string(), name.to_string());
+        app.autocomplete
+            .pending_mentions
+            .push((name.to_string(), Some(uuid.to_string())));
+    }
+    app.input.buffer = text.to_string();
+    app.input.cursor = text.len();
+    let first = app.handle_input().expect("sent");
+    let SendRequest::Message { local_ts_ms, .. } = &first else {
+        panic!("expected Message");
+    };
+    crate::handlers::signal::mark_send_failed(&mut app, "+1", *local_ts_ms);
+    if restarted {
+        app.load_from_db().unwrap();
+        app.active_conversation = Some("+1".to_string());
+    }
+    let again = app
+        .execute_action_by_hint(ActionMenuHint::Resend)
+        .expect("resent");
+    assert_eq!(format!("{again:?}"), format!("{first:?}"));
+    assert_eq!(app.store.conversations["+1"].messages.len(), 1);
+    assert!(
+        app.execute_action_by_hint(ActionMenuHint::Resend).is_none(),
+        "not twice"
+    );
+}
+
+/// It moves to when it was really sent, also after a restart.
+#[rstest]
+fn a_resent_message_shows_when_it_was_sent(mut app: App) {
+    let sent = 1_700_000_000_000;
+    push_outgoing(&mut app, "+1", "late", MessageStatus::Failed, 1000);
+    app.execute_action_by_hint(ActionMenuHint::Resend).unwrap();
+    let token = SendToken::new("rpc-9");
+    app.pending
+        .sends
+        .insert(token.clone(), ("+1".to_string(), 1000));
+    app.handle_signal_event(SignalEvent::SendTimestamp {
+        token,
+        server_ts: sent,
+    });
+    let shown = &app.store.conversations["+1"].messages[0];
+    let stored = &app.db.load_messages_page("+1", 10, 0).unwrap()[0];
+    for message in [shown, stored] {
+        assert_eq!(message.timestamp.timestamp_millis(), sent);
+        assert_eq!(message.status, Some(MessageStatus::Sent));
+    }
 }
 
 // --- SyncState tests ---

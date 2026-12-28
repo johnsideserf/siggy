@@ -374,6 +374,13 @@ fn send_text(app: &mut App, raw_text: String) -> Option<SendRequest> {
     app.scroll.offset = 0;
     app.scroll.focused_index = None;
     app.reply_target = None;
+    if let Some(path) = attachment.as_ref() {
+        app.db_warn_visible(
+            app.db
+                .record_outgoing_attachment(&conv_id, local_ts_ms, &path.to_string_lossy()),
+            "record_outgoing_attachment",
+        );
+    }
     Some(SendRequest::Message {
         recipient: conv_id,
         body: wire.body,
@@ -433,42 +440,50 @@ impl Composed {
                 Some((start, end, uuid))
             })
             .collect();
-        let mut wire = String::with_capacity(body.len());
-        let mut mentions = Vec::with_capacity(mentioned.len());
-        let mut copied = 0;
-        for &(start, end, uuid) in &mentioned {
-            wire.push_str(&body[copied..start]);
-            mentions.push((wire.encode_utf16().count(), uuid.to_string()));
-            wire.push('\u{FFFC}');
-            copied = end;
-        }
-        wire.push_str(&body[copied..]);
-        // A body byte offset in wire UTF-16 units: each mention before it
-        // collapsed to one unit. No style range ends inside a bound
-        // mention (see `bound_mention_spans`), so a range over one covers
-        // its whole placeholder.
-        let to_wire = |b: usize| -> usize {
-            let lost: usize = mentioned
-                .iter()
-                .filter(|&&(_, end, _)| end <= b)
-                .map(|&(start, end, _)| body[start..end].encode_utf16().count() - 1)
-                .sum();
-            body[..b].encode_utf16().count() - lost
-        };
-        let styles = self
-            .markup
-            .byte_ranges
+        wire_text(body, &self.markup.byte_ranges, &mentioned)
+    }
+}
+
+/// The wire form of `body`, styled by `ranges` and with `mentioned`'s
+/// `(start, end, uuid)` bound in it (byte offsets, in body order).
+pub(super) fn wire_text(
+    body: &str,
+    ranges: &[(usize, usize, StyleType)],
+    mentioned: &[(usize, usize, &str)],
+) -> WireText {
+    let mut wire = String::with_capacity(body.len());
+    let mut mentions = Vec::with_capacity(mentioned.len());
+    let mut copied = 0;
+    for &(start, end, uuid) in mentioned {
+        wire.push_str(&body[copied..start]);
+        mentions.push((wire.encode_utf16().count(), uuid.to_string()));
+        wire.push('\u{FFFC}');
+        copied = end;
+    }
+    wire.push_str(&body[copied..]);
+    // A body byte offset in wire UTF-16 units: each mention before it
+    // collapsed to one unit. No style range ends inside a bound
+    // mention (see `bound_mention_spans`), so a range over one covers
+    // its whole placeholder.
+    let to_wire = |b: usize| -> usize {
+        let lost: usize = mentioned
             .iter()
-            .map(|&(start, end, style)| {
-                let ws = to_wire(start);
-                (ws, to_wire(end) - ws, style)
-            })
-            .collect();
-        WireText {
-            body: wire,
-            mentions,
-            styles,
-        }
+            .filter(|&&(_, end, _)| end <= b)
+            .map(|&(start, end, _)| body[start..end].encode_utf16().count() - 1)
+            .sum();
+        body[..b].encode_utf16().count() - lost
+    };
+    let styles = ranges
+        .iter()
+        .map(|&(start, end, style)| {
+            let ws = to_wire(start);
+            (ws, to_wire(end) - ws, style)
+        })
+        .collect();
+    WireText {
+        body: wire,
+        mentions,
+        styles,
     }
 }
 
@@ -711,7 +726,7 @@ pub(crate) fn outgoing_caption<'a>(body: &'a str, image_path: Option<&str>) -> &
     }
 }
 
-fn build_outgoing_attachment_body(
+pub(super) fn build_outgoing_attachment_body(
     app: &App,
     text: &str,
     attachment: Option<&std::path::Path>,

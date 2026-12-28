@@ -433,12 +433,6 @@ impl Backend for SignalCliBackend<'_> {
                         // will ever arrive - mark the optimistic message Failed here
                         // or it stays in Sending forever (#486).
                         handlers::signal::mark_send_failed(app, &recipient, local_ts_ms);
-                        // RPC failed to send - delete temp file immediately (signal-cli never saw it)
-                        for path in &attachments {
-                            if path.starts_with(&app.paste_temp_path) {
-                                let _ = std::fs::remove_file(path);
-                            }
-                        }
                     }
                 }
             }

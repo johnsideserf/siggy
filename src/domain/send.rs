@@ -99,6 +99,7 @@ pub struct InFlight {
 // capability-gated, so field-read analysis flags those variants' payloads.
 // Drop the allow when the vocabulary is fully routed.
 #[cfg_attr(feature = "native-backend", allow(dead_code))]
+#[cfg_attr(test, derive(Debug))]
 pub enum SendRequest {
     Message {
         recipient: String,

@@ -492,3 +492,76 @@ def current_signal_cli(t):
     t.eventually(lambda: t.rpc("reply", "version"), "siggy asks for the version")
     t.open_chat(CLUB)
     assert "outdated" not in t.pane()
+
+
+def resend_failed_message(t):
+    """A failed message is sent again as it was, once, also after a restart."""
+    path = os.path.join(t.home, "ticket.txt")
+    with open(path, "w", encoding="utf-8") as file:
+        file.write("seat 12")
+    recorded = "SELECT path FROM outgoing_attachments"
+    t.start()
+    t.open_chat(ALICE)
+    t.rules({"method": "send", "fail": "network"})
+    t.submit("/attach")
+    t.sees("ticket.txt")
+    t.press("Enter")
+    t.sees("[doc: ticket.txt] >")
+    t.submit("the *last* one")
+    first = t.requested("send", message="the last one")
+    assert "error" in first
+    t.sees_line("✗", "<you>", "the last one")
+    t.stored([(path,)], recorded)
+
+    t.restart()
+    t.open_chat(ALICE)
+    t.sees_line("✗", "<you>", "the last one")
+    _resend(t)
+    t.eventually(lambda: len(t.rpc("reply", "send")) == 2, "the resend is answered")
+    t.sees_line("✗", "<you>", "the last one")
+    t.stored([(path,)], recorded)
+
+    t.rules()
+    _resend(t)
+    t.sees_line("○", "<you>", "the last one")
+    sent = [request["params"] for request in t.rpc("request", "send")]
+    assert len(sent) == 3 and sent[0] == sent[1] == sent[2], sent
+    assert sent[0]["attachment"] == [path] and sent[0]["textStyle"], sent[0]
+    t.stored([], recorded)
+    t.stored([(1,)], "SELECT COUNT(*) FROM messages")
+    t.press("Enter")
+    t.sees("Actions", "Forward")
+    assert "Resend" not in t.pane()
+
+
+def resend_without_the_file(t):
+    """Without its file only a caption is sent again, and siggy says so."""
+    path = os.path.join(t.home, "ticket.txt")
+    with open(path, "w", encoding="utf-8") as file:
+        file.write("seat 12")
+    t.start()
+    t.open_chat(ALICE)
+    t.rules({"method": "send", "fail": "network"})
+    t.submit("/attach")
+    t.sees("ticket.txt")
+    t.press("Enter")
+    t.sees("[doc: ticket.txt] >")
+    t.submit("look")
+    t.sees_line("✗", "<you>", "look")
+    os.remove(path)
+    t.rules()
+    _resend(t)
+    t.sees("resent without [attachment: ticket.txt]: the file is gone")
+    t.sees_line("○", "<you>", "look")
+    first, again = (request["params"] for request in t.rpc("request", "send"))
+    assert first["attachment"] == [path] and again["message"] == "look", again
+    assert "attachment" not in again, again
+
+
+def _resend(t):
+    """Send the selected message again."""
+    t.normal_mode()
+    t.press("Enter")
+    t.sees("Actions", "Resend")
+    t.press("s")
+    t.no_longer_sees("Actions")

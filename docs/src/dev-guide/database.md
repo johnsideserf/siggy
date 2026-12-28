@@ -197,6 +197,24 @@ CREATE INDEX idx_attachment_files_msg ON attachment_files(conversation_id, times
 - No foreign key: no other table cascades from `conversations`. Deleting a
   conversation or "delete for me" leaves the rows in place.
 
+### `outgoing_attachments`
+
+The file attached to a message of ours that isn't sent yet (v23, #812). The
+Resend action attaches it again.
+
+```sql
+CREATE TABLE outgoing_attachments (
+    message_rowid INTEGER PRIMARY KEY REFERENCES messages(rowid) ON DELETE CASCADE,
+    path          TEXT NOT NULL
+);
+```
+
+- The path is recorded when the message is sent, never read from its body:
+  the body is typed text, and a pasted `file://` URI must not become an
+  attachment.
+- The row is deleted once the message is sent or deleted for everyone. The
+  foreign key deletes it when the message row goes.
+
 ### `image_thumbs`
 
 Index of the on-disk image thumbnail cache (v19, #788, `src/thumb_cache.rs`):
@@ -255,6 +273,7 @@ Migrations are version-based and run sequentially in `Database::migrate()`:
 | 20 | Add `style_ranges` column to `messages` (text styles kept across restarts, [#852](https://github.com/johnsideserf/siggy/issues/852)) |
 | 21 | Add `is_attachment` column to `messages`, backfilled from the body shape of existing attachment rows, and clear `body_raw`/`mentions_json` on those rows ([#866](https://github.com/johnsideserf/siggy/issues/866)) |
 | 22 | Create `message_revisions` table and its `revision_ts_ms` index (timestamps of a message's edits, [#915](https://github.com/johnsideserf/siggy/issues/915)) |
+| 23 | Create `outgoing_attachments` table (files of messages that aren't sent yet, [#812](https://github.com/johnsideserf/siggy/issues/812)) |
 
 Each migration is wrapped in a transaction. The `schema_version` table tracks
 the current version.

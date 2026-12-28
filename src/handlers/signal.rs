@@ -2470,6 +2470,10 @@ fn handle_send_timestamp(app: &mut App, token: &crate::signal::types::SendToken,
                 // SendTimestamp) then misses (#480).
                 let mut msg = conv.messages.remove(idx);
                 msg.timestamp_ms = effective_ts;
+                // A resent message may have been written long before.
+                if let Some(sent) = chrono::DateTime::from_timestamp_millis(effective_ts) {
+                    msg.timestamp = sent;
+                }
                 msg.status = Some(MessageStatus::Sent);
                 let new_idx = conv
                     .messages
@@ -2546,16 +2550,8 @@ fn handle_send_timestamp(app: &mut App, token: &crate::signal::types::SendToken,
 }
 
 fn handle_send_failed(app: &mut App, token: &crate::signal::types::SendToken) {
-    // Schedule any paste temp file for deletion after the delay (signal-cli has finished with it)
-    if let Some((path, _)) = app.pending_paste_cleanups.remove(token) {
-        app.pending_paste_cleanups.insert(
-            token.clone(),
-            (
-                path,
-                Instant::now() + std::time::Duration::from_secs(PASTE_CLEANUP_DELAY_SECS),
-            ),
-        );
-    }
+    // A pasted image stays until siggy exits, so it can be sent again (#812).
+    app.pending_paste_cleanups.remove(token);
     if let Some(send) = app.pending.sends.remove(token)
         && app.pending.edits.remove(&send).is_none()
     {
