@@ -4,6 +4,97 @@
      collapsible section, newest open. Keep this above the first entry. -->
 <div class="siggy-accordion" data-open="1"></div>
 
+## v1.19.0
+
+Minor release: resend a failed message, write long messages on several lines and
+complete emoji shortcodes as you type. siggy now says who a message didn't reach
+and why, and works properly with contacts whose phone number you can't see.
+
+**If you use triggers**, check your rules after upgrading: they no longer answer
+strangers unless you allow it (see "Changed").
+
+### Added
+
+- **Resend a failed message.** Open the action menu on a message marked `✗` and
+  choose Resend, or press `s` there. It goes out as it was, with its styles,
+  mentions and file. If the file is no longer where it was, siggy says so and
+  sends only the text. See
+  [Message action menu](https://siggy.chat/user-guide/features.html#message-action-menu)
+  ([#812](https://github.com/johnsideserf/siggy/issues/812)).
+- **Long messages wrap in the input.** The input grows with them, up to half the
+  chat pane. Before, a long line scrolled sideways, and the cursor could end up
+  on the border. See
+  [Multi-line input](https://siggy.chat/user-guide/features.html#multi-line-input)
+  ([#804](https://github.com/johnsideserf/siggy/issues/804),
+  [#810](https://github.com/johnsideserf/siggy/issues/810)).
+- **Emoji shortcodes complete as you type.** Type `:` and at least two letters
+  anywhere in a message to get suggestions. See
+  [Emoji shortcodes](https://siggy.chat/user-guide/features.html#emoji-shortcodes)
+  ([#805](https://github.com/johnsideserf/siggy/issues/805)).
+- **`/exit` closes siggy**, like `/quit`
+  ([#809](https://github.com/johnsideserf/siggy/issues/809)).
+- **A warning when signal-cli is outdated.** Versions before 0.14.5 can lose
+  messages without an error, because Signal's servers have changed since. siggy
+  tells you at startup and in `siggy --check`. See
+  [Troubleshooting](https://siggy.chat/user-guide/troubleshooting.html#status-bar-says-signal-cli-is-outdated).
+
+Resend, wrapping, shortcode completion and `/exit` were all suggested and written
+by [@diegoQuinas](https://github.com/diegoQuinas). Thank you!
+
+### Changed
+
+- **Triggers no longer answer strangers.** An answer tells a stranger that your
+  account is active, so rules now wait until you accept the message request. To
+  answer strangers as before, add `strangers = true` to the rule. A rule whose
+  `from` or `conversation` is the person's number or id still answers them.
+  Rules also skip people you blocked, and messages their sender has already
+  deleted. See
+  [Message triggers](https://siggy.chat/user-guide/features.html#message-triggers)
+  ([#945](https://github.com/johnsideserf/siggy/issues/945)).
+- **After scrolling, actions apply to a message on the screen.** After Page Up,
+  `Ctrl+U`, `gg` or the mouse wheel, siggy highlights the newest message you can
+  see, and reply, react, edit or delete use that one. They used to go to the
+  newest message in the chat, even when it was out of view
+  ([#949](https://github.com/johnsideserf/siggy/issues/949)).
+- **The vote menu opens with your current vote ticked.**
+- **`/profile` asks before it drops unsaved changes**, and shows
+  `not saved yet` while there are any.
+
+### Fixed
+
+- **siggy says who a message didn't reach, and why.** A group message that missed
+  some members looked fully sent, and a failed one only said "send failed". The
+  status bar now names the reason, such as a changed safety number, a rate limit
+  or no connection
+  ([#927](https://github.com/johnsideserf/siggy/issues/927)).
+- **A failed edit is undone.** siggy kept showing the new text although nobody
+  else had it. The old text now comes back, and what you typed returns to the
+  input if that is empty
+  ([#856](https://github.com/johnsideserf/siggy/issues/856)).
+- **Forwarded messages appear in the chat they went to.** If a forward fails, it
+  is marked there and you can resend it
+  ([#919](https://github.com/johnsideserf/siggy/issues/919)).
+- **Contacts whose phone number you can't see work everywhere.** They were
+  missing from group member lists, mentions and `/verify`, quotes of their
+  messages were dropped, and read receipts to them failed
+  ([#920](https://github.com/johnsideserf/siggy/issues/920)).
+- **Read receipts no longer go missing.** In a chat you had already
+  read before, new messages often counted as read before you opened it. The
+  sender got no receipt, your phone kept showing the chat as unread, and the
+  "new messages" line was missing. If you turned receipts off, they stay off.
+- **Delivered messages no longer show as failed.** This happened when a send took
+  over a minute, for example with a large file, and when you answered someone
+  whose clock is ahead of yours
+  ([#926](https://github.com/johnsideserf/siggy/issues/926),
+  [#948](https://github.com/johnsideserf/siggy/issues/948)).
+
+### Upgrading and downgrading
+
+The database moves to schema v23, which remembers the file of a message that
+isn't sent yet. Going back to v1.18.1 works: it opens the upgraded database and
+shows your full history. It has no Resend, and it ignores `strangers`, so
+triggers answer strangers again.
+
 ## v1.18.1
 
 Patch release with security and privacy fixes: we recommend that everyone
