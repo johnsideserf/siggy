@@ -985,6 +985,38 @@ mod tests {
         assert!(parse(json!(null), json!("author-uuid")).is_none());
     }
 
+    /// signal-cli 0.14.0 to 0.14.8 name the target `targetSentTimestamp`
+    /// only; `targetTimestamp` came with 0.14.9.
+    #[test]
+    fn admin_delete_from_an_older_signal_cli() {
+        let resp = make_resp(json!({
+            "envelope": {
+                "source": "admin-uuid", "sourceUuid": "admin-uuid",
+                "timestamp": 1700000200000_i64,
+                "dataMessage": {
+                    "timestamp": 1700000200000_i64,
+                    "message": null,
+                    "groupInfo": { "groupId": "dGVzdGdyb3VwaWQ=", "type": "DELIVER" },
+                    "adminDelete": {
+                        "targetAuthor": "author-uuid",
+                        "targetAuthorNumber": null,
+                        "targetAuthorUuid": "author-uuid",
+                        "targetSentTimestamp": 1700000010000_i64
+                    }
+                }
+            }
+        }));
+        let event = parse_signal_event(&resp, std::path::Path::new("/tmp"));
+        assert!(
+            matches!(
+                &event,
+                Some(SignalEvent::RemoteDeleteReceived { sender, target_timestamp: 1700000010000, .. })
+                    if sender == "author-uuid"
+            ),
+            "got {event:?}"
+        );
+    }
+
     /// Empty-string ids name nobody either.
     #[test]
     fn empty_source_ids_name_nobody() {

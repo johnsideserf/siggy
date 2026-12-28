@@ -453,9 +453,10 @@ fn parse_data_payload_event(
     // A group admin removed a member's message. signal-cli has checked that
     // the sender is an admin, so the delete counts as the author's own (#921).
     if let Some(admin_delete) = data.get("adminDelete") {
-        let target_timestamp = admin_delete
-            .get("targetTimestamp")
-            .and_then(|v| v.as_i64())?;
+        // signal-cli before 0.14.9 writes only `targetSentTimestamp`.
+        let target_timestamp = ["targetTimestamp", "targetSentTimestamp"]
+            .iter()
+            .find_map(|key| admin_delete.get(key).and_then(|v| v.as_i64()))?;
         if sender.is_none() {
             return Some(dropped_no_sender("admin delete"));
         }
