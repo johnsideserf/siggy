@@ -52,12 +52,14 @@ fn group_list_creates_conversations(mut app: App) {
             name: "Family".to_string(),
             members: vec![],
             member_uuids: vec![],
+            expiration_timer: None,
         },
         Group {
             id: "g2".to_string(),
             name: "Work".to_string(),
             members: vec![],
             member_uuids: vec![],
+            expiration_timer: None,
         },
     ]));
 
@@ -67,6 +69,116 @@ fn group_list_creates_conversations(mut app: App) {
     assert_eq!(app.store.conversations["g2"].name, "Work");
     assert!(app.store.conversations["g1"].is_group);
     assert_eq!(app.store.contact_names["g1"], "Family");
+}
+
+fn listed_group(id: &str, name: &str) -> Group {
+    Group {
+        id: id.to_string(),
+        name: name.to_string(),
+        members: vec![],
+        member_uuids: vec![],
+        expiration_timer: None,
+    }
+}
+
+/// The conversation row as the DB has it (what a restart would load).
+fn db_conversation(app: &App, conv_id: &str) -> crate::conversation_store::Conversation {
+    app.db
+        .load_conversations(0)
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == conv_id)
+        .expect("conversation row")
+}
+
+/// #897: before #892 a group's timer or system event could create its
+/// conversation as a 1:1. The group list corrects it, in memory and in
+/// the DB.
+#[rstest]
+fn group_list_corrects_group_stored_as_one_to_one(mut app: App) {
+    app.store
+        .get_or_create_conversation("g1", "g1", false, &app.db);
+
+    app.handle_signal_event(SignalEvent::GroupList(vec![listed_group("g1", "Family")]));
+
+    assert!(app.store.conversations["g1"].is_group);
+    assert!(db_conversation(&app, "g1").is_group);
+    assert_eq!(app.store.conversations["g1"].name, "Family");
+}
+
+/// #897: a wrongly-typed row that some path left a message request is a
+/// group, and groups are never requests: the correction accepts it.
+#[rstest]
+fn group_list_accepts_group_stored_as_one_to_one_request(mut app: App) {
+    app.store
+        .get_or_create_conversation("g1", "g1", false, &app.db);
+    app.store.conversations.get_mut("g1").unwrap().accepted = false;
+    app.db.update_accepted("g1", false).unwrap();
+
+    app.handle_signal_event(SignalEvent::GroupList(vec![listed_group("g1", "Family")]));
+
+    let conv = &app.store.conversations["g1"];
+    assert!(conv.is_group && conv.accepted);
+    let row = db_conversation(&app, "g1");
+    assert!(row.is_group && row.accepted);
+}
+
+/// #897: the correction never touches a 1:1 the group list does not name.
+#[rstest]
+fn group_list_leaves_unlisted_one_to_one_alone(mut app: App) {
+    app.store
+        .get_or_create_conversation("+1", "Alice", false, &app.db);
+    app.store.conversations.get_mut("+1").unwrap().accepted = false;
+    app.db.update_accepted("+1", false).unwrap();
+
+    app.handle_signal_event(SignalEvent::GroupList(vec![listed_group("g1", "Family")]));
+
+    let conv = &app.store.conversations["+1"];
+    assert!(!conv.is_group && !conv.accepted);
+    let row = db_conversation(&app, "+1");
+    assert!(!row.is_group && !row.accepted);
+}
+
+/// #897 across a restart: a wrongly-typed row persisted by an older
+/// siggy loads as a 1:1; once the group list names it, it is a group,
+/// sends go out as group sends, and the next restart loads it as one.
+#[test]
+fn group_stored_as_one_to_one_is_corrected_across_restart() {
+    let (app, db_path) = app_with_file_db();
+    let config_path = db_path.parent().unwrap().join("config.toml");
+    app.db.upsert_conversation("g1", "g1", false).unwrap();
+    drop(app);
+
+    let db = Database::open(&db_path).expect("reopen file db");
+    let mut app = App::new("+10000000000".to_string(), db, &config_path);
+    app.set_connected();
+    app.load_from_db().unwrap();
+    assert!(!app.store.conversations["g1"].is_group, "loads as stored");
+
+    app.handle_signal_event(SignalEvent::GroupList(vec![listed_group("g1", "Family")]));
+    assert!(app.store.conversations["g1"].is_group);
+
+    app.active_conversation = Some("g1".to_string());
+    app.input.buffer = "hi all".to_string();
+    app.input.cursor = app.input.buffer.len();
+    let Some(SendRequest::Message {
+        recipient,
+        is_group,
+        ..
+    }) = app.handle_input()
+    else {
+        panic!("expected SendRequest::Message");
+    };
+    assert_eq!(recipient, "g1");
+    assert!(is_group, "a group send, not a 1:1 send to the group id");
+    drop(app);
+
+    let db = Database::open(&db_path).expect("reopen file db");
+    let mut app = App::new("+10000000000".to_string(), db, &config_path);
+    app.load_from_db().unwrap();
+    let conv = &app.store.conversations["g1"];
+    assert!(conv.is_group);
+    assert_eq!(conv.name, "Family");
 }
 
 // --- Contact names enrich existing conversations ---
@@ -153,6 +265,7 @@ fn message_in_known_group_uses_name_lookup(mut app: App) {
         name: "Family".to_string(),
         members: vec![],
         member_uuids: vec![],
+        expiration_timer: None,
     }]));
     assert_eq!(app.store.conversations.len(), 1);
 
@@ -283,6 +396,7 @@ fn join_autocomplete_shows_groups(mut app: App) {
             name: "Family".to_string(),
             members: vec![],
             member_uuids: vec![],
+            expiration_timer: None,
         },
     );
     app.input.buffer = "/join ".to_string();
@@ -368,6 +482,7 @@ fn apply_join_autocomplete_group(mut app: App) {
             name: "Family".to_string(),
             members: vec![],
             member_uuids: vec![],
+            expiration_timer: None,
         },
     );
     app.input.buffer = "/join fam".to_string();
@@ -860,6 +975,137 @@ fn load_from_db_demotes_stale_sending_to_failed(mut app: App) {
         app.store.conversations[conv_id].messages[0].status,
         Some(MessageStatus::Failed)
     );
+}
+
+// --- Load-time 1:1 naming from message history ---
+
+/// Store one incoming row in `conv_id`, as the receive path writes it.
+fn insert_named_row(
+    app: &App,
+    conv_id: &str,
+    sender: &str,
+    sender_id: &str,
+    is_system: bool,
+    ts: i64,
+) {
+    app.db
+        .insert_message_full(
+            conv_id,
+            sender,
+            "2026-03-01T00:00:00Z",
+            "body",
+            is_system,
+            None,
+            ts,
+            sender_id,
+            None,
+            None,
+            None,
+            0,
+            0,
+            0,
+            &[],
+            false,
+        )
+        .unwrap();
+}
+
+/// A stranger's missed call opens a request whose only row is a system
+/// row, stored with an empty sender. A restart must not rename the chat
+/// to that empty sender (it showed as a blank sidebar entry).
+#[test]
+fn system_row_only_request_keeps_its_name_across_restart() {
+    let (mut app, db_path) = app_with_file_db();
+    let config_path = db_path.parent().unwrap().join("config.toml");
+    app.handle_signal_event(SignalEvent::SystemMessage {
+        conv_id: "+15554440004".to_string(),
+        is_group: false,
+        body: "Missed voice call".to_string(),
+        timestamp: chrono::DateTime::from_timestamp_millis(1_700_000_000_000).unwrap(),
+        timestamp_ms: 1_700_000_000_000,
+    });
+    assert!(
+        !app.store.conversations["+15554440004"].accepted,
+        "a request"
+    );
+    drop(app);
+
+    let db = Database::open(&db_path).expect("reopen file db");
+    let mut app = App::new("+10000000000".to_string(), db, &config_path);
+    app.load_from_db().unwrap();
+    assert_eq!(app.store.conversations["+15554440004"].name, "+15554440004");
+    assert_eq!(db_conversation(&app, "+15554440004").name, "+15554440004");
+}
+
+/// Rows that name no one never become a 1:1's name: system rows (empty
+/// sender), #904's unknown-sender placeholder and pre-#904 "unknown" rows.
+#[rstest]
+#[case::system_row("", "", true)]
+#[case::unknown_sender_placeholder(crate::conversation_store::UNKNOWN_SENDER, "", false)]
+#[case::pre_904_unknown("unknown", crate::conversation_store::PRE_904_UNKNOWN_SENDER_ID, false)]
+fn number_named_conversation_ignores_nameless_rows(
+    mut app: App,
+    #[case] sender: &str,
+    #[case] sender_id: &str,
+    #[case] is_system: bool,
+) {
+    app.db
+        .upsert_conversation("+15550001111", "+15550001111", false)
+        .unwrap();
+    insert_named_row(&app, "+15550001111", sender, sender_id, is_system, 1000);
+    app.load_from_db().unwrap();
+    assert_eq!(app.store.conversations["+15550001111"].name, "+15550001111");
+    assert_eq!(db_conversation(&app, "+15550001111").name, "+15550001111");
+}
+
+/// The rename still works: a chat named by its number takes the newest
+/// real sender name, even when a system row is newer.
+#[rstest]
+fn number_named_conversation_takes_newest_sender_name(mut app: App) {
+    app.db
+        .upsert_conversation("+15550001111", "+15550001111", false)
+        .unwrap();
+    insert_named_row(
+        &app,
+        "+15550001111",
+        "Old Name",
+        "+15550001111",
+        false,
+        1000,
+    );
+    insert_named_row(&app, "+15550001111", "Sam", "+15550001111", false, 2000);
+    insert_named_row(&app, "+15550001111", "", "", true, 3000);
+    app.load_from_db().unwrap();
+    assert_eq!(app.store.conversations["+15550001111"].name, "Sam");
+    assert_eq!(db_conversation(&app, "+15550001111").name, "Sam");
+}
+
+/// Existing users: a 1:1 an earlier version already blanked (stored name
+/// '') is repaired on load, to the newest real sender name, else its id
+/// (which the contact sync and this pass can improve later). Uuid-keyed
+/// chats (#612) are repaired too.
+#[rstest]
+#[case::system_rows_only("+15554440003", None, "+15554440003")]
+#[case::with_named_message("+15554440001", Some("Stranger One"), "Stranger One")]
+#[case::uuid_keyed(
+    "44444444-0001-4000-8000-000000000001",
+    None,
+    "44444444-0001-4000-8000-000000000001"
+)]
+fn blanked_one_to_one_name_is_repaired(
+    mut app: App,
+    #[case] conv_id: &str,
+    #[case] sender_name: Option<&str>,
+    #[case] expected: &str,
+) {
+    app.db.upsert_conversation(conv_id, "", false).unwrap();
+    if let Some(name) = sender_name {
+        insert_named_row(&app, conv_id, name, conv_id, false, 1000);
+    }
+    insert_named_row(&app, conv_id, "", "", true, 2000);
+    app.load_from_db().unwrap();
+    assert_eq!(app.store.conversations[conv_id].name, expected);
+    assert_eq!(db_conversation(&app, conv_id).name, expected);
 }
 
 // Reproduces #486: when backend dispatch fails locally (stdin channel closed),
@@ -1726,6 +1972,7 @@ fn receipt_upgrades_outgoing_message_status(mut app: App) {
             is_deleted: false,
             is_pinned: false,
             sender_id: String::new(),
+            is_attachment: false,
             expires_in_seconds: 0,
             expiration_start_ms: 0,
             poll_data: None,
@@ -1787,6 +2034,7 @@ fn receipt_does_not_downgrade_status(mut app: App) {
             is_deleted: false,
             is_pinned: false,
             sender_id: String::new(),
+            is_attachment: false,
             expires_in_seconds: 0,
             expiration_start_ms: 0,
             poll_data: None,
@@ -1833,6 +2081,7 @@ fn outgoing_sending_msg(ts_ms: i64, body: &str) -> DisplayMessage {
         is_deleted: false,
         is_pinned: false,
         sender_id: String::new(),
+        is_attachment: false,
         expires_in_seconds: 0,
         expiration_start_ms: 0,
         poll_data: None,
@@ -1929,6 +2178,7 @@ fn send_timestamp_upgrades_sending_to_sent(mut app: App) {
             is_deleted: false,
             is_pinned: false,
             sender_id: String::new(),
+            is_attachment: false,
             expires_in_seconds: 0,
             expiration_start_ms: 0,
             poll_data: None,
@@ -1983,6 +2233,7 @@ fn send_failed_sets_failed_status(mut app: App) {
             is_deleted: false,
             is_pinned: false,
             sender_id: String::new(),
+            is_attachment: false,
             expires_in_seconds: 0,
             expiration_start_ms: 0,
             poll_data: None,
@@ -2037,25 +2288,13 @@ fn send_timestamp_resets_paste_cleanup_deadline(mut app: App) {
 }
 
 #[rstest]
-fn send_failed_resets_paste_cleanup_deadline(mut app: App) {
-    let tmp = std::env::temp_dir().join("test-paste-dummy-fail.png");
+fn a_failed_send_keeps_its_pasted_image(mut app: App) {
+    let token = SendToken::new("rpc-2");
     let sentinel = Instant::now() + std::time::Duration::from_secs(PASTE_CLEANUP_SENTINEL_SECS);
     app.pending_paste_cleanups
-        .insert(SendToken::new("rpc-2"), (tmp.clone(), sentinel));
-
-    app.handle_signal_event(SignalEvent::SendFailed {
-        token: SendToken::new("rpc-2"),
-    });
-
-    let (_, deadline) = app
-        .pending_paste_cleanups
-        .get(&SendToken::new("rpc-2"))
-        .expect("entry should still exist");
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    assert!(
-        remaining <= std::time::Duration::from_secs(PASTE_CLEANUP_DELAY_SECS),
-        "deadline should be reset to ~{PASTE_CLEANUP_DELAY_SECS}s, got {remaining:?}"
-    );
+        .insert(token.clone(), (PathBuf::from("pasted.png"), sentinel));
+    app.handle_signal_event(SignalEvent::SendFailed { token });
+    assert!(app.pending_paste_cleanups.is_empty(), "nothing deletes it");
 }
 
 #[rstest]
@@ -2143,6 +2382,7 @@ fn receipt_before_send_timestamp_is_buffered_and_replayed(mut app: App) {
             is_deleted: false,
             is_pinned: false,
             sender_id: String::new(),
+            is_attachment: false,
             expires_in_seconds: 0,
             expiration_start_ms: 0,
             poll_data: None,
@@ -2420,6 +2660,7 @@ fn handle_reaction_on_own_message(mut app: App) {
             is_deleted: false,
             is_pinned: false,
             sender_id: String::new(),
+            is_attachment: false,
             expires_in_seconds: 0,
             expiration_start_ms: 0,
             poll_data: None,
@@ -2471,6 +2712,749 @@ fn handle_reaction_unknown_message_persists_to_db(mut app: App) {
     assert_eq!(db_reactions.len(), 1);
 }
 
+// --- Reaction target author (#854) ---
+//
+// A reaction's targetAuthor must be the wire id of the message's author,
+// never a reverse lookup of its display name.
+
+const GROUP_854: &str = "group854";
+
+/// Focus the message at `ts_ms` in `conv_id` and react to it with `emoji`,
+/// returning the reaction's target author.
+fn react_to(app: &mut App, conv_id: &str, ts_ms: i64, emoji: &str) -> String {
+    app.active_conversation = Some(conv_id.to_string());
+    let idx = app.store.conversations[conv_id]
+        .find_msg_idx(ts_ms)
+        .expect("message in memory");
+    app.scroll.focused_index = Some(idx);
+    match app.prepare_reaction_send_emoji(emoji) {
+        Some(SendRequest::Reaction { target_author, .. }) => target_author,
+        _ => panic!("expected a reaction send"),
+    }
+}
+
+/// Receive an incoming group message from `source` (with an optional
+/// profile name) at `ts_ms`.
+fn receive_group_msg(app: &mut App, source: &str, name: Option<&str>, ts_ms: i64) {
+    let mut m = make_msg_with_ts(source, Some("hi"), Some(GROUP_854), false, ts_ms);
+    m.source_name = name.map(str::to_string);
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+}
+
+#[rstest]
+fn reaction_targets_sender_id_when_two_contacts_share_a_name(mut app: App) {
+    app.handle_signal_event(SignalEvent::ContactList(vec![
+        Contact {
+            number: Some("+15550000001".to_string()),
+            name: Some("Alice".to_string()),
+            uuid: None,
+            username: None,
+        },
+        Contact {
+            number: Some("+15550000002".to_string()),
+            name: Some("Alice".to_string()),
+            uuid: None,
+            username: None,
+        },
+    ]));
+    receive_group_msg(&mut app, "+15550000001", Some("Alice"), 1_000);
+    receive_group_msg(&mut app, "+15550000002", Some("Alice"), 2_000);
+
+    // Both directions: whichever Alice a name lookup lands on, one of these
+    // would target the wrong author.
+    assert_eq!(react_to(&mut app, GROUP_854, 1_000, "👍"), "+15550000001");
+    assert_eq!(react_to(&mut app, GROUP_854, 2_000, "👍"), "+15550000002");
+}
+
+#[rstest]
+fn reaction_targets_sender_id_for_group_member_without_contact(mut app: App) {
+    // No contact entry and no profile name: the display name is the masked
+    // short form of the number, which is not a valid recipient.
+    receive_group_msg(&mut app, "+15557654321", None, 1_000);
+    assert!(!app.store.contact_names.contains_key("+15557654321"));
+
+    assert_eq!(react_to(&mut app, GROUP_854, 1_000, "👍"), "+15557654321");
+
+    // Same for a uuid-only member (username contact, #612).
+    let uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    receive_group_msg(&mut app, uuid, None, 2_000);
+    assert_eq!(react_to(&mut app, GROUP_854, 2_000, "👍"), uuid);
+}
+
+/// A group message whose envelope named nobody (empty `source`) is kept in
+/// its group, shown from an unknown sender. The empty id never becomes a
+/// conversation, a contact or a cached name (#896 follow-up, KTD-2).
+#[rstest]
+fn group_message_without_sender_lands_in_group_as_unknown_sender(mut app: App) {
+    use crate::conversation_store::UNKNOWN_SENDER;
+    receive_group_msg(&mut app, "", None, 1_000);
+
+    let conv = &app.store.conversations[GROUP_854];
+    let msg = &conv.messages[conv.find_msg_idx(1_000).expect("message kept")];
+    assert_eq!(msg.body, "hi");
+    assert_eq!(msg.sender, UNKNOWN_SENDER);
+    assert_eq!(msg.sender_id, "", "no made-up author id");
+
+    assert_eq!(
+        app.store.conversations.keys().collect::<Vec<_>>(),
+        vec![GROUP_854],
+        "no 1:1 conversation for the missing sender"
+    );
+    assert!(!app.store.contact_names.contains_key(""));
+    assert!(!app.store.profile_names.contains_key(""));
+    assert!(!app.store.contact_names.contains_key(UNKNOWN_SENDER));
+    assert!(!app.store.profile_names.contains_key(UNKNOWN_SENDER));
+
+    // The placeholder is what a restart reloads too.
+    let rows = app.db.load_messages_page(GROUP_854, 50, 0).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].sender, UNKNOWN_SENDER);
+}
+
+/// Nobody can prove they wrote an unknown-sender message, so nobody may
+/// edit or delete it: not even a member whose profile name is the
+/// placeholder itself (the empty-id rows' legacy name match).
+#[rstest]
+fn unknown_sender_message_cannot_be_edited_or_deleted_by_name(mut app: App) {
+    use crate::conversation_store::UNKNOWN_SENDER;
+    const IMPOSTOR: &str = "+15550000009";
+    receive_group_msg(&mut app, IMPOSTOR, Some(UNKNOWN_SENDER), 500);
+    receive_group_msg(&mut app, "", None, 1_000);
+
+    app.handle_signal_event(SignalEvent::EditReceived {
+        conv_id: GROUP_854.to_string(),
+        sender: IMPOSTOR.to_string(),
+        sender_name: Some(UNKNOWN_SENDER.to_string()),
+        target_timestamp: 1_000,
+        new_body: "rewritten".to_string(),
+        mentions: vec![],
+        text_styles: vec![],
+        new_timestamp: 2_000,
+        is_outgoing: false,
+    });
+    app.handle_signal_event(SignalEvent::RemoteDeleteReceived {
+        conv_id: GROUP_854.to_string(),
+        sender: IMPOSTOR.to_string(),
+        target_timestamp: 1_000,
+    });
+
+    let conv = &app.store.conversations[GROUP_854];
+    let msg = &conv.messages[conv.find_msg_idx(1_000).expect("message kept")];
+    assert_eq!(msg.body, "hi");
+    assert!(!msg.is_edited && !msg.is_deleted);
+}
+
+/// Focus a fresh unknown-sender group message (a poll, so Vote is offered
+/// too) and return its timestamp.
+fn focus_unknown_sender_row(app: &mut App) -> i64 {
+    let ts = 1_000;
+    receive_group_msg(app, "", None, ts);
+    app.active_conversation = Some(GROUP_854.to_string());
+    let conv = app.store.conversations.get_mut(GROUP_854).unwrap();
+    let idx = conv.find_msg_idx(ts).expect("message kept");
+    conv.messages[idx].poll_data = Some(PollData {
+        question: "Lunch?".to_string(),
+        options: vec![PollOption {
+            id: 0,
+            text: "yes".to_string(),
+        }],
+        allow_multiple: false,
+        closed: false,
+    });
+    app.scroll.focused_index = Some(idx);
+    ts
+}
+
+const UNKNOWN_SENDER_REFUSAL_REACT: &str = "can't react: this message's sender is unknown";
+
+/// Every action that targets a message's author refuses an unknown-sender
+/// row with a status line, instead of sending a made-up target. (An empty
+/// sender_id would otherwise route to our own account, or to the
+/// placeholder name.)
+#[rstest]
+#[case::reply(ActionMenuHint::Reply, "can't reply: this message's sender is unknown")]
+#[case::react(ActionMenuHint::React, UNKNOWN_SENDER_REFUSAL_REACT)]
+#[case::edit(ActionMenuHint::Edit, "can't edit: this message's sender is unknown")]
+#[case::pin(
+    ActionMenuHint::PinToggle,
+    "can't pin: this message's sender is unknown"
+)]
+#[case::vote(ActionMenuHint::Vote, "can't vote: this message's sender is unknown")]
+fn unknown_sender_row_refuses_targeted_actions(
+    mut app: App,
+    #[case] hint: ActionMenuHint,
+    #[case] status: &str,
+) {
+    let ts = focus_unknown_sender_row(&mut app);
+
+    let send = app.execute_action_by_hint(hint);
+
+    assert!(send.is_none(), "nothing sent");
+    assert_eq!(app.status_message, status);
+    assert!(!app.has_overlay(), "no picker opened");
+    assert!(app.reply_target.is_none());
+    assert!(app.editing_message.is_none());
+    assert!(app.poll_vote.pending.is_none());
+    let conv = &app.store.conversations[GROUP_854];
+    let msg = &conv.messages[conv.find_msg_idx(ts).unwrap()];
+    assert!(!msg.is_pinned);
+    assert!(msg.reactions.is_empty());
+}
+
+/// The reaction send itself is refused too, for every way to pick an emoji
+/// (quick react, emoji picker), not only the picker's open.
+#[rstest]
+fn unknown_sender_row_refuses_reaction_send(mut app: App) {
+    let ts = focus_unknown_sender_row(&mut app);
+
+    assert!(app.prepare_reaction_send_emoji("👍").is_none());
+
+    assert_eq!(app.status_message, UNKNOWN_SENDER_REFUSAL_REACT);
+    let conv = &app.store.conversations[GROUP_854];
+    assert!(
+        conv.messages[conv.find_msg_idx(ts).unwrap()]
+            .reactions
+            .is_empty()
+    );
+}
+
+/// An incoming 1:1 message with no sender has no conversation to land in
+/// and nobody to answer: nothing is created (defence behind the parser,
+/// which already drops it).
+#[rstest]
+fn one_to_one_message_without_sender_creates_nothing(mut app: App) {
+    let m = make_msg_with_ts("", Some("hi"), None, false, 1_000);
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+    assert!(
+        app.store.conversations.is_empty(),
+        "got {:?}",
+        app.store.conversations.keys().collect::<Vec<_>>()
+    );
+}
+
+// --- Legacy rows: no sender_id (before schema v6) ---
+//
+// Rows written by v0.1.0-v0.5.0 carry the author's display name but an
+// empty sender_id. Nothing addressed to the author of someone else's
+// message may name our own account (#904 follow-up).
+
+const LEGACY_PEER: &str = "+15550000001";
+
+/// Store a pre-v6 row (display name `sender`, no sender_id) as a v0.5.0
+/// database holds it, load the conversation back from the DB, mark it a
+/// poll so Vote is offered, and focus it. Returns its timestamp.
+fn focus_legacy_row(app: &mut App, conv_id: &str, is_group: bool, sender: &str) -> i64 {
+    focus_stored_row(app, conv_id, is_group, sender, "")
+}
+
+/// [`focus_legacy_row`] for a row stored with `sender_id` (no status: an
+/// incoming row, or a legacy `you` row).
+fn focus_stored_row(
+    app: &mut App,
+    conv_id: &str,
+    is_group: bool,
+    sender: &str,
+    sender_id: &str,
+) -> i64 {
+    let ts = 1_000;
+    app.store
+        .get_or_create_conversation(conv_id, "Chat", is_group, &app.db);
+    app.db
+        .insert_message_full(
+            conv_id,
+            sender,
+            "2026-03-01T00:00:00Z",
+            "hi",
+            false,
+            None,
+            ts,
+            sender_id,
+            None,
+            None,
+            None,
+            0,
+            0,
+            0,
+            &[],
+            false,
+        )
+        .unwrap();
+    let rows = app.db.load_messages_page(conv_id, 50, 0).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].sender_id, sender_id);
+    let conv = app.store.conversations.get_mut(conv_id).unwrap();
+    conv.messages = rows;
+    conv.messages[0].poll_data = Some(PollData {
+        question: "Lunch?".to_string(),
+        options: vec![PollOption {
+            id: 0,
+            text: "yes".to_string(),
+        }],
+        allow_multiple: false,
+        closed: false,
+    });
+    app.active_conversation = Some(conv_id.to_string());
+    app.scroll.focused_index = Some(0);
+    ts
+}
+
+/// The author id `hint` addresses on the focused message, or `None` when
+/// the action was refused.
+fn targeted_author(app: &mut App, hint: ActionMenuHint) -> Option<String> {
+    let send = app.execute_action_by_hint(hint);
+    match hint {
+        ActionMenuHint::Reply => app.reply_target.as_ref().map(|t| t.0.clone()),
+        ActionMenuHint::React => {
+            assert!(send.is_none());
+            // The picker opens; the send itself carries the target.
+            if !app.has_overlay() {
+                return None;
+            }
+            app.close_overlay();
+            match app.prepare_reaction_send_emoji("👍") {
+                Some(SendRequest::Reaction { target_author, .. }) => Some(target_author),
+                _ => None,
+            }
+        }
+        ActionMenuHint::PinToggle => {
+            if !app.has_overlay() {
+                return None;
+            }
+            match app.handle_pin_duration_key(KeyCode::Enter) {
+                Some(SendRequest::Pin { target_author, .. }) => Some(target_author),
+                _ => None,
+            }
+        }
+        ActionMenuHint::Vote => app
+            .poll_vote
+            .pending
+            .as_ref()
+            .map(|p| p.poll_author.clone()),
+        _ => unreachable!("not an author-targeted action"),
+    }
+}
+
+fn two_contacts(app: &mut App, second_name: &str) {
+    app.handle_signal_event(SignalEvent::ContactList(vec![
+        Contact {
+            number: Some(LEGACY_PEER.to_string()),
+            name: Some("Alice".to_string()),
+            uuid: None,
+            username: None,
+        },
+        Contact {
+            number: Some("+15550000002".to_string()),
+            name: Some(second_name.to_string()),
+            uuid: None,
+            username: None,
+        },
+    ]));
+}
+
+/// In a 1:1 every incoming message is the peer's: the conversation id
+/// names the author, whatever the stored display name says (here none of
+/// the contacts' names, which no lookup could resolve).
+#[rstest]
+fn legacy_row_in_one_to_one_targets_the_peer(
+    mut app: App,
+    #[values(
+        ActionMenuHint::Reply,
+        ActionMenuHint::React,
+        ActionMenuHint::PinToggle,
+        ActionMenuHint::Vote
+    )]
+    hint: ActionMenuHint,
+) {
+    two_contacts(&mut app, "Alice");
+    focus_legacy_row(&mut app, LEGACY_PEER, false, "Ally");
+
+    assert_eq!(
+        targeted_author(&mut app, hint).as_deref(),
+        Some(LEGACY_PEER),
+        "status: {}",
+        app.status_message
+    );
+}
+
+/// In a group, a display name only one known person has names that
+/// person. A group whose name is the same string is not a person.
+#[rstest]
+fn legacy_row_in_group_with_unique_name_targets_that_contact(
+    mut app: App,
+    #[values(
+        ActionMenuHint::Reply,
+        ActionMenuHint::React,
+        ActionMenuHint::PinToggle,
+        ActionMenuHint::Vote
+    )]
+    hint: ActionMenuHint,
+) {
+    two_contacts(&mut app, "Bob");
+    app.handle_signal_event(SignalEvent::GroupList(vec![Group {
+        id: "group-named-alice".to_string(),
+        name: "Alice".to_string(),
+        members: vec![],
+        member_uuids: vec![],
+        expiration_timer: None,
+    }]));
+    focus_legacy_row(&mut app, GROUP_854, true, "Alice");
+
+    assert_eq!(
+        targeted_author(&mut app, hint).as_deref(),
+        Some(LEGACY_PEER),
+        "status: {}",
+        app.status_message
+    );
+}
+
+/// A display name two people share, or one nobody has (e.g. the masked
+/// number pre-v6 builds stored for a member with no name), names nobody:
+/// the action is refused, never aimed at our own account or a name.
+#[rstest]
+fn legacy_row_in_group_with_ambiguous_or_unknown_name_is_refused(
+    mut app: App,
+    #[values("Alice", "+1***4321")] sender: &str,
+    #[values(
+        (ActionMenuHint::Reply, "reply"),
+        (ActionMenuHint::React, "react"),
+        (ActionMenuHint::PinToggle, "pin"),
+        (ActionMenuHint::Vote, "vote")
+    )]
+    case: (ActionMenuHint, &str),
+) {
+    let (hint, action) = case;
+    two_contacts(&mut app, "Alice");
+    let ts = focus_legacy_row(&mut app, GROUP_854, true, sender);
+
+    assert_eq!(targeted_author(&mut app, hint), None);
+    assert_eq!(
+        app.status_message,
+        format!("can't {action}: this message's sender is unknown")
+    );
+    assert!(!app.has_overlay(), "no picker opened");
+    let conv = &app.store.conversations[GROUP_854];
+    let msg = &conv.messages[conv.find_msg_idx(ts).unwrap()];
+    assert!(!msg.is_pinned);
+    assert!(msg.reactions.is_empty());
+}
+
+/// The reaction send refuses on its own too (quick react skips the picker).
+#[rstest]
+fn legacy_row_with_ambiguous_name_refuses_reaction_send(mut app: App) {
+    two_contacts(&mut app, "Alice");
+    focus_legacy_row(&mut app, GROUP_854, true, "Alice");
+
+    assert!(app.prepare_reaction_send_emoji("👍").is_none());
+    assert_eq!(
+        app.status_message,
+        "can't react: this message's sender is unknown"
+    );
+}
+
+/// Our own legacy rows (sender "you", no sender_id) still target our
+/// account, in a 1:1 and in a group.
+#[rstest]
+fn outgoing_legacy_row_targets_own_account(
+    mut app: App,
+    #[values(false, true)] is_group: bool,
+    #[values(
+        ActionMenuHint::Reply,
+        ActionMenuHint::React,
+        ActionMenuHint::PinToggle,
+        ActionMenuHint::Vote
+    )]
+    hint: ActionMenuHint,
+) {
+    two_contacts(&mut app, "Alice");
+    let conv_id = if is_group { GROUP_854 } else { LEGACY_PEER };
+    focus_legacy_row(&mut app, conv_id, is_group, "you");
+
+    assert_eq!(
+        targeted_author(&mut app, hint).as_deref(),
+        Some("+10000000000"),
+        "status: {}",
+        app.status_message
+    );
+}
+
+// --- Rows stored before #904: sender_id "unknown" ---
+//
+// Until #904 the signal-cli parser gave an envelope that named nobody the
+// made-up id "unknown", and a group message from it was stored under that
+// id (display name `short_name("unknown")`). Such a row is an
+// unknown-sender row: no action addresses it, and nobody may mutate it.
+
+/// What `short_name("unknown")` stored as the display name.
+const PRE_904_UNKNOWN_NAME: &str = "un***nown";
+
+#[rstest]
+#[case::reply(ActionMenuHint::Reply, "reply")]
+#[case::react(ActionMenuHint::React, "react")]
+#[case::pin(ActionMenuHint::PinToggle, "pin")]
+#[case::vote(ActionMenuHint::Vote, "vote")]
+fn pre_904_unknown_id_row_refuses_targeted_actions(
+    mut app: App,
+    #[case] hint: ActionMenuHint,
+    #[case] action: &str,
+) {
+    let ts = focus_stored_row(&mut app, GROUP_854, true, PRE_904_UNKNOWN_NAME, "unknown");
+
+    assert_eq!(targeted_author(&mut app, hint), None);
+    assert_eq!(
+        app.status_message,
+        format!("can't {action}: this message's sender is unknown")
+    );
+    assert!(!app.has_overlay(), "no picker opened");
+    let conv = &app.store.conversations[GROUP_854];
+    let msg = &conv.messages[conv.find_msg_idx(ts).unwrap()];
+    assert!(!msg.is_pinned);
+    assert!(msg.reactions.is_empty());
+}
+
+#[rstest]
+fn pre_904_unknown_id_row_refuses_reaction_send(mut app: App) {
+    focus_stored_row(&mut app, GROUP_854, true, PRE_904_UNKNOWN_NAME, "unknown");
+
+    assert!(app.prepare_reaction_send_emoji("👍").is_none());
+    assert_eq!(
+        app.status_message,
+        "can't react: this message's sender is unknown"
+    );
+}
+
+/// Nobody can prove they wrote it, not even a sender whose id or name is
+/// the old placeholder, whether the row is in memory or only in the DB.
+#[rstest]
+fn pre_904_unknown_id_row_cannot_be_remote_deleted_or_edited(
+    mut app: App,
+    #[values("+15550000009", "unknown", PRE_904_UNKNOWN_NAME)] sender: &str,
+    #[values(true, false)] in_memory: bool,
+) {
+    let ts = focus_stored_row(&mut app, GROUP_854, true, PRE_904_UNKNOWN_NAME, "unknown");
+    if !in_memory {
+        app.store
+            .conversations
+            .get_mut(GROUP_854)
+            .unwrap()
+            .messages
+            .clear();
+    }
+
+    app.handle_signal_event(SignalEvent::RemoteDeleteReceived {
+        conv_id: GROUP_854.to_string(),
+        sender: sender.to_string(),
+        target_timestamp: ts,
+    });
+    app.handle_signal_event(SignalEvent::EditReceived {
+        conv_id: GROUP_854.to_string(),
+        sender: sender.to_string(),
+        sender_name: None,
+        target_timestamp: ts,
+        new_body: "rewritten".to_string(),
+        mentions: vec![],
+        text_styles: vec![],
+        new_timestamp: ts + 1,
+        is_outgoing: false,
+    });
+
+    let rows = app.db.load_messages_page(GROUP_854, 50, 0).unwrap();
+    let row = rows.iter().find(|m| m.timestamp_ms == ts).unwrap();
+    assert!(!row.is_deleted && !row.is_edited, "db row untouched");
+    assert_eq!(row.body, "hi");
+    if in_memory {
+        let conv = &app.store.conversations[GROUP_854];
+        let msg = &conv.messages[conv.find_msg_idx(ts).unwrap()];
+        assert!(!msg.is_deleted && !msg.is_edited, "memory row untouched");
+        assert_eq!(msg.body, "hi");
+    }
+}
+
+#[rstest]
+fn reaction_to_outgoing_message_targets_own_account(mut app: App) {
+    let mut m = make_msg_with_ts("+10000000000", Some("mine"), Some(GROUP_854), true, 1_000);
+    m.destination = None;
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+    assert!(app.store.conversations[GROUP_854].messages[0].is_outgoing());
+
+    assert_eq!(react_to(&mut app, GROUP_854, 1_000, "👍"), "+10000000000");
+}
+
+#[rstest]
+fn reaction_to_legacy_row_without_sender_id_falls_back_to_contact_lookup(mut app: App) {
+    // Rows written before the sender_id column (schema v6) load with an
+    // empty sender_id: the display-name lookup is all there is to go on.
+    app.store
+        .contact_names
+        .insert("+15550000002".to_string(), "Bob".to_string());
+    receive_group_msg(&mut app, "+15550000002", Some("Bob"), 1_000);
+    app.store.conversations.get_mut(GROUP_854).unwrap().messages[0]
+        .sender_id
+        .clear();
+
+    assert_eq!(react_to(&mut app, GROUP_854, 1_000, "👍"), "+15550000002");
+}
+
+#[rstest]
+fn local_reaction_shares_db_key_with_received_reactions(mut app: App) {
+    let author = "+15557654321";
+    receive_group_msg(&mut app, author, None, 1_000);
+
+    // React locally, then our other device changes it (sync echo, sender is
+    // our own account), then another member reacts to the same message.
+    assert_eq!(react_to(&mut app, GROUP_854, 1_000, "👍"), author);
+    app.handle_signal_event(SignalEvent::ReactionReceived {
+        conv_id: GROUP_854.to_string(),
+        emoji: "❤️".to_string(),
+        sender: "+10000000000".to_string(),
+        sender_name: None,
+        target_author: author.to_string(),
+        target_timestamp: 1_000,
+        is_remove: false,
+    });
+    app.handle_signal_event(SignalEvent::ReactionReceived {
+        conv_id: GROUP_854.to_string(),
+        emoji: "😂".to_string(),
+        sender: "+15550000003".to_string(),
+        sender_name: Some("Carol".to_string()),
+        target_author: author.to_string(),
+        target_timestamp: 1_000,
+        is_remove: false,
+    });
+
+    // One row per reactor, all keyed on the author's wire id.
+    let mut rows = app.db.load_reactions(GROUP_854).unwrap();
+    rows.sort();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                1_000,
+                author.to_string(),
+                "❤️".to_string(),
+                "you".to_string()
+            ),
+            (
+                1_000,
+                author.to_string(),
+                "😂".to_string(),
+                "+15550000003".to_string()
+            ),
+        ]
+    );
+
+    // The live message shows both, with ours updated in place.
+    let reactions = &app.store.conversations[GROUP_854].messages[0].reactions;
+    assert_eq!(reactions.len(), 2, "{reactions:?}");
+    assert!(reactions.iter().any(|r| r.is_from_me() && r.emoji == "❤️"));
+    assert!(
+        reactions
+            .iter()
+            .any(|r| r.sender == "Carol" && r.emoji == "😂")
+    );
+
+    // Toggling ours off locally removes the synced row too: no orphan.
+    assert_eq!(react_to(&mut app, GROUP_854, 1_000, "❤️"), author);
+    let rows = app.db.load_reactions(GROUP_854).unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].3, "+15550000003");
+}
+
+#[rstest]
+fn synced_own_reaction_replaces_legacy_account_keyed_row(mut app: App) {
+    // Before #854 a reaction synced from our other device was stored under
+    // our account number; the next one must not leave that row behind.
+    let author = "+15557654321";
+    receive_group_msg(&mut app, author, None, 1_000);
+    app.db
+        .upsert_reaction(GROUP_854, 1_000, author, "+10000000000", "👍")
+        .unwrap();
+
+    app.handle_signal_event(SignalEvent::ReactionReceived {
+        conv_id: GROUP_854.to_string(),
+        emoji: "❤️".to_string(),
+        sender: "+10000000000".to_string(),
+        sender_name: None,
+        target_author: author.to_string(),
+        target_timestamp: 1_000,
+        is_remove: false,
+    });
+
+    assert_eq!(
+        app.db.load_reactions(GROUP_854).unwrap(),
+        vec![(
+            1_000,
+            author.to_string(),
+            "❤️".to_string(),
+            "you".to_string()
+        )]
+    );
+}
+
+#[rstest]
+fn local_reaction_replaces_legacy_account_keyed_row(mut app: App) {
+    let author = "+15557654321";
+    receive_group_msg(&mut app, author, None, 1_000);
+    app.db
+        .upsert_reaction(GROUP_854, 1_000, author, "+10000000000", "👍")
+        .unwrap();
+
+    react_to(&mut app, GROUP_854, 1_000, "❤️");
+
+    assert_eq!(
+        app.db.load_reactions(GROUP_854).unwrap(),
+        vec![(
+            1_000,
+            author.to_string(),
+            "❤️".to_string(),
+            "you".to_string()
+        )]
+    );
+}
+
+#[test]
+fn reaction_to_db_loaded_message_targets_sender_id() {
+    let (mut app, db_path) = app_with_file_db();
+    let author = "+15557654321";
+    receive_group_msg(&mut app, author, None, 1_000);
+    let config_path = db_path.parent().unwrap().join("config.toml");
+    drop(app);
+
+    let db = Database::open(&db_path).expect("reopen file db");
+    let mut fresh = App::new("+10000000000".to_string(), db, &config_path);
+    fresh.load_from_db().unwrap();
+    assert_eq!(
+        fresh.store.conversations[GROUP_854].messages[0].sender_id,
+        author
+    );
+
+    assert_eq!(react_to(&mut fresh, GROUP_854, 1_000, "👍"), author);
+}
+
+#[test]
+fn reloaded_reaction_attaches_to_its_author_on_shared_timestamp() {
+    // Two members' messages can share a millisecond; a stored reaction
+    // must come back on the message whose author it targets.
+    let (mut app, db_path) = app_with_file_db();
+    receive_group_msg(&mut app, "+15550000001", Some("Alice"), 1_000);
+    receive_group_msg(&mut app, "+15550000002", Some("Bob"), 1_000);
+    app.handle_signal_event(SignalEvent::ReactionReceived {
+        conv_id: GROUP_854.to_string(),
+        emoji: "👍".to_string(),
+        sender: "+15550000003".to_string(),
+        sender_name: None,
+        target_author: "+15550000002".to_string(),
+        target_timestamp: 1_000,
+        is_remove: false,
+    });
+    drop(app);
+
+    let msgs = reload_messages(&db_path, GROUP_854);
+    let bob = msgs.iter().find(|m| m.sender_id == "+15550000002").unwrap();
+    let alice = msgs.iter().find(|m| m.sender_id == "+15550000001").unwrap();
+    assert_eq!(bob.reactions.len(), 1);
+    assert!(alice.reactions.is_empty());
+}
+
 #[rstest]
 fn contact_list_resolves_reactions_and_quotes(mut app: App) {
     app.store
@@ -2498,6 +3482,7 @@ fn contact_list_resolves_reactions_and_quotes(mut app: App) {
         is_deleted: false,
         is_pinned: false,
         sender_id: "+3".to_string(), // Charlie's phone — not in contacts
+        is_attachment: false,
         expires_in_seconds: 0,
         expiration_start_ms: 0,
         poll_data: None,
@@ -2521,14 +3506,17 @@ fn contact_list_resolves_reactions_and_quotes(mut app: App) {
             Reaction {
                 emoji: "\u{1f44d}".to_string(),
                 sender: "+2".to_string(),
+                sender_id: "+2".to_string(),
             }, // contact
             Reaction {
                 emoji: "\u{2764}".to_string(),
                 sender: "+10000000000".to_string(),
+                sender_id: "+10000000000".to_string(),
             }, // own account
             Reaction {
                 emoji: "\u{1f602}".to_string(),
                 sender: "+3".to_string(),
+                sender_id: "+3".to_string(),
             }, // non-contact
         ],
         mention_ranges: Vec::new(),
@@ -2546,6 +3534,7 @@ fn contact_list_resolves_reactions_and_quotes(mut app: App) {
         is_deleted: false,
         is_pinned: false,
         sender_id: "+1".to_string(),
+        is_attachment: false,
         expires_in_seconds: 0,
         expiration_start_ms: 0,
         poll_data: None,
@@ -2581,6 +3570,7 @@ fn contact_list_resolves_reactions_and_quotes(mut app: App) {
         is_deleted: false,
         is_pinned: false,
         sender_id: "+10000000000".to_string(),
+        is_attachment: false,
         expires_in_seconds: 0,
         expiration_start_ms: 0,
         poll_data: None,
@@ -2741,6 +3731,7 @@ fn mention_autocomplete_in_group(mut app: App) {
             name: "Test Group".to_string(),
             members: vec!["+1".to_string(), "+2".to_string()],
             member_uuids: vec![],
+            expiration_timer: None,
         },
     );
     app.store
@@ -2773,6 +3764,7 @@ fn apply_mention_autocomplete(mut app: App) {
             name: "Test Group".to_string(),
             members: vec!["+1".to_string()],
             member_uuids: vec![],
+            expiration_timer: None,
         },
     );
     app.store
@@ -2804,18 +3796,18 @@ fn apply_mention_autocomplete(mut app: App) {
 fn prepare_outgoing_mentions(mut app: App) {
     app.autocomplete.pending_mentions = vec![("Alice".to_string(), Some("uuid-alice".to_string()))];
 
-    let (wire, mentions) = app.prepare_outgoing_mentions("Hey @Alice what's up");
-    assert_eq!(wire, "Hey \u{FFFC} what's up");
-    assert_eq!(mentions.len(), 1);
-    assert_eq!(mentions[0].0, 4); // UTF-16 offset of U+FFFC
-    assert_eq!(mentions[0].1, "uuid-alice");
+    let wire = crate::handlers::input::compose_text(&app, "Hey @Alice what's up").wire(&app);
+    assert_eq!(wire.body, "Hey \u{FFFC} what's up");
+    assert_eq!(wire.mentions.len(), 1);
+    assert_eq!(wire.mentions[0].0, 4); // UTF-16 offset of U+FFFC
+    assert_eq!(wire.mentions[0].1, "uuid-alice");
 }
 
 #[rstest]
 fn prepare_outgoing_no_pending_mentions(app: App) {
-    let (wire, mentions) = app.prepare_outgoing_mentions("Hello world");
-    assert_eq!(wire, "Hello world");
-    assert!(mentions.is_empty());
+    let wire = crate::handlers::input::compose_text(&app, "Hello world").wire(&app);
+    assert_eq!(wire.body, "Hello world");
+    assert!(wire.mentions.is_empty());
 }
 
 #[rstest]
@@ -2960,6 +3952,7 @@ fn group_list_stores_groups(mut app: App) {
         name: "Test".to_string(),
         members: vec!["+1".to_string(), "+2".to_string()],
         member_uuids: vec![],
+        expiration_timer: None,
     }]));
 
     assert!(app.store.groups.contains_key("g1"));
@@ -3055,8 +4048,8 @@ fn clears_edit_and_reply_targets_on_next_conversation(mut app: App) {
     app.store
         .get_or_create_conversation("+2", "Bob", false, &app.db);
     app.active_conversation = Some("+1".to_string());
-    app.editing_message = Some((1000, "+1".to_string()));
-    app.reply_target = Some(("+1".to_string(), "hi".to_string(), 1000));
+    app.editing_message = edit_target(1000, "+1");
+    app.reply_target = reply_target(1000, "+1");
     app.next_conversation();
     assert!(app.editing_message.is_none());
     assert!(app.reply_target.is_none());
@@ -3069,8 +4062,8 @@ fn clears_edit_and_reply_targets_on_prev_conversation(mut app: App) {
     app.store
         .get_or_create_conversation("+2", "Bob", false, &app.db);
     app.active_conversation = Some("+1".to_string());
-    app.editing_message = Some((1000, "+1".to_string()));
-    app.reply_target = Some(("+1".to_string(), "hi".to_string(), 1000));
+    app.editing_message = edit_target(1000, "+1");
+    app.reply_target = reply_target(1000, "+1");
     app.prev_conversation();
     assert!(app.editing_message.is_none());
     assert!(app.reply_target.is_none());
@@ -3128,6 +4121,7 @@ fn join_group_id_in_contact_names_does_not_create_1to1(mut app: App) {
         name: "Family".to_string(),
         members: vec![],
         member_uuids: vec![],
+        expiration_timer: None,
     }]));
     app.store.conversations.remove("g1");
     app.store.conversation_order.retain(|c| c != "g1");
@@ -3436,8 +4430,8 @@ fn clears_edit_and_reply_targets_on_join_conversation(mut app: App) {
     app.store
         .get_or_create_conversation("+2", "Bob", false, &app.db);
     app.active_conversation = Some("+1".to_string());
-    app.editing_message = Some((1000, "+1".to_string()));
-    app.reply_target = Some(("+1".to_string(), "hi".to_string(), 1000));
+    app.editing_message = edit_target(1000, "+1");
+    app.reply_target = reply_target(1000, "+1");
     app.join_conversation("+2");
     assert!(app.editing_message.is_none());
     assert!(app.reply_target.is_none());
@@ -3795,6 +4789,7 @@ fn system_message_inserted_with_is_system_true(mut app: App) {
     let ts_ms = ts.timestamp_millis();
     app.handle_signal_event(SignalEvent::SystemMessage {
         conv_id: "+15551234567".to_string(),
+        is_group: false,
         body: "Missed voice call".to_string(),
         timestamp: ts,
         timestamp_ms: ts_ms,
@@ -4235,6 +5230,7 @@ fn group_add_filter_excludes_existing_members(mut app: App) {
             name: "Family".to_string(),
             members: vec!["+1".to_string(), "+2".to_string()],
             member_uuids: vec![],
+            expiration_timer: None,
         },
     );
     app.store
@@ -4270,6 +5266,7 @@ fn group_remove_filter_excludes_self(mut app: App) {
                 "+2".to_string(),
             ],
             member_uuids: vec![],
+            expiration_timer: None,
         },
     );
     app.store
@@ -4306,6 +5303,7 @@ fn group_menu_state_transitions(mut app: App) {
             name: "Family".to_string(),
             members: vec!["+1".to_string()],
             member_uuids: vec![],
+            expiration_timer: None,
         },
     );
 
@@ -4348,6 +5346,7 @@ fn group_leave_produces_send_request(mut app: App) {
             name: "Family".to_string(),
             members: vec![],
             member_uuids: vec![],
+            expiration_timer: None,
         },
     );
 
@@ -4780,18 +5779,20 @@ fn action_menu_hint_roundtrips_through_char() {
 }
 
 #[rstest]
-fn unknown_sender_with_source_name_creates_accepted_conversation(mut app: App) {
-    // Regression for #421 review: a first message from an unknown sender
-    // whose envelope includes source_name should auto-accept the
-    // conversation, because remember_contact_name inserts the name into
-    // contact_names before the message-request check runs.
+fn unknown_sender_with_source_name_is_still_a_message_request(mut app: App) {
+    // #887: signal-cli fills `sourceName` with a stranger's profile name
+    // once it has their profile key (ManagerImpl.getContactOrProfileName),
+    // and every first message carries that key. A name in the envelope is
+    // not a contact: the conversation stays a request, named after them.
     let mut msg = msg_from("+1");
-    msg.source_name = Some("Alice".to_string());
+    msg.source_name = Some("Mallory".to_string());
     app.handle_signal_event(SignalEvent::MessageReceived(msg));
-    assert!(
-        app.store.conversations["+1"].accepted,
-        "sender announced their name in the envelope — conversation should not be a message request"
-    );
+    let conv = &app.store.conversations["+1"];
+    assert!(!conv.accepted, "a sourceName must not accept the request");
+    assert_eq!(conv.name, "Mallory", "the request shows the profile name");
+    assert_eq!(conv.messages[0].sender, "Mallory");
+    assert!(!app.store.contact_names.contains_key("+1"));
+    assert_eq!(app.store.person_name("+1"), Some("Mallory"));
 }
 
 #[rstest]
@@ -4852,7 +5853,7 @@ fn delete_key_removes_conversation(mut app: App) {
     app.store.has_more_messages.insert("+1".to_string());
     app.muted_conversations
         .insert("+1".to_string(), MuteState::Permanent);
-    app.blocked_conversations.insert("+1".to_string());
+    app.blocked.conversations.insert("+1".to_string());
     app.open_overlay(OverlayKind::MessageRequest);
 
     let req = app.handle_message_request_key(KeyCode::Char('d'));
@@ -4862,7 +5863,7 @@ fn delete_key_removes_conversation(mut app: App) {
     assert!(!app.store.last_read_index.contains_key("+1"));
     assert!(!app.store.has_more_messages.contains("+1"));
     assert!(!app.muted_conversations.contains_key("+1"));
-    assert!(!app.blocked_conversations.contains("+1"));
+    assert!(!app.blocked.conversations.contains("+1"));
     assert!(app.active_conversation.is_none());
     assert!(!app.is_overlay(OverlayKind::MessageRequest));
     assert!(matches!(
@@ -5064,7 +6065,7 @@ fn bell_skipped_for_blocked_conversation(mut app: App) {
     if let Some(conv) = app.store.conversations.get_mut("+1") {
         conv.accepted = true;
     }
-    app.blocked_conversations.insert("+1".to_string());
+    app.blocked.conversations.insert("+1".to_string());
     app.handle_signal_event(SignalEvent::MessageReceived(msg_from("+1")));
     assert!(!app.notifications.pending_bell);
 }
@@ -5085,7 +6086,7 @@ fn read_receipts_not_sent_for_blocked(mut app: App) {
     if let Some(conv) = app.store.conversations.get_mut("+1") {
         conv.accepted = true;
     }
-    app.blocked_conversations.insert("+1".to_string());
+    app.blocked.conversations.insert("+1".to_string());
     app.handle_signal_event(SignalEvent::MessageReceived(msg_from("+1")));
     app.queue_read_receipts_for_conv("+1", 0);
     assert!(app.pending.read_receipts.is_empty());
@@ -5100,7 +6101,7 @@ fn block_adds_to_set_and_returns_send_request(mut app: App) {
     app.active_conversation = Some("+1".to_string());
     app.input.buffer = "/block".to_string();
     let req = app.handle_input();
-    assert!(app.blocked_conversations.contains("+1"));
+    assert!(app.blocked.conversations.contains("+1"));
     assert!(
         matches!(req, Some(SendRequest::Block { ref recipient, is_group }) if recipient == "+1" && !is_group)
     );
@@ -5112,14 +6113,92 @@ fn unblock_removes_from_set_and_returns_send_request(mut app: App) {
     app.store
         .get_or_create_conversation("+1", "Alice", false, &app.db);
     app.active_conversation = Some("+1".to_string());
-    app.blocked_conversations.insert("+1".to_string());
+    app.blocked.conversations.insert("+1".to_string());
     app.input.buffer = "/unblock".to_string();
     let req = app.handle_input();
-    assert!(!app.blocked_conversations.contains("+1"));
+    assert!(!app.blocked.conversations.contains("+1"));
     assert!(
         matches!(req, Some(SendRequest::Unblock { ref recipient, is_group }) if recipient == "+1" && !is_group)
     );
     assert!(app.status_message.contains("unblocked"));
+}
+
+/// Whether the DB has the conversation blocked (what a restart loads).
+fn db_blocked(app: &App, conv_id: &str) -> bool {
+    app.db.load_blocked().unwrap().contains(conv_id)
+}
+
+/// #643 U16: on a backend that cannot sync blocks (native), `/block` still
+/// blocks locally (set + DB) and still hands the request on, but the copy
+/// says the block stays on this device.
+#[rstest]
+fn block_without_block_sync_says_this_device_only(mut app: App) {
+    app.store
+        .get_or_create_conversation("+1", "Alice", false, &app.db);
+    app.active_conversation = Some("+1".to_string());
+    app.blocked.sync_gated = true;
+
+    app.input.buffer = "/block".to_string();
+    let req = app.handle_input();
+
+    assert!(
+        app.blocked.conversations.contains("+1"),
+        "local block applies"
+    );
+    assert!(db_blocked(&app, "+1"), "and persists");
+    assert!(
+        matches!(req, Some(SendRequest::Block { ref recipient, is_group: false }) if recipient == "+1")
+    );
+    assert_eq!(
+        app.status_message,
+        "blocked Alice on this device only - the native engine can't sync blocks to your phone yet (#643)"
+    );
+}
+
+#[rstest]
+fn unblock_without_block_sync_says_this_device_only(mut app: App) {
+    app.store
+        .get_or_create_conversation("+1", "Alice", false, &app.db);
+    app.active_conversation = Some("+1".to_string());
+    app.blocked.conversations.insert("+1".to_string());
+    app.db.set_blocked("+1", true).unwrap();
+    app.blocked.sync_gated = true;
+
+    app.input.buffer = "/unblock".to_string();
+    let req = app.handle_input();
+
+    assert!(!app.blocked.conversations.contains("+1"));
+    assert!(!db_blocked(&app, "+1"));
+    assert!(
+        matches!(req, Some(SendRequest::Unblock { ref recipient, is_group: false }) if recipient == "+1")
+    );
+    assert_eq!(
+        app.status_message,
+        "unblocked Alice on this device only - the native engine can't sync blocks to your phone yet (#643)"
+    );
+}
+
+/// signal-cli (block sync supported): the copy is unchanged.
+#[rstest]
+#[case("/block", false, "blocked Alice")]
+#[case("/unblock", true, "unblocked Alice")]
+fn block_with_block_sync_keeps_the_plain_copy(
+    mut app: App,
+    #[case] cmd: &str,
+    #[case] pre_blocked: bool,
+    #[case] expected: &str,
+) {
+    app.store
+        .get_or_create_conversation("+1", "Alice", false, &app.db);
+    app.active_conversation = Some("+1".to_string());
+    if pre_blocked {
+        app.blocked.conversations.insert("+1".to_string());
+    }
+    assert!(!app.blocked.sync_gated, "supported by default");
+
+    app.input.buffer = cmd.to_string();
+    assert!(app.handle_input().is_some());
+    assert_eq!(app.status_message, expected);
 }
 
 #[rstest]
@@ -5135,7 +6214,7 @@ fn block_unblock_already_in_state(
         .get_or_create_conversation("+1", "Alice", false, &app.db);
     app.active_conversation = Some("+1".to_string());
     if pre_blocked {
-        app.blocked_conversations.insert("+1".to_string());
+        app.blocked.conversations.insert("+1".to_string());
     }
     app.input.buffer = cmd.to_string();
     let req = app.handle_input();
@@ -5571,7 +6650,9 @@ fn typing_indicator_adds_and_removes(mut app: App) {
         group_id: None,
     });
     assert!(app.typing.indicators.contains_key("+1"));
-    assert_eq!(app.store.contact_names.get("+1").unwrap(), "Alice");
+    // Display-only: a name on a typing event is not a contact (#887).
+    assert_eq!(app.store.person_name("+1"), Some("Alice"));
+    assert!(!app.store.contact_names.contains_key("+1"));
 
     app.handle_signal_event(SignalEvent::TypingIndicator {
         sender: "+1".to_string(),
@@ -5863,6 +6944,7 @@ fn bell_for_group_respects_setting(mut app: App) {
         name: "Team".to_string(),
         members: vec![],
         member_uuids: vec![],
+        expiration_timer: None,
     }]));
     app.store
         .get_or_create_conversation("+other", "Other", false, &app.db);
@@ -6169,29 +7251,6 @@ fn is_stale_filters_correctly() {
 }
 
 #[test]
-fn extract_file_uri_from_image_body() {
-    let body = "[image: photo.jpg](file:///home/user/photo.jpg)";
-    assert_eq!(
-        extract_file_uri(body),
-        Some("file:///home/user/photo.jpg".to_string())
-    );
-}
-
-#[test]
-fn extract_file_uri_from_attachment_body() {
-    let body = "[attachment: doc.pdf](file:///home/user/doc.pdf)";
-    assert_eq!(
-        extract_file_uri(body),
-        Some("file:///home/user/doc.pdf".to_string())
-    );
-}
-
-#[test]
-fn extract_file_uri_none_for_plain_text() {
-    assert_eq!(extract_file_uri("hello world"), None);
-}
-
-#[test]
 fn classify_file_open_allows_safe_type_in_download_dir() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("photo.jpg");
@@ -6405,12 +7464,24 @@ fn push_outgoing(app: &mut App, conv_id: &str, body: &str, status: MessageStatus
     app.store
         .get_or_create_conversation(conv_id, "Alice", false, &app.db);
     app.active_conversation = Some(conv_id.to_string());
+    app.db
+        .insert_message(
+            conv_id,
+            "you",
+            "2025-01-01T00:00:00Z",
+            body,
+            false,
+            Some(status),
+            ts,
+        )
+        .unwrap();
     let conv = app.store.conversations.get_mut(conv_id).unwrap();
     conv.messages.push(DisplayMessage {
         sender: "you".to_string(),
         timestamp: chrono::Utc::now(),
         body: body.to_string(),
         is_system: false,
+        is_attachment: false,
         image_lines: None,
         image_path: None,
         status: Some(status),
@@ -6457,18 +7528,6 @@ fn action_menu_shows_resend_only_for_failed(mut app: App) {
 #[rstest]
 fn resend_failed_message_flips_status_and_keeps_timestamp(mut app: App) {
     let ts = 1700000000000_i64;
-    app.db.upsert_conversation("+1", "Alice", false).unwrap();
-    app.db
-        .insert_message(
-            "+1",
-            "you",
-            "2025-01-01T00:00:00Z",
-            "hello",
-            false,
-            Some(MessageStatus::Failed),
-            ts,
-        )
-        .unwrap();
     push_outgoing(&mut app, "+1", "hello", MessageStatus::Failed, ts);
 
     let req = app
@@ -6539,14 +7598,108 @@ fn resend_refuses_missing_attachment_with_no_caption(mut app: App) {
     let body = "[attachment: gone.pdf]";
     push_outgoing(&mut app, "+1", body, MessageStatus::Failed, 7);
     app.db
-        .record_outgoing_attachment("+1", 7, "/tmp/siggy-does-not-exist-812.pdf")
+        .record_outgoing_attachment("+1", 7, "/tmp/siggy-does-not-exist-812/gone.pdf")
         .unwrap();
     assert!(app.execute_action_by_hint(ActionMenuHint::Resend).is_none());
     assert_eq!(
         app.store.conversations["+1"].messages[0].status,
         Some(MessageStatus::Failed)
     );
-    assert!(app.status_message.contains("missing"));
+    assert!(app.status_message.contains("the file is gone"));
+}
+
+/// A label without a recorded file is from before siggy recorded them. It
+/// must not go out as text.
+#[rstest]
+fn resend_refuses_an_attachment_it_has_no_record_of(mut app: App) {
+    push_outgoing(
+        &mut app,
+        "+1",
+        "[image: old.png] look",
+        MessageStatus::Failed,
+        8,
+    );
+    assert!(app.execute_action_by_hint(ActionMenuHint::Resend).is_none());
+    assert_eq!(
+        app.store.conversations["+1"].messages[0].status,
+        Some(MessageStatus::Failed)
+    );
+    assert!(app.status_message.contains("attach the file again"));
+}
+
+/// Whatever was sent first is what a resend sends, also after a restart.
+#[rstest]
+#[case::plain("hello", false, &[])]
+#[case::styled("so *very* good", false, &[])]
+#[case::mention("hi @Bob, _look_ here", false, &[("Bob", "u-bob")])]
+#[case::file("", true, &[])]
+#[case::file_and_caption("the *new* one", true, &[])]
+#[case::everything("👋 @Bob *see* @Eve ||this||", true, &[("Bob", "u-bob"), ("Eve", "u-eve")])]
+fn a_resend_is_the_same_as_the_first_send(
+    mut app: App,
+    #[case] text: &str,
+    #[case] file: bool,
+    #[case] picks: &[(&str, &str)],
+    #[values(false, true)] restarted: bool,
+) {
+    app.store
+        .get_or_create_conversation("+1", "Alice", false, &app.db);
+    app.active_conversation = Some("+1".to_string());
+    // Its name holds what ends a label.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a [1] b.png");
+    std::fs::write(&path, "x").unwrap();
+    app.pending_attachment = file.then(|| path.clone());
+    for (name, uuid) in picks {
+        app.store
+            .uuid_to_name
+            .insert(uuid.to_string(), name.to_string());
+        app.autocomplete
+            .pending_mentions
+            .push((name.to_string(), Some(uuid.to_string())));
+    }
+    app.input.buffer = text.to_string();
+    app.input.cursor = text.len();
+    let first = app.handle_input().expect("sent");
+    let SendRequest::Message { local_ts_ms, .. } = &first else {
+        panic!("expected Message");
+    };
+    crate::handlers::signal::mark_send_failed(&mut app, "+1", *local_ts_ms);
+    if restarted {
+        app.load_from_db().unwrap();
+        app.active_conversation = Some("+1".to_string());
+    }
+    let again = app
+        .execute_action_by_hint(ActionMenuHint::Resend)
+        .expect("resent");
+    assert_eq!(format!("{again:?}"), format!("{first:?}"));
+    assert_eq!(app.store.conversations["+1"].messages.len(), 1);
+    assert!(
+        app.execute_action_by_hint(ActionMenuHint::Resend).is_none(),
+        "not twice"
+    );
+}
+
+/// It moves to when it was really sent, also after a restart.
+#[rstest]
+fn a_resent_message_shows_when_it_was_sent(mut app: App) {
+    let sent = 1_700_000_000_000;
+    push_outgoing(&mut app, "+1", "late", MessageStatus::Failed, 1000);
+    app.execute_action_by_hint(ActionMenuHint::Resend).unwrap();
+    let token = SendToken::new("rpc-9");
+    app.pending
+        .sends
+        .insert(token.clone(), ("+1".to_string(), 1000));
+    app.handle_signal_event(SignalEvent::SendTimestamp {
+        token,
+        server_ts: sent,
+    });
+    let shown = &app.store.conversations["+1"].messages[0];
+    let stored = &app.db.load_messages_page("+1", 10, 0).unwrap()[0];
+    for message in [shown, stored] {
+        assert_eq!(message.timestamp.timestamp_millis(), sent);
+        assert_eq!(message.status, Some(MessageStatus::Sent));
+    }
 }
 
 // --- SyncState tests ---
@@ -6773,6 +7926,42 @@ fn end_sync_respects_user_scroll(mut app: App) {
     assert_eq!(app.scroll.offset, 15);
 }
 
+/// #918: a sync that ends while signal-cli is being restarted keeps the
+/// notice that says so.
+#[rstest]
+fn end_sync_keeps_the_reconnect_notice(mut app: App) {
+    let notice = "signal-cli stopped; retrying in 8s (4/6)";
+    app.sync.active = true;
+    app.connected = false;
+    app.connection_error = Some("signal-cli: no network".to_string());
+    app.status_message = notice.to_string();
+    app.end_sync();
+    assert!(!app.sync.active);
+    assert_eq!(app.status_message, notice);
+}
+
+/// The end of the sync only speaks up if siggy is offline and nothing else
+/// is on screen: what failed during the sync stays (#916, #918).
+#[rstest]
+#[case::failure(true, "Reaction not sent: no", "Reaction not sent: no")]
+#[case::failure_offline(false, "Reaction not sent: no", "Reaction not sent: no")]
+#[case::connected(true, "connected | Alice", "connected | Alice")]
+#[case::offline(false, "connected | Alice", "disconnected")]
+#[case::never_connected(false, "connecting...", "disconnected")]
+#[case::offline_and_silent(false, "", "disconnected")]
+fn end_sync_replaces_no_notice(
+    mut app: App,
+    #[case] connected: bool,
+    #[case] before: &str,
+    #[case] after: &str,
+) {
+    app.sync.active = true;
+    app.connected = connected;
+    app.status_message = before.to_string();
+    app.end_sync();
+    assert_eq!(app.status_message, after);
+}
+
 #[rstest]
 fn end_sync_no_bell_when_no_suppressed(mut app: App) {
     app.sync.active = true;
@@ -6833,6 +8022,8 @@ fn edit_received_updates_body_and_marks_edited(mut app: App) {
         sender_name: Some("Alice".to_string()),
         target_timestamp: ts,
         new_body: "edited body".to_string(),
+        mentions: vec![],
+        text_styles: vec![],
         new_timestamp: ts + 1,
         is_outgoing: false,
     });
@@ -6890,6 +8081,8 @@ fn edit_from_non_author_is_rejected(mut app: App) {
         sender_name: Some("Mallory".to_string()),
         target_timestamp: ts,
         new_body: "forged".to_string(),
+        mentions: vec![],
+        text_styles: vec![],
         new_timestamp: ts + 1,
         is_outgoing: false,
     });
@@ -6939,6 +8132,8 @@ fn edit_targeting_outgoing_message_from_contact_is_rejected(mut app: App) {
         sender_name: Some("Alice".to_string()),
         target_timestamp: ts,
         new_body: "you said this, honest".to_string(),
+        mentions: vec![],
+        text_styles: vec![],
         new_timestamp: ts + 1,
         is_outgoing: false,
     });
@@ -6971,6 +8166,8 @@ fn own_sync_edit_of_outgoing_message_applies(mut app: App) {
         sender_name: None,
         target_timestamp: ts,
         new_body: "my message, fixed".to_string(),
+        mentions: vec![],
+        text_styles: vec![],
         new_timestamp: ts + 1,
         is_outgoing: true,
     });
@@ -6979,6 +8176,273 @@ fn own_sync_edit_of_outgoing_message_applies(mut app: App) {
     let idx = conv.find_msg_idx(ts).expect("message present");
     assert_eq!(conv.messages[idx].body, "my message, fixed");
     assert!(conv.messages[idx].is_edited);
+}
+
+// --- #862: the author check matches ids, never display names ---
+//
+// Display names are user-chosen and not unique: a group member named like
+// the author must not be able to edit or delete the author's message.
+
+const GROUP_862: &str = "group862";
+const AUTHOR_862: &str = "+15550000001";
+const IMPOSTOR_862: &str = "+15550000002";
+const AUTHOR_UUID_862: &str = "aaaaaaaa-bbbb-4ccc-8ddd-000000000001";
+
+/// Two contacts who share the display name "Alice"; the first posts
+/// "original" in a group at `ts`.
+fn seed_same_name_group(app: &mut App, ts: i64) {
+    app.handle_signal_event(SignalEvent::ContactList(vec![
+        Contact {
+            number: Some(AUTHOR_862.to_string()),
+            name: Some("Alice".to_string()),
+            uuid: None,
+            username: None,
+        },
+        Contact {
+            number: Some(IMPOSTOR_862.to_string()),
+            name: Some("Alice".to_string()),
+            uuid: None,
+            username: None,
+        },
+    ]));
+    let mut m = make_msg_with_ts(AUTHOR_862, Some("original"), Some(GROUP_862), false, ts);
+    m.source_name = Some("Alice".to_string());
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+}
+
+fn edit_862(app: &mut App, conv_id: &str, sender: &str, ts: i64, body: &str) {
+    app.handle_signal_event(SignalEvent::EditReceived {
+        conv_id: conv_id.to_string(),
+        sender: sender.to_string(),
+        sender_name: Some("Alice".to_string()),
+        target_timestamp: ts,
+        new_body: body.to_string(),
+        mentions: vec![],
+        text_styles: vec![],
+        new_timestamp: ts + 1,
+        is_outgoing: false,
+    });
+}
+
+fn delete_862(app: &mut App, conv_id: &str, sender: &str, ts: i64) {
+    app.handle_signal_event(SignalEvent::RemoteDeleteReceived {
+        conv_id: conv_id.to_string(),
+        sender: sender.to_string(),
+        target_timestamp: ts,
+    });
+}
+
+/// The in-memory message at `ts` in `conv_id`.
+fn msg_862<'a>(app: &'a App, conv_id: &str, ts: i64) -> &'a DisplayMessage {
+    let conv = &app.store.conversations[conv_id];
+    &conv.messages[conv.find_msg_idx(ts).expect("message present")]
+}
+
+/// The stored body of the message at `ts` in `conv_id`.
+fn db_body_862(app: &App, conv_id: &str, ts: i64) -> String {
+    app.db
+        .load_messages_page(conv_id, 50, 0)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.timestamp_ms == ts)
+        .expect("row present")
+        .body
+}
+
+#[rstest]
+fn same_name_impostor_edit_is_rejected(mut app: App) {
+    let ts = 1_700_000_000_000;
+    seed_same_name_group(&mut app, ts);
+
+    edit_862(&mut app, GROUP_862, IMPOSTOR_862, ts, "forged");
+
+    let m = msg_862(&app, GROUP_862, ts);
+    assert_eq!(m.body, "original");
+    assert!(!m.is_edited);
+    assert_eq!(db_body_862(&app, GROUP_862, ts), "original");
+}
+
+#[rstest]
+fn same_name_impostor_remote_delete_is_rejected(mut app: App) {
+    let ts = 1_700_000_000_000;
+    seed_same_name_group(&mut app, ts);
+
+    delete_862(&mut app, GROUP_862, IMPOSTOR_862, ts);
+
+    let m = msg_862(&app, GROUP_862, ts);
+    assert!(!m.is_deleted);
+    assert_eq!(m.body, "original");
+    assert_eq!(db_body_862(&app, GROUP_862, ts), "original");
+}
+
+#[rstest]
+fn real_author_edit_and_delete_apply_beside_same_name_contact(mut app: App) {
+    let ts = 1_700_000_000_000;
+    seed_same_name_group(&mut app, ts);
+    let mut later = make_msg_with_ts(AUTHOR_862, Some("second"), Some(GROUP_862), false, ts + 10);
+    later.source_name = Some("Alice".to_string());
+    app.handle_signal_event(SignalEvent::MessageReceived(later));
+
+    edit_862(&mut app, GROUP_862, AUTHOR_862, ts, "fixed");
+    delete_862(&mut app, GROUP_862, AUTHOR_862, ts + 10);
+
+    let edited = msg_862(&app, GROUP_862, ts);
+    assert_eq!(edited.body, "fixed");
+    assert!(edited.is_edited);
+    assert!(msg_862(&app, GROUP_862, ts + 10).is_deleted);
+}
+
+#[rstest]
+fn author_keyed_by_uuid_then_number_may_mutate_after_rekey(mut app: App) {
+    // Both engines key a peer by E.164 once the number is known, else by
+    // ACI uuid. A 1:1 message that arrives before contact sync is stored
+    // with sender_id = uuid; the sync re-keys the conversation to the
+    // number but leaves sender_id alone, and later edits arrive keyed by
+    // the number. The contact list's number<->uuid pairing proves it's
+    // the same account.
+    let ts = 1_700_000_000_000;
+    let mut m = make_msg_with_ts(AUTHOR_UUID_862, Some("original"), None, false, ts);
+    m.source_name = Some("Alice".to_string());
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+    let mut m = make_msg_with_ts(AUTHOR_UUID_862, Some("second"), None, false, ts + 10);
+    m.source_name = Some("Alice".to_string());
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+    app.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some(AUTHOR_862.to_string()),
+        name: Some("Alice".to_string()),
+        uuid: Some(AUTHOR_UUID_862.to_string()),
+        username: None,
+    }]));
+    assert_eq!(msg_862(&app, AUTHOR_862, ts).sender_id, AUTHOR_UUID_862);
+
+    edit_862(&mut app, AUTHOR_862, AUTHOR_862, ts, "fixed");
+    delete_862(&mut app, AUTHOR_862, AUTHOR_862, ts + 10);
+
+    let edited = msg_862(&app, AUTHOR_862, ts);
+    assert_eq!(edited.body, "fixed");
+    assert!(edited.is_edited);
+    assert!(msg_862(&app, AUTHOR_862, ts + 10).is_deleted);
+}
+
+#[rstest]
+fn author_keyed_by_number_then_uuid_may_mutate(mut app: App) {
+    // The reverse: a message stored under the number, a later event keyed
+    // by the uuid (signal-cli without sourceNumber, native without the
+    // number in its store).
+    let ts = 1_700_000_000_000;
+    app.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some(AUTHOR_862.to_string()),
+        name: Some("Alice".to_string()),
+        uuid: Some(AUTHOR_UUID_862.to_string()),
+        username: None,
+    }]));
+    let mut m = make_msg_with_ts(AUTHOR_862, Some("original"), Some(GROUP_862), false, ts);
+    m.source_name = Some("Alice".to_string());
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+
+    edit_862(&mut app, GROUP_862, AUTHOR_UUID_862, ts, "fixed");
+
+    let edited = msg_862(&app, GROUP_862, ts);
+    assert_eq!(edited.body, "fixed");
+    assert!(edited.is_edited);
+}
+
+#[rstest]
+fn uuid_of_another_contact_may_not_mutate(mut app: App) {
+    // The number<->uuid pairing only bridges one account's two ids: the
+    // impostor's own uuid doesn't match the author's number.
+    let ts = 1_700_000_000_000;
+    seed_same_name_group(&mut app, ts);
+    let impostor_uuid = "aaaaaaaa-bbbb-4ccc-8ddd-000000000002";
+    app.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some(IMPOSTOR_862.to_string()),
+        name: Some("Alice".to_string()),
+        uuid: Some(impostor_uuid.to_string()),
+        username: None,
+    }]));
+
+    edit_862(&mut app, GROUP_862, impostor_uuid, ts, "forged");
+
+    assert_eq!(msg_862(&app, GROUP_862, ts).body, "original");
+}
+
+#[rstest]
+fn legacy_row_without_sender_id_keeps_display_name_match(mut app: App) {
+    // Rows written before the sender_id column (schema v6), and demo data,
+    // carry only the display name: the old name match still applies.
+    let ts = 1_700_000_000_000;
+    let conv_id = seed_conv_with_msg(&mut app, "+1", "original", ts);
+    app.store
+        .contact_names
+        .insert("+1".to_string(), "Alice".to_string());
+    app.store.conversations.get_mut(&conv_id).unwrap().messages[0]
+        .sender_id
+        .clear();
+
+    edit_862(&mut app, &conv_id, "+1", ts, "fixed");
+
+    let m = msg_862(&app, &conv_id, ts);
+    assert_eq!(m.body, "fixed");
+    assert!(m.is_edited);
+}
+
+/// Store an incoming group row at `ts` straight into the DB, with no
+/// in-memory copy: a message outside the loaded page.
+fn insert_db_only_862(app: &App, ts: i64, sender_id: &str) {
+    app.db
+        .upsert_conversation(GROUP_862, "Group", true)
+        .unwrap();
+    app.db
+        .insert_message_full(
+            GROUP_862,
+            "Alice",
+            "2023-11-14T22:13:20+00:00",
+            "original",
+            false,
+            None,
+            ts,
+            sender_id,
+            None,
+            None,
+            None,
+            0,
+            0,
+            0,
+            &[],
+            false,
+        )
+        .unwrap();
+}
+
+#[rstest]
+fn db_only_message_rejects_same_name_impostor(mut app: App) {
+    let ts = 1_700_000_000_000;
+    app.store
+        .contact_names
+        .insert(IMPOSTOR_862.to_string(), "Alice".to_string());
+    insert_db_only_862(&app, ts, AUTHOR_862);
+    assert!(!app.store.conversations.contains_key(GROUP_862));
+
+    edit_862(&mut app, GROUP_862, IMPOSTOR_862, ts, "forged");
+    assert_eq!(db_body_862(&app, GROUP_862, ts), "original");
+    delete_862(&mut app, GROUP_862, IMPOSTOR_862, ts);
+    assert_eq!(db_body_862(&app, GROUP_862, ts), "original");
+
+    // The real author still can.
+    edit_862(&mut app, GROUP_862, AUTHOR_862, ts, "fixed");
+    assert_eq!(db_body_862(&app, GROUP_862, ts), "fixed");
+}
+
+#[rstest]
+fn db_only_legacy_row_keeps_display_name_match(mut app: App) {
+    let ts = 1_700_000_000_000;
+    app.store
+        .contact_names
+        .insert(AUTHOR_862.to_string(), "Alice".to_string());
+    insert_db_only_862(&app, ts, "");
+
+    edit_862(&mut app, GROUP_862, AUTHOR_862, ts, "fixed");
+    assert_eq!(db_body_862(&app, GROUP_862, ts), "fixed");
 }
 
 #[rstest]
@@ -7057,104 +8521,21 @@ fn sample_poll() -> PollData {
     }
 }
 
-#[rstest]
-fn poll_created_attaches_to_existing_message(mut app: App) {
-    let ts = 1_700_000_010_000;
-    let conv_id = seed_conv_with_msg(&mut app, "+1", "vote!", ts);
-
+/// `source`'s [`sample_poll`] at `ts`, received. Returns the conversation.
+fn seed_poll(app: &mut App, source: &str, ts: i64) -> String {
+    let poll_data = sample_poll();
+    let body = poll_data.message_body();
     app.handle_signal_event(SignalEvent::PollCreated {
-        conv_id: conv_id.clone(),
-        timestamp: ts,
-        poll_data: sample_poll(),
+        message: make_msg_with_ts(source, Some(&body), None, false, ts),
+        poll_data,
     });
-
-    let conv = &app.store.conversations[&conv_id];
-    let idx = conv.find_msg_idx(ts).expect("message present");
-    let poll = conv.messages[idx]
-        .poll_data
-        .as_ref()
-        .expect("poll attached");
-    assert_eq!(poll.question, "tabs or spaces?");
-}
-
-#[rstest]
-fn poll_created_before_message_buffers_then_attaches_on_arrival(mut app: App) {
-    let ts = 1_700_000_011_000;
-    // Conversation must exist so the buffer-insert branch runs (the
-    // handle_poll_created code looks up conversations.get_mut).
-    seed_conv_with_msg(&mut app, "+1", "ignore", ts - 1000);
-
-    app.handle_signal_event(SignalEvent::PollCreated {
-        conv_id: "+1".to_string(),
-        timestamp: ts,
-        poll_data: sample_poll(),
-    });
-
-    // The poll arrived before the message that carries it. The poll should
-    // be parked in pending_polls until the message lands.
-    assert!(
-        app.poll_vote
-            .pending_polls
-            .contains_key(&("+1".to_string(), ts))
-    );
-
-    // Now the message arrives via the normal MessageReceived path.
-    let m = make_msg_with_ts("+1", Some("vote!"), None, false, ts);
-    app.handle_signal_event(SignalEvent::MessageReceived(m));
-
-    let conv = &app.store.conversations["+1"];
-    let idx = conv.find_msg_idx(ts).expect("message present");
-    let poll = conv.messages[idx]
-        .poll_data
-        .as_ref()
-        .expect("poll attached on arrival");
-    assert_eq!(poll.question, "tabs or spaces?");
-    assert!(
-        !app.poll_vote
-            .pending_polls
-            .contains_key(&("+1".to_string(), ts))
-    );
-}
-
-// #485: the buffer-insert used to sit inside the conversation lookup,
-// so a poll event arriving before its conversation even existed
-// (first-ever contact, poll event ordered before its companion
-// message) was dropped and the poll rendered as bare text until
-// restart.
-#[rstest]
-fn poll_created_before_conversation_exists_still_buffers(mut app: App) {
-    let ts = 1_700_000_013_000;
-    app.handle_signal_event(SignalEvent::PollCreated {
-        conv_id: "+brandnew".to_string(),
-        timestamp: ts,
-        poll_data: sample_poll(),
-    });
-    assert!(
-        app.poll_vote
-            .pending_polls
-            .contains_key(&("+brandnew".to_string(), ts))
-    );
-
-    let m = make_msg_with_ts("+brandnew", Some("vote!"), None, false, ts);
-    app.handle_signal_event(SignalEvent::MessageReceived(m));
-
-    let conv = &app.store.conversations["+brandnew"];
-    let idx = conv.find_msg_idx(ts).expect("message present");
-    assert!(
-        conv.messages[idx].poll_data.is_some(),
-        "poll must attach when the conversation and message arrive"
-    );
+    source.to_string()
 }
 
 #[rstest]
 fn poll_vote_received_upserts_vote(mut app: App) {
     let ts = 1_700_000_012_000;
-    let conv_id = seed_conv_with_msg(&mut app, "+1", "vote!", ts);
-    app.handle_signal_event(SignalEvent::PollCreated {
-        conv_id: conv_id.clone(),
-        timestamp: ts,
-        poll_data: sample_poll(),
-    });
+    let conv_id = seed_poll(&mut app, "+1", ts);
 
     app.handle_signal_event(SignalEvent::PollVoteReceived {
         conv_id: conv_id.clone(),
@@ -7190,15 +8571,11 @@ fn poll_vote_received_upserts_vote(mut app: App) {
 #[rstest]
 fn poll_terminated_marks_closed(mut app: App) {
     let ts = 1_700_000_013_000;
-    let conv_id = seed_conv_with_msg(&mut app, "+1", "vote!", ts);
-    app.handle_signal_event(SignalEvent::PollCreated {
-        conv_id: conv_id.clone(),
-        timestamp: ts,
-        poll_data: sample_poll(),
-    });
+    let conv_id = seed_poll(&mut app, "+1", ts);
 
     app.handle_signal_event(SignalEvent::PollTerminated {
         conv_id: conv_id.clone(),
+        sender: "+1".to_string(),
         target_timestamp: ts,
     });
 
@@ -7251,6 +8628,8 @@ fn expiration_timer_changed_updates_conv_and_inserts_system_message(mut app: App
     let later = chrono::DateTime::from_timestamp_millis(ts + 1000).unwrap();
     app.handle_signal_event(SignalEvent::ExpirationTimerChanged {
         conv_id: conv_id.clone(),
+        is_group: false,
+        is_outgoing: false,
         seconds: 300,
         body: "Alice set the timer to 5 minutes".to_string(),
         timestamp: later,
@@ -7263,6 +8642,93 @@ fn expiration_timer_changed_updates_conv_and_inserts_system_message(mut app: App
     let last = conv.messages.last().unwrap();
     assert!(last.is_system);
     assert!(last.body.contains("5 minutes"));
+}
+
+/// The conversation's timer as the DB has it (what a restart would load).
+fn db_expiration_timer(app: &App, conv_id: &str) -> Option<i64> {
+    app.db
+        .load_conversations(0)
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == conv_id)
+        .map(|c| c.expiration_timer)
+}
+
+/// A group with a 5-minute timer already running, active in the composer.
+fn group_with_timer(app: &mut App) {
+    app.store
+        .get_or_create_conversation("g1", "Family", true, &app.db);
+    app.store
+        .conversations
+        .get_mut("g1")
+        .unwrap()
+        .expiration_timer = 300;
+    app.db.update_expiration_timer("g1", 300).unwrap();
+    app.active_conversation = Some("g1".to_string());
+}
+
+/// #643 U16: a group's timer needs a GroupChange (group admin), which the
+/// native engine cannot send. The gate answers BEFORE the local write, so
+/// the timer never claims something that did not happen.
+#[rstest]
+fn group_disappearing_timer_is_gated_without_group_admin(mut app: App) {
+    group_with_timer(&mut app);
+    app.group_menu.admin_gated = true;
+
+    app.input.buffer = "/disappearing 1h".to_string();
+    let req = app.handle_input();
+
+    assert!(req.is_none(), "no wire request");
+    assert_eq!(
+        app.status_message,
+        "group disappearing timer: not supported by the native engine yet (#643)"
+    );
+    assert_eq!(app.store.conversations["g1"].expiration_timer, 300);
+    assert_eq!(db_expiration_timer(&app, "g1"), Some(300), "DB untouched");
+}
+
+/// signal-cli (group admin supported): the request goes out, and the timer
+/// here waits for it to work (#916).
+#[rstest]
+fn group_disappearing_timer_with_group_admin_waits_for_the_answer(mut app: App) {
+    group_with_timer(&mut app);
+    app.group_menu.admin_gated = false;
+
+    app.input.buffer = "/disappearing 1h".to_string();
+    let req = app.handle_input();
+
+    assert!(
+        matches!(
+            req,
+            Some(SendRequest::UpdateExpiration { ref conv_id, is_group: true, seconds: 3600 })
+                if conv_id == "g1"
+        ),
+        "group timer request goes out as before"
+    );
+    assert_eq!(app.store.conversations["g1"].expiration_timer, 300);
+    assert_eq!(db_expiration_timer(&app, "g1"), Some(300));
+}
+
+/// The gate is group-only: a 1:1 timer on the native engine still goes out.
+#[rstest]
+fn one_to_one_disappearing_timer_is_not_gated(mut app: App) {
+    app.store
+        .get_or_create_conversation("+1", "Alice", false, &app.db);
+    app.active_conversation = Some("+1".to_string());
+    app.group_menu.admin_gated = true;
+
+    app.input.buffer = "/disappearing off".to_string();
+    let req = app.handle_input();
+
+    assert!(
+        matches!(
+            req,
+            Some(SendRequest::UpdateExpiration { ref conv_id, is_group: false, seconds: 0 })
+                if conv_id == "+1"
+        ),
+        "1:1 timer request goes out"
+    );
+    assert_eq!(db_expiration_timer(&app, "+1"), Some(0));
 }
 
 #[rstest]
@@ -7591,6 +9057,34 @@ fn conversation_ids_key_db_rows_by_e164_uuid_and_base64(mut app: App) {
 /// App backed by a file DB (unlike the in-memory `app()` fixture) so a test
 /// can reopen the same file and assert what a fresh process would load.
 /// Returns the app plus the DB path for reloading.
+/// An edit of the message at `ts` in `conv_id`, set without the edit key:
+/// it starts from no text, so every shortcode the composer holds converts.
+fn edit_target(ts: i64, conv_id: &str) -> Option<crate::app::EditTarget> {
+    Some(crate::app::EditTarget {
+        timestamp_ms: ts,
+        conv_id: conv_id.to_string(),
+        original: String::new(),
+    })
+}
+
+fn reply_target(ts: i64, conv_id: &str) -> Option<(String, String, MessageTarget)> {
+    let target = MessageTarget {
+        conv_id: conv_id.to_string(),
+        author: RowAuthor::Ids(vec![conv_id.to_string()]),
+        timestamp_ms: ts,
+        row: 0,
+        was_deleted: false,
+    };
+    Some((conv_id.to_string(), "hi".to_string(), target))
+}
+
+/// The (timestamp, conversation) an edit in progress targets.
+fn edit_key(app: &App) -> Option<(i64, &str)> {
+    app.editing_message
+        .as_ref()
+        .map(|e| (e.timestamp_ms, e.conv_id.as_str()))
+}
+
 fn app_with_file_db() -> (App, std::path::PathBuf) {
     let dir = crate::test_support::test_tempdir();
     let db_path = dir.join("siggy-test.db");
@@ -7778,6 +9272,869 @@ fn read_marker_and_unread_count_survive_reload() {
     assert_eq!(fresh.store.conversations[conv_id].messages.len(), 2);
 }
 
+// --- #852: text styles survive a restart ---
+//
+// `style_ranges` are byte offsets into the stored (mention-resolved) body.
+// Each test compares the live row with what a fresh App loads from the same
+// file, through the production `load_from_db` path.
+
+/// A fresh App over the same DB file, loaded the way startup loads it.
+fn restart_852(db_path: &std::path::Path) -> App {
+    let config_path = db_path.parent().unwrap().join("config.toml");
+    let db = Database::open(db_path).expect("reopen file db");
+    let mut fresh = App::new("+10000000000".to_string(), db, &config_path);
+    fresh.load_from_db().unwrap();
+    fresh
+}
+
+/// The in-memory message at `ts` in `conv_id`.
+fn msg_852<'a>(app: &'a App, conv_id: &str, ts: i64) -> &'a DisplayMessage {
+    let conv = &app.store.conversations[conv_id];
+    &conv.messages[conv.find_msg_idx(ts).expect("message present")]
+}
+
+fn style(start: usize, length: usize, style: StyleType) -> TextStyle {
+    TextStyle {
+        start,
+        length,
+        style,
+    }
+}
+
+/// Receive a styled 1:1 message from +1 ("Alice") at `ts`.
+fn receive_styled_852(
+    app: &mut App,
+    ts: i64,
+    body: &str,
+    mentions: Vec<Mention>,
+    styles: Vec<TextStyle>,
+) {
+    let mut m = make_msg_with_ts("+1", Some(body), None, false, ts);
+    m.source_name = Some("Alice".to_string());
+    m.mentions = mentions;
+    m.text_styles = styles;
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+}
+
+#[test]
+fn styled_incoming_message_survives_reload() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    receive_styled_852(
+        &mut app,
+        ts,
+        "hello bold world",
+        vec![],
+        vec![
+            style(6, 4, StyleType::Bold),
+            style(11, 5, StyleType::Italic),
+        ],
+    );
+    let live = msg_852(&app, "+1", ts).style_ranges.clone();
+    assert_eq!(
+        live,
+        vec![(6, 10, StyleType::Bold), (11, 16, StyleType::Italic)]
+    );
+    drop(app);
+
+    let fresh = restart_852(&db_path);
+    assert_eq!(msg_852(&fresh, "+1", ts).style_ranges, live);
+}
+
+#[test]
+fn styled_incoming_with_mention_survives_reload() {
+    let (mut app, db_path) = app_with_file_db();
+    app.store
+        .uuid_to_name
+        .insert("uuid-bob".to_string(), "Bob".to_string());
+    let ts = 1_700_000_000_000;
+    // "\u{FFFC} is bold" resolves to "@Bob is bold"; the style sits after
+    // the mention, so its offset depends on the resolved name's length.
+    receive_styled_852(
+        &mut app,
+        ts,
+        "\u{FFFC} is bold",
+        vec![Mention {
+            start: 0,
+            length: 1,
+            uuid: "uuid-bob".to_string(),
+        }],
+        vec![style(5, 4, StyleType::Strikethrough)],
+    );
+    let live = msg_852(&app, "+1", ts).clone();
+    assert_eq!(live.body, "@Bob is bold");
+    assert_eq!(live.style_ranges, vec![(8, 12, StyleType::Strikethrough)]);
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    let reloaded = msg_852(&fresh, "+1", ts);
+    assert_eq!(reloaded.body, live.body);
+    assert_eq!(reloaded.style_ranges, live.style_ranges);
+
+    // The contact list arriving after startup resolves to the same name:
+    // body and styles stay as they were.
+    fresh.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some("+2".to_string()),
+        name: Some("Bob".to_string()),
+        uuid: Some("uuid-bob".to_string()),
+        username: None,
+    }]));
+    let after = msg_852(&fresh, "+1", ts);
+    assert_eq!(after.body, "@Bob is bold");
+    assert_eq!(after.style_ranges, live.style_ranges);
+}
+
+#[test]
+fn styled_incoming_after_emoji_and_accent_survives_reload() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    // "café 😀 bold": é is 2 bytes / 1 UTF-16 unit, 😀 is 4 bytes / 2 units.
+    // "bold" starts at UTF-16 offset 8, byte offset 11.
+    receive_styled_852(
+        &mut app,
+        ts,
+        "caf\u{e9} \u{1F600} bold",
+        vec![],
+        vec![style(8, 4, StyleType::Spoiler)],
+    );
+    let live = msg_852(&app, "+1", ts).style_ranges.clone();
+    assert_eq!(live, vec![(11, 15, StyleType::Spoiler)]);
+    drop(app);
+
+    let fresh = restart_852(&db_path);
+    assert_eq!(msg_852(&fresh, "+1", ts).style_ranges, live);
+}
+
+/// The message composed here at `ts` was sent, and the server kept its
+/// timestamp. Only then can it be edited (#915).
+fn sent_as_is(app: &mut App, conv_id: &str, ts: i64) {
+    let token = SendToken::new("composed");
+    let send = (conv_id.to_string(), ts);
+    app.pending.sends.insert(token.clone(), send);
+    app.handle_signal_event(SignalEvent::SendTimestamp {
+        token,
+        server_ts: ts,
+    });
+}
+
+/// Send `text` from the composer in a fresh 1:1 with "+1"; returns the
+/// message's timestamp.
+fn compose_852(app: &mut App, text: &str) -> i64 {
+    if !app.store.conversations.contains_key("+1") {
+        app.store
+            .get_or_create_conversation("+1", "Alice", false, &app.db);
+    }
+    app.active_conversation = Some("+1".to_string());
+    app.input.buffer = text.to_string();
+    app.input.cursor = app.input.buffer.len();
+    let request = app.handle_input().expect("send request built");
+    if let SendRequest::Message { local_ts_ms, .. } = request {
+        sent_as_is(app, "+1", local_ts_ms);
+    }
+    app.store.conversations["+1"]
+        .messages
+        .last()
+        .unwrap()
+        .timestamp_ms
+}
+
+#[test]
+fn outgoing_composer_styles_survive_reload() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = compose_852(&mut app, "*bold* and _it_");
+    let live = msg_852(&app, "+1", ts).style_ranges.clone();
+    assert_eq!(
+        live,
+        vec![(0, 4, StyleType::Bold), (9, 11, StyleType::Italic)]
+    );
+    drop(app);
+
+    let fresh = restart_852(&db_path);
+    assert_eq!(msg_852(&fresh, "+1", ts).body, "bold and it");
+    assert_eq!(msg_852(&fresh, "+1", ts).style_ranges, live);
+}
+
+#[test]
+fn composer_edit_replaces_styles_and_unstyled_edit_clears_them() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = compose_852(&mut app, "*bold* text");
+
+    // An edit with different markup replaces the ranges.
+    app.editing_message = edit_target(ts, "+1");
+    compose_852(&mut app, "plain _new_");
+    assert_eq!(
+        msg_852(&app, "+1", ts).style_ranges,
+        vec![(6, 9, StyleType::Italic)]
+    );
+    let fresh = restart_852(&db_path);
+    let reloaded = msg_852(&fresh, "+1", ts);
+    assert_eq!(reloaded.body, "plain new");
+    assert_eq!(reloaded.style_ranges, vec![(6, 9, StyleType::Italic)]);
+    drop(fresh);
+
+    // An edit without markup clears them.
+    app.editing_message = edit_target(ts, "+1");
+    compose_852(&mut app, "no styles now");
+    assert!(msg_852(&app, "+1", ts).style_ranges.is_empty());
+    drop(app);
+    let fresh = restart_852(&db_path);
+    let reloaded = msg_852(&fresh, "+1", ts);
+    assert_eq!(reloaded.body, "no styles now");
+    assert!(reloaded.style_ranges.is_empty());
+}
+
+#[test]
+fn incoming_edit_clears_styles() {
+    // An edit without styles leaves the new body unstyled: the old ranges
+    // must not be applied to it.
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    receive_styled_852(
+        &mut app,
+        ts,
+        "hello bold world",
+        vec![],
+        vec![style(6, 4, StyleType::Bold)],
+    );
+    app.handle_signal_event(SignalEvent::EditReceived {
+        conv_id: "+1".to_string(),
+        sender: "+1".to_string(),
+        sender_name: Some("Alice".to_string()),
+        target_timestamp: ts,
+        new_body: "日本語".to_string(),
+        mentions: vec![],
+        text_styles: vec![],
+        new_timestamp: ts + 1,
+        is_outgoing: false,
+    });
+    assert!(msg_852(&app, "+1", ts).style_ranges.is_empty());
+    drop(app);
+
+    let fresh = restart_852(&db_path);
+    let reloaded = msg_852(&fresh, "+1", ts);
+    assert_eq!(reloaded.body, "日本語");
+    assert!(reloaded.style_ranges.is_empty());
+}
+
+#[test]
+fn remote_delete_clears_styles() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    receive_styled_852(
+        &mut app,
+        ts,
+        "hello bold world",
+        vec![],
+        vec![style(6, 4, StyleType::Bold)],
+    );
+    app.handle_signal_event(SignalEvent::RemoteDeleteReceived {
+        conv_id: "+1".to_string(),
+        sender: "+1".to_string(),
+        target_timestamp: ts,
+    });
+    assert!(msg_852(&app, "+1", ts).style_ranges.is_empty());
+    drop(app);
+
+    let fresh = restart_852(&db_path);
+    let reloaded = msg_852(&fresh, "+1", ts);
+    assert_eq!(reloaded.body, "[deleted]");
+    assert!(reloaded.style_ranges.is_empty());
+    // The column itself is cleared (load-time validation alone would hide
+    // a stale range that happens to fit "[deleted]"): see
+    // db::tests::mark_message_deleted_clears_style_ranges.
+}
+
+#[test]
+fn scrollback_page_keeps_styles() {
+    let (mut app, db_path) = app_with_file_db();
+    let first_ts = 1_700_000_000_000;
+    // One page more than the initial load, so the oldest (styled) message
+    // only arrives through load_more_messages.
+    for i in 0..=App::PAGE_SIZE as i64 {
+        receive_styled_852(
+            &mut app,
+            first_ts + i,
+            "hello bold world",
+            vec![],
+            vec![style(6, 4, StyleType::Bold)],
+        );
+    }
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    assert!(
+        fresh.store.conversations["+1"]
+            .find_msg_idx(first_ts)
+            .is_none(),
+        "oldest message is beyond the first page"
+    );
+    fresh.active_conversation = Some("+1".to_string());
+    fresh.load_more_messages();
+    assert_eq!(
+        msg_852(&fresh, "+1", first_ts).style_ranges,
+        vec![(6, 10, StyleType::Bold)]
+    );
+}
+
+/// Receive "\u{FFFC} is bold" with the mention of `uuid` unresolved, so the
+/// body falls back to the truncated uuid; "bold" is struck through.
+fn receive_unresolved_mention_852(app: &mut App, ts: i64, uuid: &str) {
+    receive_styled_852(
+        app,
+        ts,
+        "\u{FFFC} is bold",
+        vec![Mention {
+            start: 0,
+            length: 1,
+            uuid: uuid.to_string(),
+        }],
+        vec![style(5, 4, StyleType::Strikethrough)],
+    );
+}
+
+fn resolve_bob_852(app: &mut App, uuid: &str) {
+    app.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some("+2".to_string()),
+        name: Some("Bob".to_string()),
+        uuid: Some(uuid.to_string()),
+        username: None,
+    }]));
+}
+
+const BOB_UUID_852: &str = "bbbbbbbb-1111-4222-8333-444444444444";
+
+#[rstest]
+fn mention_resolved_later_moves_styles_with_the_body(mut app: App) {
+    let ts = 1_700_000_000_000;
+    receive_unresolved_mention_852(&mut app, ts, BOB_UUID_852);
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, "@bbbbbbbb is bold");
+    assert_eq!(live.style_ranges, vec![(13, 17, StyleType::Strikethrough)]);
+
+    resolve_bob_852(&mut app, BOB_UUID_852);
+    let after = msg_852(&app, "+1", ts);
+    assert_eq!(after.body, "@Bob is bold");
+    assert_eq!(after.style_ranges, vec![(8, 12, StyleType::Strikethrough)]);
+}
+
+#[test]
+fn mention_resolved_after_reload_moves_styles_with_the_body() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    receive_unresolved_mention_852(&mut app, ts, BOB_UUID_852);
+    drop(app);
+
+    // After a restart the contact list fills the name in. The styles must
+    // follow the body exactly as they do live, and be stored that way.
+    let mut fresh = restart_852(&db_path);
+    resolve_bob_852(&mut fresh, BOB_UUID_852);
+    let after = msg_852(&fresh, "+1", ts);
+    assert_eq!(after.body, "@Bob is bold");
+    assert_eq!(after.style_ranges, vec![(8, 12, StyleType::Strikethrough)]);
+    drop(fresh);
+
+    let again = restart_852(&db_path);
+    let reloaded = msg_852(&again, "+1", ts);
+    assert_eq!(reloaded.body, "@Bob is bold");
+    assert_eq!(
+        reloaded.style_ranges,
+        vec![(8, 12, StyleType::Strikethrough)]
+    );
+}
+
+#[test]
+fn styles_between_two_resolved_mentions_follow_their_segments_after_reload() {
+    // Two adjacent full-name mentions: "<m1> and <m2> rock", with "and" bold
+    // and "rock" italic. Both mentions resolve to names containing spaces
+    // after a restart; each style must stay on its word.
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    let uuid_a = "aaaaaaaa-1111-4222-8333-444444444444";
+    receive_styled_852(
+        &mut app,
+        ts,
+        "\u{FFFC} and \u{FFFC} rock",
+        vec![
+            Mention {
+                start: 0,
+                length: 1,
+                uuid: uuid_a.to_string(),
+            },
+            Mention {
+                start: 6,
+                length: 1,
+                uuid: BOB_UUID_852.to_string(),
+            },
+        ],
+        vec![style(2, 3, StyleType::Bold), style(8, 4, StyleType::Italic)],
+    );
+    assert_eq!(msg_852(&app, "+1", ts).body, "@aaaaaaaa and @bbbbbbbb rock");
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    fresh.handle_signal_event(SignalEvent::ContactList(vec![
+        Contact {
+            number: Some("+3".to_string()),
+            name: Some("Ann and Al".to_string()),
+            uuid: Some(uuid_a.to_string()),
+            username: None,
+        },
+        Contact {
+            number: Some("+2".to_string()),
+            name: Some("Bob Jones".to_string()),
+            uuid: Some(BOB_UUID_852.to_string()),
+            username: None,
+        },
+    ]));
+    let after = msg_852(&fresh, "+1", ts);
+    assert_eq!(after.body, "@Ann and Al and @Bob Jones rock");
+    let words: Vec<&str> = after
+        .style_ranges
+        .iter()
+        .map(|&(s, e, _)| &after.body[s..e])
+        .collect();
+    assert_eq!(words, vec!["and", "rock"]);
+    assert_eq!(
+        after.style_ranges,
+        vec![(12, 15, StyleType::Bold), (27, 31, StyleType::Italic)]
+    );
+}
+
+// --- #866: body / mention / delete updates touch only their own rows ---
+//
+// One message is several rows sharing a timestamp (text + one per
+// attachment), and two group members can send in the same millisecond. A
+// body or mention update must land on the message's text row only, and a
+// delete on that message's rows only: never another row at that timestamp.
+
+const GROUP_866: &str = "group866";
+const ALICE_866: &str = "+15550000011";
+const BOB_866: &str = "+15550000012";
+const CAROL_UUID_866: &str = "cccccccc-1111-4222-8333-444444444444";
+
+fn image_866(name: &str) -> Attachment {
+    Attachment {
+        id: format!("att-{name}"),
+        content_type: "image/png".to_string(),
+        filename: Some(name.to_string()),
+        local_path: None,
+        created_by_siggy: false,
+    }
+}
+
+/// Receive a message from `source` at `ts`, in `group` or 1:1. With
+/// `mention`, the body's leading U+FFFC mentions that uuid.
+fn receive_866(
+    app: &mut App,
+    source: &str,
+    group: Option<&str>,
+    ts: i64,
+    body: Option<&str>,
+    mention: Option<&str>,
+    attachments: Vec<Attachment>,
+) {
+    let mut m = make_msg_with_ts(source, body, group, false, ts);
+    if let Some(uuid) = mention {
+        m.mentions = vec![Mention {
+            start: 0,
+            length: 1,
+            uuid: uuid.to_string(),
+        }];
+    }
+    m.attachments = attachments;
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+}
+
+fn name_carol_866(app: &mut App, name: &str) {
+    app.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some("+15550000013".to_string()),
+        name: Some(name.to_string()),
+        uuid: Some(CAROL_UUID_866.to_string()),
+        username: None,
+    }]));
+}
+
+/// `(sender_id, body, is_edited, is_deleted)` of every row at `ts`, in order.
+fn rows_866(msgs: &[DisplayMessage], ts: i64) -> Vec<(String, String, bool, bool)> {
+    msgs.iter()
+        .filter(|m| m.timestamp_ms == ts && !m.is_system)
+        .map(|m| {
+            (
+                m.sender_id.clone(),
+                m.body.clone(),
+                m.is_edited,
+                m.is_deleted,
+            )
+        })
+        .collect()
+}
+
+/// [`rows_866`] of a fresh load from the DB file, as after a restart.
+fn reloaded_rows_866(
+    db_path: &std::path::Path,
+    conv_id: &str,
+    ts: i64,
+) -> Vec<(String, String, bool, bool)> {
+    rows_866(&reload_messages(db_path, conv_id), ts)
+}
+
+/// A plain text message from `source` at `ts` in `GROUP_866`.
+fn group_text_866(app: &mut App, source: &str, ts: i64, text: &str) {
+    receive_866(app, source, Some(GROUP_866), ts, Some(text), None, vec![]);
+}
+
+fn row_866(sender: &str, body: &str, edited: bool, deleted: bool) -> (String, String, bool, bool) {
+    (sender.to_string(), body.to_string(), edited, deleted)
+}
+
+fn live_rows_866(app: &App, conv_id: &str, ts: i64) -> Vec<(String, String, bool, bool)> {
+    rows_866(&app.store.conversations[conv_id].messages, ts)
+}
+
+#[test]
+fn mention_rebuild_leaves_the_image_row_of_its_message_intact() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    receive_866(
+        &mut app,
+        ALICE_866,
+        None,
+        ts,
+        Some("\u{FFFC} look"),
+        Some(CAROL_UUID_866),
+        vec![image_866("pic.png")],
+    );
+    let expected = |name: &str| {
+        vec![
+            row_866(ALICE_866, &format!("@{name} look"), false, false),
+            row_866(ALICE_866, "[image: pic.png]", false, false),
+        ]
+    };
+    assert_eq!(live_rows_866(&app, ALICE_866, ts), expected("cccccccc"));
+
+    // Live: the contact list resolves the mention.
+    name_carol_866(&mut app, "Carol");
+    assert_eq!(live_rows_866(&app, ALICE_866, ts), expected("Carol"));
+    drop(app);
+    let reloaded = reload_messages(&db_path, ALICE_866);
+    assert_eq!(rows_866(&reloaded, ts), expected("Carol"));
+    let image = &reloaded[1];
+    assert_eq!(image.body_raw, None, "no raw body stored on the image row");
+    assert!(
+        image.mentions.is_empty(),
+        "no mentions stored on the image row"
+    );
+
+    // After a restart, a renamed contact re-resolves the mention again.
+    let mut fresh = restart_852(&db_path);
+    name_carol_866(&mut fresh, "Caroline");
+    assert_eq!(live_rows_866(&fresh, ALICE_866, ts), expected("Caroline"));
+    drop(fresh);
+    assert_eq!(
+        rows_866(&reload_messages(&db_path, ALICE_866), ts),
+        expected("Caroline")
+    );
+}
+
+#[test]
+fn edit_of_text_and_attachment_message_changes_only_the_text_row() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    receive_866(
+        &mut app,
+        ALICE_866,
+        None,
+        ts,
+        Some("original"),
+        None,
+        vec![image_866("pic.png")],
+    );
+
+    edit_862(&mut app, ALICE_866, ALICE_866, ts, "fixed");
+
+    let expected = vec![
+        row_866(ALICE_866, "fixed", true, false),
+        row_866(ALICE_866, "[image: pic.png]", false, false),
+    ];
+    assert_eq!(live_rows_866(&app, ALICE_866, ts), expected);
+    drop(app);
+    assert_eq!(reloaded_rows_866(&db_path, ALICE_866, ts), expected);
+}
+
+#[test]
+fn composer_edit_of_synced_text_and_attachment_message_changes_only_the_text_row() {
+    // Our own message sent from another device: the sync transcript stores
+    // it as a text row plus an attachment row, like an incoming one.
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    let mut m = make_msg_with_ts(&app.account.clone(), Some("mine"), None, true, ts);
+    m.destination = Some("+1".to_string());
+    m.attachments = vec![image_866("pic.png")];
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+    let me = app.account.clone();
+
+    app.editing_message = edit_target(ts, "+1");
+    compose_852(&mut app, "mine fixed");
+
+    let expected = vec![
+        row_866(&me, "mine fixed", true, false),
+        row_866(&me, "[image: pic.png]", false, false),
+    ];
+    assert_eq!(live_rows_866(&app, "+1", ts), expected);
+    drop(app);
+    assert_eq!(rows_866(&reload_messages(&db_path, "+1"), ts), expected);
+}
+
+#[test]
+fn remote_delete_tombstones_the_text_and_attachment_rows_of_its_message() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    receive_866(
+        &mut app,
+        ALICE_866,
+        None,
+        ts,
+        Some("original"),
+        None,
+        vec![image_866("pic.png")],
+    );
+
+    delete_862(&mut app, ALICE_866, ALICE_866, ts);
+
+    let expected = vec![
+        row_866(ALICE_866, "[deleted]", false, true),
+        row_866(ALICE_866, "[deleted]", false, true),
+    ];
+    assert_eq!(live_rows_866(&app, ALICE_866, ts), expected);
+    drop(app);
+    assert_eq!(reloaded_rows_866(&db_path, ALICE_866, ts), expected);
+}
+
+/// Alice then Bob post in `GROUP_866` in the same millisecond.
+fn same_ms_pair_866(app: &mut App, ts: i64) {
+    group_text_866(app, ALICE_866, ts, "from alice");
+    group_text_866(app, BOB_866, ts, "from bob");
+}
+
+#[test]
+fn same_ms_group_edit_changes_only_the_editors_message() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    same_ms_pair_866(&mut app, ts);
+
+    // Alice's message is not the last row at `ts`: her edit must still
+    // find it.
+    edit_862(&mut app, GROUP_866, ALICE_866, ts, "alice fixed");
+    let expected = vec![
+        row_866(ALICE_866, "alice fixed", true, false),
+        row_866(BOB_866, "from bob", false, false),
+    ];
+    assert_eq!(live_rows_866(&app, GROUP_866, ts), expected);
+    assert_eq!(reloaded_rows_866(&db_path, GROUP_866, ts), expected);
+
+    edit_862(&mut app, GROUP_866, BOB_866, ts, "bob fixed");
+    let expected = vec![
+        row_866(ALICE_866, "alice fixed", true, false),
+        row_866(BOB_866, "bob fixed", true, false),
+    ];
+    assert_eq!(live_rows_866(&app, GROUP_866, ts), expected);
+    drop(app);
+    assert_eq!(reloaded_rows_866(&db_path, GROUP_866, ts), expected);
+}
+
+#[test]
+fn same_ms_group_remote_delete_removes_only_the_deleters_message() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    receive_866(
+        &mut app,
+        ALICE_866,
+        Some(GROUP_866),
+        ts,
+        Some("from alice"),
+        None,
+        vec![image_866("a.png")],
+    );
+    receive_866(
+        &mut app,
+        BOB_866,
+        Some(GROUP_866),
+        ts,
+        Some("from bob"),
+        None,
+        vec![image_866("b.png")],
+    );
+
+    delete_862(&mut app, GROUP_866, BOB_866, ts);
+
+    let expected = vec![
+        row_866(ALICE_866, "from alice", false, false),
+        row_866(ALICE_866, "[image: a.png]", false, false),
+        row_866(BOB_866, "[deleted]", false, true),
+        row_866(BOB_866, "[deleted]", false, true),
+    ];
+    assert_eq!(live_rows_866(&app, GROUP_866, ts), expected);
+    drop(app);
+    assert_eq!(reloaded_rows_866(&db_path, GROUP_866, ts), expected);
+}
+
+#[test]
+fn same_ms_group_mention_updates_stay_on_their_own_message() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    for (source, text) in [(ALICE_866, "from alice"), (BOB_866, "from bob")] {
+        receive_866(
+            &mut app,
+            source,
+            Some(GROUP_866),
+            ts,
+            Some(&format!("\u{FFFC} {text}")),
+            Some(CAROL_UUID_866),
+            vec![],
+        );
+    }
+    let expected = |name: &str| {
+        vec![
+            row_866(ALICE_866, &format!("@{name} from alice"), false, false),
+            row_866(BOB_866, &format!("@{name} from bob"), false, false),
+        ]
+    };
+
+    name_carol_866(&mut app, "Carol");
+    assert_eq!(live_rows_866(&app, GROUP_866, ts), expected("Carol"));
+    drop(app);
+    assert_eq!(
+        rows_866(&reload_messages(&db_path, GROUP_866), ts),
+        expected("Carol")
+    );
+
+    // Each row re-resolves from its own stored raw body after a restart.
+    let mut fresh = restart_852(&db_path);
+    name_carol_866(&mut fresh, "Caroline");
+    assert_eq!(live_rows_866(&fresh, GROUP_866, ts), expected("Caroline"));
+    drop(fresh);
+    assert_eq!(
+        rows_866(&reload_messages(&db_path, GROUP_866), ts),
+        expected("Caroline")
+    );
+}
+
+#[test]
+fn local_delete_tombstones_only_the_focused_message() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    receive_866(
+        &mut app,
+        ALICE_866,
+        Some(GROUP_866),
+        ts,
+        Some("from alice"),
+        None,
+        vec![image_866("a.png")],
+    );
+    group_text_866(&mut app, BOB_866, ts, "from bob");
+    app.active_conversation = Some(GROUP_866.to_string());
+    let idx = app.store.conversations[GROUP_866]
+        .messages
+        .iter()
+        .position(|m| m.body == "from alice")
+        .unwrap();
+    app.scroll.focused_index = Some(idx);
+    app.open_overlay(OverlayKind::DeleteConfirm);
+
+    assert!(app.handle_delete_confirm_key(KeyCode::Char('l')).is_none());
+
+    let expected = vec![
+        row_866(ALICE_866, "[deleted]", false, true),
+        row_866(ALICE_866, "[deleted]", false, true),
+        row_866(BOB_866, "from bob", false, false),
+    ];
+    assert_eq!(live_rows_866(&app, GROUP_866, ts), expected);
+    drop(app);
+    assert_eq!(reloaded_rows_866(&db_path, GROUP_866, ts), expected);
+}
+
+#[test]
+fn deleted_message_with_a_mention_stays_deleted_when_the_mention_resolves() {
+    // A tombstone drops the raw body and mentions with the text, so a later
+    // contact list has nothing to re-resolve back into the deleted row.
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    receive_866(
+        &mut app,
+        ALICE_866,
+        None,
+        ts,
+        Some("\u{FFFC} secret"),
+        Some(CAROL_UUID_866),
+        vec![],
+    );
+    delete_862(&mut app, ALICE_866, ALICE_866, ts);
+    let expected = vec![row_866(ALICE_866, "[deleted]", false, true)];
+
+    name_carol_866(&mut app, "Carol");
+    assert_eq!(live_rows_866(&app, ALICE_866, ts), expected);
+    drop(app);
+    assert_eq!(reloaded_rows_866(&db_path, ALICE_866, ts), expected);
+
+    let mut fresh = restart_852(&db_path);
+    name_carol_866(&mut fresh, "Caroline");
+    assert_eq!(live_rows_866(&fresh, ALICE_866, ts), expected);
+    drop(fresh);
+    assert_eq!(reloaded_rows_866(&db_path, ALICE_866, ts), expected);
+}
+
+#[test]
+fn legacy_rows_without_sender_id_keep_conversation_timestamp_matching() {
+    // Rows from before the sender_id column (schema v6) can't be scoped to
+    // an author, so they keep the old (conversation, timestamp) matching:
+    // every legacy row at the timestamp changes, as before. A same-ms row
+    // that does carry a sender_id is still left alone.
+    let (app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    app.db
+        .upsert_conversation(GROUP_866, "Group", true)
+        .unwrap();
+    for body in ["original", "[image: pic.png]"] {
+        app.db
+            .insert_message(
+                GROUP_866,
+                "Alice",
+                "2023-11-14T22:13:20+00:00",
+                body,
+                false,
+                None,
+                ts,
+            )
+            .unwrap();
+    }
+    drop(app);
+    let mut app = restart_852(&db_path);
+    app.store
+        .contact_names
+        .insert(ALICE_866.to_string(), "Alice".to_string());
+    group_text_866(&mut app, BOB_866, ts, "from bob");
+
+    edit_862(&mut app, GROUP_866, ALICE_866, ts, "fixed");
+    let expected = vec![
+        row_866("", "fixed", true, false),
+        row_866("", "fixed", true, false),
+        row_866(BOB_866, "from bob", false, false),
+    ];
+    assert_eq!(live_rows_866(&app, GROUP_866, ts), expected);
+    assert_eq!(reloaded_rows_866(&db_path, GROUP_866, ts), expected);
+
+    delete_862(&mut app, GROUP_866, ALICE_866, ts);
+    let expected = vec![
+        row_866("", "[deleted]", true, true),
+        row_866("", "[deleted]", true, true),
+        row_866(BOB_866, "from bob", false, false),
+    ];
+    assert_eq!(live_rows_866(&app, GROUP_866, ts), expected);
+    drop(app);
+    assert_eq!(reloaded_rows_866(&db_path, GROUP_866, ts), expected);
+}
+
 // --- U6 (#640): incoming replay idempotency ---
 //
 // At-least-once delivery (reconnect replays, the native backend's ack
@@ -7878,6 +10235,112 @@ fn own_sync_echo_replay_inserts_once(mut app: App) {
         "replayed sync echo must not duplicate"
     );
     assert_eq!(app.db.load_messages_page("+2", 50, 0).unwrap().len(), 1);
+}
+
+/// Our own message, sent to Alice from another device.
+fn own_echo_915(text: Option<&str>, photos: &[&str]) -> SignalMessage {
+    let mut echo = make_msg_with_ts("+10000000000", text, None, true, T0_913);
+    echo.destination = Some(OURS_915.conv().to_string());
+    echo.attachments = photos.iter().map(|name| image_866(name)).collect();
+    echo
+}
+
+/// The message's bodies, the same live and after a restart.
+fn own_bodies_915(app: &App, db_path: &std::path::Path) -> Vec<String> {
+    let bodies = |app: &App| -> Vec<String> {
+        let messages = &app.store.conversations[OURS_915.conv()].messages;
+        messages.iter().map(|m| m.body.clone()).collect()
+    };
+    let live = bodies(app);
+    assert_eq!(bodies(&restart_852(db_path)), live, "after restart");
+    live
+}
+
+/// The transcript of our own message is delivered again after the message
+/// was edited or deleted: it is still the same message (#915).
+#[rstest]
+fn a_replayed_own_message_is_known_whatever_became_of_it(
+    #[values(
+        (Some("v0"), &[][..]),
+        (Some("v0"), &["a.png", "b.png"][..]),
+        (None, &["a.png", "b.png"][..])
+    )]
+    message: (Option<&str>, &[&str]),
+    #[values("untouched", "edited", "deleted")] became: &str,
+) {
+    let (text, photos) = message;
+    let (mut app, db_path) = app_914();
+    let echo = own_echo_915(text, photos);
+    app.handle_signal_event(SignalEvent::MessageReceived(echo.clone()));
+    let rows = photos.len() + usize::from(text.is_some());
+    assert_eq!(own_bodies_915(&app, &db_path).len(), rows);
+    match became {
+        "edited" => OURS_915.edit(&mut app, T0_913, T1_915),
+        "deleted" => OURS_915.delete(&mut app, T0_913),
+        _ => {}
+    }
+    let before = own_bodies_915(&app, &db_path);
+    app.handle_signal_event(SignalEvent::MessageReceived(echo.clone()));
+    assert_eq!(own_bodies_915(&app, &db_path), before);
+    let mut app = restart_852(&db_path);
+    app.handle_signal_event(SignalEvent::MessageReceived(echo));
+    assert_eq!(own_bodies_915(&app, &db_path), before);
+}
+
+/// siggy stopped after storing the first row of our message. The transcript
+/// comes again and brings the others, also if the text was edited since.
+#[rstest]
+fn a_replayed_own_message_brings_its_missing_rows(#[values(false, true)] edited: bool) {
+    let (mut app, db_path) = app_914();
+    app.handle_signal_event(SignalEvent::MessageReceived(own_echo_915(Some("v0"), &[])));
+    if edited {
+        OURS_915.edit(&mut app, T0_913, T1_915);
+    }
+    let whole = own_echo_915(Some("v0"), &["a.png", "b.png"]);
+    app.handle_signal_event(SignalEvent::MessageReceived(whole));
+    let text = if edited { "v1" } else { "v0" };
+    assert_eq!(
+        own_bodies_915(&app, &db_path),
+        [text, "[image: a.png]", "[image: b.png]"]
+    );
+}
+
+/// Rows from before schema v16 are not numbered.
+#[test]
+fn a_replayed_own_message_is_known_without_row_numbers() {
+    let (mut app, db_path) = app_914();
+    let echo = own_echo_915(Some("v0"), &["a.png", "b.png"]);
+    app.handle_signal_event(SignalEvent::MessageReceived(echo.clone()));
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute("UPDATE messages SET entry_seq = 0", [])
+        .unwrap();
+    OURS_915.edit(&mut app, T0_913, T1_915);
+    app.handle_signal_event(SignalEvent::MessageReceived(echo));
+    assert_eq!(
+        own_bodies_915(&app, &db_path),
+        ["v1", "[image: a.png]", "[image: b.png]"]
+    );
+}
+
+/// Two messages written here in the same millisecond (two auto-replies,
+/// say) are two messages.
+#[test]
+fn messages_sent_here_in_one_millisecond_are_all_shown() {
+    let (mut app, db_path) = app_914();
+    app.handle_signal_event(SignalEvent::MessageReceived(own_echo_915(Some("v0"), &[])));
+    let mut reply = msg_852(&app, OURS_915.conv(), T0_913).clone();
+    reply.status = Some(MessageStatus::Sending);
+    reply.timestamp_ms = T1_915;
+    for body in ["one", "two"] {
+        let reply = DisplayMessage {
+            body: body.to_string(),
+            ..reply.clone()
+        };
+        let added = app.on_message_added(OURS_915.conv(), reply, WireQuote::default(), false, 0);
+        assert!(added.is_some(), "{body}");
+    }
+    assert_eq!(own_bodies_915(&app, &db_path), ["v0", "one", "two"]);
 }
 
 #[rstest]
@@ -8628,6 +11091,8 @@ mod attachment_cleanup_787 {
                 1,
                 1,
                 0,
+                &[],
+                false,
             )
             .unwrap();
     }
@@ -9873,4 +12338,5795 @@ fn demo_style_and_mention_ranges_cover_whole_words(mut app: App) {
         checked >= 5,
         "expected demo ranges to check, found {checked}"
     );
+}
+
+// --- #867 / #868: edits carry mentions + styles; the mention rebuild only
+// re-resolves what it can reproduce, and highlights survive a restart ---
+
+const ALICE_UUID_867: &str = "aaaaaaaa-1111-4222-8333-444444444444";
+const DAVE_UUID_867: &str = "dddddddd-1111-4222-8333-444444444444";
+
+/// A contact list naming `uuid` `name` (number `number`).
+fn contact_list_867(app: &mut App, number: &str, uuid: &str, name: &str) {
+    app.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some(number.to_string()),
+        name: Some(name.to_string()),
+        uuid: Some(uuid.to_string()),
+        username: None,
+    }]));
+}
+
+/// An incoming edit from +1 of the message at `ts`.
+fn incoming_edit_867(
+    app: &mut App,
+    ts: i64,
+    body: &str,
+    mentions: Vec<Mention>,
+    styles: Vec<TextStyle>,
+) {
+    app.handle_signal_event(SignalEvent::EditReceived {
+        conv_id: "+1".to_string(),
+        sender: "+1".to_string(),
+        sender_name: Some("Alice".to_string()),
+        target_timestamp: ts,
+        new_body: body.to_string(),
+        mentions,
+        text_styles: styles,
+        new_timestamp: ts + 1,
+        is_outgoing: false,
+    });
+}
+
+fn mention_867(start: usize, uuid: &str) -> Mention {
+    Mention {
+        start,
+        length: 1,
+        uuid: uuid.to_string(),
+    }
+}
+
+/// The text each of `msg`'s mention ranges covers.
+fn mention_texts_867(msg: &DisplayMessage) -> Vec<&str> {
+    msg.mention_ranges
+        .iter()
+        .map(|&(s, e)| &msg.body[s..e])
+        .collect()
+}
+
+/// The text each of `msg`'s style ranges covers, with its style.
+fn styled_texts_867(msg: &DisplayMessage) -> Vec<(&str, StyleType)> {
+    msg.style_ranges
+        .iter()
+        .map(|&(s, e, st)| (&msg.body[s..e], st))
+        .collect()
+}
+
+#[test]
+fn incoming_edit_with_style_and_mention_is_resolved_and_styled() {
+    let (mut app, db_path) = app_with_file_db();
+    app.store
+        .uuid_to_name
+        .insert(BOB_UUID_852.to_string(), "Bob".to_string());
+    let ts = 1_700_000_000_000;
+    receive_styled_852(&mut app, ts, "plain", vec![], vec![]);
+
+    // "bold \u{FFFC}" with "bold" bold and the placeholder mentioning Bob.
+    incoming_edit_867(
+        &mut app,
+        ts,
+        "bold \u{FFFC}",
+        vec![mention_867(5, BOB_UUID_852)],
+        vec![style(0, 4, StyleType::Bold)],
+    );
+    let live = msg_852(&app, "+1", ts).clone();
+    assert_eq!(live.body, "bold @Bob");
+    assert!(live.is_edited);
+    assert_eq!(styled_texts_867(&live), vec![("bold", StyleType::Bold)]);
+    assert_eq!(mention_texts_867(&live), vec!["@Bob"]);
+    drop(app);
+
+    // Reload: same body, styles and mention highlight.
+    let mut fresh = restart_852(&db_path);
+    let reloaded = msg_852(&fresh, "+1", ts).clone();
+    assert_eq!(reloaded.body, "bold @Bob");
+    assert!(reloaded.is_edited);
+    assert_eq!(reloaded.style_ranges, live.style_ranges);
+    assert_eq!(reloaded.mention_ranges, live.mention_ranges);
+
+    // The edited raw body was stored, so a rename re-resolves the edit.
+    contact_list_867(&mut fresh, "+2", BOB_UUID_852, "Robert");
+    let renamed = msg_852(&fresh, "+1", ts);
+    assert_eq!(renamed.body, "bold @Robert");
+    assert_eq!(styled_texts_867(renamed), vec![("bold", StyleType::Bold)]);
+    assert_eq!(mention_texts_867(renamed), vec!["@Robert"]);
+}
+
+#[test]
+fn incoming_edit_then_rename_keeps_the_edited_text() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    receive_styled_852(
+        &mut app,
+        ts,
+        "\u{FFFC} hi",
+        vec![mention_867(0, CAROL_UUID_866)],
+        vec![],
+    );
+    assert_eq!(msg_852(&app, "+1", ts).body, "@cccccccc hi");
+
+    // The edit keeps the mention but changes the text around it.
+    incoming_edit_867(
+        &mut app,
+        ts,
+        "\u{FFFC} edited *now*",
+        vec![mention_867(0, CAROL_UUID_866)],
+        vec![style(9, 5, StyleType::Italic)],
+    );
+    assert_eq!(msg_852(&app, "+1", ts).body, "@cccccccc edited *now*");
+
+    contact_list_867(&mut app, "+3", CAROL_UUID_866, "Carol");
+    let after = msg_852(&app, "+1", ts);
+    assert_eq!(after.body, "@Carol edited *now*");
+    assert!(after.is_edited);
+    assert_eq!(styled_texts_867(after), vec![("*now*", StyleType::Italic)]);
+    drop(app);
+
+    let fresh = restart_852(&db_path);
+    let reloaded = msg_852(&fresh, "+1", ts);
+    assert_eq!(reloaded.body, "@Carol edited *now*");
+    assert_eq!(
+        styled_texts_867(reloaded),
+        vec![("*now*", StyleType::Italic)]
+    );
+    assert_eq!(mention_texts_867(reloaded), vec!["@Carol"]);
+}
+
+#[test]
+fn incoming_edit_without_mentions_clears_them() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    receive_styled_852(
+        &mut app,
+        ts,
+        "\u{FFFC} hi",
+        vec![mention_867(0, CAROL_UUID_866)],
+        vec![],
+    );
+    incoming_edit_867(&mut app, ts, "no mention now", vec![], vec![]);
+    let live = msg_852(&app, "+1", ts);
+    assert!(live.body_raw.is_none());
+    assert!(live.mentions.is_empty());
+    assert!(live.mention_ranges.is_empty());
+
+    contact_list_867(&mut app, "+3", CAROL_UUID_866, "Carol");
+    assert_eq!(msg_852(&app, "+1", ts).body, "no mention now");
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    contact_list_867(&mut fresh, "+3", CAROL_UUID_866, "Carol");
+    let reloaded = msg_852(&fresh, "+1", ts);
+    assert_eq!(reloaded.body, "no mention now");
+    assert!(reloaded.body_raw.is_none());
+    assert!(reloaded.mentions.is_empty());
+}
+
+/// Compose `text` in the 1:1 with "+1", with `@{name}` a picked mention of
+/// `uuid`.
+fn compose_mention_867(app: &mut App, text: &str, name: &str, uuid: &str) -> i64 {
+    app.autocomplete.pending_mentions = vec![(name.to_string(), Some(uuid.to_string()))];
+    compose_852(app, text)
+}
+
+#[test]
+fn composer_edit_then_rename_keeps_the_edited_text() {
+    let (mut app, db_path) = app_with_file_db();
+    app.store
+        .uuid_to_name
+        .insert(ALICE_UUID_867.to_string(), "Alice".to_string());
+    let ts = compose_mention_867(&mut app, "hey @Alice", "Alice", ALICE_UUID_867);
+
+    app.editing_message = edit_target(ts, "+1");
+    compose_mention_867(&mut app, "*bye* @Alice", "Alice", ALICE_UUID_867);
+    assert_eq!(msg_852(&app, "+1", ts).body, "bye @Alice");
+
+    contact_list_867(&mut app, "+1", ALICE_UUID_867, "Alicia");
+    let after = msg_852(&app, "+1", ts);
+    assert_eq!(after.body, "bye @Alicia");
+    assert!(after.is_edited);
+    assert_eq!(styled_texts_867(after), vec![("bye", StyleType::Bold)]);
+    assert_eq!(mention_texts_867(after), vec!["@Alicia"]);
+    drop(app);
+
+    let fresh = restart_852(&db_path);
+    let reloaded = msg_852(&fresh, "+1", ts);
+    assert_eq!(reloaded.body, "bye @Alicia");
+    assert_eq!(styled_texts_867(reloaded), vec![("bye", StyleType::Bold)]);
+    assert_eq!(mention_texts_867(reloaded), vec!["@Alicia"]);
+}
+
+#[test]
+fn composer_edit_without_mentions_clears_them() {
+    let (mut app, db_path) = app_with_file_db();
+    app.store
+        .uuid_to_name
+        .insert(ALICE_UUID_867.to_string(), "Alice".to_string());
+    let ts = compose_mention_867(&mut app, "hey @Alice", "Alice", ALICE_UUID_867);
+
+    app.editing_message = edit_target(ts, "+1");
+    compose_852(&mut app, "just text");
+    let live = msg_852(&app, "+1", ts);
+    assert!(live.body_raw.is_none());
+    assert!(live.mentions.is_empty());
+    assert!(live.mention_ranges.is_empty());
+
+    contact_list_867(&mut app, "+1", ALICE_UUID_867, "Alicia");
+    assert_eq!(msg_852(&app, "+1", ts).body, "just text");
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    contact_list_867(&mut fresh, "+1", ALICE_UUID_867, "Alicia");
+    assert_eq!(msg_852(&fresh, "+1", ts).body, "just text");
+}
+
+#[test]
+fn outgoing_mention_with_attachment_keeps_its_prefix_through_a_contact_list() {
+    let (mut app, db_path) = app_with_file_db();
+    app.store
+        .uuid_to_name
+        .insert(ALICE_UUID_867.to_string(), "Alice".to_string());
+    app.pending_attachment = Some(std::path::PathBuf::from("/tmp/photo.jpg"));
+    let ts = compose_mention_867(&mut app, "*hey* @Alice", "Alice", ALICE_UUID_867);
+    let live = msg_852(&app, "+1", ts).clone();
+    assert_eq!(live.body, "[image: photo.jpg] hey @Alice");
+    assert_eq!(styled_texts_867(&live), vec![("hey", StyleType::Bold)]);
+
+    // Same name: nothing changes.
+    contact_list_867(&mut app, "+1", ALICE_UUID_867, "Alice");
+    let same = msg_852(&app, "+1", ts);
+    assert_eq!(same.body, "[image: photo.jpg] hey @Alice");
+    assert_eq!(styled_texts_867(same), vec![("hey", StyleType::Bold)]);
+    assert_eq!(mention_texts_867(same), vec!["@Alice"]);
+
+    // A rename re-resolves the mention and keeps the prefix.
+    contact_list_867(&mut app, "+1", ALICE_UUID_867, "Alicia");
+    let renamed = msg_852(&app, "+1", ts);
+    assert_eq!(renamed.body, "[image: photo.jpg] hey @Alicia");
+    assert!(!renamed.is_edited);
+    assert_eq!(styled_texts_867(renamed), vec![("hey", StyleType::Bold)]);
+    assert_eq!(mention_texts_867(renamed), vec!["@Alicia"]);
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    let reloaded = msg_852(&fresh, "+1", ts).clone();
+    assert_eq!(reloaded.body, "[image: photo.jpg] hey @Alicia");
+    assert_eq!(mention_texts_867(&reloaded), vec!["@Alicia"]);
+    contact_list_867(&mut fresh, "+1", ALICE_UUID_867, "Alicia");
+    let again = msg_852(&fresh, "+1", ts);
+    assert_eq!(again.body, "[image: photo.jpg] hey @Alicia");
+    assert_eq!(styled_texts_867(again), vec![("hey", StyleType::Bold)]);
+}
+
+#[test]
+fn outgoing_mention_of_an_unknown_uuid_is_not_rewritten() {
+    // Dave was picked from a member list, but no contact list names his
+    // uuid: the rebuild has nothing better than the name already shown.
+    let (mut app, db_path) = app_with_file_db();
+    let ts = compose_mention_867(&mut app, "hi @Dave _now_", "Dave", DAVE_UUID_867);
+    let live = msg_852(&app, "+1", ts).clone();
+    assert_eq!(live.body, "hi @Dave now");
+
+    contact_list_867(&mut app, "+1", ALICE_UUID_867, "Alice");
+    let after = msg_852(&app, "+1", ts);
+    assert_eq!(after.body, "hi @Dave now");
+    assert_eq!(styled_texts_867(after), vec![("now", StyleType::Italic)]);
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    contact_list_867(&mut fresh, "+1", ALICE_UUID_867, "Alice");
+    let reloaded = msg_852(&fresh, "+1", ts);
+    assert_eq!(reloaded.body, "hi @Dave now");
+    assert_eq!(styled_texts_867(reloaded), vec![("now", StyleType::Italic)]);
+    assert_eq!(mention_texts_867(reloaded), vec!["@Dave"]);
+
+    // Once a contact list does name him, the mention follows.
+    contact_list_867(&mut fresh, "+4", DAVE_UUID_867, "David");
+    let named = msg_852(&fresh, "+1", ts);
+    assert_eq!(named.body, "hi @David now");
+    assert_eq!(styled_texts_867(named), vec![("now", StyleType::Italic)]);
+}
+
+#[test]
+fn mention_highlights_survive_a_restart() {
+    let (mut app, db_path) = app_with_file_db();
+    app.store
+        .uuid_to_name
+        .insert(BOB_UUID_852.to_string(), "Bob".to_string());
+    app.store
+        .uuid_to_name
+        .insert(ALICE_UUID_867.to_string(), "Alice".to_string());
+    let ts_in = 1_700_000_000_000;
+    receive_styled_852(
+        &mut app,
+        ts_in,
+        "\u{FFFC} is *bold*",
+        vec![mention_867(0, BOB_UUID_852)],
+        vec![style(5, 6, StyleType::Bold)],
+    );
+    let ts_out = compose_mention_867(&mut app, "hey @Alice", "Alice", ALICE_UUID_867);
+    drop(app);
+
+    // No contact list yet: the highlights come from the stored rows alone.
+    let fresh = restart_852(&db_path);
+    let incoming = msg_852(&fresh, "+1", ts_in);
+    assert_eq!(incoming.body, "@Bob is *bold*");
+    assert_eq!(mention_texts_867(incoming), vec!["@Bob"]);
+    assert_eq!(
+        styled_texts_867(incoming),
+        vec![("*bold*", StyleType::Bold)]
+    );
+    let outgoing = msg_852(&fresh, "+1", ts_out);
+    assert_eq!(outgoing.body, "hey @Alice");
+    assert_eq!(mention_texts_867(outgoing), vec!["@Alice"]);
+}
+
+#[test]
+fn mention_highlights_set_by_a_contact_list_that_changes_nothing() {
+    // A body whose mention spans can't be recovered from the stored rows
+    // alone ("@A x @B x @C" is "<m1> x <m2>" with m1 "@A" or "@A x @B")
+    // gets them once the names are known and reproduce the stored body.
+    let (mut app, db_path) = app_with_file_db();
+    let uuid_x = "eeeeeeee-1111-4222-8333-444444444444";
+    app.store
+        .uuid_to_name
+        .insert(uuid_x.to_string(), "A x @B".to_string());
+    app.store
+        .uuid_to_name
+        .insert(BOB_UUID_852.to_string(), "C".to_string());
+    let ts = 1_700_000_000_000;
+    receive_styled_852(
+        &mut app,
+        ts,
+        "\u{FFFC} x \u{FFFC}",
+        vec![mention_867(0, uuid_x), mention_867(4, BOB_UUID_852)],
+        vec![],
+    );
+    assert_eq!(msg_852(&app, "+1", ts).body, "@A x @B x @C");
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    assert!(
+        msg_852(&fresh, "+1", ts).mention_ranges.is_empty(),
+        "ambiguous: not guessed at load"
+    );
+    fresh.handle_signal_event(SignalEvent::ContactList(vec![
+        Contact {
+            number: Some("+5".to_string()),
+            name: Some("A x @B".to_string()),
+            uuid: Some(uuid_x.to_string()),
+            username: None,
+        },
+        Contact {
+            number: Some("+2".to_string()),
+            name: Some("C".to_string()),
+            uuid: Some(BOB_UUID_852.to_string()),
+            username: None,
+        },
+    ]));
+    let after = msg_852(&fresh, "+1", ts);
+    assert_eq!(after.body, "@A x @B x @C");
+    assert_eq!(mention_texts_867(after), vec!["@A x @B", "@C"]);
+}
+
+// --- #875: a composer edit keeps an outgoing attachment's body prefix ---
+
+/// Edit our message at `ts` in the 1:1 with "+1" to `text`, with `picks`
+/// as the composer's picked mentions; returns the wire edit.
+fn edit_875(app: &mut App, ts: i64, text: &str, picks: &[(&str, &str)]) -> SendRequest {
+    app.autocomplete.pending_mentions = picks
+        .iter()
+        .map(|(n, u)| (n.to_string(), Some(u.to_string())))
+        .collect();
+    app.editing_message = edit_target(ts, "+1");
+    app.input.buffer = text.to_string();
+    app.input.cursor = app.input.buffer.len();
+    app.handle_input().expect("edit request built")
+}
+
+fn edit_body_875(req: &SendRequest) -> &str {
+    let SendRequest::Edit { body, .. } = req else {
+        panic!("expected SendRequest::Edit");
+    };
+    body
+}
+
+#[test]
+fn composer_edit_of_image_message_keeps_its_prefix() {
+    let (mut app, db_path) = app_with_file_db();
+    app.pending_attachment = Some(std::path::PathBuf::from("/tmp/photo.jpg"));
+    let ts = compose_852(&mut app, "hi");
+    assert_eq!(msg_852(&app, "+1", ts).body, "[image: photo.jpg] hi");
+
+    let req = edit_875(&mut app, ts, "*bye*", &[]);
+    assert_eq!(
+        edit_body_875(&req),
+        "bye",
+        "the wire edit is the caption only"
+    );
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, "[image: photo.jpg] bye");
+    assert!(live.is_edited);
+    assert_eq!(styled_texts_867(live), vec![("bye", StyleType::Bold)]);
+    drop(app);
+
+    let fresh = restart_852(&db_path);
+    let reloaded = msg_852(&fresh, "+1", ts);
+    assert_eq!(reloaded.body, "[image: photo.jpg] bye");
+    assert_eq!(styled_texts_867(reloaded), vec![("bye", StyleType::Bold)]);
+}
+
+#[test]
+fn composer_edit_of_file_message_keeps_its_prefix() {
+    let (mut app, db_path) = app_with_file_db();
+    app.pending_attachment = Some(std::path::PathBuf::from("/tmp/notes.pdf"));
+    let ts = compose_852(&mut app, "hi");
+    assert_eq!(msg_852(&app, "+1", ts).body, "[attachment: notes.pdf] hi");
+
+    edit_875(&mut app, ts, "bye", &[]);
+    assert_eq!(msg_852(&app, "+1", ts).body, "[attachment: notes.pdf] bye");
+    drop(app);
+
+    let fresh = restart_852(&db_path);
+    assert_eq!(
+        msg_852(&fresh, "+1", ts).body,
+        "[attachment: notes.pdf] bye"
+    );
+}
+
+#[test]
+fn composer_edit_of_attachment_message_resolves_its_mention() {
+    let (mut app, db_path) = app_with_file_db();
+    app.store
+        .uuid_to_name
+        .insert(ALICE_UUID_867.to_string(), "Alice".to_string());
+    app.pending_attachment = Some(std::path::PathBuf::from("/tmp/photo.jpg"));
+    let ts = compose_852(&mut app, "hi");
+
+    let req = edit_875(&mut app, ts, "*bye* @Alice", &[("Alice", ALICE_UUID_867)]);
+    let SendRequest::Edit { body, mentions, .. } = &req else {
+        panic!("expected SendRequest::Edit");
+    };
+    assert_eq!(body, "bye \u{FFFC}");
+    assert_eq!(mentions, &vec![(4, ALICE_UUID_867.to_string())]);
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, "[image: photo.jpg] bye @Alice");
+    assert_eq!(
+        live.body_raw.as_deref(),
+        Some("[image: photo.jpg] bye \u{FFFC}")
+    );
+    assert_eq!(mention_texts_867(live), vec!["@Alice"]);
+    assert_eq!(styled_texts_867(live), vec![("bye", StyleType::Bold)]);
+
+    contact_list_867(&mut app, "+1", ALICE_UUID_867, "Alicia");
+    let renamed = msg_852(&app, "+1", ts);
+    assert_eq!(renamed.body, "[image: photo.jpg] bye @Alicia");
+    assert_eq!(mention_texts_867(renamed), vec!["@Alicia"]);
+    assert_eq!(styled_texts_867(renamed), vec![("bye", StyleType::Bold)]);
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    let reloaded = msg_852(&fresh, "+1", ts);
+    assert_eq!(reloaded.body, "[image: photo.jpg] bye @Alicia");
+    assert_eq!(mention_texts_867(reloaded), vec!["@Alicia"]);
+    assert_eq!(styled_texts_867(reloaded), vec![("bye", StyleType::Bold)]);
+    contact_list_867(&mut fresh, "+1", ALICE_UUID_867, "Ali");
+    let again = msg_852(&fresh, "+1", ts);
+    assert_eq!(again.body, "[image: photo.jpg] bye @Ali");
+    assert_eq!(mention_texts_867(again), vec!["@Ali"]);
+}
+
+#[test]
+fn starting_an_edit_of_attachment_message_loads_only_its_caption() {
+    let (mut app, _db_path) = app_with_file_db();
+    app.pending_attachment = Some(std::path::PathBuf::from("/tmp/photo.jpg"));
+    let ts = compose_852(&mut app, "hi there");
+    crate::handlers::keys::execute_edit(&mut app);
+    assert_eq!(edit_key(&app), Some((ts, "+1")));
+    assert_eq!(app.input.buffer, "hi there");
+
+    // Sending the loaded caption unchanged keeps the body as it was.
+    let req = app.handle_input().expect("edit request built");
+    assert_eq!(edit_body_875(&req), "hi there");
+    assert_eq!(msg_852(&app, "+1", ts).body, "[image: photo.jpg] hi there");
+}
+
+#[test]
+fn edit_adds_a_caption_to_a_captionless_attachment_message() {
+    let (mut app, db_path) = app_with_file_db();
+    app.pending_attachment = Some(std::path::PathBuf::from("/tmp/photo.jpg"));
+    let ts = compose_852(&mut app, "");
+    assert_eq!(msg_852(&app, "+1", ts).body, "[image: photo.jpg]");
+    crate::handlers::keys::execute_edit(&mut app);
+    assert_eq!(app.input.buffer, "");
+
+    let req = edit_875(&mut app, ts, "late caption", &[]);
+    assert_eq!(edit_body_875(&req), "late caption");
+    assert_eq!(
+        msg_852(&app, "+1", ts).body,
+        "[image: photo.jpg] late caption"
+    );
+    drop(app);
+    let fresh = restart_852(&db_path);
+    assert_eq!(
+        msg_852(&fresh, "+1", ts).body,
+        "[image: photo.jpg] late caption"
+    );
+}
+
+#[test]
+fn edit_of_plain_text_that_looks_bracketed_is_left_whole() {
+    // A bracket the user typed mid-text is not an attachment prefix: the
+    // edit replaces the body whole, as before.
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = compose_852(&mut app, "plain [image: x] text");
+    edit_875(&mut app, ts, "new", &[]);
+    assert_eq!(msg_852(&app, "+1", ts).body, "new");
+}
+
+// --- #876: picked mentions bind to their own @Name, never inside another ---
+
+const AL_UUID_876: &str = "a1a1a1a1-1111-4222-8333-444444444444";
+
+fn picks_876(picks: &[(&str, &str)]) -> Vec<(String, Option<String>)> {
+    picks
+        .iter()
+        .map(|(n, u)| (n.to_string(), Some(u.to_string())))
+        .collect()
+}
+
+/// Wire body and mentions of `text` composed with `picks`.
+fn wire_876(app: &mut App, text: &str, picks: &[(&str, &str)]) -> (String, Vec<(usize, String)>) {
+    app.autocomplete.pending_mentions = picks_876(picks);
+    let wire = crate::handlers::input::compose_text(app, text).wire(app);
+    (wire.body, wire.mentions)
+}
+
+/// Send `text` with `picks`; the local echo's highlighted mention texts.
+fn sent_mentions_876(app: &mut App, text: &str, picks: &[(&str, &str)]) -> Vec<String> {
+    app.autocomplete.pending_mentions = picks_876(picks);
+    let ts = compose_852(app, text);
+    mention_texts_867(msg_852(app, "+1", ts))
+        .into_iter()
+        .map(String::from)
+        .collect()
+}
+
+#[rstest]
+#[case::longer_first(&[("Al", AL_UUID_876), ("Alice", ALICE_UUID_867)])]
+#[case::shorter_first(&[("Alice", ALICE_UUID_867), ("Al", AL_UUID_876)])]
+fn overlapping_picked_names_bind_to_their_own_mention(
+    mut app: App,
+    #[case] picks: &[(&str, &str)],
+) {
+    let (wire, mentions) = wire_876(&mut app, "@Alice @Al", picks);
+    assert_eq!(wire, "\u{FFFC} \u{FFFC}");
+    assert_eq!(
+        mentions,
+        vec![
+            (0, ALICE_UUID_867.to_string()),
+            (2, AL_UUID_876.to_string())
+        ]
+    );
+    let (wire, mentions) = wire_876(&mut app, "@Al @Alice", picks);
+    assert_eq!(wire, "\u{FFFC} \u{FFFC}");
+    assert_eq!(
+        mentions,
+        vec![
+            (0, AL_UUID_876.to_string()),
+            (2, ALICE_UUID_867.to_string())
+        ]
+    );
+
+    assert_eq!(
+        sent_mentions_876(&mut app, "@Alice @Al", picks),
+        vec!["@Alice", "@Al"]
+    );
+    assert_eq!(
+        sent_mentions_876(&mut app, "@Al @Alice", picks),
+        vec!["@Al", "@Alice"]
+    );
+}
+
+#[rstest]
+fn a_name_that_prefixes_another_with_a_space_binds_longest_first(mut app: App) {
+    let picks = &[("Al", AL_UUID_876), ("Al Smith", ALICE_UUID_867)];
+    let (wire, mentions) = wire_876(&mut app, "@Al Smith @Al", picks);
+    assert_eq!(wire, "\u{FFFC} \u{FFFC}");
+    assert_eq!(
+        mentions,
+        vec![
+            (0, ALICE_UUID_867.to_string()),
+            (2, AL_UUID_876.to_string())
+        ]
+    );
+    assert_eq!(
+        sent_mentions_876(&mut app, "@Al Smith @Al", picks),
+        vec!["@Al Smith", "@Al"]
+    );
+}
+
+#[rstest]
+fn the_same_name_picked_twice_binds_both_mentions(mut app: App) {
+    let picks = &[("Al", AL_UUID_876), ("Al", AL_UUID_876)];
+    let (wire, mentions) = wire_876(&mut app, "@Al and @Al!", picks);
+    assert_eq!(wire, "\u{FFFC} and \u{FFFC}!");
+    assert_eq!(
+        mentions,
+        vec![(0, AL_UUID_876.to_string()), (6, AL_UUID_876.to_string())]
+    );
+    assert_eq!(
+        sent_mentions_876(&mut app, "@Al and @Al!", picks),
+        vec!["@Al", "@Al"]
+    );
+}
+
+#[rstest]
+fn a_typed_name_that_was_not_picked_stays_plain_text(mut app: App) {
+    // Only Alice was picked: the typed "@Al" is text.
+    let picks = &[("Alice", ALICE_UUID_867)];
+    let (wire, mentions) = wire_876(&mut app, "@Al @Alice", picks);
+    assert_eq!(wire, "@Al \u{FFFC}");
+    assert_eq!(mentions, vec![(4, ALICE_UUID_867.to_string())]);
+    assert_eq!(
+        sent_mentions_876(&mut app, "@Al @Alice", picks),
+        vec!["@Alice"]
+    );
+
+    // Only Al was picked: "@Alice" (typed) does not contain it.
+    let picks = &[("Al", AL_UUID_876)];
+    let (wire, mentions) = wire_876(&mut app, "@Alice hi @Al", picks);
+    assert_eq!(wire, "@Alice hi \u{FFFC}");
+    assert_eq!(mentions, vec![(10, AL_UUID_876.to_string())]);
+    assert_eq!(
+        sent_mentions_876(&mut app, "@Alice hi @Al", picks),
+        vec!["@Al"]
+    );
+
+    // Nor does an address that happens to contain it.
+    let (wire, mentions) = wire_876(&mut app, "mail x@Al.org", picks);
+    assert_eq!(wire, "mail x@Al.org");
+    assert!(mentions.is_empty());
+}
+
+#[rstest]
+fn a_picked_mention_inside_markup_still_binds(mut app: App) {
+    let picks = &[("Al", AL_UUID_876)];
+    let (wire, mentions) = wire_876(&mut app, "*@Al*", picks);
+    assert_eq!(wire, "\u{FFFC}");
+    assert_eq!(mentions, vec![(0, AL_UUID_876.to_string())]);
+}
+
+// --- starting an edit restores the message's picked mentions ---
+
+/// Route a key exactly like the main loop: global keybindings, then the
+/// active overlay, then the Normal/Insert handler.
+fn route_key_edit(app: &mut App, code: KeyCode) -> Option<SendRequest> {
+    if app.handle_global_key(KeyModifiers::NONE, code) {
+        return None;
+    }
+    let (handled, req) = app.handle_overlay_key(code);
+    if handled {
+        return req;
+    }
+    match app.mode {
+        InputMode::Normal => app.handle_normal_key(KeyModifiers::NONE, code),
+        InputMode::Insert => app.handle_insert_key(KeyModifiers::NONE, code),
+    }
+}
+
+/// Focus our message at `ts` in "+1" and press the edit key (Normal `e`).
+fn start_edit_by_key(app: &mut App, ts: i64) {
+    app.active_conversation = Some("+1".to_string());
+    app.autocomplete.pending_mentions.clear();
+    app.input.buffer.clear();
+    app.input.cursor = 0;
+    let idx = app.store.conversations["+1"].find_msg_idx(ts).unwrap();
+    app.scroll.focused_index = Some(idx);
+    app.mode = InputMode::Normal;
+    assert!(route_key_edit(app, KeyCode::Char('e')).is_none());
+    assert_eq!(edit_key(app), Some((ts, "+1")));
+    assert_eq!(app.mode, InputMode::Insert);
+}
+
+/// A key that edits the composer sends at most a typing indicator.
+fn assert_composer_key(req: Option<SendRequest>) {
+    assert!(
+        matches!(req, None | Some(SendRequest::Typing { .. })),
+        "a composer key sent something other than a typing indicator"
+    );
+}
+
+fn type_keys(app: &mut App, text: &str) {
+    for c in text.chars() {
+        assert_composer_key(route_key_edit(app, KeyCode::Char(c)));
+    }
+}
+
+fn backspace_keys(app: &mut App, n: usize) {
+    for _ in 0..n {
+        assert_composer_key(route_key_edit(app, KeyCode::Backspace));
+    }
+}
+
+/// Press Enter; returns the edit's wire body and mentions.
+fn send_edit_by_key(app: &mut App) -> (String, Vec<(usize, String)>) {
+    match route_key_edit(app, KeyCode::Enter) {
+        Some(SendRequest::Edit { body, mentions, .. }) => (body, mentions),
+        _ => panic!("expected SendRequest::Edit"),
+    }
+}
+
+/// Compose "hi @Alice and @Bob" in "+1" with both picked; Alice and Bob
+/// are named contacts.
+fn compose_two_mentions(app: &mut App) -> i64 {
+    app.store
+        .uuid_to_name
+        .insert(ALICE_UUID_867.to_string(), "Alice".to_string());
+    app.store
+        .uuid_to_name
+        .insert(BOB_UUID_852.to_string(), "Bob".to_string());
+    app.autocomplete.pending_mentions = vec![
+        ("Alice".to_string(), Some(ALICE_UUID_867.to_string())),
+        ("Bob".to_string(), Some(BOB_UUID_852.to_string())),
+    ];
+    let ts = compose_852(app, "hi @Alice and @Bob");
+    assert_eq!(
+        mention_texts_867(msg_852(app, "+1", ts)),
+        vec!["@Alice", "@Bob"]
+    );
+    ts
+}
+
+#[test]
+fn edit_by_key_keeps_the_messages_mentions() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = compose_two_mentions(&mut app);
+
+    start_edit_by_key(&mut app, ts);
+    assert_eq!(app.input.buffer, "hi @Alice and @Bob");
+    type_keys(&mut app, " ok");
+    let (wire, mentions) = send_edit_by_key(&mut app);
+    assert_eq!(wire, "hi \u{FFFC} and \u{FFFC} ok");
+    assert_eq!(
+        mentions,
+        vec![
+            (3, ALICE_UUID_867.to_string()),
+            (9, BOB_UUID_852.to_string())
+        ]
+    );
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, "hi @Alice and @Bob ok");
+    assert!(live.is_edited);
+    assert_eq!(mention_texts_867(live), vec!["@Alice", "@Bob"]);
+    assert_eq!(live.mentions.len(), 2);
+    drop(app);
+
+    // After a restart (the row reloads without live mention ranges), a
+    // second edit by key still keeps them, and a rename re-resolves them.
+    let mut fresh = restart_852(&db_path);
+    fresh
+        .store
+        .uuid_to_name
+        .insert(ALICE_UUID_867.to_string(), "Alice".to_string());
+    fresh
+        .store
+        .uuid_to_name
+        .insert(BOB_UUID_852.to_string(), "Bob".to_string());
+    start_edit_by_key(&mut fresh, ts);
+    assert_eq!(fresh.input.buffer, "hi @Alice and @Bob ok");
+    type_keys(&mut fresh, "!");
+    let (_, mentions) = send_edit_by_key(&mut fresh);
+    assert_eq!(mentions.len(), 2);
+    contact_list_867(&mut fresh, "+1", ALICE_UUID_867, "Alicia");
+    let renamed = msg_852(&fresh, "+1", ts);
+    assert_eq!(renamed.body, "hi @Alicia and @Bob ok!");
+    assert_eq!(mention_texts_867(renamed), vec!["@Alicia", "@Bob"]);
+}
+
+#[test]
+fn edit_by_key_that_deletes_a_mention_drops_only_that_one() {
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = compose_two_mentions(&mut app);
+
+    start_edit_by_key(&mut app, ts);
+    backspace_keys(&mut app, " and @Bob".len());
+    type_keys(&mut app, " bye");
+    let (wire, mentions) = send_edit_by_key(&mut app);
+    assert_eq!(wire, "hi \u{FFFC} bye");
+    assert_eq!(mentions, vec![(3, ALICE_UUID_867.to_string())]);
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, "hi @Alice bye");
+    assert_eq!(mention_texts_867(live), vec!["@Alice"]);
+    assert_eq!(live.mentions.len(), 1);
+}
+
+#[test]
+fn edit_by_key_that_breaks_a_mentions_name_drops_only_that_one() {
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = compose_two_mentions(&mut app);
+
+    start_edit_by_key(&mut app, ts);
+    backspace_keys(&mut app, 1);
+    type_keys(&mut app, "!");
+    let (wire, mentions) = send_edit_by_key(&mut app);
+    assert_eq!(wire, "hi \u{FFFC} and @Bo!");
+    assert_eq!(mentions, vec![(3, ALICE_UUID_867.to_string())]);
+    assert_eq!(mention_texts_867(msg_852(&app, "+1", ts)), vec!["@Alice"]);
+}
+
+#[test]
+fn edit_by_key_of_attachment_message_keeps_prefix_and_mention() {
+    let (mut app, db_path) = app_with_file_db();
+    app.store
+        .uuid_to_name
+        .insert(ALICE_UUID_867.to_string(), "Alice".to_string());
+    app.pending_attachment = Some(std::path::PathBuf::from("/tmp/photo.jpg"));
+    app.autocomplete.pending_mentions =
+        vec![("Alice".to_string(), Some(ALICE_UUID_867.to_string()))];
+    let ts = compose_852(&mut app, "hey @Alice");
+
+    start_edit_by_key(&mut app, ts);
+    assert_eq!(app.input.buffer, "hey @Alice");
+    type_keys(&mut app, " now");
+    let (wire, mentions) = send_edit_by_key(&mut app);
+    assert_eq!(wire, "hey \u{FFFC} now");
+    assert_eq!(mentions, vec![(4, ALICE_UUID_867.to_string())]);
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, "[image: photo.jpg] hey @Alice now");
+    assert_eq!(mention_texts_867(live), vec!["@Alice"]);
+    drop(app);
+
+    let fresh = restart_852(&db_path);
+    let reloaded = msg_852(&fresh, "+1", ts);
+    assert_eq!(reloaded.body, "[image: photo.jpg] hey @Alice now");
+    assert_eq!(mention_texts_867(reloaded), vec!["@Alice"]);
+}
+
+#[test]
+fn edit_by_key_keeps_a_mention_of_an_unnamed_uuid_as_shown() {
+    // Dave was picked from a member list; no contact names his uuid, so
+    // the message shows the picked name, and the edit must keep it bound.
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = compose_mention_867(&mut app, "hi @Dave", "Dave", DAVE_UUID_867);
+
+    start_edit_by_key(&mut app, ts);
+    type_keys(&mut app, "!");
+    let (wire, mentions) = send_edit_by_key(&mut app);
+    assert_eq!(wire, "hi \u{FFFC}!");
+    assert_eq!(mentions, vec![(3, DAVE_UUID_867.to_string())]);
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, "hi @Dave!");
+    assert_eq!(mention_texts_867(live), vec!["@Dave"]);
+}
+
+#[test]
+fn edit_by_key_drops_stale_picks_from_the_composer() {
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = compose_852(&mut app, "hi @Al");
+    // A pick left from a draft the edit replaces must not bind in it.
+    app.active_conversation = Some("+1".to_string());
+    let idx = app.store.conversations["+1"].find_msg_idx(ts).unwrap();
+    app.scroll.focused_index = Some(idx);
+    app.mode = InputMode::Normal;
+    app.autocomplete.pending_mentions = vec![("Al".to_string(), Some(AL_UUID_876.to_string()))];
+    route_key_edit(&mut app, KeyCode::Char('e'));
+    assert!(app.autocomplete.pending_mentions.is_empty());
+    let (wire, mentions) = send_edit_by_key(&mut app);
+    assert_eq!(wire, "hi @Al");
+    assert!(mentions.is_empty());
+}
+
+// --- #880: an edit started by key keeps styles; an edit can drop a caption ---
+
+/// Press Enter on an edit; returns the wire edit request.
+fn send_edit_req_880(app: &mut App) -> SendRequest {
+    match route_key_edit(app, KeyCode::Enter) {
+        Some(req @ SendRequest::Edit { .. }) => req,
+        _ => panic!("expected SendRequest::Edit"),
+    }
+}
+
+/// An edit request's wire (body, mentions, styles).
+type EditWire880<'a> = (
+    &'a str,
+    &'a Vec<(usize, String)>,
+    &'a Vec<(usize, usize, StyleType)>,
+);
+
+/// The wire (body, mentions, styles) of an edit request.
+fn edit_wire_880(req: &SendRequest) -> EditWire880<'_> {
+    let SendRequest::Edit {
+        body,
+        mentions,
+        text_styles,
+        ..
+    } = req
+    else {
+        panic!("expected SendRequest::Edit");
+    };
+    (body, mentions, text_styles)
+}
+
+const ALL_STYLES_880: &str = "*bold* _it_ ~gone~ `code` ||spoil|| plain";
+
+#[test]
+fn edit_by_key_without_changes_round_trips_every_style() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = compose_852(&mut app, ALL_STYLES_880);
+    let sent = msg_852(&app, "+1", ts).clone();
+    let expected_styles = vec![
+        (0, 4, StyleType::Bold),
+        (5, 2, StyleType::Italic),
+        (8, 4, StyleType::Strikethrough),
+        (13, 4, StyleType::Monospace),
+        (18, 5, StyleType::Spoiler),
+    ];
+
+    start_edit_by_key(&mut app, ts);
+    assert_eq!(app.input.buffer, ALL_STYLES_880);
+    let req = send_edit_req_880(&mut app);
+    let (body, mentions, styles) = edit_wire_880(&req);
+    assert_eq!(body, "bold it gone code spoil plain");
+    assert!(mentions.is_empty());
+    assert_eq!(styles, &expected_styles);
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, sent.body);
+    assert_eq!(live.style_ranges, sent.style_ranges);
+    assert!(live.is_edited);
+    drop(app);
+
+    // After a restart the row's persisted styles rebuild the same markup.
+    let mut fresh = restart_852(&db_path);
+    assert_eq!(msg_852(&fresh, "+1", ts).style_ranges, sent.style_ranges);
+    start_edit_by_key(&mut fresh, ts);
+    assert_eq!(fresh.input.buffer, ALL_STYLES_880);
+    let req = send_edit_req_880(&mut fresh);
+    assert_eq!(edit_wire_880(&req).2, &expected_styles);
+    assert_eq!(msg_852(&fresh, "+1", ts).style_ranges, sent.style_ranges);
+}
+
+#[test]
+fn edit_by_key_with_changes_keeps_the_untouched_styles() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = compose_852(&mut app, "*bold* and _it_");
+
+    start_edit_by_key(&mut app, ts);
+    assert_eq!(app.input.buffer, "*bold* and _it_");
+    type_keys(&mut app, " now");
+    let req = send_edit_req_880(&mut app);
+    let (body, _, styles) = edit_wire_880(&req);
+    assert_eq!(body, "bold and it now");
+    assert_eq!(
+        styles,
+        &vec![(0, 4, StyleType::Bold), (9, 2, StyleType::Italic)]
+    );
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, "bold and it now");
+    assert_eq!(
+        styled_texts_867(live),
+        vec![("bold", StyleType::Bold), ("it", StyleType::Italic)]
+    );
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    start_edit_by_key(&mut fresh, ts);
+    assert_eq!(fresh.input.buffer, "*bold* and _it_ now");
+    // Deleting the italic span's closer leaves only bold styled.
+    backspace_keys(&mut fresh, " now".len() + 1);
+    let req = send_edit_req_880(&mut fresh);
+    let (body, _, styles) = edit_wire_880(&req);
+    assert_eq!(body, "bold and _it");
+    assert_eq!(styles, &vec![(0, 4, StyleType::Bold)]);
+    let live = msg_852(&fresh, "+1", ts);
+    assert_eq!(styled_texts_867(live), vec![("bold", StyleType::Bold)]);
+}
+
+#[test]
+fn edit_by_key_round_trips_styles_and_mentions_together() {
+    let (mut app, db_path) = app_with_file_db();
+    app.store
+        .uuid_to_name
+        .insert(ALICE_UUID_867.to_string(), "Alice".to_string());
+    app.store
+        .uuid_to_name
+        .insert(BOB_UUID_852.to_string(), "Bob".to_string());
+    app.autocomplete.pending_mentions = vec![
+        ("Alice".to_string(), Some(ALICE_UUID_867.to_string())),
+        ("Bob".to_string(), Some(BOB_UUID_852.to_string())),
+    ];
+    let text = "*hi @Alice* and ~@Bob~ ok";
+    let ts = compose_852(&mut app, text);
+    let expect = |req: &SendRequest| {
+        let (body, mentions, styles) = edit_wire_880(req);
+        assert_eq!(body, "hi \u{FFFC} and \u{FFFC} ok");
+        assert_eq!(
+            mentions,
+            &vec![
+                (3, ALICE_UUID_867.to_string()),
+                (9, BOB_UUID_852.to_string())
+            ]
+        );
+        assert_eq!(
+            styles,
+            &vec![(0, 4, StyleType::Bold), (9, 1, StyleType::Strikethrough)]
+        );
+    };
+
+    start_edit_by_key(&mut app, ts);
+    assert_eq!(app.input.buffer, text);
+    expect(&send_edit_req_880(&mut app));
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, "hi @Alice and @Bob ok");
+    assert_eq!(mention_texts_867(live), vec!["@Alice", "@Bob"]);
+    assert_eq!(
+        styled_texts_867(live),
+        vec![
+            ("hi @Alice", StyleType::Bold),
+            ("@Bob", StyleType::Strikethrough)
+        ]
+    );
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    fresh
+        .store
+        .uuid_to_name
+        .insert(ALICE_UUID_867.to_string(), "Alice".to_string());
+    fresh
+        .store
+        .uuid_to_name
+        .insert(BOB_UUID_852.to_string(), "Bob".to_string());
+    start_edit_by_key(&mut fresh, ts);
+    assert_eq!(fresh.input.buffer, text);
+    expect(&send_edit_req_880(&mut fresh));
+}
+
+#[test]
+fn edit_by_key_of_styled_attachment_caption_keeps_prefix_and_styles() {
+    let (mut app, db_path) = app_with_file_db();
+    app.pending_attachment = Some(std::path::PathBuf::from("/tmp/photo.jpg"));
+    let ts = compose_852(&mut app, "look *here*");
+    assert_eq!(msg_852(&app, "+1", ts).body, "[image: photo.jpg] look here");
+
+    start_edit_by_key(&mut app, ts);
+    assert_eq!(app.input.buffer, "look *here*");
+    let req = send_edit_req_880(&mut app);
+    assert_eq!(edit_wire_880(&req).2, &vec![(5, 4, StyleType::Bold)]);
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    start_edit_by_key(&mut fresh, ts);
+    assert_eq!(fresh.input.buffer, "look *here*");
+    let req = send_edit_req_880(&mut fresh);
+    assert_eq!(edit_wire_880(&req).2, &vec![(5, 4, StyleType::Bold)]);
+    let live = msg_852(&fresh, "+1", ts);
+    assert_eq!(live.body, "[image: photo.jpg] look here");
+    assert_eq!(styled_texts_867(live), vec![("here", StyleType::Bold)]);
+}
+
+/// Styles markup can't write back losslessly: the edit loads the text
+/// plain, says so, and an unchanged send carries no styles.
+#[rstest]
+#[case::overlapping("abcdefgh", vec![(0, 4, StyleType::Bold), (2, 6, StyleType::Italic)])]
+#[case::nested_same_span("both", vec![(0, 4, StyleType::Bold), (0, 4, StyleType::Italic)])]
+#[case::nested_inner("outer inner", vec![(0, 11, StyleType::Bold), (6, 11, StyleType::Italic)])]
+#[case::marker_after_letter("foobar", vec![(3, 6, StyleType::Bold)])]
+#[case::marker_before_letter("foobar", vec![(0, 3, StyleType::Bold)])]
+#[case::inside_url("see https://ex.com/a ok", vec![(12, 18, StyleType::Italic)])]
+#[case::ends_on_url("see https://ex.com/a", vec![(4, 20, StyleType::Bold)])]
+#[case::across_newline("a\nb", vec![(0, 3, StyleType::Bold)])]
+#[case::edge_whitespace("a b ", vec![(1, 4, StyleType::Bold)])]
+#[case::empty_range("ab", vec![(1, 1, StyleType::Bold)])]
+fn edit_by_key_of_unwritable_styles_loads_plain_text(
+    #[case] body: &str,
+    #[case] ranges: Vec<(usize, usize, StyleType)>,
+) {
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = compose_852(&mut app, "x");
+    // As a message synced from another of our devices may arrive.
+    let conv = app.store.conversations.get_mut("+1").unwrap();
+    let idx = conv.find_msg_idx(ts).unwrap();
+    conv.messages[idx].body = body.to_string();
+    conv.messages[idx].style_ranges = ranges;
+
+    start_edit_by_key(&mut app, ts);
+    assert_eq!(app.input.buffer, body);
+    assert!(
+        app.status_message.contains("styles"),
+        "status explains the dropped styles: {:?}",
+        app.status_message
+    );
+    let req = send_edit_req_880(&mut app);
+    assert!(edit_wire_880(&req).2.is_empty());
+    assert!(msg_852(&app, "+1", ts).style_ranges.is_empty());
+}
+
+/// Markup that would break a mention's binding: a marker inside its
+/// `@Name` (bold on "Alice" but not its "@"), or monospace over it (as a
+/// message from another device may carry), which keeps it text (#882).
+#[rstest]
+#[case::inside_the_name((4, 9, StyleType::Bold))]
+#[case::monospace_over_the_name((3, 9, StyleType::Monospace))]
+fn edit_by_key_with_a_marker_that_breaks_a_mention_loads_plain_text(
+    #[case] range: (usize, usize, StyleType),
+) {
+    let (mut app, _db_path) = app_with_file_db();
+    app.store
+        .uuid_to_name
+        .insert(ALICE_UUID_867.to_string(), "Alice".to_string());
+    let ts = compose_mention_867(&mut app, "hi @Alice", "Alice", ALICE_UUID_867);
+    let conv = app.store.conversations.get_mut("+1").unwrap();
+    let idx = conv.find_msg_idx(ts).unwrap();
+    conv.messages[idx].style_ranges = vec![range];
+
+    start_edit_by_key(&mut app, ts);
+    assert_eq!(app.input.buffer, "hi @Alice");
+    assert!(app.status_message.contains("styles"));
+    let req = send_edit_req_880(&mut app);
+    let (body, mentions, styles) = edit_wire_880(&req);
+    assert_eq!(body, "hi \u{FFFC}");
+    assert_eq!(mentions, &vec![(3, ALICE_UUID_867.to_string())]);
+    assert!(styles.is_empty());
+}
+
+#[test]
+fn edit_by_key_of_unstyled_text_with_literal_markers_warns() {
+    // No styles, but the text reads as markup: sending it back would
+    // style it, so the edit says so.
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = compose_852(&mut app, "x");
+    let conv = app.store.conversations.get_mut("+1").unwrap();
+    let idx = conv.find_msg_idx(ts).unwrap();
+    conv.messages[idx].body = "a *b* c".to_string();
+    conv.messages[idx].style_ranges.clear();
+
+    start_edit_by_key(&mut app, ts);
+    assert_eq!(app.input.buffer, "a *b* c");
+    assert!(app.status_message.contains("styles"));
+}
+
+#[test]
+fn edit_by_key_of_plain_message_sets_no_status() {
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = compose_852(&mut app, "snake_case and 2 * 3");
+    app.status_message.clear();
+    start_edit_by_key(&mut app, ts);
+    assert_eq!(app.input.buffer, "snake_case and 2 * 3");
+    assert!(app.status_message.is_empty(), "{:?}", app.status_message);
+}
+
+/// An empty edit sends nothing, for a text message and for an attachment's
+/// caption alike (removing a caption waits on a live check that other
+/// clients keep the attachment), and says why on the status line.
+#[rstest]
+#[case::text(None, "hi")]
+#[case::image_caption(Some("/tmp/photo.jpg"), "[image: photo.jpg] hi")]
+#[case::file_caption(Some("/tmp/notes.pdf"), "[attachment: notes.pdf] hi")]
+fn edit_by_key_to_empty_sends_nothing(#[case] attachment: Option<&str>, #[case] body: &str) {
+    let (mut app, db_path) = app_with_file_db();
+    app.pending_attachment = attachment.map(std::path::PathBuf::from);
+    let ts = compose_852(&mut app, "*hi*");
+    assert_eq!(msg_852(&app, "+1", ts).body, body);
+
+    start_edit_by_key(&mut app, ts);
+    assert_eq!(app.input.buffer, "*hi*");
+    backspace_keys(&mut app, "*hi*".len());
+    let req = route_key_edit(&mut app, KeyCode::Enter);
+    assert!(
+        !matches!(req, Some(SendRequest::Edit { .. })),
+        "an empty edit is not sent"
+    );
+    assert!(
+        app.status_message.contains("empty"),
+        "{:?}",
+        app.status_message
+    );
+    assert_eq!(app.editing_message, None);
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, body);
+    assert!(!live.is_edited);
+    assert_eq!(styled_texts_867(live), vec![("hi", StyleType::Bold)]);
+    drop(app);
+
+    let fresh = restart_852(&db_path);
+    let reloaded = msg_852(&fresh, "+1", ts);
+    assert_eq!(reloaded.body, body);
+    assert!(!reloaded.is_edited);
+    assert_eq!(styled_texts_867(reloaded), vec![("hi", StyleType::Bold)]);
+}
+
+// --- #881: an edit sends its text as the body, never as a command ---
+
+/// Our own message with `body`, sent to "+1" from another device: sync
+/// (or another client) can bring text that reads as a command.
+fn synced_own_881(app: &mut App, ts: i64, body: &str) {
+    let mut m = make_msg_with_ts(&app.account.clone(), Some(body), None, true, ts);
+    m.destination = Some("+1".to_string());
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+    assert_eq!(msg_852(app, "+1", ts).body, body);
+}
+
+/// Once an edit is sent: no command ran and the composer left edit mode.
+fn assert_sent_as_edit_881(app: &App, sidebar_visible: bool) {
+    assert!(!app.should_quit, "a quit command ran");
+    assert_eq!(app.active_overlay(), None);
+    assert_eq!(app.active_conversation.as_deref(), Some("+1"));
+    assert_eq!(app.sidebar_visible, sidebar_visible);
+    assert!(app.editing_message.is_none(), "still in edit mode");
+    assert!(app.input.buffer.is_empty());
+}
+
+#[rstest]
+#[case::help("/help")]
+#[case::quit_alias(":q")]
+#[case::quit_long_alias(":quit")]
+#[case::quit("/quit")]
+#[case::part("/part")]
+#[case::join("/join +2")]
+#[case::sidebar("/sb")]
+#[case::unknown("/bogus")]
+fn edit_by_key_of_command_text_sends_it_as_the_body(#[case] body: &str) {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    synced_own_881(&mut app, ts, body);
+    let sidebar = app.sidebar_visible;
+
+    // Unchanged: Enter sends the text back as the edit.
+    start_edit_by_key(&mut app, ts);
+    assert_eq!(app.input.buffer, body);
+    let (wire, _) = send_edit_by_key(&mut app);
+    assert_eq!(wire, body);
+    assert_sent_as_edit_881(&app, sidebar);
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, body);
+    assert!(live.is_edited);
+    drop(app);
+
+    // After a restart, a changed edit (which can open /join's contact
+    // completion) is sent as text too.
+    let mut fresh = restart_852(&db_path);
+    assert_eq!(msg_852(&fresh, "+1", ts).body, body);
+    assert!(msg_852(&fresh, "+1", ts).is_edited);
+    let sidebar = fresh.sidebar_visible;
+    start_edit_by_key(&mut fresh, ts);
+    type_keys(&mut fresh, " again");
+    let (wire, _) = send_edit_by_key(&mut fresh);
+    let expected = format!("{body} again");
+    assert_eq!(wire, expected);
+    assert_sent_as_edit_881(&fresh, sidebar);
+    assert_eq!(msg_852(&fresh, "+1", ts).body, expected);
+    drop(fresh);
+    assert_eq!(msg_852(&restart_852(&db_path), "+1", ts).body, expected);
+}
+
+#[test]
+fn edit_by_key_typed_into_a_command_sends_it_as_the_body() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = compose_852(&mut app, "hi");
+    let sidebar = app.sidebar_visible;
+
+    start_edit_by_key(&mut app, ts);
+    backspace_keys(&mut app, 2);
+    // No command completion in an edit: Enter on it would rewrite the
+    // text and run the command.
+    type_keys(&mut app, "/hel");
+    assert_eq!(app.active_overlay(), None);
+    type_keys(&mut app, "p");
+    assert_eq!(app.active_overlay(), None);
+    let (wire, _) = send_edit_by_key(&mut app);
+    assert_eq!(wire, "/help");
+    assert_sent_as_edit_881(&app, sidebar);
+    assert_eq!(msg_852(&app, "+1", ts).body, "/help");
+    drop(app);
+    assert_eq!(msg_852(&restart_852(&db_path), "+1", ts).body, "/help");
+}
+
+#[test]
+fn edit_by_key_still_completes_mentions() {
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = compose_852(&mut app, "hi");
+    start_edit_by_key(&mut app, ts);
+    type_keys(&mut app, " @");
+    assert_eq!(app.active_overlay(), Some(OverlayKind::Autocomplete));
+}
+
+/// An edit's text is trimmed exactly as a send's is: the ends lose their
+/// whitespace, the inside keeps it.
+#[test]
+fn edit_by_key_trims_the_ends_like_a_send_and_keeps_inner_whitespace() {
+    let (mut app, db_path) = app_with_file_db();
+    let sent_ts = compose_852(&mut app, "  a \n\n  b  ");
+    let sent = msg_852(&app, "+1", sent_ts).body.clone();
+    assert_eq!(sent, "a \n\n  b");
+
+    let ts = compose_852(&mut app, "x");
+    start_edit_by_key(&mut app, ts);
+    backspace_keys(&mut app, 1);
+    type_keys(&mut app, "  a ");
+    let newline = app.handle_insert_key(KeyModifiers::SHIFT, KeyCode::Enter);
+    assert_composer_key(newline);
+    let newline = app.handle_insert_key(KeyModifiers::SHIFT, KeyCode::Enter);
+    assert_composer_key(newline);
+    type_keys(&mut app, "  b  ");
+    assert_eq!(app.input.buffer, "  a \n\n  b  ");
+    let (wire, _) = send_edit_by_key(&mut app);
+    assert_eq!(wire, sent);
+    assert!(app.editing_message.is_none());
+    assert_eq!(msg_852(&app, "+1", ts).body, sent);
+    drop(app);
+    assert_eq!(msg_852(&restart_852(&db_path), "+1", ts).body, sent);
+}
+
+#[test]
+fn edit_by_key_of_untrimmed_synced_text_is_trimmed_like_a_send() {
+    // Another client may send ends a send from here would trim; an edit
+    // from here sends what a send from here would.
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    synced_own_881(&mut app, ts, "  indented  ");
+    start_edit_by_key(&mut app, ts);
+    assert_eq!(app.input.buffer, "  indented  ");
+    let (wire, _) = send_edit_by_key(&mut app);
+    assert_eq!(wire, "indented");
+    assert_eq!(msg_852(&app, "+1", ts).body, "indented");
+}
+
+#[test]
+fn edit_by_key_to_whitespace_only_sends_nothing_and_leaves_edit_mode() {
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = compose_852(&mut app, "hi");
+    start_edit_by_key(&mut app, ts);
+    backspace_keys(&mut app, 2);
+    type_keys(&mut app, "   ");
+    let req = route_key_edit(&mut app, KeyCode::Enter);
+    assert!(!matches!(req, Some(SendRequest::Edit { .. })));
+    assert!(app.status_message.contains("empty"));
+    assert!(app.editing_message.is_none());
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, "hi");
+    assert!(!live.is_edited);
+}
+
+#[test]
+fn edit_by_key_cancelled_with_esc_leaves_edit_mode_and_the_message() {
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    synced_own_881(&mut app, ts, "/help");
+    start_edit_by_key(&mut app, ts);
+    type_keys(&mut app, "!");
+    assert!(route_key_edit(&mut app, KeyCode::Esc).is_none());
+    assert!(app.editing_message.is_none());
+    assert_eq!(app.active_overlay(), None);
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, "/help");
+    assert!(!live.is_edited);
+}
+
+// --- #883: an edit converts only the shortcodes typed during it ---
+
+/// The emoji a shortcode converts to.
+fn emoji_883(code: &str) -> String {
+    let emoji = crate::input::replace_shortcodes(code);
+    assert_ne!(emoji, code, "{code} is a shortcode");
+    emoji
+}
+
+#[test]
+fn edit_by_key_keeps_the_originals_literal_shortcodes() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    synced_own_881(&mut app, ts, "I :heart: it");
+
+    start_edit_by_key(&mut app, ts);
+    let (wire, _) = send_edit_by_key(&mut app);
+    assert_eq!(wire, "I :heart: it");
+    assert_eq!(msg_852(&app, "+1", ts).body, "I :heart: it");
+    drop(app);
+
+    // After a restart, the shortcodes an edit types convert, the same
+    // code included, and the original's still don't.
+    let mut fresh = restart_852(&db_path);
+    assert_eq!(msg_852(&fresh, "+1", ts).body, "I :heart: it");
+    start_edit_by_key(&mut fresh, ts);
+    type_keys(&mut fresh, " :smile: :heart:");
+    let (wire, _) = send_edit_by_key(&mut fresh);
+    let expected = format!(
+        "I :heart: it {} {}",
+        emoji_883(":smile:"),
+        emoji_883(":heart:")
+    );
+    assert_eq!(wire, expected);
+    assert_eq!(msg_852(&fresh, "+1", ts).body, expected);
+    drop(fresh);
+    assert_eq!(msg_852(&restart_852(&db_path), "+1", ts).body, expected);
+}
+
+#[test]
+fn edit_by_key_converts_a_shortcode_completed_by_typing() {
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    synced_own_881(&mut app, ts, "say :heart");
+    start_edit_by_key(&mut app, ts);
+    type_keys(&mut app, ":");
+    let (wire, _) = send_edit_by_key(&mut app);
+    assert_eq!(wire, format!("say {}", emoji_883(":heart:")));
+}
+
+#[test]
+fn edit_by_key_converts_a_shortcode_formed_by_deleting() {
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    synced_own_881(&mut app, ts, "x :heartt:");
+    start_edit_by_key(&mut app, ts);
+    assert_composer_key(route_key_edit(&mut app, KeyCode::Left));
+    backspace_keys(&mut app, 1);
+    assert_eq!(app.input.buffer, "x :heart:");
+    let (wire, _) = send_edit_by_key(&mut app);
+    assert_eq!(wire, format!("x {}", emoji_883(":heart:")));
+}
+
+#[test]
+fn edit_by_key_typed_between_and_around_literal_shortcodes_converts_only_its_own() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    synced_own_881(&mut app, ts, "a :heart: b :heart: c");
+    start_edit_by_key(&mut app, ts);
+    assert_composer_key(route_key_edit(&mut app, KeyCode::Home));
+    type_keys(&mut app, ":wave: ");
+    for _ in 0.."a :heart: b".chars().count() {
+        assert_composer_key(route_key_edit(&mut app, KeyCode::Right));
+    }
+    type_keys(&mut app, " :smile:");
+    assert_composer_key(route_key_edit(&mut app, KeyCode::End));
+    type_keys(&mut app, " :heart:");
+    let (wire, _) = send_edit_by_key(&mut app);
+    let expected = format!(
+        "{} a :heart: b {} :heart: c {}",
+        emoji_883(":wave:"),
+        emoji_883(":smile:"),
+        emoji_883(":heart:")
+    );
+    assert_eq!(wire, expected);
+    assert_eq!(msg_852(&app, "+1", ts).body, expected);
+    drop(app);
+    assert_eq!(msg_852(&restart_852(&db_path), "+1", ts).body, expected);
+}
+
+#[test]
+fn a_new_message_still_converts_every_shortcode() {
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = compose_852(&mut app, "I :heart: it");
+    assert_eq!(
+        msg_852(&app, "+1", ts).body,
+        format!("I {} it", emoji_883(":heart:"))
+    );
+}
+
+// --- #882: a picked mention wrapped in style markers ---
+
+/// A message's wire (body, mentions, styles), owned.
+type Wire882 = (String, Vec<(usize, String)>, Vec<(usize, usize, StyleType)>);
+
+/// Send `text` in the 1:1 with "+1" with Bob picked; the request's wire and
+/// the local echo's timestamp.
+fn send_with_bob_882(app: &mut App, text: &str) -> (Wire882, i64) {
+    app.store
+        .uuid_to_name
+        .insert(BOB_UUID_852.to_string(), "Bob".to_string());
+    app.autocomplete.pending_mentions = vec![("Bob".to_string(), Some(BOB_UUID_852.to_string()))];
+    if !app.store.conversations.contains_key("+1") {
+        app.store
+            .get_or_create_conversation("+1", "Alice", false, &app.db);
+    }
+    app.active_conversation = Some("+1".to_string());
+    app.input.buffer = text.to_string();
+    app.input.cursor = app.input.buffer.len();
+    let Some(SendRequest::Message {
+        body,
+        mentions,
+        text_styles,
+        local_ts_ms,
+        ..
+    }) = app.handle_input()
+    else {
+        panic!("expected SendRequest::Message");
+    };
+    sent_as_is(app, "+1", local_ts_ms);
+    ((body, mentions, text_styles), local_ts_ms)
+}
+
+/// Edit the message at `ts` by key and send it unchanged: the composer text
+/// the edit loaded, and the edit's wire.
+fn unchanged_edit_882(app: &mut App, ts: i64) -> (String, Wire882) {
+    start_edit_by_key(app, ts);
+    let loaded = app.input.buffer.clone();
+    let req = send_edit_req_880(app);
+    let (body, mentions, styles) = edit_wire_880(&req);
+    (loaded, (body.to_string(), mentions.clone(), styles.clone()))
+}
+
+/// The shown (body, mention texts, styled texts) of `msg`.
+fn shown_882(msg: &DisplayMessage) -> (String, Vec<String>, Vec<(String, StyleType)>) {
+    (
+        msg.body.clone(),
+        mention_texts_867(msg)
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        styled_texts_867(msg)
+            .into_iter()
+            .map(|(t, st)| (t.to_string(), st))
+            .collect(),
+    )
+}
+
+/// Each style marker around a picked mention binds it (the `_` closer
+/// right after the name used not to), with the mention and the style over
+/// the same placeholder on the wire. The same holds after a restart and
+/// through an unchanged edit started by key.
+#[rstest]
+#[case::italic("hi _@Bob_ ok", StyleType::Italic, "hi \u{FFFC} ok", 3, (3, 1), "@Bob")]
+#[case::italic_alone("_@Bob_", StyleType::Italic, "\u{FFFC}", 0, (0, 1), "@Bob")]
+#[case::italic_span_ends_on_name("_hi @Bob_ ok", StyleType::Italic, "hi \u{FFFC} ok", 3, (0, 4), "hi @Bob")]
+#[case::italic_span_starts_on_name("_@Bob hi_", StyleType::Italic, "\u{FFFC} hi", 0, (0, 4), "@Bob hi")]
+#[case::bold("hi *@Bob* ok", StyleType::Bold, "hi \u{FFFC} ok", 3, (3, 1), "@Bob")]
+#[case::strikethrough("hi ~@Bob~ ok", StyleType::Strikethrough, "hi \u{FFFC} ok", 3, (3, 1), "@Bob")]
+#[case::spoiler("hi ||@Bob|| ok", StyleType::Spoiler, "hi \u{FFFC} ok", 3, (3, 1), "@Bob")]
+#[case::spoiler_alone("||@Bob||", StyleType::Spoiler, "\u{FFFC}", 0, (0, 1), "@Bob")]
+fn a_styled_mention_binds_on_send_reload_and_edit(
+    #[case] text: &str,
+    #[case] style: StyleType,
+    #[case] wire_body: &str,
+    #[case] mention_at: usize,
+    #[case] wire_style: (usize, usize),
+    #[case] styled_text: &str,
+) {
+    let (mut app, db_path) = app_with_file_db();
+    let expected_wire: Wire882 = (
+        wire_body.to_string(),
+        vec![(mention_at, BOB_UUID_852.to_string())],
+        vec![(wire_style.0, wire_style.1, style)],
+    );
+    let body = parse_markup_body_882(text);
+    let expected_shown = (
+        body.clone(),
+        vec!["@Bob".to_string()],
+        vec![(styled_text.to_string(), style)],
+    );
+
+    let (wire, ts) = send_with_bob_882(&mut app, text);
+    assert_eq!(wire, expected_wire, "first send");
+    assert_eq!(shown_882(msg_852(&app, "+1", ts)), expected_shown);
+
+    let (loaded, wire) = unchanged_edit_882(&mut app, ts);
+    assert_eq!(loaded, text, "edit loads the markup back");
+    assert!(
+        !app.status_message.contains("styles"),
+        "{}",
+        app.status_message
+    );
+    assert_eq!(wire, expected_wire, "edit");
+    assert_eq!(shown_882(msg_852(&app, "+1", ts)), expected_shown);
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    fresh
+        .store
+        .uuid_to_name
+        .insert(BOB_UUID_852.to_string(), "Bob".to_string());
+    assert_eq!(
+        shown_882(msg_852(&fresh, "+1", ts)),
+        expected_shown,
+        "reload"
+    );
+    let (loaded, wire) = unchanged_edit_882(&mut fresh, ts);
+    assert_eq!(loaded, text, "edit after reload loads the markup back");
+    assert_eq!(wire, expected_wire, "edit after reload");
+    assert_eq!(shown_882(msg_852(&fresh, "+1", ts)), expected_shown);
+}
+
+fn parse_markup_body_882(text: &str) -> String {
+    crate::compose::parse_markup(text).body
+}
+
+/// Monospace is literal text, like a code span: a picked `@Name` inside
+/// one stays text on the wire and on screen, so every client shows the
+/// same monospace `@Bob` and nobody is notified. One outside it binds.
+#[rstest]
+#[case::alone("`@Bob`", "@Bob", vec![], vec![(0, 4)])]
+#[case::in_a_span("hi `ping @Bob` ok", "hi ping @Bob ok", vec![], vec![(3, 9)])]
+#[case::second_one_outside("`@Bob` and @Bob", "@Bob and \u{FFFC}", vec![9], vec![(0, 4)])]
+fn a_mention_inside_monospace_stays_text(
+    #[case] text: &str,
+    #[case] wire_body: &str,
+    #[case] mention_at: Vec<usize>,
+    #[case] mono: Vec<(usize, usize)>,
+) {
+    let (mut app, db_path) = app_with_file_db();
+    let expected_wire: Wire882 = (
+        wire_body.to_string(),
+        mention_at
+            .iter()
+            .map(|&at| (at, BOB_UUID_852.to_string()))
+            .collect(),
+        mono.iter()
+            .map(|&(s, l)| (s, l, StyleType::Monospace))
+            .collect(),
+    );
+    let (wire, ts) = send_with_bob_882(&mut app, text);
+    assert_eq!(wire, expected_wire);
+    let live = msg_852(&app, "+1", ts).clone();
+    assert_eq!(live.body, parse_markup_body_882(text));
+    // On screen, the mention highlight matches the wire: only an @Bob
+    // outside the monospace span is one.
+    let highlighted: Vec<(usize, usize)> = live.mention_ranges.clone();
+    assert_eq!(highlighted.len(), mention_at.len());
+    for &(s, _) in &highlighted {
+        assert!(
+            !live
+                .style_ranges
+                .iter()
+                .any(|&(ms, me, st)| st == StyleType::Monospace && ms <= s && s < me),
+            "mention highlighted inside monospace"
+        );
+    }
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    fresh
+        .store
+        .uuid_to_name
+        .insert(BOB_UUID_852.to_string(), "Bob".to_string());
+    assert_eq!(msg_852(&fresh, "+1", ts).mention_ranges, highlighted);
+    assert_eq!(msg_852(&fresh, "+1", ts).style_ranges, live.style_ranges);
+    let (loaded, wire) = unchanged_edit_882(&mut fresh, ts);
+    assert_eq!(loaded, text);
+    assert_eq!(wire, expected_wire, "edit after reload");
+}
+
+/// A marker inside the `@Name` cuts the mention: it stays text on the wire
+/// and is not highlighted on screen either.
+#[rstest]
+fn a_marker_inside_the_name_leaves_it_text_on_both_sides() {
+    let (mut app, _db_path) = app_with_file_db();
+    let (wire, ts) = send_with_bob_882(&mut app, "hi @*Bob*");
+    assert_eq!(
+        wire,
+        ("hi @Bob".to_string(), vec![], vec![(4, 3, StyleType::Bold)])
+    );
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, "hi @Bob");
+    assert!(live.mention_ranges.is_empty(), "highlighted but not sent");
+}
+
+/// Markers are read on the text as typed, then the mention is bound, so a
+/// marker that is literal on screen stays literal on the wire: `@Bob*x*`
+/// is not bold (a letter precedes the `*`), even though the placeholder
+/// that replaces `@Bob` on the wire is not a letter.
+#[rstest]
+fn a_literal_marker_after_a_mention_stays_literal_on_the_wire() {
+    let (mut app, _db_path) = app_with_file_db();
+    let (wire, ts) = send_with_bob_882(&mut app, "@Bob*x*");
+    assert_eq!(
+        wire,
+        (
+            "\u{FFFC}*x*".to_string(),
+            vec![(0, BOB_UUID_852.to_string())],
+            vec![]
+        )
+    );
+    let live = msg_852(&app, "+1", ts);
+    assert_eq!(live.body, "@Bob*x*");
+    assert!(live.style_ranges.is_empty());
+    assert_eq!(mention_texts_867(live), vec!["@Bob"]);
+}
+
+/// A literal `_` (not a closing marker) right after the name still reads
+/// as part of a longer word.
+#[rstest]
+#[case("hi @Bob_jr")]
+#[case("_x @Bob_jr_")]
+fn a_literal_underscore_after_the_name_still_blocks_the_mention(#[case] text: &str) {
+    let (mut app, _db_path) = app_with_file_db();
+    let (wire, ts) = send_with_bob_882(&mut app, text);
+    assert!(wire.1.is_empty(), "{wire:?}");
+    assert!(msg_852(&app, "+1", ts).mention_ranges.is_empty());
+}
+// --- U16 PR D (#643): profile names for non-contacts ---
+//
+// The native engine names group members and message-request senders who
+// are not synced contacts from their Signal profile. A profile name is
+// display-only: it must never make the sender a known contact, or a
+// message request silently stops being one (#873's regression risk).
+
+const STRANGER_D: &str = "0b0b0b0b-1111-2222-3333-444444444444";
+const GROUP_D: &str = "Z3JvdXAtZA==";
+
+fn profile_names_d(entries: &[(&str, &str)]) -> SignalEvent {
+    SignalEvent::ProfileNames(
+        entries
+            .iter()
+            .map(|(id, name)| crate::signal::types::ProfileNameEntry {
+                id: id.to_string(),
+                uuid: id.to_string(),
+                name: name.to_string(),
+            })
+            .collect(),
+    )
+}
+
+fn stranger_says_d(app: &mut App, ts_ms: i64) {
+    let m = make_msg_with_ts(STRANGER_D, Some("hi"), None, false, ts_ms);
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+}
+
+fn group_says_d(app: &mut App, sender: &str, ts_ms: i64) {
+    let m = make_msg_with_ts(sender, Some("hey"), Some(GROUP_D), false, ts_ms);
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+}
+
+#[rstest]
+fn profile_name_names_a_message_request_without_accepting_it(mut app: App) {
+    stranger_says_d(&mut app, 1_000);
+    assert!(!app.store.conversations[STRANGER_D].accepted, "a request");
+    assert_eq!(app.store.conversations[STRANGER_D].name, STRANGER_D);
+
+    app.handle_signal_event(profile_names_d(&[(STRANGER_D, "Bob")]));
+
+    let conv = &app.store.conversations[STRANGER_D];
+    assert_eq!(conv.name, "Bob", "the request shows the profile name");
+    assert_eq!(conv.messages[0].sender, "Bob", "and so does its row");
+    assert!(!conv.accepted, "a profile name is not a contact");
+    assert!(
+        !app.store.contact_names.contains_key(STRANGER_D),
+        "never a contact-name entry"
+    );
+    // A second message from the same stranger is still a request.
+    stranger_says_d(&mut app, 2_000);
+    assert!(!app.store.conversations[STRANGER_D].accepted);
+    assert_eq!(
+        app.store.conversations[STRANGER_D].messages[1].sender,
+        "Bob"
+    );
+}
+
+#[test]
+fn a_profile_named_request_stays_a_request_across_a_restart() {
+    let (mut app, db_path) = app_with_file_db();
+    stranger_says_d(&mut app, 1_000);
+    app.handle_signal_event(profile_names_d(&[(STRANGER_D, "Bob")]));
+    drop(app);
+
+    // Restart: the native directory sends synced contacts only (the
+    // nameless first-sight row is filtered engine-side), then the cached
+    // profile names.
+    let mut fresh = restart_852(&db_path);
+    fresh.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some("+15550001111".to_string()),
+        name: Some("Ada".to_string()),
+        uuid: Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_string()),
+        username: None,
+    }]));
+    fresh.handle_signal_event(profile_names_d(&[(STRANGER_D, "Bob")]));
+
+    let conv = &fresh.store.conversations[STRANGER_D];
+    assert!(!conv.accepted, "the restart must not accept the request");
+    assert_eq!(conv.name, "Bob");
+    assert_eq!(conv.messages[0].sender, "Bob", "the label was persisted");
+    assert!(!fresh.store.contact_names.contains_key(STRANGER_D));
+}
+
+#[test]
+fn profile_names_backfill_fallback_sender_labels_in_groups() {
+    let (mut app, db_path) = app_with_file_db();
+    group_says_d(&mut app, STRANGER_D, 1_000);
+    let mut named = make_msg_with_ts("+15550001111", Some("yo"), Some(GROUP_D), false, 2_000);
+    named.source_name = Some("Ada".to_string());
+    app.handle_signal_event(SignalEvent::MessageReceived(named));
+    let fragment = crate::conversation_store::short_name(STRANGER_D);
+    assert_eq!(
+        msg_852(&app, GROUP_D, 1_000).sender,
+        fragment,
+        "uuid fragment"
+    );
+
+    app.handle_signal_event(profile_names_d(&[(STRANGER_D, "Bob")]));
+
+    assert_eq!(msg_852(&app, GROUP_D, 1_000).sender, "Bob");
+    assert_eq!(msg_852(&app, GROUP_D, 2_000).sender, "Ada", "untouched");
+    assert_eq!(
+        app.store.conversations[GROUP_D].name, GROUP_D,
+        "a group is never renamed after a member"
+    );
+    let reloaded = reload_messages(&db_path, GROUP_D);
+    let senders: Vec<&str> = reloaded.iter().map(|m| m.sender.as_str()).collect();
+    assert_eq!(senders, vec!["Bob", "Ada"], "persisted");
+    assert_eq!(
+        app.store.uuid_to_name.get(STRANGER_D).map(String::as_str),
+        Some("Bob"),
+        "mentions of the member resolve too"
+    );
+}
+
+#[rstest]
+fn a_profile_name_labels_later_messages_from_a_non_contact(mut app: App) {
+    app.handle_signal_event(profile_names_d(&[(STRANGER_D, "Bob")]));
+    group_says_d(&mut app, STRANGER_D, 1_000);
+    assert_eq!(msg_852(&app, GROUP_D, 1_000).sender, "Bob");
+
+    stranger_says_d(&mut app, 2_000);
+    let conv = &app.store.conversations[STRANGER_D];
+    assert_eq!(conv.name, "Bob");
+    assert!(!conv.accepted, "known by profile only: still a request");
+}
+
+#[rstest]
+#[case::contact_list_first(true)]
+#[case::profile_names_first(false)]
+fn a_contact_name_beats_a_profile_name(mut app: App, #[case] contacts_first: bool) {
+    stranger_says_d(&mut app, 1_000);
+    let contacts = SignalEvent::ContactList(vec![Contact {
+        number: None,
+        name: Some("Robert".to_string()),
+        uuid: Some(STRANGER_D.to_string()),
+        username: None,
+    }]);
+    if contacts_first {
+        app.handle_signal_event(contacts);
+        app.handle_signal_event(profile_names_d(&[(STRANGER_D, "Bob")]));
+    } else {
+        app.handle_signal_event(profile_names_d(&[(STRANGER_D, "Bob")]));
+        app.handle_signal_event(contacts);
+    }
+    assert_eq!(app.store.conversations[STRANGER_D].name, "Robert");
+    assert_eq!(
+        app.store.uuid_to_name.get(STRANGER_D).map(String::as_str),
+        Some("Robert")
+    );
+    // New rows take the contact name.
+    group_says_d(&mut app, STRANGER_D, 3_000);
+    assert_eq!(msg_852(&app, GROUP_D, 3_000).sender, "Robert");
+}
+
+#[rstest]
+fn a_new_profile_name_relabels_rows_the_old_one_named(mut app: App) {
+    group_says_d(&mut app, STRANGER_D, 1_000);
+    app.handle_signal_event(profile_names_d(&[(STRANGER_D, "Bob")]));
+    stranger_says_d(&mut app, 2_000);
+    app.handle_signal_event(profile_names_d(&[(STRANGER_D, "Bobby")]));
+    assert_eq!(msg_852(&app, GROUP_D, 1_000).sender, "Bobby");
+    assert_eq!(app.store.conversations[STRANGER_D].name, "Bobby");
+    assert_eq!(
+        app.store.conversations[STRANGER_D].messages[0].sender,
+        "Bobby"
+    );
+}
+
+#[rstest]
+fn a_blank_profile_name_changes_nothing(mut app: App) {
+    stranger_says_d(&mut app, 1_000);
+    app.handle_signal_event(profile_names_d(&[(STRANGER_D, "  ")]));
+    assert_eq!(app.store.conversations[STRANGER_D].name, STRANGER_D);
+    assert!(!app.store.uuid_to_name.contains_key(STRANGER_D));
+}
+
+// --- #861: reads sync to our own devices, whatever the receipt setting ---
+//
+// Official clients tell their other devices what was read (SyncMessage.read)
+// even with read receipts off: the receipt goes to the contact, the sync to
+// ourselves. signal-cli's sendReceipt sends both (ManagerImpl.java:816-819).
+
+const ALICE_861: &str = "+15550008611";
+
+/// An accepted 1:1 conversation with Alice.
+fn accepted_861(app: &mut App) {
+    app.store
+        .get_or_create_conversation(ALICE_861, "Alice", false, &app.db);
+    app.store
+        .conversations
+        .get_mut(ALICE_861)
+        .expect("created")
+        .accepted = true;
+}
+
+#[rstest]
+fn reading_in_the_open_chat_queues_a_read_sync_with_receipts_off(mut app: App) {
+    app.sync.active = false;
+    app.send_read_receipts = false;
+    accepted_861(&mut app);
+    app.active_conversation = Some(ALICE_861.to_string());
+
+    let msg = make_msg_with_ts(ALICE_861, Some("hi"), None, false, 1_700_000_000_001);
+    app.handle_signal_event(SignalEvent::MessageReceived(msg));
+
+    assert!(app.pending.read_receipts.is_empty(), "receipts stay off");
+    assert_eq!(
+        app.pending.read_syncs,
+        vec![(ALICE_861.to_string(), 1_700_000_000_001)]
+    );
+}
+
+#[rstest]
+fn reading_in_the_open_chat_queues_receipt_and_sync_with_receipts_on(mut app: App) {
+    app.sync.active = false;
+    app.send_read_receipts = true;
+    accepted_861(&mut app);
+    app.active_conversation = Some(ALICE_861.to_string());
+
+    let msg = make_msg_with_ts(ALICE_861, Some("hi"), None, false, 1_700_000_000_002);
+    app.handle_signal_event(SignalEvent::MessageReceived(msg));
+
+    assert_eq!(
+        app.pending.read_receipts,
+        vec![(ALICE_861.to_string(), vec![1_700_000_000_002])]
+    );
+    assert_eq!(
+        app.pending.read_syncs,
+        vec![(ALICE_861.to_string(), 1_700_000_000_002)]
+    );
+}
+
+#[rstest]
+fn opening_a_chat_syncs_its_unread_messages(mut app: App) {
+    app.send_read_receipts = false;
+    accepted_861(&mut app);
+    for ts in [1_700_000_000_010, 1_700_000_000_011] {
+        let msg = make_msg_with_ts(ALICE_861, Some("hi"), None, false, ts);
+        app.handle_signal_event(SignalEvent::MessageReceived(msg));
+    }
+    assert!(app.pending.read_syncs.is_empty(), "nothing read yet");
+
+    app.join_conversation(ALICE_861);
+
+    assert!(app.pending.read_receipts.is_empty());
+    assert_eq!(
+        app.pending.read_syncs,
+        vec![
+            (ALICE_861.to_string(), 1_700_000_000_010),
+            (ALICE_861.to_string(), 1_700_000_000_011),
+        ]
+    );
+}
+
+/// A message request gets no read receipt (the stranger must not learn we
+/// looked), but our own devices still learn it was read.
+#[rstest]
+fn an_unaccepted_chat_syncs_reads_but_sends_no_receipt(mut app: App) {
+    app.send_read_receipts = true;
+    let msg = make_msg_with_ts(ALICE_861, Some("hi"), None, false, 1_700_000_000_020);
+    app.handle_signal_event(SignalEvent::MessageReceived(msg));
+    assert!(!app.store.conversations[ALICE_861].accepted);
+
+    app.queue_read_receipts_for_conv(ALICE_861, 0);
+
+    assert!(app.pending.read_receipts.is_empty());
+    assert_eq!(
+        app.pending.read_syncs,
+        vec![(ALICE_861.to_string(), 1_700_000_000_020)]
+    );
+}
+
+#[rstest]
+fn own_and_system_rows_are_not_synced_as_read(mut app: App) {
+    app.send_read_receipts = false;
+    accepted_861(&mut app);
+    let mut mine = make_msg_with_ts(
+        &app.account.clone(),
+        Some("me"),
+        None,
+        true,
+        1_700_000_000_030,
+    );
+    mine.destination = Some(ALICE_861.to_string());
+    app.handle_signal_event(SignalEvent::MessageReceived(mine));
+    app.handle_signal_event(SignalEvent::SystemMessage {
+        conv_id: ALICE_861.to_string(),
+        is_group: false,
+        body: "system".to_string(),
+        timestamp: chrono::DateTime::from_timestamp_millis(1_700_000_000_031).unwrap(),
+        timestamp_ms: 1_700_000_000_031,
+    });
+
+    app.queue_read_receipts_for_conv(ALICE_861, 0);
+
+    assert!(app.pending.read_syncs.is_empty());
+}
+
+/// During the initial sync burst nothing counts as read yet; end_sync
+/// syncs what the open chat received, like it sends the receipts.
+#[rstest]
+fn reads_during_the_sync_burst_wait_for_end_sync(mut app: App) {
+    app.send_read_receipts = false;
+    accepted_861(&mut app);
+    app.active_conversation = Some(ALICE_861.to_string());
+    app.sync.active = true;
+
+    let msg = make_msg_with_ts(ALICE_861, Some("hi"), None, false, 1_700_000_000_040);
+    app.handle_signal_event(SignalEvent::MessageReceived(msg));
+    assert!(app.pending.read_syncs.is_empty(), "not read mid-burst");
+
+    app.end_sync();
+    assert_eq!(
+        app.pending.read_syncs,
+        vec![(ALICE_861.to_string(), 1_700_000_000_040)]
+    );
+}
+
+/// A read that came FROM the phone is not echoed back to it.
+#[rstest]
+fn a_read_sync_from_the_phone_is_not_echoed(mut app: App) {
+    app.send_read_receipts = true;
+    accepted_861(&mut app);
+    let msg = make_msg_with_ts(ALICE_861, Some("hi"), None, false, 1_700_000_000_050);
+    app.handle_signal_event(SignalEvent::MessageReceived(msg));
+
+    app.handle_signal_event(SignalEvent::ReadSyncReceived {
+        read_messages: vec![(ALICE_861.to_string(), 1_700_000_000_050)],
+    });
+    app.join_conversation(ALICE_861);
+
+    assert!(app.pending.read_syncs.is_empty());
+    assert!(app.pending.read_receipts.is_empty());
+}
+
+#[rstest]
+fn read_syncs_drain_in_batches(mut app: App) {
+    assert!(app.pending.take_read_sync_batches().is_empty());
+
+    let total = 2 * crate::domain::READ_SYNC_BATCH + 7;
+    app.pending.read_syncs = (0..total as i64)
+        .map(|i| (ALICE_861.to_string(), 1_700_000_000_000 + i))
+        .collect();
+
+    let batches = app.pending.take_read_sync_batches();
+    let sizes: Vec<usize> = batches
+        .iter()
+        .map(|req| match req {
+            SendRequest::ReadSync { messages } => messages.len(),
+            _ => panic!("expected ReadSync"),
+        })
+        .collect();
+    assert_eq!(
+        sizes,
+        vec![
+            crate::domain::READ_SYNC_BATCH,
+            crate::domain::READ_SYNC_BATCH,
+            7
+        ]
+    );
+    assert!(app.pending.read_syncs.is_empty(), "drained");
+    let SendRequest::ReadSync { messages } = &batches[0] else {
+        panic!("expected ReadSync");
+    };
+    assert_eq!(messages[0], (ALICE_861.to_string(), 1_700_000_000_000));
+}
+
+// --- #860: "Delete for me" on the phone deletes the same message here ---
+//
+// Exactly siggy's own local delete (tombstone every row of the message),
+// and only on an exact (conversation, author, timestamp) match: a sync that
+// matches nothing, or matches ambiguously, deletes nothing (KTD-2).
+
+fn delete_for_me_860(app: &mut App, conv_id: &str, author: &str, ts: i64) {
+    app.handle_signal_event(SignalEvent::DeleteForMeReceived {
+        conv_id: conv_id.to_string(),
+        target_author: author.to_string(),
+        target_timestamp: ts,
+    });
+}
+
+#[test]
+fn delete_for_me_tombstones_the_text_and_attachment_rows_of_its_message() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    receive_866(
+        &mut app,
+        ALICE_866,
+        None,
+        ts,
+        Some("original"),
+        None,
+        vec![image_866("pic.png")],
+    );
+
+    delete_for_me_860(&mut app, ALICE_866, ALICE_866, ts);
+
+    let expected = vec![
+        row_866(ALICE_866, "[deleted]", false, true),
+        row_866(ALICE_866, "[deleted]", false, true),
+    ];
+    assert_eq!(live_rows_866(&app, ALICE_866, ts), expected);
+    drop(app);
+    assert_eq!(reloaded_rows_866(&db_path, ALICE_866, ts), expected);
+}
+
+#[test]
+fn delete_for_me_of_an_own_message_tombstones_it() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_100;
+    let account = app.account.clone();
+    let mut mine = make_msg_with_ts(&account, Some("mine"), None, true, ts);
+    mine.destination = Some(ALICE_866.to_string());
+    app.handle_signal_event(SignalEvent::MessageReceived(mine));
+    assert!(msg_862(&app, ALICE_866, ts).is_outgoing());
+
+    delete_for_me_860(&mut app, ALICE_866, &account, ts);
+
+    assert!(msg_862(&app, ALICE_866, ts).is_deleted);
+    drop(app);
+    let reloaded = reload_messages(&db_path, ALICE_866);
+    assert!(
+        reloaded
+            .iter()
+            .any(|m| m.timestamp_ms == ts && m.is_deleted)
+    );
+}
+
+#[test]
+fn same_ms_group_delete_for_me_removes_only_that_authors_message() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_200;
+    same_ms_pair_866(&mut app, ts);
+
+    delete_for_me_860(&mut app, GROUP_866, BOB_866, ts);
+
+    let expected = vec![
+        row_866(ALICE_866, "from alice", false, false),
+        row_866(BOB_866, "[deleted]", false, true),
+    ];
+    assert_eq!(live_rows_866(&app, GROUP_866, ts), expected);
+    drop(app);
+    assert_eq!(reloaded_rows_866(&db_path, GROUP_866, ts), expected);
+}
+
+#[rstest]
+fn delete_for_me_with_the_wrong_author_deletes_nothing(mut app: App) {
+    let ts = 1_700_000_000_300;
+    group_text_866(&mut app, ALICE_866, ts, "from alice");
+
+    delete_for_me_860(&mut app, GROUP_866, BOB_866, ts);
+    // Our own messages are not a wildcard either.
+    let account = app.account.clone();
+    delete_for_me_860(&mut app, GROUP_866, &account, ts);
+
+    assert_eq!(
+        live_rows_866(&app, GROUP_866, ts),
+        vec![row_866(ALICE_866, "from alice", false, false)]
+    );
+}
+
+#[rstest]
+fn delete_for_me_in_the_wrong_conversation_deletes_nothing(mut app: App) {
+    let ts = 1_700_000_000_400;
+    receive_866(&mut app, ALICE_866, None, ts, Some("1:1"), None, vec![]);
+    group_text_866(&mut app, ALICE_866, ts, "group");
+
+    delete_for_me_860(&mut app, GROUP_866, ALICE_866, ts + 1);
+    delete_for_me_860(&mut app, BOB_866, ALICE_866, ts);
+
+    assert_eq!(
+        live_rows_866(&app, ALICE_866, ts),
+        vec![row_866(ALICE_866, "1:1", false, false)]
+    );
+    assert_eq!(
+        live_rows_866(&app, GROUP_866, ts),
+        vec![row_866(ALICE_866, "group", false, false)]
+    );
+    assert!(
+        !app.store.conversations.contains_key(BOB_866),
+        "a delete never creates a conversation"
+    );
+}
+
+/// A row written before sender ids were stored (schema v6) matches every
+/// author, so a delete at its timestamp could hit the wrong message: the
+/// sync is ambiguous there and deletes nothing.
+#[rstest]
+fn delete_for_me_next_to_a_legacy_row_deletes_nothing(mut app: App) {
+    let ts = 1_700_000_000_500;
+    group_text_866(&mut app, ALICE_866, ts, "from alice");
+    app.db
+        .insert_message(GROUP_866, "Someone", "", "legacy", false, None, ts)
+        .expect("legacy row");
+
+    delete_for_me_860(&mut app, GROUP_866, ALICE_866, ts);
+
+    let rows = app.db.load_messages_page(GROUP_866, 50, 0).unwrap();
+    assert!(
+        rows.iter().all(|m| !m.is_deleted),
+        "nothing deleted: {:?}",
+        rows_866(&rows, ts)
+    );
+    assert!(!msg_862(&app, GROUP_866, ts).is_deleted);
+}
+
+/// The phone names the author by ACI; rows are keyed by number when the
+/// contact list pairs them. Same account, so the delete applies.
+#[rstest]
+fn delete_for_me_by_uuid_matches_rows_keyed_by_number(mut app: App) {
+    let uuid = "aaaaaaaa-8600-4000-8000-000000000001";
+    app.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some(ALICE_866.to_string()),
+        name: Some("Alice".to_string()),
+        uuid: Some(uuid.to_string()),
+        username: None,
+    }]));
+    let ts = 1_700_000_000_600;
+    receive_866(&mut app, ALICE_866, None, ts, Some("hi"), None, vec![]);
+
+    delete_for_me_860(&mut app, ALICE_866, uuid, ts);
+
+    assert!(msg_862(&app, ALICE_866, ts).is_deleted);
+}
+
+/// Journal replay delivers the same delete again: still one tombstone,
+/// nothing else touched.
+#[rstest]
+fn delete_for_me_replay_is_idempotent(mut app: App) {
+    let ts = 1_700_000_000_700;
+    receive_866(&mut app, ALICE_866, None, ts, Some("hi"), None, vec![]);
+    receive_866(
+        &mut app,
+        ALICE_866,
+        None,
+        ts + 1,
+        Some("next"),
+        None,
+        vec![],
+    );
+
+    delete_for_me_860(&mut app, ALICE_866, ALICE_866, ts);
+    delete_for_me_860(&mut app, ALICE_866, ALICE_866, ts);
+
+    assert!(msg_862(&app, ALICE_866, ts).is_deleted);
+    assert!(!msg_862(&app, ALICE_866, ts + 1).is_deleted);
+}
+
+// --- #887: on signal-cli, a name in the envelope is not a contact ---
+//
+// signal-cli's `sourceName` is nickname, else contact name, else profile
+// name (ManagerImpl.getContactOrProfileName), with nothing saying which.
+// A stranger's first message carries their profile key, so their profile
+// name shows up there. Only the contact list makes someone a contact; a
+// name from an envelope (message, typing, reaction, edit, pin, vote) is
+// display-only, like a native profile name (U16 PR D).
+
+const STRANGER_887: &str = "+15550008870";
+const GROUP_887: &str = "Z3JvdXAtODg3";
+
+fn stranger_says_887(app: &mut App, ts_ms: i64) {
+    let mut m = make_msg_with_ts(STRANGER_887, Some("hi"), None, false, ts_ms);
+    m.source_name = Some("Mallory".to_string());
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+}
+
+fn in_group_887(app: &mut App, sender: &str, name: &str, ts_ms: i64) {
+    let mut m = make_msg_with_ts(sender, Some("hey"), Some(GROUP_887), false, ts_ms);
+    m.source_name = Some(name.to_string());
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+}
+
+/// An event from the stranger that carries their name (or, for a
+/// receipt, no name at all).
+fn named_event_887(kind: &str) -> SignalEvent {
+    let sender = STRANGER_887.to_string();
+    let name = Some("Mallory".to_string());
+    match kind {
+        "typing" => SignalEvent::TypingIndicator {
+            sender,
+            sender_name: name,
+            is_typing: true,
+            group_id: None,
+        },
+        "receipt" => SignalEvent::ReceiptReceived {
+            sender,
+            receipt_type: ReceiptKind::Read,
+            timestamps: vec![1_000],
+        },
+        "reaction" => SignalEvent::ReactionReceived {
+            conv_id: sender.clone(),
+            emoji: "👍".to_string(),
+            sender,
+            sender_name: name,
+            target_author: "+10000000000".to_string(),
+            target_timestamp: 1_000,
+            is_remove: false,
+        },
+        "edit" => SignalEvent::EditReceived {
+            conv_id: sender.clone(),
+            sender,
+            sender_name: name,
+            target_timestamp: 1_000,
+            new_body: "edited".to_string(),
+            mentions: vec![],
+            text_styles: vec![],
+            new_timestamp: 1_001,
+            is_outgoing: false,
+        },
+        "pin" => SignalEvent::PinReceived {
+            conv_id: sender.clone(),
+            sender: sender.clone(),
+            sender_name: name,
+            target_author: sender,
+            target_timestamp: 1_000,
+        },
+        "vote" => SignalEvent::PollVoteReceived {
+            conv_id: sender.clone(),
+            target_timestamp: 1_000,
+            voter: sender,
+            voter_name: name,
+            option_indexes: vec![0],
+            vote_count: 1,
+        },
+        other => panic!("unknown kind {other}"),
+    }
+}
+
+#[rstest]
+#[case::typing("typing")]
+#[case::receipt("receipt")]
+#[case::reaction("reaction")]
+#[case::edit("edit")]
+#[case::pin("pin")]
+#[case::vote("vote")]
+fn a_strangers_named_events_do_not_accept_their_request(mut app: App, #[case] kind: &str) {
+    app.handle_signal_event(named_event_887(kind));
+    stranger_says_887(&mut app, 2_000);
+
+    let conv = &app.store.conversations[STRANGER_887];
+    assert!(
+        !conv.accepted,
+        "a {kind} must not make the sender a contact"
+    );
+    assert_eq!(conv.name, "Mallory");
+    assert!(!app.store.contact_names.contains_key(STRANGER_887));
+}
+
+#[rstest]
+fn a_stranger_named_in_a_group_is_still_a_request_in_a_1to1(mut app: App) {
+    in_group_887(&mut app, STRANGER_887, "Mallory", 1_000);
+    stranger_says_887(&mut app, 2_000);
+    assert!(!app.store.conversations[STRANGER_887].accepted);
+}
+
+#[rstest]
+fn a_strangers_second_message_is_still_a_request(mut app: App) {
+    stranger_says_887(&mut app, 1_000);
+    stranger_says_887(&mut app, 2_000);
+    let conv = &app.store.conversations[STRANGER_887];
+    assert!(!conv.accepted);
+    assert_eq!(conv.messages.len(), 2);
+}
+
+/// Startup order on signal-cli: queued messages can land before the
+/// listContacts reply. A contact's first message then reads as a request
+/// until the contact list arrives and accepts it.
+#[rstest]
+fn a_contacts_first_message_is_accepted_once_the_contact_list_lands(mut app: App) {
+    stranger_says_887(&mut app, 1_000);
+    assert!(!app.store.conversations[STRANGER_887].accepted);
+
+    app.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some(STRANGER_887.to_string()),
+        name: Some("Mal (work)".to_string()),
+        uuid: None,
+        username: None,
+    }]));
+
+    let conv = &app.store.conversations[STRANGER_887];
+    assert!(conv.accepted);
+    assert_eq!(
+        conv.name, "Mal (work)",
+        "the contact name beats the profile name"
+    );
+    assert_eq!(app.store.person_name(STRANGER_887), Some("Mal (work)"));
+}
+
+#[rstest]
+fn a_known_contact_is_accepted_whatever_the_envelope_says(mut app: App) {
+    app.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some(STRANGER_887.to_string()),
+        name: Some("Mal (work)".to_string()),
+        uuid: None,
+        username: None,
+    }]));
+    stranger_says_887(&mut app, 1_000);
+    let conv = &app.store.conversations[STRANGER_887];
+    assert!(conv.accepted);
+    assert_eq!(
+        conv.messages[0].sender, "Mallory",
+        "rows keep the envelope name"
+    );
+}
+
+/// Existing users: a 1:1 that the old gate accepted (or the user did) is
+/// stored accepted. Nothing reclassifies it: the gate only runs when a
+/// conversation is created, and the contact list only ever accepts.
+#[test]
+fn a_conversation_accepted_before_887_stays_accepted() {
+    let (mut app, db_path) = app_with_file_db();
+    app.store
+        .get_or_create_conversation(STRANGER_887, "Mallory", false, &app.db);
+    assert!(app.store.conversations[STRANGER_887].accepted);
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    // A contact list without them, then more traffic from them.
+    fresh.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some("+15550001111".to_string()),
+        name: Some("Ada".to_string()),
+        uuid: None,
+        username: None,
+    }]));
+    fresh.handle_signal_event(named_event_887("typing"));
+    stranger_says_887(&mut fresh, 1_000);
+
+    assert!(fresh.store.conversations[STRANGER_887].accepted);
+    drop(fresh);
+    let again = restart_852(&db_path);
+    assert!(
+        again.store.conversations[STRANGER_887].accepted,
+        "persisted"
+    );
+}
+
+#[test]
+fn a_request_from_a_named_stranger_stays_a_request_across_a_restart() {
+    let (mut app, db_path) = app_with_file_db();
+    stranger_says_887(&mut app, 1_000);
+    drop(app);
+
+    let mut fresh = restart_852(&db_path);
+    fresh.handle_signal_event(SignalEvent::ContactList(vec![]));
+    stranger_says_887(&mut fresh, 2_000);
+    let conv = &fresh.store.conversations[STRANGER_887];
+    assert!(!conv.accepted);
+    assert_eq!(conv.name, "Mallory");
+}
+
+// Moving envelope names out of contact_names must not lose them from
+// the places that show a person: reactions, pins, quotes (#887).
+
+#[rstest]
+fn a_non_contacts_reaction_shows_their_envelope_name(mut app: App) {
+    in_group_887(&mut app, "+15550001111", "Ada", 1_000);
+    in_group_887(&mut app, STRANGER_887, "Mallory", 2_000);
+    app.handle_signal_event(SignalEvent::ReactionReceived {
+        conv_id: GROUP_887.to_string(),
+        emoji: "👍".to_string(),
+        sender: STRANGER_887.to_string(),
+        sender_name: Some("Mallory".to_string()),
+        target_author: "+15550001111".to_string(),
+        target_timestamp: 1_000,
+        is_remove: false,
+    });
+    let reactions = &msg_852(&app, GROUP_887, 1_000).reactions;
+    assert_eq!(reactions.len(), 1);
+    assert_eq!(reactions[0].sender, "Mallory");
+}
+
+#[rstest]
+fn a_non_contacts_pin_names_them(mut app: App) {
+    in_group_887(&mut app, STRANGER_887, "Mallory", 1_000);
+    app.handle_signal_event(SignalEvent::PinReceived {
+        conv_id: GROUP_887.to_string(),
+        sender: STRANGER_887.to_string(),
+        sender_name: Some("Mallory".to_string()),
+        target_author: STRANGER_887.to_string(),
+        target_timestamp: 1_000,
+    });
+    let last = app.store.conversations[GROUP_887].messages.last().unwrap();
+    assert!(last.is_system);
+    assert_eq!(last.body, "Mallory pinned a message");
+}
+
+#[rstest]
+fn a_quote_of_a_non_contact_names_them(mut app: App) {
+    in_group_887(&mut app, STRANGER_887, "Mallory", 1_000);
+    let mut reply = make_msg_with_ts("+15550001111", Some("re"), Some(GROUP_887), false, 2_000);
+    reply.source_name = Some("Ada".to_string());
+    reply.quote = Some((1_000, STRANGER_887.to_string(), "hey".to_string()));
+    app.handle_signal_event(SignalEvent::MessageReceived(reply));
+    let quote = msg_852(&app, GROUP_887, 2_000).quote.as_ref().unwrap();
+    assert_eq!(quote.author, "Mallory");
+    assert_eq!(quote.author_id, STRANGER_887);
+}
+
+// A new request asks the backend to re-read the contact list, so a
+// contact added since startup (or whose first message beat the startup
+// list) is promoted by handle_contact_list's auto-accept (#887). The
+// signal-cli adapter debounces it (backend/signal_cli.rs tests).
+
+#[rstest]
+fn a_new_request_wants_a_contact_refresh(mut app: App) {
+    assert!(!app.pending.contacts_refresh);
+    stranger_says_887(&mut app, 1_000);
+    assert!(app.pending.contacts_refresh);
+}
+
+#[rstest]
+#[case::known_contact("known")]
+#[case::outgoing("outgoing")]
+#[case::group("group")]
+#[case::existing_request("existing")]
+fn only_a_new_request_wants_a_contact_refresh(mut app: App, #[case] kind: &str) {
+    match kind {
+        "known" => {
+            app.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+                number: Some(STRANGER_887.to_string()),
+                name: Some("Mal".to_string()),
+                uuid: None,
+                username: None,
+            }]));
+            stranger_says_887(&mut app, 1_000);
+        }
+        "outgoing" => {
+            let mut m = make_msg_with_ts("+10000000000", Some("yo"), None, true, 1_000);
+            m.destination = Some(STRANGER_887.to_string());
+            app.handle_signal_event(SignalEvent::MessageReceived(m));
+        }
+        "group" => in_group_887(&mut app, STRANGER_887, "Mallory", 1_000),
+        "existing" => {
+            stranger_says_887(&mut app, 1_000);
+            app.pending.contacts_refresh = false;
+            stranger_says_887(&mut app, 2_000);
+        }
+        other => panic!("unknown kind {other}"),
+    }
+    assert!(!app.pending.contacts_refresh, "{kind}");
+}
+
+/// The refresh's reply, through the real listContacts parser: a contact
+/// added on the phone since startup is promoted, while a stranger whom
+/// signal-cli also lists (they sent a timed message) stays a request.
+#[rstest]
+fn the_refreshed_contact_list_promotes_a_contact_but_not_a_stranger(mut app: App) {
+    const ALICE: &str = "+15550001111";
+    let mut alice = make_msg_with_ts(ALICE, Some("it's me"), None, false, 1_000);
+    alice.source_name = Some("Alice".to_string());
+    app.handle_signal_event(SignalEvent::MessageReceived(alice));
+    let mut mallory = make_msg_with_ts(STRANGER_887, Some("hi"), None, false, 2_000);
+    mallory.source_name = Some("Mallory".to_string());
+    mallory.expires_in_seconds = 604_800;
+    app.handle_signal_event(SignalEvent::MessageReceived(mallory));
+    assert!(!app.store.conversations[ALICE].accepted);
+    assert!(!app.store.conversations[STRANGER_887].accepted);
+
+    let reply = serde_json::json!([
+        {"number": ALICE, "name": "Alice Cell", "profileSharing": false,
+         "messageExpirationTime": 0, "profile": {"givenName": "Alice"}},
+        {"number": STRANGER_887, "name": "", "profileSharing": false,
+         "messageExpirationTime": 604800, "profile": {"givenName": "Mallory"}}
+    ]);
+    let event = crate::signal::parse::parse_rpc_result("listContacts", &reply, None)
+        .expect("a ContactList");
+    app.handle_signal_event(event);
+
+    let alice = &app.store.conversations[ALICE];
+    assert!(alice.accepted, "promoted by the refresh");
+    assert_eq!(alice.name, "Alice Cell");
+    let mallory = &app.store.conversations[STRANGER_887];
+    assert!(!mallory.accepted, "a stranger stays a request");
+    assert_eq!(mallory.name, "Mallory");
+}
+
+// A request the contact list promotes gets the side effects its messages
+// were denied while it was a request (#887): one new-message notification
+// (same rules as a regular incoming message, newest message as the
+// content) and, if it is open, the read receipts that were withheld.
+
+const ALICE_887: &str = "+15550001111";
+
+fn alice_says_887(app: &mut App, body: &str, ts_ms: i64) {
+    let mut m = make_msg_with_ts(ALICE_887, Some(body), None, false, ts_ms);
+    m.source_name = Some("Alice".to_string());
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+}
+
+fn alice_is_a_contact_887(app: &mut App) {
+    app.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some(ALICE_887.to_string()),
+        name: Some("Alice Cell".to_string()),
+        uuid: None,
+        username: None,
+    }]));
+}
+
+/// Desktop notifications shown so far on this test thread, drained.
+fn shown_887() -> Vec<(String, String)> {
+    crate::app::DESKTOP_NOTIFICATIONS_SHOWN.with(|n| std::mem::take(&mut *n.borrow_mut()))
+}
+
+fn live_app_887() -> App {
+    let mut app = app();
+    app.sync.active = false;
+    app.notifications.desktop_notifications = true;
+    app.notifications.notification_preview = crate::domain::NotificationPreview::Full;
+    shown_887();
+    app
+}
+
+#[test]
+fn a_promoted_request_notifies_once_with_its_newest_message() {
+    let mut app = live_app_887();
+    alice_says_887(&mut app, "first", 1_000);
+    alice_says_887(&mut app, "second", 2_000);
+    assert!(!app.store.conversations[ALICE_887].accepted);
+    assert!(!app.notifications.pending_bell, "a request rings nothing");
+    assert!(shown_887().is_empty());
+
+    alice_is_a_contact_887(&mut app);
+
+    assert!(app.store.conversations[ALICE_887].accepted);
+    assert!(app.notifications.pending_bell);
+    assert_eq!(
+        shown_887(),
+        vec![("Alice".to_string(), "second".to_string())],
+        "one notification, for the newest message"
+    );
+    assert_eq!(app.store.conversations[ALICE_887].unread, 2, "unchanged");
+
+    // Already accepted: a later contact list promotes nothing.
+    app.notifications.pending_bell = false;
+    alice_is_a_contact_887(&mut app);
+    assert!(!app.notifications.pending_bell);
+    assert!(shown_887().is_empty());
+}
+
+/// What a regular incoming message from a contact produces under some
+/// settings, and what promoting a request does under the same settings.
+fn outcomes_887(setup: fn(&mut App)) -> [(bool, Vec<(String, String)>); 2] {
+    let mut regular = live_app_887();
+    setup(&mut regular);
+    alice_is_a_contact_887(&mut regular);
+    alice_says_887(&mut regular, "second", 2_000);
+    let regular_out = (regular.notifications.pending_bell, shown_887());
+
+    let mut promoted = live_app_887();
+    setup(&mut promoted);
+    alice_says_887(&mut promoted, "first", 1_000);
+    alice_says_887(&mut promoted, "second", 2_000);
+    alice_is_a_contact_887(&mut promoted);
+    let promoted_out = (promoted.notifications.pending_bell, shown_887());
+    [regular_out, promoted_out]
+}
+
+#[rstest]
+#[case::defaults(|_: &mut App| {})]
+#[case::muted(|a: &mut App| {
+    a.muted_conversations.insert(ALICE_887.to_string(), MuteState::Permanent);
+})]
+#[case::blocked(|a: &mut App| { a.blocked.conversations.insert(ALICE_887.to_string()); })]
+#[case::direct_off(|a: &mut App| a.notifications.notify_direct = false)]
+#[case::desktop_off(|a: &mut App| a.notifications.desktop_notifications = false)]
+#[case::sender_only(|a: &mut App| {
+    a.notifications.notification_preview = crate::domain::NotificationPreview::Sender;
+})]
+fn a_promoted_request_notifies_like_a_regular_message(#[case] setup: fn(&mut App)) {
+    let [regular, promoted] = outcomes_887(setup);
+    assert_eq!(promoted, regular);
+}
+
+#[test]
+fn promoting_the_open_request_notifies_nothing_and_sends_withheld_receipts() {
+    let mut app = live_app_887();
+    app.send_read_receipts = true;
+    app.active_conversation = Some(ALICE_887.to_string());
+    alice_says_887(&mut app, "first", 1_000);
+    alice_says_887(&mut app, "second", 2_000);
+    assert!(
+        app.pending.read_receipts.is_empty(),
+        "withheld from a request"
+    );
+    let syncs = app.pending.read_syncs.len();
+    assert_eq!(syncs, 2, "our devices learn of the reads regardless");
+
+    alice_is_a_contact_887(&mut app);
+
+    assert!(!app.notifications.pending_bell, "the open chat was seen");
+    assert!(shown_887().is_empty());
+    assert_eq!(
+        app.pending.read_receipts,
+        vec![(ALICE_887.to_string(), vec![1_000, 2_000])]
+    );
+    assert_eq!(app.pending.read_syncs.len(), syncs, "no second read sync");
+}
+
+#[rstest]
+#[case::receipts_off(false, true)]
+#[case::not_open(true, false)]
+fn promoting_a_request_queues_no_receipts_unless_open_and_enabled(
+    #[case] receipts_on: bool,
+    #[case] open: bool,
+) {
+    let mut app = live_app_887();
+    app.send_read_receipts = receipts_on;
+    if open {
+        app.active_conversation = Some(ALICE_887.to_string());
+    }
+    alice_says_887(&mut app, "first", 1_000);
+    alice_is_a_contact_887(&mut app);
+    assert!(app.pending.read_receipts.is_empty());
+}
+
+#[test]
+fn a_stranger_the_contact_list_does_not_promote_stays_silent() {
+    let mut app = live_app_887();
+    stranger_says_887(&mut app, 1_000);
+    alice_is_a_contact_887(&mut app);
+    assert!(!app.store.conversations[STRANGER_887].accepted);
+    assert!(!app.notifications.pending_bell);
+    assert!(shown_887().is_empty());
+}
+
+/// Promoted by the startup listing while the backlog is still draining:
+/// its messages count toward the post-sync digest, exactly as a contact's
+/// backlog messages do, instead of notifying on their own.
+#[test]
+fn a_request_promoted_during_the_sync_burst_joins_the_digest() {
+    let mut app = live_app_887();
+    app.sync.active = true;
+    alice_says_887(&mut app, "first", 1_000);
+    alice_says_887(&mut app, "second", 2_000);
+    assert!(app.sync.suppressed_notifications.is_empty(), "a request");
+
+    alice_is_a_contact_887(&mut app);
+
+    assert_eq!(
+        app.sync.suppressed_notifications.get(ALICE_887),
+        Some(&2),
+        "same count a contact's two backlog messages leave"
+    );
+    assert!(!app.notifications.pending_bell, "nothing until the digest");
+    assert!(shown_887().is_empty());
+
+    app.end_sync();
+    assert!(app.notifications.pending_bell);
+    assert_eq!(
+        shown_887(),
+        vec![(
+            "siggy".to_string(),
+            "2 new messages in 1 conversation".to_string()
+        )]
+    );
+}
+
+/// Open during the burst: backlog messages are not marked read until
+/// `end_sync`, which then sends their receipts as for any open chat.
+#[test]
+fn an_open_request_promoted_during_the_sync_burst_gets_receipts_at_sync_end() {
+    let mut app = live_app_887();
+    app.sync.active = true;
+    app.send_read_receipts = true;
+    app.active_conversation = Some(ALICE_887.to_string());
+    alice_says_887(&mut app, "first", 1_000);
+    alice_says_887(&mut app, "second", 2_000);
+
+    alice_is_a_contact_887(&mut app);
+    assert!(app.pending.read_receipts.is_empty(), "not read yet");
+
+    app.end_sync();
+    assert_eq!(
+        app.pending.read_receipts,
+        vec![(ALICE_887.to_string(), vec![1_000, 2_000])],
+        "once, at sync end"
+    );
+    assert!(shown_887().is_empty(), "an open chat is not notified");
+}
+
+#[test]
+fn a_muted_request_promoted_during_the_sync_burst_stays_out_of_the_digest() {
+    let mut app = live_app_887();
+    app.sync.active = true;
+    app.muted_conversations
+        .insert(ALICE_887.to_string(), MuteState::Permanent);
+    alice_says_887(&mut app, "first", 1_000);
+    alice_is_a_contact_887(&mut app);
+    assert!(app.sync.suppressed_notifications.is_empty());
+}
+
+// --- #892: a stranger's timer update or system message is a request ---
+//
+// #887's rule for a conversation an event creates: a missing 1:1 is a
+// request unless the peer is in the contact list or the event is our
+// own (sync transcript). Timer updates and system rows (missed call,
+// safety number) used to create it accepted, skipping the gate. An
+// existing conversation keeps its `accepted` whatever arrives.
+
+const STRANGER_892: &str = "+15550008920";
+const GROUP_892: &str = "Z3JvdXAtODky";
+
+fn timer_892(
+    conv_id: &str,
+    is_group: bool,
+    is_outgoing: bool,
+    seconds: i64,
+    ts_ms: i64,
+) -> SignalEvent {
+    SignalEvent::ExpirationTimerChanged {
+        conv_id: conv_id.to_string(),
+        is_group,
+        is_outgoing,
+        seconds,
+        body: crate::signal::parse::helpers::format_expiration(seconds),
+        timestamp: chrono::DateTime::from_timestamp_millis(ts_ms).unwrap(),
+        timestamp_ms: ts_ms,
+    }
+}
+
+fn system_892(conv_id: &str, is_group: bool, body: &str, ts_ms: i64) -> SignalEvent {
+    SignalEvent::SystemMessage {
+        conv_id: conv_id.to_string(),
+        is_group,
+        body: body.to_string(),
+        timestamp: chrono::DateTime::from_timestamp_millis(ts_ms).unwrap(),
+        timestamp_ms: ts_ms,
+    }
+}
+
+fn system_rows_892(app: &App, conv_id: &str) -> Vec<String> {
+    app.store.conversations[conv_id]
+        .messages
+        .iter()
+        .filter(|m| m.is_system)
+        .map(|m| m.body.clone())
+        .collect()
+}
+
+/// (accepted, is_group, timer) as the DB has them.
+fn db_conv_892(app: &App, conv_id: &str) -> Option<(bool, bool, i64)> {
+    app.db
+        .load_conversations(0)
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == conv_id)
+        .map(|c| (c.accepted, c.is_group, c.expiration_timer))
+}
+
+fn stranger_is_a_contact_892(app: &mut App) {
+    app.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some(STRANGER_892.to_string()),
+        name: Some("Mal (work)".to_string()),
+        uuid: None,
+        username: None,
+    }]));
+}
+
+/// The issue's repro: the first envelope from an unknown number is a
+/// pure timer update with no body.
+#[rstest]
+fn a_nameless_strangers_timer_update_opens_a_request(mut app: App) {
+    app.handle_signal_event(timer_892(STRANGER_892, false, false, 3600, 1_000));
+
+    let conv = &app.store.conversations[STRANGER_892];
+    assert!(!conv.accepted, "a request, not an accepted chat");
+    assert!(!conv.is_group);
+    assert_eq!(conv.name, STRANGER_892);
+    assert_eq!(conv.expiration_timer, 3600, "a request honours the timer");
+    assert_eq!(
+        system_rows_892(&app, STRANGER_892),
+        vec!["Disappearing messages set to 1 hour"]
+    );
+    assert_eq!(db_conv_892(&app, STRANGER_892), Some((false, false, 3600)));
+    assert!(
+        app.pending.contacts_refresh,
+        "the contact list may be stale: re-read it (#887)"
+    );
+}
+
+/// Their later messages land in the request, not in an accepted chat.
+#[rstest]
+fn a_named_strangers_timer_update_opens_a_request_their_messages_join(mut app: App) {
+    // Their profile name is known from a group they share with us.
+    in_group_887(&mut app, STRANGER_892, "Mallory", 500);
+    app.handle_signal_event(timer_892(STRANGER_892, false, false, 604_800, 1_000));
+
+    let conv = &app.store.conversations[STRANGER_892];
+    assert!(!conv.accepted);
+    assert_eq!(conv.name, "Mallory");
+    assert_eq!(conv.expiration_timer, 604_800);
+
+    let mut m = make_msg_with_ts(STRANGER_892, Some("hi"), None, false, 2_000);
+    m.source_name = Some("Mallory".to_string());
+    m.expires_in_seconds = 604_800;
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+    let conv = &app.store.conversations[STRANGER_892];
+    assert!(!conv.accepted, "still a request");
+    assert_eq!(conv.messages.len(), 2);
+}
+
+/// Our own timer change (a sync transcript from another device) to a
+/// chat siggy has not seen yet: ours, so accepted, as before.
+#[rstest]
+fn our_own_timer_sync_to_a_new_chat_is_accepted(mut app: App) {
+    app.handle_signal_event(timer_892(STRANGER_892, false, true, 3600, 1_000));
+
+    let conv = &app.store.conversations[STRANGER_892];
+    assert!(conv.accepted);
+    assert_eq!(conv.expiration_timer, 3600);
+    assert_eq!(db_conv_892(&app, STRANGER_892), Some((true, false, 3600)));
+    assert!(!app.pending.contacts_refresh);
+}
+
+#[rstest]
+fn a_contacts_timer_update_opens_an_accepted_chat(mut app: App) {
+    stranger_is_a_contact_892(&mut app);
+    app.handle_signal_event(timer_892(STRANGER_892, false, false, 3600, 1_000));
+
+    let conv = &app.store.conversations[STRANGER_892];
+    assert!(conv.accepted);
+    assert_eq!(conv.name, "Mal (work)");
+    assert_eq!(conv.expiration_timer, 3600);
+}
+
+/// signal-cli's other 1:1 system rows: a missed call, a safety-number
+/// change. Both come from the peer.
+#[rstest]
+#[case::missed_call("Missed voice call")]
+#[case::safety_number("\u{26A0} Safety number changed")]
+fn a_strangers_system_message_opens_a_request(mut app: App, #[case] body: &str) {
+    app.handle_signal_event(system_892(STRANGER_892, false, body, 1_000));
+
+    let conv = &app.store.conversations[STRANGER_892];
+    assert!(!conv.accepted);
+    assert_eq!(system_rows_892(&app, STRANGER_892), vec![body]);
+    assert_eq!(db_conv_892(&app, STRANGER_892), Some((false, false, 0)));
+    assert!(app.pending.contacts_refresh);
+}
+
+#[rstest]
+fn a_contacts_system_message_opens_an_accepted_chat(mut app: App) {
+    stranger_is_a_contact_892(&mut app);
+    app.handle_signal_event(system_892(STRANGER_892, false, "Missed voice call", 1_000));
+    assert!(app.store.conversations[STRANGER_892].accepted);
+}
+
+/// Groups are outside the gate: a group event for a group siggy has not
+/// listed yet creates it accepted, and as a group.
+#[rstest]
+#[case::timer(timer_892(GROUP_892, true, false, 3600, 1_000))]
+#[case::update(system_892(GROUP_892, true, "Group updated", 1_000))]
+fn a_group_system_event_for_an_unlisted_group_is_an_accepted_group(
+    mut app: App,
+    #[case] event: SignalEvent,
+) {
+    app.handle_signal_event(event);
+    let conv = &app.store.conversations[GROUP_892];
+    assert!(conv.accepted);
+    assert!(conv.is_group);
+    assert_eq!(
+        db_conv_892(&app, GROUP_892).map(|(a, g, _)| (a, g)),
+        Some((true, true))
+    );
+}
+
+/// Nothing flips an existing conversation: an accepted 1:1 with a
+/// non-contact stays accepted through their timer update and system rows.
+#[rstest]
+fn a_strangers_timer_update_leaves_an_accepted_chat_accepted(mut app: App) {
+    app.store
+        .get_or_create_conversation(STRANGER_892, "Mallory", false, &app.db);
+    app.handle_signal_event(timer_892(STRANGER_892, false, false, 3600, 1_000));
+    app.handle_signal_event(system_892(STRANGER_892, false, "Missed voice call", 2_000));
+
+    let conv = &app.store.conversations[STRANGER_892];
+    assert!(conv.accepted);
+    assert_eq!(conv.expiration_timer, 3600);
+    assert_eq!(system_rows_892(&app, STRANGER_892).len(), 2);
+    assert_eq!(db_conv_892(&app, STRANGER_892), Some((true, false, 3600)));
+    assert!(
+        !app.pending.contacts_refresh,
+        "no new conversation, no refresh"
+    );
+}
+
+/// ... and a request stays a request, even through our own timer change
+/// (setting a timer is not accepting the request).
+#[rstest]
+fn our_own_timer_sync_leaves_a_request_a_request(mut app: App) {
+    stranger_says_887(&mut app, 1_000);
+    assert!(!app.store.conversations[STRANGER_887].accepted);
+
+    app.handle_signal_event(timer_892(STRANGER_887, false, true, 3600, 2_000));
+    app.handle_signal_event(system_892(STRANGER_887, false, "Missed voice call", 3_000));
+
+    let conv = &app.store.conversations[STRANGER_887];
+    assert!(!conv.accepted);
+    assert_eq!(conv.expiration_timer, 3600);
+    assert_eq!(db_conv_892(&app, STRANGER_887), Some((false, false, 3600)));
+}
+
+// --- #913: 1:1 sync transcripts whose peer has no known number ---
+//
+// signal-cli writes `destinationNumber: null` for such a peer, never leaves
+// the key out. Each test takes the frames through the parser, the handler
+// and the DB, for a uuid-only peer, a peer with a number (the control) and
+// Note to Self.
+
+/// A person as signal-cli addresses them: number (if known) and uuid.
+#[derive(Clone, Copy)]
+struct Peer913 {
+    number: Option<&'static str>,
+    uuid: &'static str,
+}
+
+impl Peer913 {
+    /// signal-cli's `getLegacyIdentifier`, and also the conversation key.
+    fn key(self) -> &'static str {
+        self.number.unwrap_or(self.uuid)
+    }
+}
+
+const ME_913: Peer913 = Peer913 {
+    number: Some("+10000000000"),
+    uuid: "99999999-8888-7777-6666-555555555555",
+};
+const UUID_ONLY_913: Peer913 = Peer913 {
+    number: None,
+    uuid: "c0c0c0c0-1111-2222-3333-444444444444",
+};
+const NUMBERED_913: Peer913 = Peer913 {
+    number: Some("+15551234567"),
+    uuid: "abcdef12-3456-7890-abcd-ef1234567890",
+};
+
+/// The keys `JsonDataMessage` always writes, plus `extra`'s.
+fn data_913(ts: i64, extra: serde_json::Value) -> serde_json::Value {
+    let mut data = serde_json::json!({
+        "timestamp": ts, "message": null, "expiresInSeconds": 0,
+        "isExpirationUpdate": false, "viewOnce": false, "isEndSession": false,
+        "isProfileKeyUpdate": false, "hasProfileKey": true
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        data[k] = v.clone();
+    }
+    data
+}
+
+/// Feed one `receive` frame from `from` through the parser and the handler.
+fn receive_frame_913(app: &mut App, from: Peer913, ts: i64, key: &str, payload: serde_json::Value) {
+    let dir = crate::test_support::test_tempdir();
+    receive_frame_into(app, &dir, from, ts, key, payload);
+}
+
+/// [`receive_frame_913`] with `dir` as the download directory.
+fn receive_frame_into(
+    app: &mut App,
+    dir: &Path,
+    from: Peer913,
+    ts: i64,
+    key: &str,
+    payload: serde_json::Value,
+) {
+    let mut envelope = serde_json::json!({
+        "source": from.key(), "sourceNumber": from.number, "sourceUuid": from.uuid,
+        "sourceName": null, "sourceDevice": 1, "timestamp": ts,
+        "serverReceivedTimestamp": ts, "serverDeliveredTimestamp": ts
+    });
+    envelope[key] = payload;
+    let frame = serde_json::json!({
+        "jsonrpc": "2.0", "method": "receive",
+        "params": { "envelope": envelope, "account": ME_913.number }
+    });
+    let resp: crate::signal::types::JsonRpcResponse = serde_json::from_value(frame).unwrap();
+    if let Some(event) = crate::signal::parse::parse_signal_event(&resp, dir) {
+        app.handle_signal_event(event);
+    }
+}
+
+/// `peer` sends us `text`.
+fn incoming_913(app: &mut App, peer: Peer913, ts: i64, text: &str) {
+    let data = data_913(ts, serde_json::json!({ "message": text }));
+    receive_frame_913(app, peer, ts, "dataMessage", data);
+}
+
+/// Our phone's transcript of something sent to `peer`: `JsonSyncDataMessage`
+/// with its three destination keys always present, plus `fields`.
+fn sent_913(app: &mut App, peer: Peer913, ts: i64, fields: serde_json::Value) {
+    let mut sent = fields;
+    sent["destination"] = peer.key().into();
+    sent["destinationNumber"] = peer.number.into();
+    sent["destinationUuid"] = peer.uuid.into();
+    let sync = serde_json::json!({ "sentMessage": sent });
+    receive_frame_913(app, ME_913, ts, "syncMessage", sync);
+}
+
+fn sent_data_913(app: &mut App, peer: Peer913, ts: i64, extra: serde_json::Value) {
+    sent_913(app, peer, ts, data_913(ts, extra));
+}
+
+fn sent_text_913(app: &mut App, peer: Peer913, ts: i64, text: &str) {
+    sent_data_913(app, peer, ts, serde_json::json!({ "message": text }));
+}
+
+/// `check` holds live and after a restart, and `peer`'s chat is the only
+/// one: nothing was filed under our own number or a second key.
+fn live_and_reloaded_913(
+    app: App,
+    db_path: &std::path::Path,
+    peer: Peer913,
+    check: impl Fn(&App, &str),
+) {
+    let only_chat = |app: &App, when: &str| {
+        let ids: Vec<&String> = app.store.conversations.keys().collect();
+        assert_eq!(ids, [peer.key()], "{when}: only the peer's chat");
+        check(app, when);
+    };
+    only_chat(&app, "live");
+    drop(app);
+    only_chat(&restart_852(db_path), "after restart");
+}
+
+const T0_913: i64 = 1_700_000_000_000;
+
+#[rstest]
+#[case::uuid_only(UUID_ONLY_913)]
+#[case::numbered(NUMBERED_913)]
+#[case::note_to_self(ME_913)]
+fn phone_sent_message_lands_in_the_peers_chat(#[case] peer: Peer913) {
+    let (mut app, db_path) = app_with_file_db();
+    if peer.key() != ME_913.key() {
+        incoming_913(&mut app, peer, T0_913, "from the peer");
+    }
+    sent_text_913(&mut app, peer, T0_913 + 1, "from the phone");
+
+    live_and_reloaded_913(app, &db_path, peer, |app, when| {
+        let m = msg_852(app, peer.key(), T0_913 + 1);
+        assert_eq!(m.body, "from the phone", "{when}");
+        assert!(m.is_outgoing(), "{when}");
+        assert_eq!(m.sender_id, "+10000000000", "{when}");
+    });
+}
+
+#[rstest]
+#[case::uuid_only(UUID_ONLY_913)]
+#[case::numbered(NUMBERED_913)]
+#[case::note_to_self(ME_913)]
+fn phone_edit_applies_in_the_peers_chat(#[case] peer: Peer913) {
+    let (mut app, db_path) = app_with_file_db();
+    sent_text_913(&mut app, peer, T0_913, "typo");
+    // An edit transcript has no unwrapped dataMessage keys of its own.
+    let edit = serde_json::json!({ "editMessage": {
+        "targetSentTimestamp": T0_913,
+        "dataMessage": data_913(T0_913 + 1, serde_json::json!({ "message": "fixed" }))
+    }});
+    sent_913(&mut app, peer, T0_913 + 1, edit);
+
+    live_and_reloaded_913(app, &db_path, peer, |app, when| {
+        let m = msg_852(app, peer.key(), T0_913);
+        assert_eq!(m.body, "fixed", "{when}");
+        assert!(m.is_edited, "{when}");
+    });
+}
+
+#[rstest]
+#[case::uuid_only(UUID_ONLY_913)]
+#[case::numbered(NUMBERED_913)]
+#[case::note_to_self(ME_913)]
+fn phone_delete_applies_in_the_peers_chat(#[case] peer: Peer913) {
+    let (mut app, db_path) = app_with_file_db();
+    sent_text_913(&mut app, peer, T0_913, "oops");
+    let delete = serde_json::json!({
+        "remoteDelete": { "targetTimestamp": T0_913, "timestamp": T0_913 }
+    });
+    sent_data_913(&mut app, peer, T0_913 + 1, delete);
+
+    live_and_reloaded_913(app, &db_path, peer, |app, when| {
+        assert!(msg_852(app, peer.key(), T0_913).is_deleted, "{when}");
+    });
+}
+
+/// A message to act on: the peer's own, or ours in Note to Self.
+fn target_message_913(app: &mut App, peer: Peer913) {
+    if peer.key() == ME_913.key() {
+        sent_text_913(app, peer, T0_913, "target");
+    } else {
+        incoming_913(app, peer, T0_913, "target");
+    }
+}
+
+#[rstest]
+#[case::uuid_only(UUID_ONLY_913)]
+#[case::numbered(NUMBERED_913)]
+#[case::note_to_self(ME_913)]
+fn phone_reaction_lands_in_the_peers_chat(#[case] peer: Peer913) {
+    let (mut app, db_path) = app_with_file_db();
+    target_message_913(&mut app, peer);
+    let reaction = serde_json::json!({ "reaction": {
+        "emoji": "👍", "targetAuthor": peer.key(), "targetAuthorNumber": peer.number,
+        "targetAuthorUuid": peer.uuid, "targetSentTimestamp": T0_913, "isRemove": false
+    }});
+    sent_data_913(&mut app, peer, T0_913 + 1, reaction);
+
+    live_and_reloaded_913(app, &db_path, peer, |app, when| {
+        let got: Vec<(&str, &str)> = msg_852(app, peer.key(), T0_913)
+            .reactions
+            .iter()
+            .map(|r| (r.sender.as_str(), r.emoji.as_str()))
+            .collect();
+        assert_eq!(got, [("you", "👍")], "{when}");
+        let own = app.db.load_reactions(ME_913.key()).unwrap();
+        assert_eq!(own.is_empty(), peer.key() != ME_913.key(), "{when}");
+    });
+}
+
+#[rstest]
+#[case::uuid_only(UUID_ONLY_913)]
+#[case::numbered(NUMBERED_913)]
+#[case::note_to_self(ME_913)]
+fn phone_pin_and_unpin_apply_in_the_peers_chat(#[case] peer: Peer913) {
+    let (mut app, db_path) = app_with_file_db();
+    target_message_913(&mut app, peer);
+    let pin = serde_json::json!({ "pinMessage": {
+        "targetAuthor": peer.key(), "targetAuthorNumber": peer.number,
+        "targetAuthorUuid": peer.uuid, "targetSentTimestamp": T0_913, "pinDurationSeconds": -1
+    }});
+    sent_data_913(&mut app, peer, T0_913 + 1, pin);
+    live_and_reloaded_913(app, &db_path, peer, |app, when| {
+        assert!(msg_852(app, peer.key(), T0_913).is_pinned, "{when}");
+    });
+
+    let mut app = restart_852(&db_path);
+    let unpin = serde_json::json!({ "unpinMessage": {
+        "targetAuthor": peer.key(), "targetAuthorNumber": peer.number,
+        "targetAuthorUuid": peer.uuid, "targetSentTimestamp": T0_913
+    }});
+    sent_data_913(&mut app, peer, T0_913 + 2, unpin);
+    live_and_reloaded_913(app, &db_path, peer, |app, when| {
+        assert!(!msg_852(app, peer.key(), T0_913).is_pinned, "{when}");
+    });
+}
+
+/// Create, vote and end, all from the phone.
+#[rstest]
+#[case::uuid_only(UUID_ONLY_913)]
+#[case::numbered(NUMBERED_913)]
+#[case::note_to_self(ME_913)]
+fn phone_poll_lands_in_the_peers_chat(#[case] peer: Peer913) {
+    let (mut app, db_path) = app_with_file_db();
+    let create = serde_json::json!({ "pollCreate": {
+        "question": "Lunch?", "allowMultiple": false, "options": ["yes", "no"]
+    }});
+    sent_data_913(&mut app, peer, T0_913, create);
+    live_and_reloaded_913(app, &db_path, peer, |app, when| {
+        let poll = msg_852(app, peer.key(), T0_913).poll_data.as_ref();
+        assert_eq!(poll.expect("poll").question, "Lunch?", "{when}");
+        assert!(!poll.unwrap().closed, "{when}");
+    });
+
+    let mut app = restart_852(&db_path);
+    let vote = serde_json::json!({ "pollVote": {
+        "author": ME_913.key(), "authorNumber": ME_913.number, "authorUuid": ME_913.uuid,
+        "targetSentTimestamp": T0_913, "optionIndexes": [1], "voteCount": 1
+    }});
+    sent_data_913(&mut app, peer, T0_913 + 1, vote);
+    live_and_reloaded_913(app, &db_path, peer, |app, when| {
+        let votes = &msg_852(app, peer.key(), T0_913).poll_votes;
+        assert_eq!(votes.len(), 1, "{when}");
+        assert_eq!(votes[0].voter, "+10000000000", "{when}");
+        assert_eq!(votes[0].option_indexes, [1], "{when}");
+    });
+
+    let mut app = restart_852(&db_path);
+    let end = serde_json::json!({ "pollTerminate": { "targetSentTimestamp": T0_913 } });
+    sent_data_913(&mut app, peer, T0_913 + 2, end);
+    live_and_reloaded_913(app, &db_path, peer, |app, when| {
+        let poll = msg_852(app, peer.key(), T0_913).poll_data.as_ref();
+        assert!(poll.expect("poll").closed, "{when}");
+    });
+}
+
+#[rstest]
+#[case::uuid_only(UUID_ONLY_913)]
+#[case::numbered(NUMBERED_913)]
+#[case::note_to_self(ME_913)]
+fn phone_timer_change_applies_to_the_peers_chat(#[case] peer: Peer913) {
+    let (mut app, db_path) = app_with_file_db();
+    let timer = serde_json::json!({ "isExpirationUpdate": true, "expiresInSeconds": 3600 });
+    sent_data_913(&mut app, peer, T0_913, timer);
+
+    live_and_reloaded_913(app, &db_path, peer, |app, when| {
+        let conv = &app.store.conversations[peer.key()];
+        assert_eq!(conv.expiration_timer, 3600, "{when}");
+    });
+}
+
+/// Before the fix a timer set on the phone for a uuid-only contact was
+/// filed under our own number. That is not migrated: `/disappearing off`
+/// in Note to Self clears it, there and on signal-cli's side.
+#[test]
+fn a_timer_misfiled_on_note_to_self_can_be_reset() {
+    let (mut app, db_path) = app_with_file_db();
+    app.handle_signal_event(timer_892(ME_913.key(), false, true, 3600, T0_913));
+    app.active_conversation = Some(ME_913.key().to_string());
+    app.input.buffer = "/disappearing off".to_string();
+    let req = app.handle_input().expect("a request");
+    assert!(matches!(
+        req,
+        SendRequest::UpdateExpiration { ref conv_id, is_group: false, seconds: 0 }
+            if conv_id == ME_913.key()
+    ));
+    let worked = crate::handlers::undo::of(&app, &req).unwrap();
+    crate::handlers::undo::succeed(&mut app, worked);
+    live_and_reloaded_913(app, &db_path, ME_913, |app, when| {
+        let conv = &app.store.conversations[ME_913.key()];
+        assert_eq!(conv.expiration_timer, 0, "{when}");
+    });
+}
+
+// --- #914: a read sync marks the chat that holds the message ---
+//
+// A read sync names only (sender, timestamp), so the same person writing in
+// a 1:1 and in a group must not be mixed up.
+
+const ALICE_914: &str = "+15551234567";
+const ALICE_UUID_914: &str = "abcdef12-3456-7890-abcd-ef1234567890";
+const BOB_914: &str = "+15559876543";
+const G1_914: &str = "g1";
+const G2_914: &str = "g2";
+
+/// A connected app past its sync burst, over a DB file.
+fn app_914() -> (App, std::path::PathBuf) {
+    let (mut app, db_path) = app_with_file_db();
+    app.sync.active = false;
+    app.send_read_receipts = true;
+    app.notifications.desktop_notifications = true;
+    shown_887();
+    (app, db_path)
+}
+
+fn says_914(app: &mut App, source: &str, group: Option<&str>, ts: i64) {
+    let m = make_msg_with_ts(source, Some("hello"), group, false, ts);
+    app.handle_signal_event(SignalEvent::MessageReceived(m));
+}
+
+fn phone_read_914(app: &mut App, reads: &[(&str, i64)]) {
+    app.handle_signal_event(SignalEvent::ReadSyncReceived {
+        read_messages: reads.iter().map(|(s, ts)| (s.to_string(), *ts)).collect(),
+    });
+}
+
+/// An incoming row stored before the `sender_id` column (schema v6).
+fn legacy_row_914(app: &App, conv_id: &str, sender: &str, ts: i64) {
+    app.db
+        .insert_message(
+            conv_id,
+            sender,
+            "2023-01-01T00:00:00Z",
+            "old",
+            false,
+            None,
+            ts,
+        )
+        .unwrap();
+}
+
+/// The unread badges are `expected` live and after a restart, and nothing
+/// was queued for anyone: a read sync is not our reading.
+fn assert_unread_914(app: &App, db_path: &std::path::Path, expected: &[(&str, usize)]) {
+    let restarted = restart_852(db_path);
+    for (conv, unread) in expected {
+        assert_eq!(
+            app.store.conversations[*conv].unread, *unread,
+            "live {conv}"
+        );
+        assert_eq!(
+            restarted.store.conversations[*conv].unread, *unread,
+            "after restart {conv}"
+        );
+    }
+    assert!(app.pending.read_receipts.is_empty(), "no receipts");
+    assert!(app.pending.read_syncs.is_empty(), "no echo");
+}
+
+#[rstest]
+#[case::group_read(2_000, 1, 0)]
+#[case::one_to_one_read(1_000, 0, 1)]
+fn a_read_sync_marks_only_the_chat_that_was_read(
+    #[case] read_ts: i64,
+    #[case] dm_unread: usize,
+    #[case] group_unread: usize,
+    #[values(ALICE_914, ALICE_UUID_914)] sender: &str,
+) {
+    let (mut app, db_path) = app_914();
+    says_914(&mut app, sender, None, 1_000);
+    says_914(&mut app, sender, Some(G1_914), 2_000);
+    phone_read_914(&mut app, &[(sender, read_ts)]);
+    assert_unread_914(
+        &app,
+        &db_path,
+        &[(sender, dm_unread), (G1_914, group_unread)],
+    );
+}
+
+#[test]
+fn a_read_sync_picks_the_right_one_of_two_groups() {
+    let (mut app, db_path) = app_914();
+    says_914(&mut app, ALICE_914, Some(G1_914), 1_000);
+    says_914(&mut app, ALICE_914, Some(G2_914), 2_000);
+    // Someone else's message in the same millisecond is no candidate.
+    says_914(&mut app, BOB_914, Some(G1_914), 2_000);
+    phone_read_914(&mut app, &[(ALICE_914, 2_000)]);
+    assert_unread_914(&app, &db_path, &[(G1_914, 2), (G2_914, 0)]);
+}
+
+/// The message is only in the DB: older than the page a start loads.
+#[rstest]
+#[case::one_to_one(None, ALICE_914)]
+#[case::group(Some(G1_914), G1_914)]
+fn a_read_sync_reaches_a_message_older_than_the_loaded_page(
+    #[case] group: Option<&str>,
+    #[case] conv: &str,
+) {
+    let (mut app, db_path) = app_914();
+    let total = App::PAGE_SIZE + 20;
+    for i in 1..=total as i64 {
+        says_914(&mut app, ALICE_914, group, i * 1_000);
+    }
+    // The same person's other chat must stay unread.
+    let (other_group, other) = match group {
+        Some(_) => (None, ALICE_914),
+        None => (Some(G1_914), G1_914),
+    };
+    says_914(&mut app, ALICE_914, other_group, 500);
+    drop(app);
+
+    let mut app = restart_852(&db_path);
+    assert_eq!(
+        app.store.conversations[conv].messages.len(),
+        App::PAGE_SIZE,
+        "the target is not loaded"
+    );
+    phone_read_914(&mut app, &[(ALICE_914, 5_000)]);
+    assert_unread_914(&app, &db_path, &[(conv, total - 5), (other, 1)]);
+}
+
+/// A person is known by number and uuid; the stored row may carry either.
+#[rstest]
+#[case::stored_by_uuid(ALICE_UUID_914, ALICE_914)]
+#[case::stored_by_number(ALICE_914, ALICE_UUID_914)]
+fn a_read_sync_matches_either_id_of_the_sender(#[case] stored: &str, #[case] synced: &str) {
+    let (mut app, db_path) = app_914();
+    app.store
+        .number_to_uuid
+        .insert(ALICE_914.into(), ALICE_UUID_914.into());
+    says_914(&mut app, stored, None, 1_000);
+    says_914(&mut app, stored, Some(G1_914), 2_000);
+    phone_read_914(&mut app, &[(synced, 2_000)]);
+    assert_unread_914(&app, &db_path, &[(stored, 1), (G1_914, 0)]);
+}
+
+/// The pairing of the two ids may come with the contact list, after the
+/// read sync (both are in a startup backlog).
+#[test]
+fn a_read_sync_applies_once_the_contact_list_pairs_the_ids() {
+    let (mut app, db_path) = app_914();
+    says_914(&mut app, ALICE_UUID_914, Some(G1_914), 2_000);
+    phone_read_914(&mut app, &[(ALICE_914, 2_000)]);
+    assert_unread_914(&app, &db_path, &[(G1_914, 1)]);
+
+    app.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some(ALICE_914.to_string()),
+        name: Some("Alice".to_string()),
+        uuid: Some(ALICE_UUID_914.to_string()),
+        username: None,
+    }]));
+    assert_unread_914(&app, &db_path, &[(G1_914, 0)]);
+}
+
+/// Out of order: the read sync is kept until its message arrives, which
+/// then is read and announces nothing. Nothing else is touched.
+#[rstest]
+#[case::one_to_one(None, ALICE_914, 0)]
+#[case::group(Some(G1_914), G1_914, 1)]
+fn a_read_sync_before_its_message_applies_when_it_arrives(
+    #[case] group: Option<&str>,
+    #[case] conv: &str,
+    #[case] dm_unread: usize,
+) {
+    let (mut app, db_path) = app_914();
+    app.store
+        .contact_names
+        .insert(ALICE_914.into(), "Alice".into());
+    says_914(&mut app, ALICE_914, None, 1_000);
+    phone_read_914(&mut app, &[(ALICE_914, 2_000)]);
+    assert_unread_914(&app, &db_path, &[(ALICE_914, 1)]);
+
+    app.notifications.pending_bell = false;
+    shown_887();
+    says_914(&mut app, ALICE_914, group, 2_000);
+    assert_unread_914(&app, &db_path, &[(conv, 0), (ALICE_914, dm_unread)]);
+    assert!(!app.notifications.pending_bell, "read on the phone");
+    assert!(shown_887().is_empty(), "read on the phone");
+
+    // Used up: the next message is a normal one.
+    says_914(&mut app, ALICE_914, group, 3_000);
+    assert_eq!(app.store.conversations[conv].unread, 1);
+    assert!(app.notifications.pending_bell);
+}
+
+/// A sync for a message siggy never stored says nothing about the 1:1.
+#[test]
+fn an_unknown_timestamp_leaves_the_unread_dm_alone() {
+    let (mut app, db_path) = app_914();
+    says_914(&mut app, ALICE_914, None, 1_000);
+    phone_read_914(&mut app, &[(ALICE_914, 9_000)]);
+    // Same millisecond, other sender: not the message the sync names.
+    says_914(&mut app, BOB_914, None, 9_000);
+    assert_unread_914(&app, &db_path, &[(ALICE_914, 1), (BOB_914, 1)]);
+}
+
+#[rstest]
+#[case::one_to_one(&[(ALICE_914, false)], &[0])]
+#[case::only_group(&[(G1_914, true)], &[0])]
+#[case::two_groups(&[(G1_914, true), (G2_914, true)], &[1, 1])]
+#[case::one_to_one_and_group(&[(ALICE_914, false), (G1_914, true)], &[0, 1])]
+#[case::someone_elses_one_to_one(&[(BOB_914, false)], &[1])]
+fn a_read_sync_on_rows_without_a_sender_id(
+    #[case] chats: &[(&str, bool)],
+    #[case] unread: &[usize],
+) {
+    let (app, db_path) = app_914();
+    for (conv, is_group) in chats {
+        app.db.upsert_conversation(conv, conv, *is_group).unwrap();
+        legacy_row_914(&app, conv, "Alice", 1_000);
+    }
+    drop(app);
+    let mut app = restart_852(&db_path);
+    phone_read_914(&mut app, &[(ALICE_914, 1_000)]);
+    let expected: Vec<(&str, usize)> = chats
+        .iter()
+        .zip(unread)
+        .map(|((conv, _), n)| (*conv, *n))
+        .collect();
+    assert_unread_914(&app, &db_path, &expected);
+}
+
+/// A legacy group row at the same time is no rival to a named one.
+#[test]
+fn a_named_row_wins_over_a_legacy_group_row() {
+    let (mut app, db_path) = app_914();
+    app.db.upsert_conversation(G1_914, G1_914, true).unwrap();
+    legacy_row_914(&app, G1_914, "Alice", 1_000);
+    app.load_from_db().unwrap();
+    says_914(&mut app, ALICE_914, Some(G2_914), 1_000);
+    phone_read_914(&mut app, &[(ALICE_914, 1_000)]);
+    assert_unread_914(&app, &db_path, &[(G1_914, 1), (G2_914, 0)]);
+}
+
+/// Two chats hold the sender's message at that time: neither is marked,
+/// unless only one is stored under the very id the sync names.
+#[rstest]
+#[case::tied(ALICE_914, 1)]
+#[case::one_exact(ALICE_UUID_914, 0)]
+fn an_ambiguous_read_sync_marks_neither_chat(#[case] group_sender: &str, #[case] dm_unread: usize) {
+    let (mut app, db_path) = app_914();
+    app.store
+        .number_to_uuid
+        .insert(ALICE_914.into(), ALICE_UUID_914.into());
+    says_914(&mut app, ALICE_914, None, 1_000);
+    says_914(&mut app, group_sender, Some(G1_914), 1_000);
+    phone_read_914(&mut app, &[(ALICE_914, 1_000)]);
+    assert_unread_914(&app, &db_path, &[(ALICE_914, dm_unread), (G1_914, 1)]);
+}
+
+#[test]
+fn a_stale_read_sync_never_moves_a_marker_back() {
+    let (mut app, db_path) = app_914();
+    for ts in [1_000, 2_000, 3_000] {
+        says_914(&mut app, ALICE_914, None, ts);
+    }
+    phone_read_914(&mut app, &[(ALICE_914, 2_000)]);
+    assert_unread_914(&app, &db_path, &[(ALICE_914, 1)]);
+    phone_read_914(&mut app, &[(ALICE_914, 1_000)]);
+    assert_unread_914(&app, &db_path, &[(ALICE_914, 1)]);
+    assert_eq!(app.store.last_read_index[ALICE_914], 2);
+}
+
+/// The stored marker is a row id, in arrival order. A newer message that
+/// arrived before the one read must not come back as read after a restart.
+#[test]
+fn a_read_sync_keeps_a_newer_message_stored_earlier_unread() {
+    let (mut app, db_path) = app_914();
+    says_914(&mut app, ALICE_914, None, 1_000);
+    says_914(&mut app, ALICE_914, None, 3_000);
+    says_914(&mut app, ALICE_914, None, 2_000);
+    phone_read_914(&mut app, &[(ALICE_914, 2_000)]);
+    let live = app.store.conversations[ALICE_914].unread;
+    assert!(live >= 1, "the message at 3000 is unread");
+    assert_unread_914(&app, &db_path, &[(ALICE_914, live)]);
+    phone_read_914(&mut app, &[(ALICE_914, 3_000)]);
+    assert_unread_914(&app, &db_path, &[(ALICE_914, 0)]);
+}
+
+/// The open chat never grows a badge, even mid-burst when its messages are
+/// not marked read yet.
+#[test]
+fn a_read_sync_gives_the_open_chat_no_badge() {
+    let (mut app, _db_path) = app_914();
+    says_914(&mut app, ALICE_914, None, 1_000);
+    app.join_conversation(ALICE_914);
+    app.sync.active = true;
+    says_914(&mut app, ALICE_914, None, 2_000);
+    says_914(&mut app, ALICE_914, None, 3_000);
+    phone_read_914(&mut app, &[(ALICE_914, 2_000)]);
+    assert_eq!(app.store.conversations[ALICE_914].unread, 0);
+}
+
+/// Read syncs that never find a message can't pile up: the oldest go.
+#[test]
+fn unmatched_read_syncs_are_bounded() {
+    let (mut app, _db_path) = app_914();
+    let max = crate::domain::PendingState::MAX_UNMATCHED_READS as i64;
+    let reads: Vec<(&str, i64)> = (1..=max + 10).map(|ts| (ALICE_914, ts)).collect();
+    phone_read_914(&mut app, &reads);
+    phone_read_914(&mut app, &reads[reads.len() - 5..]);
+    assert_eq!(app.pending.unmatched_reads.len(), max as usize);
+    assert_eq!(app.pending.unmatched_reads[0].1, 11, "oldest dropped");
+}
+
+// --- #910: a received poll is a message ---
+//
+// signal-cli 0.14.10 writes a poll as one envelope with `"message": null`
+// and a `pollCreate`; no second message carries it.
+
+const POLL_BODY_910: &str = "\u{1F4CA} Lunch?";
+
+fn poll_910() -> serde_json::Value {
+    serde_json::json!({ "pollCreate": {
+        "question": "Lunch?", "allowMultiple": false, "options": ["Pizza", "Sushi"]
+    }})
+}
+
+fn poll_vote_910(options: &[i64], count: i64) -> serde_json::Value {
+    serde_json::json!({ "pollVote": {
+        "author": NUMBERED_913.key(), "authorNumber": NUMBERED_913.number,
+        "authorUuid": NUMBERED_913.uuid, "targetSentTimestamp": T0_913,
+        "optionIndexes": options, "voteCount": count
+    }})
+}
+
+fn poll_end_910() -> serde_json::Value {
+    serde_json::json!({ "pollTerminate": { "targetSentTimestamp": T0_913 } })
+}
+
+/// `fields` as a data message from `from`, in the test group or 1:1.
+fn receive_910(app: &mut App, from: Peer913, group: bool, ts: i64, fields: serde_json::Value) {
+    let mut data = data_913(ts, fields);
+    if group {
+        data["groupInfo"] = serde_json::json!({
+            "groupId": G1_914, "groupName": "Test Group", "revision": 7, "type": "DELIVER"
+        });
+    }
+    receive_frame_913(app, from, ts, "dataMessage", data);
+}
+
+/// `check` the message at [`T0_913`] in `conv_id`, live and after a restart.
+fn check_poll_910(
+    app: &App,
+    db_path: &std::path::Path,
+    conv_id: &str,
+    check: impl Fn(&App, &DisplayMessage, &str),
+) {
+    for (when, app) in [("live", app), ("after restart", &restart_852(db_path))] {
+        let conv = app.store.conversations.get(conv_id);
+        let conv = conv.unwrap_or_else(|| panic!("{when}: no chat {conv_id}"));
+        assert_eq!(conv.messages.len(), 1, "{when}: one row");
+        check(app, msg_852(app, conv_id, T0_913), when);
+    }
+}
+
+#[rstest]
+fn a_received_poll_is_an_incoming_message(
+    #[values(NUMBERED_913, UUID_ONLY_913)] from: Peer913,
+    #[values(false, true)] group: bool,
+) {
+    let (mut app, db_path) = app_914();
+    app.notifications.notification_preview = crate::domain::NotificationPreview::Full;
+    app.store
+        .contact_names
+        .insert(from.key().into(), "Alice".into());
+    let conv_id = if group { G1_914 } else { from.key() };
+    receive_910(&mut app, from, group, T0_913, poll_910());
+
+    check_poll_910(&app, &db_path, conv_id, |app, m, when| {
+        let poll = m.poll_data.as_ref().expect("poll");
+        assert_eq!(poll.question, "Lunch?", "{when}");
+        let options: Vec<&str> = poll.options.iter().map(|o| o.text.as_str()).collect();
+        assert_eq!(options, ["Pizza", "Sushi"], "{when}");
+        assert!(!poll.allow_multiple && !poll.closed, "{when}");
+        assert_eq!(m.body, POLL_BODY_910, "{when}");
+        assert_eq!(m.sender_id, from.key(), "{when}");
+        assert!(!m.is_outgoing(), "{when}");
+        let conv = &app.store.conversations[conv_id];
+        assert_eq!((conv.unread, conv.is_group), (1, group), "{when}");
+        assert!(conv.accepted, "{when}");
+    });
+    assert!(app.notifications.pending_bell);
+    let shown = shown_887();
+    assert_eq!(shown.len(), 1, "one notification");
+    assert!(shown[0].1.contains(POLL_BODY_910), "got {shown:?}");
+}
+
+#[test]
+fn a_strangers_poll_opens_a_request() {
+    let (mut app, db_path) = app_914();
+    receive_910(&mut app, NUMBERED_913, false, T0_913, poll_910());
+
+    check_poll_910(&app, &db_path, NUMBERED_913.key(), |app, m, when| {
+        assert!(m.poll_data.is_some(), "{when}");
+        assert!(
+            !app.store.conversations[NUMBERED_913.key()].accepted,
+            "{when}"
+        );
+    });
+    assert!(!app.notifications.pending_bell, "a request rings nothing");
+    assert!(shown_887().is_empty());
+}
+
+/// A group poll whose envelope names nobody keeps an unknown sender.
+#[test]
+fn a_group_poll_from_nobody_is_kept() {
+    let (mut app, db_path) = app_914();
+    let mut data = data_913(T0_913, poll_910());
+    data["groupInfo"] = serde_json::json!({
+        "groupId": G1_914, "groupName": "Test Group", "revision": 7, "type": "DELIVER"
+    });
+    let frame = serde_json::json!({ "jsonrpc": "2.0", "method": "receive", "params": { "envelope": {
+        "source": null, "sourceNumber": null, "sourceUuid": null, "sourceName": null,
+        "sourceDevice": null, "timestamp": T0_913, "dataMessage": data
+    }}});
+    let resp: crate::signal::types::JsonRpcResponse = serde_json::from_value(frame).unwrap();
+    let event = crate::signal::parse::parse_signal_event(&resp, std::path::Path::new(".")).unwrap();
+    app.handle_signal_event(event);
+    check_poll_910(&app, &db_path, G1_914, |_, m, when| {
+        assert!(m.poll_data.is_some(), "{when}");
+        assert!(m.has_unknown_sender(), "{when}");
+    });
+}
+
+#[rstest]
+#[case::one_to_one(false)]
+#[case::group(true)]
+fn a_poll_made_on_the_phone_is_ours(#[case] group: bool) {
+    let (mut app, db_path) = app_914();
+    let conv_id = if group { G1_914 } else { NUMBERED_913.key() };
+    let mut data = data_913(T0_913, poll_910());
+    if group {
+        data["groupInfo"] = serde_json::json!({
+            "groupId": G1_914, "groupName": "Test Group", "revision": 7, "type": "DELIVER"
+        });
+        for key in ["destination", "destinationNumber", "destinationUuid"] {
+            data[key] = serde_json::Value::Null;
+        }
+        let sync = serde_json::json!({ "sentMessage": data });
+        receive_frame_913(&mut app, ME_913, T0_913, "syncMessage", sync);
+    } else {
+        sent_913(&mut app, NUMBERED_913, T0_913, data);
+    }
+
+    check_poll_910(&app, &db_path, conv_id, |app, m, when| {
+        assert!(m.poll_data.is_some(), "{when}");
+        assert!(m.is_outgoing(), "{when}");
+        assert_eq!(m.sender_id, ME_913.key(), "{when}");
+        assert_eq!(m.status, Some(MessageStatus::Sent), "{when}");
+        let conv = &app.store.conversations[conv_id];
+        assert_eq!((conv.unread, conv.accepted), (0, true), "{when}");
+    });
+    assert!(!app.notifications.pending_bell);
+    assert!(shown_887().is_empty());
+}
+
+#[test]
+fn a_replayed_poll_changes_nothing() {
+    let (mut app, db_path) = app_914();
+    alice_is_a_contact_910(&mut app);
+    receive_910(&mut app, NUMBERED_913, false, T0_913, poll_910());
+    receive_910(&mut app, NUMBERED_913, false, T0_913 + 1, poll_end_910());
+    app.notifications.pending_bell = false;
+    shown_887();
+    receive_910(&mut app, NUMBERED_913, false, T0_913, poll_910());
+
+    check_poll_910(&app, &db_path, NUMBERED_913.key(), |app, m, when| {
+        assert!(m.poll_data.as_ref().unwrap().closed, "{when}: still closed");
+        let conv = &app.store.conversations[NUMBERED_913.key()];
+        assert_eq!(conv.unread, 1, "{when}");
+    });
+    assert!(!app.notifications.pending_bell);
+    assert!(shown_887().is_empty());
+}
+
+fn alice_is_a_contact_910(app: &mut App) {
+    app.store
+        .contact_names
+        .insert(NUMBERED_913.key().into(), "Alice".into());
+}
+
+#[test]
+fn a_poll_follows_the_chats_timer() {
+    let (mut app, db_path) = app_914();
+    let mut poll = poll_910();
+    poll["expiresInSeconds"] = 3600.into();
+    receive_910(&mut app, NUMBERED_913, false, T0_913, poll);
+    check_poll_910(&app, &db_path, NUMBERED_913.key(), |app, m, when| {
+        assert_eq!(m.expires_in_seconds, 3600, "{when}");
+        assert!(m.expiration_start_ms > 0, "{when}");
+        let conv = &app.store.conversations[NUMBERED_913.key()];
+        assert_eq!(conv.expiration_timer, 3600, "{when}");
+    });
+}
+
+#[test]
+fn a_poll_fires_triggers() {
+    let (mut app, _db_path) = app_914();
+    app.triggers = crate::trigger::TriggerEngine::from_toml_str(
+        "[[trigger]]\nmatch = \"Lunch?\"\nreply = \"yes\"\n",
+        0,
+    );
+    assert_eq!(app.triggers.rule_count(), 1, "{:?}", app.triggers.warnings);
+    receive_910(&mut app, NUMBERED_913, false, T0_913, poll_910());
+    assert_eq!(app.pending.trigger_sends.len(), 1);
+}
+
+/// Our phone read the poll before it arrived here (#914).
+#[rstest]
+fn a_read_that_beat_its_poll_applies(#[values(false, true)] group: bool) {
+    let (mut app, db_path) = app_914();
+    alice_is_a_contact_910(&mut app);
+    phone_read_914(&mut app, &[(NUMBERED_913.key(), T0_913)]);
+    receive_910(&mut app, NUMBERED_913, group, T0_913, poll_910());
+    let conv_id = if group { G1_914 } else { NUMBERED_913.key() };
+    assert_unread_914(&app, &db_path, &[(conv_id, 0)]);
+    assert!(!app.notifications.pending_bell);
+}
+
+/// Votes and the end may arrive in any order around the poll.
+#[rstest]
+fn votes_and_ends_attach_in_any_order(
+    #[values(false, true)] group: bool,
+    #[values("poll first", "poll last", "restart before poll")] order: &str,
+) {
+    let (mut app, db_path) = app_914();
+    alice_is_a_contact_910(&mut app);
+    let conv_id = if group { G1_914 } else { NUMBERED_913.key() };
+    let poll = |app: &mut App| receive_910(app, NUMBERED_913, group, T0_913, poll_910());
+    if order == "poll first" {
+        poll(&mut app);
+    }
+    // Alice votes on her own poll and changes it; the old one comes last.
+    receive_910(
+        &mut app,
+        NUMBERED_913,
+        group,
+        T0_913 + 2,
+        poll_vote_910(&[1], 2),
+    );
+    receive_910(
+        &mut app,
+        NUMBERED_913,
+        group,
+        T0_913 + 1,
+        poll_vote_910(&[0], 1),
+    );
+    if order == "restart before poll" {
+        app = restart_852(&db_path);
+    }
+    receive_910(&mut app, NUMBERED_913, group, T0_913 + 3, poll_end_910());
+    if order != "poll first" {
+        poll(&mut app);
+    }
+
+    check_poll_910(&app, &db_path, conv_id, |_, m, when| {
+        let votes: Vec<(&str, &[i64])> = m
+            .poll_votes
+            .iter()
+            .map(|v| (v.voter.as_str(), v.option_indexes.as_slice()))
+            .collect();
+        assert_eq!(votes, [(NUMBERED_913.key(), [1].as_slice())], "{when}");
+        assert!(m.poll_data.as_ref().unwrap().closed, "{when}");
+    });
+}
+
+/// Ends of polls siggy never gets can't pile up: the oldest go.
+#[test]
+fn unmatched_poll_ends_are_bounded() {
+    let (mut app, _db_path) = app_914();
+    let max = crate::domain::PendingState::MAX_UNMATCHED_POLL_ENDS as i64;
+    for ts in (1..=max + 5).chain([max]) {
+        app.handle_signal_event(SignalEvent::PollTerminated {
+            conv_id: G1_914.to_string(),
+            sender: NUMBERED_913.key().to_string(),
+            target_timestamp: ts,
+        });
+    }
+    let kept = &app.pending.unmatched_poll_ends;
+    assert_eq!(kept.len(), max as usize);
+    assert_eq!(kept[0].2, 6, "oldest dropped");
+}
+
+/// A vote taken back is an empty choice.
+#[test]
+fn a_cleared_vote_counts_for_nothing() {
+    let (mut app, db_path) = app_914();
+    receive_910(&mut app, NUMBERED_913, false, T0_913, poll_910());
+    for (count, options) in [(1, &[0][..]), (2, &[][..])] {
+        let vote = poll_vote_910(options, count);
+        receive_910(&mut app, NUMBERED_913, false, T0_913 + count, vote);
+    }
+    check_poll_910(&app, &db_path, NUMBERED_913.key(), |_, m, when| {
+        let chosen = m.poll_votes.iter().flat_map(|v| &v.option_indexes);
+        assert_eq!(chosen.count(), 0, "{when}");
+    });
+}
+
+/// Someone can vote on a poll made here before signal-cli's answer gives
+/// it its real timestamp.
+#[test]
+fn a_vote_that_beats_our_polls_confirmation_attaches() {
+    let (mut app, db_path) = app_914();
+    alice_is_a_contact_910(&mut app);
+    app.join_conversation(NUMBERED_913.key());
+    app.input.buffer = "/poll \"Lunch?\" \"Pizza\" \"Sushi\"".to_string();
+    let Some(SendRequest::PollCreate { local_ts_ms, .. }) = app.handle_input() else {
+        panic!("expected a poll");
+    };
+    let token = crate::signal::types::SendToken::new("poll");
+    app.pending
+        .sends
+        .insert(token.clone(), (NUMBERED_913.key().into(), local_ts_ms));
+    receive_910(
+        &mut app,
+        NUMBERED_913,
+        false,
+        T0_913 + 1,
+        poll_vote_910(&[1], 1),
+    );
+    app.handle_signal_event(SignalEvent::SendTimestamp {
+        token,
+        server_ts: T0_913,
+    });
+    check_poll_910(&app, &db_path, NUMBERED_913.key(), |_, m, when| {
+        assert_eq!(m.poll_votes.len(), 1, "{when}");
+    });
+}
+
+/// Two people write in the same millisecond: only the poll's row is one.
+#[test]
+fn a_poll_leaves_a_same_millisecond_message_alone() {
+    let (mut app, db_path) = app_914();
+    says_914(&mut app, BOB_914, Some(G1_914), T0_913);
+    receive_910(&mut app, NUMBERED_913, true, T0_913, poll_910());
+    says_914(&mut app, "+15550000009", Some(G1_914), T0_913);
+    let vote = poll_vote_910(&[0], 1);
+    receive_910(&mut app, NUMBERED_913, true, T0_913 + 1, vote);
+    receive_910(&mut app, NUMBERED_913, true, T0_913 + 2, poll_end_910());
+    for (when, app) in [("live", &app), ("after restart", &restart_852(&db_path))] {
+        for m in &app.store.conversations[G1_914].messages {
+            let is_poll = m.sender_id == NUMBERED_913.key();
+            let poll = m.poll_data.as_ref();
+            assert_eq!(poll.is_some_and(|p| p.closed), is_poll, "{when}");
+            assert_eq!(m.poll_votes.len(), usize::from(is_poll), "{when}");
+        }
+    }
+}
+
+// --- #915: any revision's timestamp names the message ---
+//
+// Every edit is a message with a timestamp of its own, and the next edit,
+// a delete, a receipt, a reaction or a quote usually names the newest one.
+// The message is sent at T0, its edits at T1, T2 and T3.
+
+const T1_915: i64 = T0_913 + 10;
+const T2_915: i64 = T0_913 + 20;
+const T3_915: i64 = T0_913 + 30;
+
+/// The chat a message is in, and whether we wrote it on our phone.
+#[derive(Clone, Copy)]
+struct Chat915 {
+    peer: Peer913,
+    group: bool,
+    ours: bool,
+}
+
+const THEIRS_915: Chat915 = Chat915 {
+    peer: NUMBERED_913,
+    group: false,
+    ours: false,
+};
+const THEIRS_UUID_915: Chat915 = Chat915 {
+    peer: UUID_ONLY_913,
+    ..THEIRS_915
+};
+const THEIRS_GROUP_915: Chat915 = Chat915 {
+    group: true,
+    ..THEIRS_915
+};
+const THEIRS_UUID_GROUP_915: Chat915 = Chat915 {
+    group: true,
+    ..THEIRS_UUID_915
+};
+const OURS_915: Chat915 = Chat915 {
+    ours: true,
+    ..THEIRS_915
+};
+const OURS_UUID_915: Chat915 = Chat915 {
+    ours: true,
+    ..THEIRS_UUID_915
+};
+const OURS_GROUP_915: Chat915 = Chat915 {
+    ours: true,
+    ..THEIRS_GROUP_915
+};
+
+impl Chat915 {
+    fn conv(self) -> &'static str {
+        if self.group { G1_914 } else { self.peer.key() }
+    }
+
+    fn author(self) -> Peer913 {
+        if self.ours { ME_913 } else { self.peer }
+    }
+
+    /// A data message to this chat, whoever sends it.
+    fn data(self, ts: i64, fields: serde_json::Value) -> serde_json::Value {
+        let mut data = data_913(ts, fields);
+        if self.group {
+            data["groupInfo"] = serde_json::json!({
+                "groupId": G1_914, "groupName": "Test Group", "revision": 7, "type": "DELIVER"
+            });
+        }
+        data
+    }
+
+    /// `key` with `payload` from the author's device; ours arrives as a
+    /// sync transcript.
+    fn deliver(self, app: &mut App, ts: i64, key: &str, payload: serde_json::Value) {
+        if !self.ours {
+            return receive_frame_913(app, self.peer, ts, key, payload);
+        }
+        let mut sent = match key {
+            "dataMessage" => payload,
+            _ => serde_json::json!({ key: payload }),
+        };
+        let to = (!self.group).then_some(self.peer);
+        sent["destination"] = to.map(Peer913::key).into();
+        sent["destinationNumber"] = to.and_then(|p| p.number).into();
+        sent["destinationUuid"] = to.map(|p| p.uuid).into();
+        let sync = serde_json::json!({ "sentMessage": sent });
+        receive_frame_913(app, ME_913, ts, "syncMessage", sync);
+    }
+
+    fn data_message(self, app: &mut App, ts: i64, fields: serde_json::Value) {
+        self.deliver(app, ts, "dataMessage", self.data(ts, fields));
+    }
+
+    /// The message itself.
+    fn message(self, app: &mut App) {
+        self.data_message(app, T0_913, serde_json::json!({ "message": "v0" }));
+    }
+
+    /// The edit sent at `ts` that names `target`. Its text says which it is.
+    fn edit(self, app: &mut App, target: i64, ts: i64) {
+        let text = format!("v{}", (ts - T0_913) / 10);
+        let edit = serde_json::json!({
+            "targetSentTimestamp": target,
+            "dataMessage": self.data(ts, serde_json::json!({ "message": text }))
+        });
+        self.deliver(app, ts, "editMessage", edit);
+    }
+
+    fn delete(self, app: &mut App, target: i64) {
+        let delete = serde_json::json!({
+            "remoteDelete": { "targetTimestamp": target, "timestamp": target }
+        });
+        self.data_message(app, T3_915 + 1, delete);
+    }
+
+    /// The message with its three edits, each naming the one before.
+    fn edited_three_times(self, app: &mut App) {
+        self.message(app);
+        self.edit(app, T0_913, T1_915);
+        self.edit(app, T1_915, T2_915);
+        self.edit(app, T2_915, T3_915);
+    }
+}
+
+/// The message is the only row, with this text, live and after a restart.
+fn assert_text_915(app: &App, db_path: &std::path::Path, chat: Chat915, text: &str) {
+    check_poll_910(app, db_path, chat.conv(), |_, m, when| {
+        assert_eq!(m.body, text, "{when}");
+        assert_eq!(m.is_edited, text != "v0", "{when}");
+        assert!(!m.is_deleted, "{when}");
+    });
+}
+
+fn assert_deleted_915(app: &App, db_path: &std::path::Path, chat: Chat915) {
+    check_poll_910(app, db_path, chat.conv(), |_, m, when| {
+        assert!(m.is_deleted, "{when}");
+        assert_eq!(m.body, "[deleted]", "{when}");
+    });
+}
+
+/// The third edit names the newest revision, the original, or the one
+/// between them.
+#[rstest]
+fn a_chain_of_edits_applies(
+    #[values(
+        THEIRS_915,
+        THEIRS_UUID_915,
+        THEIRS_GROUP_915,
+        THEIRS_UUID_GROUP_915,
+        OURS_915,
+        OURS_UUID_915,
+        OURS_GROUP_915
+    )]
+    chat: Chat915,
+    #[values([T1_915, T2_915], [T0_913, T0_913], [T1_915, T1_915])] targets: [i64; 2],
+) {
+    let (mut app, db_path) = app_914();
+    chat.message(&mut app);
+    chat.edit(&mut app, T0_913, T1_915);
+    assert_text_915(&app, &db_path, chat, "v1");
+    chat.edit(&mut app, targets[0], T2_915);
+    assert_text_915(&app, &db_path, chat, "v2");
+    chat.edit(&mut app, targets[1], T3_915);
+    assert_text_915(&app, &db_path, chat, "v3");
+}
+
+#[rstest]
+fn a_chain_of_edits_survives_a_restart_in_between(#[values(THEIRS_915, OURS_915)] chat: Chat915) {
+    let (mut app, db_path) = app_914();
+    chat.message(&mut app);
+    chat.edit(&mut app, T0_913, T1_915);
+    let mut app = restart_852(&db_path);
+    chat.edit(&mut app, T1_915, T2_915);
+    let mut app = restart_852(&db_path);
+    chat.edit(&mut app, T2_915, T3_915);
+    assert_text_915(&app, &db_path, chat, "v3");
+}
+
+/// The message and its edits, each naming the one before, in every order.
+#[rstest]
+fn edits_apply_in_any_order(#[values(THEIRS_GROUP_915, OURS_UUID_915)] chat: Chat915) {
+    for order in 0..24 {
+        let (mut app, db_path) = app_914();
+        let mut left = vec![0, 1, 2, 3];
+        let picks = [order / 6, order / 2 % 3, order % 2, 0];
+        for pick in picks {
+            match left.remove(pick) {
+                0 => chat.message(&mut app),
+                n => chat.edit(&mut app, T0_913 + 10 * (n - 1), T0_913 + 10 * n),
+            }
+        }
+        assert_text_915(&app, &db_path, chat, "v3");
+    }
+}
+
+#[rstest]
+fn an_older_or_repeated_edit_changes_nothing(#[values(THEIRS_915, OURS_GROUP_915)] chat: Chat915) {
+    let (mut app, db_path) = app_914();
+    chat.message(&mut app);
+    chat.edit(&mut app, T0_913, T2_915);
+    chat.edit(&mut app, T0_913, T1_915);
+    assert_text_915(&app, &db_path, chat, "v2");
+    chat.edit(&mut app, T0_913, T2_915);
+    chat.edit(&mut app, T0_913, T1_915);
+    assert_text_915(&app, &db_path, chat, "v2");
+    // The late one is a revision like any other.
+    chat.edit(&mut app, T1_915, T3_915);
+    assert_text_915(&app, &db_path, chat, "v3");
+}
+
+#[rstest]
+fn a_delete_may_name_any_revision(
+    #[values(THEIRS_915, THEIRS_UUID_GROUP_915, OURS_915, OURS_GROUP_915)] chat: Chat915,
+    #[values(T0_913, T1_915, T2_915, T3_915)] target: i64,
+) {
+    let (mut app, db_path) = app_914();
+    chat.edited_three_times(&mut app);
+    chat.delete(&mut app, target);
+    assert_deleted_915(&app, &db_path, chat);
+    // An edit that comes after it brings no text back.
+    chat.edit(&mut app, T3_915, T3_915 + 10);
+    assert_deleted_915(&app, &db_path, chat);
+}
+
+/// "Delete for me" on another of our devices, native backend only.
+#[rstest]
+fn a_delete_for_me_may_name_any_revision(
+    #[values(THEIRS_GROUP_915, OURS_915)] chat: Chat915,
+    #[values(T0_913, T1_915, T3_915)] target: i64,
+) {
+    let (mut app, db_path) = app_914();
+    chat.edited_three_times(&mut app);
+    let mut delete = |author: Peer913| {
+        app.handle_signal_event(SignalEvent::DeleteForMeReceived {
+            conv_id: chat.conv().to_string(),
+            target_author: author.key().to_string(),
+            target_timestamp: target,
+        });
+    };
+    delete(UUID_ONLY_913);
+    assert_text_915(&restart_852(&db_path), &db_path, chat, "v3");
+    delete(chat.author());
+    assert_deleted_915(&app, &db_path, chat);
+}
+
+/// A delete that comes before the message, or before the edit it names.
+#[rstest]
+#[case::before_the_message(T0_913, false)]
+#[case::before_message_and_edit(T1_915, false)]
+#[case::before_the_edit(T1_915, true)]
+fn a_delete_that_arrives_first_applies_later(
+    #[values(THEIRS_915, OURS_GROUP_915)] chat: Chat915,
+    #[case] target: i64,
+    #[case] message_first: bool,
+) {
+    let (mut app, db_path) = app_914();
+    if message_first {
+        chat.message(&mut app);
+        chat.delete(&mut app, target);
+    } else {
+        chat.delete(&mut app, target);
+        chat.message(&mut app);
+    }
+    chat.edit(&mut app, T0_913, T1_915);
+    assert_deleted_915(&app, &db_path, chat);
+}
+
+/// Naming a revision gives nobody a right to change someone's message.
+#[rstest]
+fn only_the_author_may_name_a_revision(
+    #[values(T0_913, T1_915, T2_915)] target: i64,
+    #[values(false, true)] ours: bool,
+) {
+    let author = Chat915 {
+        ours,
+        ..THEIRS_GROUP_915
+    };
+    let other = Chat915 {
+        ours: !ours,
+        ..THEIRS_GROUP_915
+    };
+    let (mut app, db_path) = app_914();
+    author.message(&mut app);
+    author.edit(&mut app, T0_913, T1_915);
+    author.edit(&mut app, T1_915, T2_915);
+    for intruder in [other, THEIRS_UUID_GROUP_915] {
+        intruder.edit(&mut app, target, T3_915);
+        intruder.delete(&mut app, target);
+    }
+    assert_text_915(&app, &db_path, author, "v2");
+    // Nor do their attempts wait for a message to apply to.
+    author.edit(&mut app, T2_915, T2_915 + 5);
+    assert_text_915(&app, &db_path, author, "v2");
+}
+
+/// An edit kept for later is still its sender's: it can't apply to another
+/// person's message.
+#[test]
+fn an_early_edit_or_delete_stays_with_its_sender() {
+    let (mut app, db_path) = app_914();
+    THEIRS_UUID_GROUP_915.edit(&mut app, T0_913, T1_915);
+    THEIRS_UUID_GROUP_915.delete(&mut app, T0_913);
+    THEIRS_GROUP_915.message(&mut app);
+    assert_text_915(&app, &db_path, THEIRS_GROUP_915, "v0");
+}
+
+/// Two members' messages and edits share their milliseconds.
+#[test]
+fn a_shared_revision_timestamp_names_each_authors_own_message() {
+    let (mut app, db_path) = app_914();
+    for chat in [THEIRS_GROUP_915, THEIRS_UUID_GROUP_915] {
+        chat.message(&mut app);
+        chat.edit(&mut app, T0_913, T1_915);
+    }
+    THEIRS_GROUP_915.edit(&mut app, T1_915, T2_915);
+    THEIRS_UUID_GROUP_915.delete(&mut app, T1_915);
+    for (when, app) in [("live", &app), ("after restart", &restart_852(&db_path))] {
+        for m in &app.store.conversations[G1_914].messages {
+            let deleted = m.sender_id == UUID_ONLY_913.key();
+            let text = if deleted { "[deleted]" } else { "v2" };
+            assert_eq!((m.body.as_str(), m.is_deleted), (text, deleted), "{when}");
+        }
+    }
+}
+
+#[rstest]
+fn a_reaction_may_name_any_revision(
+    #[values(THEIRS_915, THEIRS_UUID_GROUP_915, OURS_915, OURS_GROUP_915)] chat: Chat915,
+    #[values(T0_913, T1_915, T3_915)] target: i64,
+) {
+    let (mut app, db_path) = app_914();
+    chat.edited_three_times(&mut app);
+    let author = chat.author();
+    let react = |app: &mut App, ts: i64, remove: bool| {
+        let from = Chat915 {
+            ours: false,
+            ..chat
+        };
+        let reaction = serde_json::json!({ "reaction": {
+            "emoji": "👍", "targetAuthor": author.key(), "targetAuthorNumber": author.number,
+            "targetAuthorUuid": author.uuid, "targetSentTimestamp": target, "isRemove": remove
+        }});
+        from.data_message(app, ts, reaction);
+    };
+    react(&mut app, T3_915 + 1, false);
+    check_poll_910(&app, &db_path, chat.conv(), |_, m, when| {
+        let emoji: Vec<&str> = m.reactions.iter().map(|r| r.emoji.as_str()).collect();
+        assert_eq!(emoji, ["👍"], "{when}");
+    });
+    react(&mut app, T3_915 + 2, true);
+    check_poll_910(&app, &db_path, chat.conv(), |_, m, when| {
+        assert!(m.reactions.is_empty(), "{when}");
+    });
+}
+
+fn receipt_915(app: &mut App, kind: ReceiptKind, ts: i64) {
+    app.handle_signal_event(SignalEvent::ReceiptReceived {
+        sender: NUMBERED_913.key().to_string(),
+        receipt_type: kind,
+        timestamps: vec![ts],
+    });
+}
+
+fn assert_status_915(app: &App, db_path: &std::path::Path, chat: Chat915, status: MessageStatus) {
+    check_poll_910(app, db_path, chat.conv(), |_, m, when| {
+        assert_eq!(m.status, Some(status), "{when}");
+    });
+}
+
+#[rstest]
+fn a_receipt_may_name_any_revision(
+    #[values(OURS_915, OURS_GROUP_915)] chat: Chat915,
+    #[values(T0_913, T1_915, T3_915)] target: i64,
+) {
+    let (mut app, db_path) = app_914();
+    chat.edited_three_times(&mut app);
+    receipt_915(&mut app, ReceiptKind::Delivery, target);
+    assert_status_915(&app, &db_path, chat, MessageStatus::Delivered);
+    receipt_915(&mut app, ReceiptKind::Read, target);
+    assert_status_915(&app, &db_path, chat, MessageStatus::Read);
+}
+
+/// The receipt for an edit made on the phone can beat the edit's transcript.
+#[test]
+fn a_receipt_that_arrives_before_its_edit_applies() {
+    let (mut app, db_path) = app_914();
+    OURS_915.message(&mut app);
+    receipt_915(&mut app, ReceiptKind::Read, T1_915);
+    OURS_915.edit(&mut app, T0_913, T1_915);
+    assert_status_915(&app, &db_path, OURS_915, MessageStatus::Read);
+    assert!(app.pending.receipts.is_empty());
+}
+
+/// Enough newer messages that the edited one is not on the loaded page.
+fn push_off_the_page_915(app: &mut App, db_path: &std::path::Path) -> App {
+    for i in 0..120 {
+        let newer = serde_json::json!({ "message": "newer" });
+        THEIRS_915.data_message(app, T3_915 + 100 + i, newer);
+    }
+    let app = restart_852(db_path);
+    let conv = &app.store.conversations[THEIRS_915.conv()];
+    assert_eq!(conv.find_msg_idx(T0_913), None, "not loaded");
+    app
+}
+
+fn stored_915(db_path: &std::path::Path) -> DisplayMessage {
+    let db = Database::open(db_path).unwrap();
+    let rows = db.load_messages_page(THEIRS_915.conv(), 500, 0).unwrap();
+    rows.into_iter().find(|m| m.timestamp_ms == T0_913).unwrap()
+}
+
+#[rstest]
+fn a_revision_of_a_message_that_is_not_loaded_is_found(#[values(false, true)] ours: bool) {
+    let chat = Chat915 { ours, ..THEIRS_915 };
+    let (mut app, db_path) = app_914();
+    chat.message(&mut app);
+    chat.edit(&mut app, T0_913, T1_915);
+    let mut app = push_off_the_page_915(&mut app, &db_path);
+
+    chat.edit(&mut app, T1_915, T2_915);
+    assert_eq!(stored_915(&db_path).body, "v2");
+    if ours {
+        receipt_915(&mut app, ReceiptKind::Read, T2_915);
+        // Resolved against the DB at the latest when it gives up waiting.
+        for i in 0..70 {
+            receipt_915(&mut app, ReceiptKind::Delivery, 1_000 + i);
+        }
+        assert_eq!(stored_915(&db_path).status, Some(MessageStatus::Read));
+    }
+    chat.delete(&mut app, T2_915);
+    assert!(stored_915(&db_path).is_deleted);
+}
+
+/// The jump to a quoted message, for a quote that names a revision.
+#[rstest]
+fn a_quote_may_name_any_revision(
+    #[values(THEIRS_915, OURS_GROUP_915)] chat: Chat915,
+    #[values(T0_913, T1_915, T3_915)] target: i64,
+) {
+    let (mut app, db_path) = app_914();
+    chat.edited_three_times(&mut app);
+    let author = chat.author();
+    let quoting = serde_json::json!({ "message": "that one", "quote": {
+        "id": target, "author": author.key(), "authorNumber": author.number,
+        "authorUuid": author.uuid, "text": "v3", "attachments": []
+    }});
+    let from = Chat915 {
+        ours: false,
+        ..chat
+    };
+    from.data_message(&mut app, T3_915 + 1, quoting);
+    let mut restarted = restart_852(&db_path);
+    for (when, app) in [("live", &mut app), ("after restart", &mut restarted)] {
+        app.active_conversation = Some(chat.conv().to_string());
+        app.scroll.focused_index = Some(1);
+        app.jump_to_quote();
+        assert_eq!(app.scroll.focused_index, Some(0), "{when}");
+    }
+}
+
+#[rstest]
+fn a_pin_may_name_any_revision(
+    #[values(THEIRS_915, OURS_GROUP_915)] chat: Chat915,
+    #[values(T0_913, T1_915, T3_915)] target: i64,
+) {
+    let (mut app, db_path) = app_914();
+    chat.edited_three_times(&mut app);
+    let author = chat.author();
+    for (key, pinned) in [("pinMessage", true), ("unpinMessage", false)] {
+        let pin = serde_json::json!({ key: {
+            "targetAuthor": author.key(), "targetAuthorNumber": author.number,
+            "targetAuthorUuid": author.uuid, "targetSentTimestamp": target,
+            "pinDurationSeconds": -1
+        }});
+        let from = Chat915 {
+            ours: false,
+            ..chat
+        };
+        from.data_message(&mut app, T3_915 + 1, pin);
+        for (when, app) in [("live", &app), ("after restart", &restart_852(&db_path))] {
+            let m = msg_852(app, chat.conv(), T0_913);
+            assert_eq!(m.is_pinned, pinned, "{when}");
+        }
+    }
+}
+
+#[rstest]
+#[case::known_revision(false)]
+#[case::read_before_the_edit(true)]
+fn a_read_sync_may_name_a_revision(
+    #[values(THEIRS_915, THEIRS_UUID_GROUP_915)] chat: Chat915,
+    #[case] read_first: bool,
+) {
+    let (mut app, db_path) = app_914();
+    chat.message(&mut app);
+    assert_unread_914(&app, &db_path, &[(chat.conv(), 1)]);
+    let read = [(chat.peer.key(), T1_915)];
+    if read_first {
+        phone_read_914(&mut app, &read);
+    }
+    chat.edit(&mut app, T0_913, T1_915);
+    if !read_first {
+        phone_read_914(&mut app, &read);
+    }
+    assert_unread_914(&app, &db_path, &[(chat.conv(), 0)]);
+}
+
+/// Signal clients don't edit polls, but a revision's timestamp is one
+/// anyway.
+#[test]
+fn a_vote_and_a_poll_end_may_name_a_revision() {
+    let (mut app, db_path) = app_914();
+    receive_910(&mut app, NUMBERED_913, false, T0_913, poll_910());
+    THEIRS_915.edit(&mut app, T0_913, T1_915);
+    let mut vote = poll_vote_910(&[1], 1);
+    vote["pollVote"]["targetSentTimestamp"] = T1_915.into();
+    receive_910(&mut app, NUMBERED_913, false, T1_915 + 1, vote);
+    let end = serde_json::json!({ "pollTerminate": { "targetSentTimestamp": T1_915 } });
+    receive_910(&mut app, NUMBERED_913, false, T1_915 + 2, end);
+    check_poll_910(&app, &db_path, NUMBERED_913.key(), |_, m, when| {
+        assert_eq!(m.poll_votes.len(), 1, "{when}");
+        assert!(m.poll_data.as_ref().unwrap().closed, "{when}");
+    });
+}
+
+/// An end that names an edit of the poll waits for that edit. It still
+/// ends the poll only if the poll's author sent it.
+#[rstest]
+fn an_early_poll_end_may_name_a_revision(
+    #[values(NUMBERED_913, UUID_ONLY_913)] ender: Peer913,
+    #[values(false, true)] poll_first: bool,
+) {
+    let (mut app, db_path) = app_914();
+    let poll = |app: &mut App| receive_910(app, NUMBERED_913, true, T0_913, poll_910());
+    if poll_first {
+        poll(&mut app);
+    }
+    let end = serde_json::json!({ "pollTerminate": { "targetSentTimestamp": T1_915 } });
+    receive_910(&mut app, ender, true, T1_915 + 1, end);
+    if !poll_first {
+        poll(&mut app);
+    }
+    check_poll_910(&app, &db_path, G1_914, |_, m, when| {
+        assert!(!m.poll_data.as_ref().unwrap().closed, "{when}");
+    });
+    THEIRS_GROUP_915.edit(&mut app, T0_913, T1_915);
+    let by_author = ender.key() == NUMBERED_913.key();
+    check_poll_910(&app, &db_path, G1_914, |_, m, when| {
+        let closed = m.poll_data.as_ref().unwrap().closed;
+        assert_eq!(closed, by_author, "{when}");
+    });
+}
+
+/// Select the message in its open chat.
+fn select_915(app: &mut App, chat: Chat915) {
+    app.active_conversation = Some(chat.conv().to_string());
+    let conv = &app.store.conversations[chat.conv()];
+    app.scroll.focused_index = conv.find_msg_idx(T0_913);
+    assert!(app.scroll.focused_index.is_some());
+    app.mode = InputMode::Normal;
+}
+
+/// Edit the message in the composer. Returns the revision the request
+/// names, with the request on its way under the token `token`.
+fn edit_here_915(app: &mut App, chat: Chat915, text: &str, token: &str) -> i64 {
+    select_915(app, chat);
+    assert!(route_key_edit(app, KeyCode::Char('e')).is_none());
+    app.input.buffer = text.to_string();
+    let Some(SendRequest::Edit {
+        recipient,
+        edit_timestamp,
+        local_ts_ms,
+        ..
+    }) = app.handle_input()
+    else {
+        panic!("expected an edit");
+    };
+    app.pending
+        .sends
+        .insert(SendToken::new(token), (recipient, local_ts_ms));
+    edit_timestamp
+}
+
+fn confirm_915(app: &mut App, token: &str, server_ts: i64) {
+    app.handle_signal_event(SignalEvent::SendTimestamp {
+        token: SendToken::new(token),
+        server_ts,
+    });
+}
+
+#[rstest]
+fn our_edits_name_the_latest_revision(
+    #[values(OURS_915, OURS_UUID_915, OURS_GROUP_915)] chat: Chat915,
+) {
+    let (mut app, db_path) = app_914();
+    chat.message(&mut app);
+    assert_eq!(edit_here_915(&mut app, chat, "here", "a"), T0_913);
+    confirm_915(&mut app, "a", T1_915);
+    assert_eq!(edit_here_915(&mut app, chat, "again", "b"), T1_915);
+    confirm_915(&mut app, "b", T2_915);
+    assert_text_915(&app, &db_path, chat, "again");
+
+    // One made on the phone is the latest, then one here after a restart.
+    chat.edit(&mut app, T2_915, T3_915);
+    assert_text_915(&app, &db_path, chat, "v3");
+    let mut app = restart_852(&db_path);
+    assert_eq!(edit_here_915(&mut app, chat, "last", "c"), T3_915);
+}
+
+/// A receipt for our edit may come before signal-cli's answer to it.
+#[rstest]
+fn receipts_for_our_edit_update_the_message(#[values(false, true)] receipt_first: bool) {
+    let (mut app, db_path) = app_914();
+    OURS_915.message(&mut app);
+    edit_here_915(&mut app, OURS_915, "here", "a");
+    if receipt_first {
+        receipt_915(&mut app, ReceiptKind::Delivery, T1_915);
+    }
+    confirm_915(&mut app, "a", T1_915);
+    if !receipt_first {
+        receipt_915(&mut app, ReceiptKind::Delivery, T1_915);
+    }
+    assert_status_915(&app, &db_path, OURS_915, MessageStatus::Delivered);
+}
+
+/// An edit made on the phone before ours arrives after ours was sent.
+#[rstest]
+fn an_older_phone_edit_leaves_our_edit_alone(#[values(false, true)] confirmed: bool) {
+    let (mut app, db_path) = app_914();
+    OURS_915.message(&mut app);
+    edit_here_915(&mut app, OURS_915, "here", "a");
+    if confirmed {
+        confirm_915(&mut app, "a", T2_915);
+    }
+    OURS_915.edit(&mut app, T0_913, T1_915);
+    assert_text_915(&app, &db_path, OURS_915, "here");
+}
+
+/// An edit that never went out doesn't count as the newest.
+#[test]
+fn a_failed_edit_gives_way_to_a_phone_edit() {
+    let (mut app, db_path) = app_914();
+    OURS_915.message(&mut app);
+    edit_here_915(&mut app, OURS_915, "here", "a");
+    app.handle_signal_event(SignalEvent::SendFailed {
+        token: SendToken::new("a"),
+    });
+    OURS_915.edit(&mut app, T0_913, T1_915);
+    assert_text_915(&app, &db_path, OURS_915, "v1");
+    assert_eq!(edit_here_915(&mut app, OURS_915, "again", "b"), T1_915);
+}
+
+/// The phone edits or deletes a message sent here before signal-cli's
+/// answer says what its timestamp is.
+#[rstest]
+fn a_phone_change_that_beats_the_sends_answer_applies(#[values(false, true)] delete: bool) {
+    let (mut app, db_path) = app_914();
+    alice_is_a_contact_910(&mut app);
+    app.join_conversation(NUMBERED_913.key());
+    app.input.buffer = "v0".to_string();
+    let Some(SendRequest::Message { local_ts_ms, .. }) = app.handle_input() else {
+        panic!("expected a message");
+    };
+    let conv = NUMBERED_913.key().to_string();
+    app.pending
+        .sends
+        .insert(SendToken::new("m"), (conv, local_ts_ms));
+    if delete {
+        OURS_915.delete(&mut app, T0_913);
+    } else {
+        OURS_915.edit(&mut app, T0_913, T1_915);
+    }
+    confirm_915(&mut app, "m", T0_913);
+    if delete {
+        assert_deleted_915(&app, &db_path, OURS_915);
+    } else {
+        assert_text_915(&app, &db_path, OURS_915, "v1");
+    }
+}
+
+/// What we send about an edited message names its latest revision, while
+/// the change here lands on the message.
+#[rstest]
+fn our_requests_name_the_latest_revision(
+    #[values(THEIRS_915, THEIRS_UUID_GROUP_915, OURS_915, OURS_GROUP_915)] chat: Chat915,
+) {
+    use crate::handlers::keys;
+    let (mut app, db_path) = app_914();
+    chat.edited_three_times(&mut app);
+
+    select_915(&mut app, chat);
+    match app.prepare_reaction_send_emoji("👍") {
+        Some(SendRequest::Reaction {
+            target_timestamp, ..
+        }) => assert_eq!(target_timestamp, T3_915),
+        _ => panic!("expected a reaction"),
+    }
+
+    assert!(keys::execute_pin_toggle(&mut app).is_none());
+    match keys::handle_pin_duration_key(&mut app, KeyCode::Enter) {
+        Some(SendRequest::Pin {
+            target_timestamp, ..
+        }) => assert_eq!(target_timestamp, T3_915),
+        _ => panic!("expected a pin"),
+    }
+    for (when, app) in [("live", &app), ("after restart", &restart_852(&db_path))] {
+        let m = msg_852(app, chat.conv(), T0_913);
+        assert_eq!((m.reactions.len(), m.is_pinned), (1, true), "{when}");
+    }
+    select_915(&mut app, chat);
+    match keys::execute_pin_toggle(&mut app) {
+        Some(SendRequest::Unpin {
+            target_timestamp, ..
+        }) => assert_eq!(target_timestamp, T3_915),
+        _ => panic!("expected an unpin"),
+    }
+    assert!(!msg_852(&app, chat.conv(), T0_913).is_pinned);
+
+    select_915(&mut app, chat);
+    keys::execute_reply(&mut app);
+    app.input.buffer = "a reply".to_string();
+    match app.handle_input() {
+        Some(SendRequest::Message {
+            quote_timestamp, ..
+        }) => assert_eq!(quote_timestamp, Some(T3_915)),
+        _ => panic!("expected a message"),
+    }
+    // Our own quote leads back to the message too.
+    app.scroll.focused_index = Some(app.store.conversations[chat.conv()].messages.len() - 1);
+    app.jump_to_quote();
+    assert_eq!(app.scroll.focused_index, Some(0));
+
+    select_915(&mut app, chat);
+    app.open_overlay(OverlayKind::DeleteConfirm);
+    let request = keys::handle_delete_confirm_key(&mut app, KeyCode::Char('y'));
+    match &request {
+        Some(SendRequest::RemoteDelete {
+            target_timestamp, ..
+        }) => assert_eq!(*target_timestamp, T3_915),
+        None => assert!(!chat.ours),
+        _ => panic!("expected a delete"),
+    }
+    // Ours goes once the request has worked (#916).
+    if let Some(request) = request {
+        assert!(!msg_852(&app, chat.conv(), T0_913).is_deleted);
+        let worked = crate::handlers::undo::of(&app, &request).unwrap();
+        crate::handlers::undo::succeed(&mut app, worked);
+    }
+    assert!(msg_852(&app, chat.conv(), T0_913).is_deleted);
+}
+
+/// Reading an edited message says so of the revision that was read.
+#[test]
+fn a_read_receipt_names_the_latest_revision() {
+    let (mut app, _db_path) = app_914();
+    alice_is_a_contact_910(&mut app);
+    THEIRS_915.message(&mut app);
+    THEIRS_915.edit(&mut app, T0_913, T1_915);
+    app.join_conversation(THEIRS_915.conv());
+    let alice = THEIRS_915.conv().to_string();
+    assert_eq!(
+        app.pending.read_receipts,
+        [(alice.clone(), vec![T1_915])],
+        "to the sender"
+    );
+    assert_eq!(app.pending.read_syncs, [(alice, T1_915)], "to our devices");
+}
+
+/// A message edited before siggy kept revisions: only its original
+/// timestamp is known, until the next edit that names it.
+#[test]
+fn an_edit_from_before_the_upgrade_has_no_known_revision() {
+    let (mut app, db_path) = app_914();
+    THEIRS_915.message(&mut app);
+    let alice = RowAuthor::Ids(vec![THEIRS_915.conv().to_string()]);
+    app.db
+        .update_message_body(THEIRS_915.conv(), T0_913, &alice, "v1", &[], None)
+        .unwrap();
+    let mut app = restart_852(&db_path);
+    THEIRS_915.edit(&mut app, T1_915, T2_915);
+    assert_text_915(&app, &db_path, THEIRS_915, "v1");
+    THEIRS_915.edit(&mut app, T0_913, T3_915);
+    assert_text_915(&app, &db_path, THEIRS_915, "v3");
+    THEIRS_915.edit(&mut app, T3_915, T3_915 + 10);
+    assert_text_915(&app, &db_path, THEIRS_915, "v4");
+}
+
+/// What waits for its message is bounded, and the oldest goes first.
+#[test]
+fn early_edits_are_bounded() {
+    let (mut app, db_path) = app_914();
+    THEIRS_915.edit(&mut app, T0_913, T1_915);
+    for i in 0..200 {
+        THEIRS_915.edit(&mut app, 1_000 + i, 2_000 + i);
+    }
+    THEIRS_915.message(&mut app);
+    assert_text_915(&app, &db_path, THEIRS_915, "v0");
+}
+
+// --- #944: what opens on a message acts on that message ---
+
+/// Someone in our contacts whose number we haven't been told yet.
+const NO_NUMBER_YET_944: Peer913 = Peer913 {
+    number: None,
+    uuid: NUMBERED_913.uuid,
+};
+/// Our messages in the chat with them.
+const OURS_944: Chat915 = Chat915 {
+    peer: NO_NUMBER_YET_944,
+    group: false,
+    ours: true,
+};
+const THEIRS_944: Chat915 = Chat915 {
+    ours: false,
+    ..OURS_944
+};
+
+/// The keys that open something on a message, and those that then act on it.
+/// Between the two lots, something happens.
+const OPENERS_944: &[(&str, &str)] = &[
+    // Delete box, also between the two keys of `dd`
+    ("dd", "y"),
+    ("dd", "l"),
+    ("d", "dy"),
+    ("d", "dl"),
+    // Quick reactions and the full emoji picker, there and back
+    ("r", "1"),
+    ("r", "l\n"),
+    ("r", "e\n"),
+    ("re", "\n"),
+    ("re", "\x1b1"),
+    // Action menu, and what opens from it
+    ("\n", "dy"),
+    ("\n", "dl"),
+    ("\nd", "y"),
+    ("\n", "r1"),
+    ("\n", "re\n"),
+    ("\n", "p\n"),
+    ("\n", "f\n"),
+    ("\n", "qhi\n"),
+    ("\n", "e!\n"),
+    ("\n", "v \n"),
+    ("\nv", " \n"),
+    ("\n", "x"),
+    // The rest
+    ("p", "\n"),
+    ("f", "\n"),
+    ("q", "hi\n"),
+    ("e", "!\n"),
+];
+
+/// Our message (a poll, so that every action is offered) between one of
+/// theirs and nothing, in the open chat. Signal has it at `T0_913`, once
+/// `answer_944` says so.
+fn app_944() -> App {
+    let (mut app, _db_path) = app_914();
+    app.store
+        .contact_names
+        .insert(NO_NUMBER_YET_944.key().into(), "Alice".into());
+    app.store
+        .get_or_create_conversation("+2", "Bob", false, &app.db);
+    app.store.conversations.get_mut("+2").unwrap().accepted = true;
+    let theirs = serde_json::json!({ "message": "theirs" });
+    THEIRS_944.data_message(&mut app, T0_913 - 1_000, theirs);
+    let chat = OURS_944.conv();
+    app.store.conversations.get_mut(chat).unwrap().accepted = true;
+    app.join_conversation(chat);
+    app.input.buffer = "v0".to_string();
+    let Some(SendRequest::Message { local_ts_ms, .. }) = app.handle_input() else {
+        panic!("expected a message");
+    };
+    app.pending
+        .sends
+        .insert(SendToken::new("944"), (chat.to_string(), local_ts_ms));
+    let conv = app.store.conversations.get_mut(chat).unwrap();
+    conv.messages.last_mut().unwrap().poll_data = Some(PollData {
+        question: "Lunch?".to_string(),
+        options: vec![poll_opt(0, "yes"), poll_opt(1, "no")],
+        allow_multiple: false,
+        closed: false,
+    });
+    app.mode = InputMode::Normal;
+    app
+}
+
+fn answer_944(app: &mut App) {
+    confirm_915(app, "944", T0_913);
+}
+
+fn phone_sends_944(app: &mut App) {
+    let important = serde_json::json!({ "message": "important" });
+    OURS_944.data_message(app, T0_913 + 1_000, important);
+}
+
+fn older_arrives_944(app: &mut App) {
+    let late = serde_json::json!({ "message": "late" });
+    THEIRS_944.data_message(app, T0_913 - 500, late);
+}
+
+fn focus_944(app: &mut App) {
+    let index = app.store.conversations[OURS_944.conv()].find_msg_idx(T0_913);
+    assert!(index.is_some());
+    app.scroll.focused_index = index;
+}
+
+/// Press the keys (`\n` Enter, `\x1b` Escape). Returns the last request that
+/// isn't a typing indicator. Stops where siggy says the message is gone.
+fn press_944(app: &mut App, keys: &str) -> Option<SendRequest> {
+    let mut request = None;
+    for key in keys.chars() {
+        let code = match key {
+            '\n' => KeyCode::Enter,
+            '\x1b' => KeyCode::Esc,
+            c => KeyCode::Char(c),
+        };
+        match route_key_edit(app, code) {
+            None | Some(SendRequest::Typing { .. }) => {}
+            sent => request = sent,
+        }
+        if says_gone_944(app) {
+            break;
+        }
+    }
+    request
+}
+
+fn says_gone_944(app: &App) -> bool {
+    app.status_message.contains("gone") || app.status_message.contains("was deleted")
+}
+
+/// What a request does to which message.
+fn describe_944(request: Option<SendRequest>) -> String {
+    match request {
+        None => "nothing sent".to_string(),
+        Some(SendRequest::Reaction {
+            target_timestamp, ..
+        }) => format!("react to {target_timestamp}"),
+        Some(SendRequest::RemoteDelete {
+            target_timestamp, ..
+        }) => format!("delete {target_timestamp}"),
+        Some(SendRequest::Pin {
+            target_timestamp, ..
+        }) => format!("pin {target_timestamp}"),
+        Some(SendRequest::PollVote { poll_timestamp, .. }) => format!("vote on {poll_timestamp}"),
+        Some(SendRequest::PollTerminate { poll_timestamp, .. }) => format!("end {poll_timestamp}"),
+        Some(SendRequest::Edit { edit_timestamp, .. }) => format!("edit {edit_timestamp}"),
+        Some(SendRequest::Message {
+            recipient,
+            body,
+            quote_timestamp,
+            ..
+        }) => format!("send {body:?} to {recipient}, quoting {quote_timestamp:?}"),
+        Some(_) => panic!("unexpected request"),
+    }
+}
+
+/// Every message Signal has, and what was done to it: the opened one, and
+/// the others.
+fn rows_944(app: &App) -> (Vec<String>, Vec<String>) {
+    let mut chats: Vec<_> = app.store.conversations.iter().collect();
+    chats.sort_by_key(|(id, _)| *id);
+    chats
+        .into_iter()
+        .flat_map(|(_, conv)| &conv.messages)
+        .filter(|m| m.status != Some(MessageStatus::Sending))
+        .map(|m| {
+            format!(
+                "{}: deleted {}, edited {}, pinned {}, reactions {}, votes {}, closed {:?}",
+                m.timestamp_ms,
+                m.is_deleted,
+                m.is_edited,
+                m.is_pinned,
+                m.reactions.len(),
+                m.poll_votes.len(),
+                m.poll_data.as_ref().map(|p| p.closed),
+            )
+        })
+        .partition(|row| row.starts_with(&T0_913.to_string()))
+}
+
+/// The same keys do the same to the same message, whether something happens
+/// before it is opened or while it is open.
+#[rstest]
+#[case::a_message_arrives(phone_sends_944, true)]
+#[case::an_older_message_arrives(older_arrives_944, true)]
+#[case::it_is_edited(|app: &mut App| OURS_944.edit(app, T0_913, T1_915), true)]
+#[case::it_is_sent(answer_944, false)]
+fn the_opened_message_is_acted_on(
+    #[case] event: fn(&mut App),
+    #[case] sent: bool,
+    #[values(false, true)] focused: bool,
+) {
+    for &(open, act) in OPENERS_944 {
+        // The vote overlay doesn't open on a poll that is being sent.
+        if !sent && open.contains('v') {
+            continue;
+        }
+        let keys = format!("{open:?} then {act:?}");
+        let mut before = app_944();
+        let mut during = app_944();
+        if sent {
+            answer_944(&mut before);
+            answer_944(&mut during);
+        }
+        event(&mut before);
+        focus_944(&mut before);
+        let untouched = rows_944(&before);
+        assert_eq!(
+            describe_944(press_944(&mut before, open)),
+            "nothing sent",
+            "{keys}"
+        );
+        let expected = describe_944(press_944(&mut before, act));
+
+        if focused {
+            let newest = during.store.conversations[OURS_944.conv()].messages.len() - 1;
+            during.scroll.focused_index = Some(newest);
+        }
+        press_944(&mut during, open);
+        event(&mut during);
+        let got = describe_944(press_944(&mut during, act));
+
+        assert_eq!(got, expected, "{keys}");
+        assert_eq!(rows_944(&during), rows_944(&before), "{keys}");
+        assert_eq!(rows_944(&during).1, untouched.1, "{keys}: the others");
+        assert!(
+            expected != "nothing sent" || rows_944(&before) != untouched,
+            "{keys} does something"
+        );
+    }
+}
+
+/// The message is gone by the time the key comes: nothing happens to any
+/// other, and siggy says so.
+#[rstest]
+#[case::expired(|app: &mut App| {
+    let conv = app.store.conversations.get_mut(OURS_944.conv()).unwrap();
+    let index = conv.find_msg_idx(T0_913).unwrap();
+    conv.messages[index].expires_in_seconds = 1;
+    conv.messages[index].expiration_start_ms = 1;
+    app.expiring_msg_count = 1;
+    assert!(app.sweep_expired_messages());
+})]
+#[case::deleted(|app: &mut App| OURS_944.delete(app, T0_913))]
+#[case::chat_merged(|app: &mut App| {
+    app.handle_signal_event(SignalEvent::ContactList(vec![race_contact_944()]));
+    assert!(!app.store.conversations.contains_key(OURS_944.conv()));
+})]
+#[case::chat_switched(|app: &mut App| app.join_conversation("+2"))]
+#[case::chat_deleted(|app: &mut App| {
+    app.delete_active_conversation();
+    app.active_conversation = Some("+2".to_string());
+})]
+fn nothing_happens_when_the_opened_message_is_gone(
+    #[case] event: fn(&mut App),
+    #[values(false, true)] newest: bool,
+) {
+    for &(open, act) in OPENERS_944 {
+        let keys = format!("{open:?} then {act:?}");
+        let mut app = app_944();
+        answer_944(&mut app);
+        if !newest {
+            phone_sends_944(&mut app);
+        }
+        focus_944(&mut app);
+        press_944(&mut app, open);
+        let composing = app.reply_target.is_some() || app.editing_message.is_some();
+        event(&mut app);
+        // Leaving the chat drops the reply or edit with the draft (#481).
+        if composing && app.reply_target.is_none() && app.editing_message.is_none() {
+            continue;
+        }
+        app.status_message.clear();
+        let untouched = rows_944(&app);
+
+        let got = describe_944(press_944(&mut app, act));
+
+        assert_eq!(got, "nothing sent", "{keys}");
+        assert_eq!(rows_944(&app), untouched, "{keys}");
+        assert!(says_gone_944(&app), "{keys}: {:?}", app.status_message);
+        assert!(!app.has_overlay(), "{keys}");
+        if composing {
+            assert!(!app.input.buffer.is_empty(), "{keys}: the text is kept");
+        }
+    }
+}
+
+fn race_contact_944() -> Contact {
+    Contact {
+        number: NUMBERED_913.number.map(str::to_string),
+        name: Some("Alice".to_string()),
+        uuid: Some(NUMBERED_913.uuid.to_string()),
+        username: None,
+    }
+}
+
+/// The issue's first repro, by its keys: theirs is newest, the box opens on
+/// it, and our phone sends one.
+#[test]
+fn y_never_deletes_a_message_that_came_after_the_box() {
+    let (mut app, _db_path) = app_914();
+    alice_is_a_contact_910(&mut app);
+    THEIRS_915.message(&mut app);
+    app.active_conversation = Some(THEIRS_915.conv().to_string());
+    app.mode = InputMode::Normal;
+    press_944(&mut app, "dd");
+    let important = serde_json::json!({ "message": "important" });
+    OURS_915.data_message(&mut app, T1_915, important);
+
+    let request = press_944(&mut app, "y");
+
+    assert_eq!(describe_944(request), "nothing sent");
+    assert!(msg_852(&app, THEIRS_915.conv(), T0_913).is_deleted);
+    assert!(!msg_852(&app, THEIRS_915.conv(), T1_915).is_deleted);
+}
+
+/// The menu (its entries, Copy and the Open ones with them) stays on its
+/// message.
+#[test]
+fn the_action_menu_stays_on_its_message() {
+    let (mut app, _db_path) = app_914();
+    alice_is_a_contact_910(&mut app);
+    let link = serde_json::json!({ "message": "see https://example.com" });
+    THEIRS_915.data_message(&mut app, T0_913, link);
+    app.active_conversation = Some(THEIRS_915.conv().to_string());
+    app.mode = InputMode::Normal;
+    press_944(&mut app, "\n");
+    let labels =
+        |app: &App| -> Vec<&str> { app.action_menu_items().iter().map(|i| i.label).collect() };
+    let opened = labels(&app);
+    assert!(opened.contains(&"Open link"));
+
+    let important = serde_json::json!({ "message": "important" });
+    OURS_915.data_message(&mut app, T1_915, important);
+
+    assert_eq!(labels(&app), opened);
+    let body = app.selected_message().map(|m| m.body.as_str());
+    assert_eq!(body, Some("see https://example.com"));
+    // Closed, it is about the newest again.
+    press_944(&mut app, "\x1b");
+    let body = app.selected_message().map(|m| m.body.as_str());
+    assert_eq!(body, Some("important"));
+}
+
+/// A message's text and attachments are rows of one timestamp, maybe one
+/// that someone else's message has too. The menu stays on its row.
+#[rstest]
+fn the_action_menu_stays_on_its_row(mut app: App, #[values(0, 1, 2)] row: usize) {
+    let mut msg = make_msg_with_ts(ALICE_866, Some("text"), Some(GROUP_866), false, T0_913);
+    msg.attachments = vec![image_866("a.png"), image_866("b.png")];
+    app.handle_signal_event(SignalEvent::MessageReceived(msg));
+    app.active_conversation = Some(GROUP_866.to_string());
+    app.scroll.focused_index = Some(row);
+    app.open_overlay(OverlayKind::ActionMenu);
+    let body = |app: &App| app.selected_message().map(|m| m.body.clone());
+    let opened = body(&app);
+    assert!(opened.is_some());
+
+    group_text_866(&mut app, BOB_866, T0_913, "from bob");
+    group_text_866(&mut app, BOB_866, T0_913 - 1, "earlier");
+
+    assert_eq!(body(&app), opened);
+}
+
+/// The box says which message it is about, whatever arrives.
+#[test]
+fn the_delete_box_names_its_message() {
+    let mut app = app_944();
+    answer_944(&mut app);
+    press_944(&mut app, "dd");
+    phone_sends_944(&mut app);
+    let backend = ratatui::backend::TestBackend::new(100, 24);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| crate::ui::draw(frame, &mut app))
+        .unwrap();
+    let screen = terminal.backend().to_string();
+    assert!(screen.contains("\u{201c}v0\u{201d}"), "{screen}");
+}
+
+/// The focus is on a message, not on a place in the list: it (and where a
+/// quote jump goes back to) follows that message when the list changes.
+#[rstest]
+#[case::an_older_message_arrives(older_arrives_944)]
+#[case::a_newer_message_arrives(phone_sends_944)]
+#[case::ours_moves_past_it(|app: &mut App| {
+    app.input.buffer = "quick".to_string();
+    let Some(SendRequest::Message { local_ts_ms, .. }) = app.handle_input() else {
+        panic!("expected a message");
+    };
+    focus_944(app);
+    let chat = OURS_944.conv().to_string();
+    app.pending.sends.insert(SendToken::new("quick"), (chat, local_ts_ms));
+    confirm_915(app, "quick", T0_913 - 10);
+})]
+#[case::chat_merged(|app: &mut App| {
+    let earlier = serde_json::json!({ "message": "earlier" });
+    NUMBERED_CHAT_944.data_message(app, T0_913 - 5_000, earlier);
+    app.handle_signal_event(SignalEvent::ContactList(vec![race_contact_944()]));
+    assert_eq!(app.active_conversation.as_deref(), Some(NUMBERED_CHAT_944.conv()));
+})]
+fn the_focus_follows_its_message(#[case] event: fn(&mut App)) {
+    let mut app = app_944();
+    answer_944(&mut app);
+    focus_944(&mut app);
+    event(&mut app);
+    let focused = app.scroll.focused_index.expect("still focused");
+    let chat = app.active_conversation.clone().unwrap();
+    let message = &app.store.conversations[&chat].messages[focused];
+    assert_eq!(message.timestamp_ms, T0_913);
+}
+
+/// The same person's chat, by number.
+const NUMBERED_CHAT_944: Chat915 = Chat915 {
+    peer: NUMBERED_913,
+    group: false,
+    ours: true,
+};
+
+/// The place a chat was left at, and where a quote jump goes back to,
+/// follow their messages too.
+#[test]
+fn saved_places_follow_their_messages() {
+    let mut app = app_944();
+    answer_944(&mut app);
+    focus_944(&mut app);
+    let index = app.scroll.focused_index;
+    app.scroll.jump_stack.push((0, index));
+    older_arrives_944(&mut app);
+    assert_eq!(app.scroll.jump_stack, [(0, index.map(|i| i + 1))]);
+
+    app.join_conversation("+2");
+    let older = serde_json::json!({ "message": "even later" });
+    THEIRS_944.data_message(&mut app, T0_913 - 400, older);
+    app.join_conversation(OURS_944.conv());
+    assert_eq!(app.scroll.focused_index, index.map(|i| i + 2));
+}
+
+// --- A poll ends when its author ends it ---
+
+/// `fields` from `from`: a data message, or our phone's transcript.
+fn receive_or_sync_910(
+    app: &mut App,
+    from: Peer913,
+    group: bool,
+    ts: i64,
+    fields: serde_json::Value,
+) {
+    if from.key() != ME_913.key() {
+        return receive_910(app, from, group, ts, fields);
+    }
+    let mut data = data_913(ts, fields);
+    if !group {
+        return sent_913(app, NUMBERED_913, ts, data);
+    }
+    data["groupInfo"] = serde_json::json!({
+        "groupId": G1_914, "groupName": "Test Group", "revision": 7, "type": "DELIVER"
+    });
+    for key in ["destination", "destinationNumber", "destinationUuid"] {
+        data[key] = serde_json::Value::Null;
+    }
+    let sync = serde_json::json!({ "sentMessage": data });
+    receive_frame_913(app, ME_913, ts, "syncMessage", sync);
+}
+
+#[rstest]
+fn a_group_poll_ends_with_its_authors_end(
+    #[values(NUMBERED_913, UUID_ONLY_913, ME_913)] author: Peer913,
+    #[values(NUMBERED_913, UUID_ONLY_913, ME_913)] ender: Peer913,
+    #[values(false, true)] end_first: bool,
+) {
+    let (mut app, db_path) = app_914();
+    let end = |app: &mut App| receive_or_sync_910(app, ender, true, T0_913 + 1, poll_end_910());
+    if end_first {
+        end(&mut app);
+    }
+    receive_or_sync_910(&mut app, author, true, T0_913, poll_910());
+    if !end_first {
+        end(&mut app);
+    }
+    check_poll_910(&app, &db_path, G1_914, |_, m, when| {
+        let closed = m.poll_data.as_ref().unwrap().closed;
+        assert_eq!(closed, author.key() == ender.key(), "{when}");
+    });
+}
+
+#[rstest]
+fn a_one_to_one_poll_ends_with_its_authors_end(
+    #[values(NUMBERED_913, ME_913)] author: Peer913,
+    #[values(NUMBERED_913, ME_913)] ender: Peer913,
+) {
+    let (mut app, db_path) = app_914();
+    receive_or_sync_910(&mut app, author, false, T0_913, poll_910());
+    receive_or_sync_910(&mut app, ender, false, T0_913 + 1, poll_end_910());
+    check_poll_910(&app, &db_path, NUMBERED_913.key(), |_, m, when| {
+        let closed = m.poll_data.as_ref().unwrap().closed;
+        assert_eq!(closed, author.key() == ender.key(), "{when}");
+    });
+}
+
+/// Two ends wait for the same poll: the author's counts, in any order.
+#[rstest]
+fn the_authors_early_end_counts_among_others(#[values(false, true)] author_last: bool) {
+    let (mut app, db_path) = app_914();
+    let mut senders = [NUMBERED_913, UUID_ONLY_913];
+    if author_last {
+        senders.reverse();
+    }
+    for (i, from) in (1..).zip(senders) {
+        receive_910(&mut app, from, true, T0_913 + i, poll_end_910());
+    }
+    receive_910(&mut app, NUMBERED_913, true, T0_913, poll_910());
+    check_poll_910(&app, &db_path, G1_914, |_, m, when| {
+        assert!(m.poll_data.as_ref().unwrap().closed, "{when}");
+    });
+    assert!(app.pending.unmatched_poll_ends.is_empty());
+}
+
+/// Someone who wrote in the poll's millisecond is not its author.
+#[test]
+fn a_same_millisecond_message_does_not_make_a_poll_author() {
+    let (mut app, db_path) = app_914();
+    receive_910(&mut app, NUMBERED_913, true, T0_913, poll_910());
+    says_914(&mut app, UUID_ONLY_913.key(), Some(G1_914), T0_913);
+    receive_910(&mut app, UUID_ONLY_913, true, T0_913 + 1, poll_end_910());
+    for (when, app) in [("live", &app), ("after restart", &restart_852(&db_path))] {
+        let messages = &app.store.conversations[G1_914].messages;
+        assert_eq!(messages.len(), 2, "{when}");
+        let mut polls = messages.iter().filter_map(|m| m.poll_data.as_ref());
+        assert!(!polls.next().unwrap().closed, "{when}");
+    }
+}
+
+/// Two polls of the same millisecond end on their own.
+#[test]
+fn an_end_leaves_the_other_poll_of_the_millisecond_open() {
+    let (mut app, db_path) = app_914();
+    for author in [NUMBERED_913, UUID_ONLY_913] {
+        receive_910(&mut app, author, true, T0_913, poll_910());
+    }
+    receive_910(&mut app, UUID_ONLY_913, true, T0_913 + 1, poll_end_910());
+    for (when, app) in [("live", &app), ("after restart", &restart_852(&db_path))] {
+        let messages = &app.store.conversations[G1_914].messages;
+        assert_eq!(messages.len(), 2, "{when}");
+        for m in messages {
+            let closed = m.poll_data.as_ref().unwrap().closed;
+            assert_eq!(closed, m.sender_id == UUID_ONLY_913.key(), "{when}");
+        }
+    }
+}
+
+/// The poll may be stored under its author's other id.
+#[test]
+fn a_poll_end_matches_either_id_of_the_author() {
+    let (mut app, db_path) = app_914();
+    let by_uuid = Peer913 {
+        number: None,
+        ..NUMBERED_913
+    };
+    receive_910(&mut app, by_uuid, true, T0_913, poll_910());
+    app.store
+        .number_to_uuid
+        .insert(NUMBERED_913.key().into(), NUMBERED_913.uuid.into());
+    receive_910(&mut app, NUMBERED_913, true, T0_913 + 1, poll_end_910());
+    check_poll_910(&app, &db_path, G1_914, |_, m, when| {
+        assert!(m.poll_data.as_ref().unwrap().closed, "{when}");
+    });
+}
+
+/// A poll stored without a sender id ends by its author's name, the way
+/// such a message is edited.
+#[rstest]
+#[case::author("Alice", true)]
+#[case::someone_else("Bob", false)]
+fn a_poll_without_sender_id_ends_by_name(#[case] name: &str, #[case] ends: bool) {
+    let (mut app, db_path) = app_914();
+    app.db
+        .upsert_conversation(G1_914, "Test Group", true)
+        .unwrap();
+    legacy_row_914(&app, G1_914, "Alice", T0_913);
+    let poll = PollData {
+        question: "Lunch?".to_string(),
+        options: vec![],
+        allow_multiple: false,
+        closed: false,
+    };
+    let any = crate::db::RowAuthor::Ids(vec![]);
+    app.db
+        .upsert_poll_data(G1_914, T0_913, &any, &poll)
+        .unwrap();
+    app.load_from_db().unwrap();
+    app.store
+        .contact_names
+        .insert(NUMBERED_913.key().into(), name.into());
+    receive_910(&mut app, NUMBERED_913, true, T0_913 + 1, poll_end_910());
+    check_poll_910(&app, &db_path, G1_914, |_, m, when| {
+        assert_eq!(m.poll_data.as_ref().unwrap().closed, ends, "{when}");
+    });
+}
+
+// --- Files come from attachment rows ---
+//
+// A row names a local file only if siggy wrote it as an attachment row. A
+// message's text is text, whatever it looks like, live and after a restart.
+
+mod attachment_rows {
+    use super::attachment_cleanup_787::{image_body, path_str, put_file};
+    use super::*;
+    use crate::test_support::test_tempdir;
+
+    const CHAT: &str = "+15551234567";
+
+    /// Where the message under test is in the history when it is loaded.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Page {
+        First,
+        Older,
+    }
+
+    /// An app that saves files in the returned directory.
+    fn app_with_downloads() -> (App, PathBuf, PathBuf) {
+        let (mut app, db_path) = app_914();
+        let downloads = test_tempdir();
+        app.media.download_dir = downloads.clone();
+        app.image.image_mode = crate::domain::ImageMode::Halfblock;
+        (app, db_path, downloads)
+    }
+
+    fn png(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        image::RgbImage::from_pixel(8, 8, image::Rgb([200, 30, 30]))
+            .save(&path)
+            .unwrap();
+        path
+    }
+
+    fn restart(db_path: &Path, downloads: &Path) -> App {
+        let config_path = db_path.parent().unwrap().join("config.toml");
+        let db = Database::open(db_path).unwrap();
+        let mut app = App::new("+10000000000".to_string(), db, &config_path);
+        app.media.download_dir = downloads.to_path_buf();
+        app.image.image_mode = crate::domain::ImageMode::Halfblock;
+        app.load_from_db().unwrap();
+        app
+    }
+
+    /// Fill the chat so that everything before is on the second page.
+    fn push_to_older_page(app: &App) {
+        app.db.begin_batch();
+        for i in 1..=App::PAGE_SIZE as i64 {
+            legacy_row_914(app, CHAT, "Alice", T0_913 + 1_000 + i);
+        }
+        app.db.commit_batch();
+    }
+
+    /// `check` the rows at [`T0_913`] after a restart, on either page.
+    fn check_reloaded(
+        app: App,
+        db_path: &Path,
+        downloads: &Path,
+        page: Page,
+        check: impl Fn(&App, &[&DisplayMessage]),
+    ) {
+        if page == Page::Older {
+            push_to_older_page(&app);
+        }
+        drop(app);
+        let mut app = restart(db_path, downloads);
+        app.active_conversation = Some(CHAT.to_string());
+        if page == Page::Older {
+            assert!(rows(&app).is_empty(), "not on the first page");
+            app.load_more_messages();
+        }
+        check(&app, &rows(&app));
+    }
+
+    fn rows(app: &App) -> Vec<&DisplayMessage> {
+        app.store.conversations[CHAT]
+            .messages
+            .iter()
+            .filter(|m| m.timestamp_ms == T0_913)
+            .collect()
+    }
+
+    /// The labels of the action menu with the message at [`T0_913`] selected.
+    fn menu(app: &mut App) -> Vec<&'static str> {
+        app.active_conversation = Some(CHAT.to_string());
+        let conv = &app.store.conversations[CHAT];
+        app.scroll.focused_index = conv.find_msg_idx(T0_913);
+        app.action_menu_items().iter().map(|i| i.label).collect()
+    }
+
+    /// Draw the chat; the screen's text and the links on it.
+    fn drawn(app: &mut App) -> (String, Vec<String>) {
+        app.active_conversation = Some(CHAT.to_string());
+        app.scroll.focused_index = None;
+        app.scroll.offset = 0;
+        let backend = ratatui::backend::TestBackend::new(200, 30);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let text = buf.content().iter().map(|c| c.symbol()).collect();
+        let links = app.image.link_regions.iter();
+        (text, links.map(|l| l.url.clone()).collect())
+    }
+
+    fn data_with_text(from: Peer913, text: &str) -> (&'static str, serde_json::Value) {
+        let mut data = data_913(T0_913, serde_json::json!({ "message": text }));
+        if from.key() != ME_913.key() {
+            return ("dataMessage", data);
+        }
+        data["destination"] = NUMBERED_913.key().into();
+        data["destinationNumber"] = NUMBERED_913.number.into();
+        data["destinationUuid"] = NUMBERED_913.uuid.into();
+        ("syncMessage", serde_json::json!({ "sentMessage": data }))
+    }
+
+    #[rstest]
+    fn text_is_text_whatever_it_looks_like(
+        #[values(NUMBERED_913, ME_913)] from: Peer913,
+        #[values(false, true)] in_downloads: bool,
+        #[values(Page::First, Page::Older)] page: Page,
+        #[values("(", " -> ", "] ", "voice")] form: &str,
+    ) {
+        let (mut app, db_path, downloads) = app_with_downloads();
+        let elsewhere = test_tempdir();
+        let dir = if in_downloads { &downloads } else { &elsewhere };
+        let file = png(dir, "look.png");
+        let as_row = image_body(&file);
+        let body = match form {
+            "(" => as_row,
+            " -> " => format!("[image: look.png -> {}]", path_str(&file)),
+            "] " => as_row.replace("](", "] ").replace(')', ""),
+            _ => as_row.replace("[image: ", "[voice \u{25b6} "),
+        };
+        let (key, data) = data_with_text(from, &body);
+        receive_frame_into(&mut app, &downloads, from, T0_913, key, data);
+
+        let check = |app: &App, rows: &[&DisplayMessage], when: &str| {
+            assert_eq!(rows.len(), 1, "{when}");
+            assert_eq!(rows[0].body, body, "{when}");
+            assert_eq!(rows[0].image_path, None, "{when}");
+            assert!(app.media.download_dir.is_dir(), "{when}");
+        };
+        check(&app, &rows(&app), "live");
+        assert!(!menu(&mut app).contains(&"Open attachment"));
+        let (screen, links) = drawn(&mut app);
+        assert!(screen.contains("look.png"), "{screen}");
+        assert!(links.is_empty(), "{links:?}");
+        check_reloaded(app, &db_path, &downloads, page, |app, rows| {
+            check(app, rows, "after a restart");
+        });
+    }
+
+    /// An edit replaces text with text.
+    #[test]
+    fn edited_text_is_text() {
+        let (mut app, db_path, downloads) = app_with_downloads();
+        let body = image_body(&png(&downloads, "look.png"));
+        incoming_913(&mut app, NUMBERED_913, T0_913, "look at this");
+        let edit = serde_json::json!({
+            "targetSentTimestamp": T0_913,
+            "dataMessage": data_913(T0_913 + 1, serde_json::json!({ "message": body }))
+        });
+        receive_frame_913(&mut app, NUMBERED_913, T0_913 + 1, "editMessage", edit);
+        check_reloaded(app, &db_path, &downloads, Page::First, |_, rows| {
+            assert_eq!(rows[0].body, body);
+            assert!(rows[0].is_edited);
+            assert_eq!(rows[0].image_path, None);
+        });
+    }
+
+    /// A file a person sends, or that we send from the phone, is saved in
+    /// the download directory and stays the message's file.
+    #[rstest]
+    fn a_saved_file_is_found_again(
+        #[values(NUMBERED_913, ME_913)] from: Peer913,
+        // Windows allows no `>` in a file name.
+        #[values("my look.png", if cfg!(windows) { "a](b) - c.png" } else { "a](b) -> c.png" }, "plan (1).pdf")]
+        name: &str,
+        #[values(Page::First, Page::Older)] page: Page,
+    ) {
+        let (mut app, db_path, downloads) = app_with_downloads();
+        let source = png(&test_tempdir(), "source.png");
+        let is_image = name.ends_with(".png");
+        let kind = if is_image {
+            "image/png"
+        } else {
+            "application/pdf"
+        };
+        let (key, mut data) = data_with_text(from, "look");
+        let message = if key == "syncMessage" {
+            &mut data["sentMessage"]
+        } else {
+            &mut data
+        };
+        message["attachments"] = serde_json::json!([{
+            "contentType": kind, "filename": name, "id": "fictional-id.png", "size": 100,
+            "width": null, "height": null, "caption": null, "uploadTimestamp": T0_913,
+            "isVoiceNote": false, "file": path_str(&source)
+        }]);
+        receive_frame_into(&mut app, &downloads, from, T0_913, key, data);
+        let saved = path_str(&downloads.join(name));
+
+        let (_, links) = drawn(&mut app);
+        assert!(links.iter().all(|l| l.starts_with("file:///")), "{links:?}");
+        assert_eq!(links.len(), 1, "{links:?}");
+        let check = |rows: &[&DisplayMessage], when: &str| {
+            assert_eq!(rows.len(), 2, "{when}");
+            assert_eq!(rows[0].image_path, None, "{when}: the text row");
+            let shown = is_image.then(|| saved.replace('\\', "/"));
+            let path = rows[1].image_path.as_ref().map(|p| p.replace('\\', "/"));
+            assert_eq!(path, shown, "{when}");
+        };
+        check(&rows(&app), "live");
+        check_reloaded(app, &db_path, &downloads, page, |_, rows| {
+            check(rows, "after a restart");
+        });
+    }
+
+    /// Store an attachment row as an earlier version left it.
+    fn store_row(app: &App, sender: (&str, &str), status: Option<MessageStatus>, body: &str) {
+        app.db.upsert_conversation(CHAT, "Alice", false).unwrap();
+        app.db
+            .insert_message_full(
+                CHAT,
+                sender.0,
+                "2023-11-14T22:13:20Z",
+                body,
+                false,
+                status,
+                T0_913,
+                sender.1,
+                None,
+                None,
+                None,
+                0,
+                0,
+                0,
+                &[],
+                true,
+            )
+            .unwrap();
+    }
+
+    /// A stored row's file is used from the download directory, and ours
+    /// from anywhere. Our messages carry our id or, before ids were stored,
+    /// a delivery status; a name says nothing.
+    #[rstest]
+    #[case::theirs(("Alice", CHAT), None, false)]
+    #[case::theirs_without_id(("Alice", ""), None, false)]
+    #[case::someone_called_you(("you", CHAT), None, false)]
+    #[case::someone_called_you_with_status(("you", CHAT), Some(MessageStatus::Read), false)]
+    #[case::ours(("you", "+10000000000"), Some(MessageStatus::Sent), true)]
+    #[case::ours_without_id(("you", ""), Some(MessageStatus::Sent), true)]
+    fn where_a_stored_rows_file_may_be(
+        #[case] sender: (&str, &str),
+        #[case] status: Option<MessageStatus>,
+        #[case] anywhere: bool,
+        #[values(false, true)] in_downloads: bool,
+        #[values(false, true)] arrow: bool,
+        #[values(Page::First, Page::Older)] page: Page,
+    ) {
+        let (app, db_path, downloads) = app_with_downloads();
+        let elsewhere = test_tempdir();
+        let dir = if in_downloads { &downloads } else { &elsewhere };
+        let file = png(dir, "look.png");
+        let body = if arrow {
+            format!("[image: look.png -> {}]", path_str(&file))
+        } else {
+            image_body(&file)
+        };
+        store_row(&app, sender, status, &body);
+        check_reloaded(app, &db_path, &downloads, page, |_, rows| {
+            let used = rows[0].image_path.is_some();
+            assert_eq!(used, in_downloads || anywhere);
+        });
+    }
+
+    #[rstest]
+    fn a_stored_previews_image_is_in_the_download_directory(
+        #[values(false, true)] in_downloads: bool,
+        #[values(false, true)] ours: bool,
+    ) {
+        let (app, db_path, downloads) = app_with_downloads();
+        let elsewhere = test_tempdir();
+        let dir = if in_downloads { &downloads } else { &elsewhere };
+        let file = path_str(&png(dir, "preview.png"));
+        let (sender, status) = if ours {
+            (("you", "+10000000000"), Some(MessageStatus::Sent))
+        } else {
+            (("Alice", CHAT), None)
+        };
+        store_row(&app, sender, status, "https://example.com");
+        let preview = crate::signal::types::LinkPreview {
+            url: "https://example.com".to_string(),
+            title: Some("Example".to_string()),
+            description: None,
+            image_path: Some(file.clone()),
+            image_created_by_siggy: false,
+        };
+        app.db.upsert_link_preview(CHAT, T0_913, &preview).unwrap();
+        check_reloaded(app, &db_path, &downloads, Page::First, |_, rows| {
+            let preview = rows[0].preview.as_ref().unwrap();
+            assert_eq!(preview.title.as_deref(), Some("Example"));
+            let expected = (in_downloads || ours).then_some(file.clone());
+            assert_eq!(preview.image_path, expected);
+        });
+    }
+
+    /// A row that names a file elsewhere shows its label, without a link,
+    /// and does not open it.
+    #[test]
+    fn a_file_elsewhere_is_neither_linked_nor_opened() {
+        let (app, db_path, downloads) = app_with_downloads();
+        let elsewhere = test_tempdir();
+        store_row(
+            &app,
+            ("Alice", CHAT),
+            None,
+            &image_body(&elsewhere.join("gone.png")),
+        );
+        drop(app);
+        let mut app = restart(&db_path, &downloads);
+        let (screen, links) = drawn(&mut app);
+        assert!(screen.contains("[image: gone.png]"), "{screen}");
+        assert!(!screen.contains("file://"), "{screen}");
+        assert!(links.is_empty(), "{links:?}");
+        assert!(menu(&mut app).contains(&"Open attachment"));
+        app.execute_action_by_hint(ActionMenuHint::OpenAttachment);
+        assert_eq!(
+            app.status_message,
+            "Refusing to open a file outside the download directory"
+        );
+    }
+
+    /// A path is judged before the file system is asked about it.
+    #[test]
+    fn a_path_elsewhere_is_refused_whether_or_not_it_exists() {
+        let downloads = test_tempdir();
+        let elsewhere = test_tempdir();
+        let there = path_str(&put_file(&elsewhere, "there.png"));
+        let dotted = path_str(&downloads.join("..").join("missing.png"));
+        for path in [
+            there.as_str(),
+            &path_str(&elsewhere.join("missing.png")),
+            &dotted,
+            "missing.png",
+        ] {
+            assert_eq!(
+                classify_file_open(path, &downloads),
+                OpenFileDecision::OutsideDownloadDir,
+                "{path}"
+            );
+        }
+    }
+
+    /// Only web addresses in a text are links.
+    #[rstest]
+    #[case("see file:///tmp/notes.txt", &[])]
+    #[case("https://example.com/?next=file:///tmp/a", &["https://example.com/?next=file:///tmp/a"])]
+    fn links_in_a_text(#[case] body: &str, #[case] expected: &[&str]) {
+        let (mut app, _db_path, _downloads) = app_with_downloads();
+        incoming_913(&mut app, NUMBERED_913, T0_913, body);
+        let (screen, links) = drawn(&mut app);
+        assert!(screen.contains(body), "{screen}");
+        assert_eq!(links, expected);
+    }
+
+    /// A preview's address is a link only on the web.
+    #[test]
+    fn a_previews_address_is_a_web_link() {
+        let (mut app, _db_path, _downloads) = app_with_downloads();
+        app.image.show_link_previews = true;
+        let fields = serde_json::json!({ "message": "look", "previews": [{
+            "url": "file:///tmp/notes.txt", "title": "Notes", "description": "",
+            "image": null
+        }]});
+        let data = data_913(T0_913, fields);
+        receive_frame_913(&mut app, NUMBERED_913, T0_913, "dataMessage", data);
+        let (screen, links) = drawn(&mut app);
+        assert!(screen.contains("Notes"), "{screen}");
+        assert!(links.is_empty(), "{links:?}");
+    }
+}
+
+// --- The vote menu shows our current vote ---
+
+#[rstest]
+#[case::no_vote_yet(None, [false, false])]
+#[case::ours(Some((ME_913, 1)), [false, true])]
+#[case::only_someone_elses(Some((NUMBERED_913, 1)), [false, false])]
+fn the_vote_menu_opens_with_our_vote_ticked(
+    #[case] vote: Option<(Peer913, i64)>,
+    #[case] ticked: [bool; 2],
+) {
+    let (mut app, _db_path) = app_914();
+    alice_is_a_contact_910(&mut app);
+    receive_910(&mut app, NUMBERED_913, true, T0_913, poll_910());
+    if let Some((voter, option)) = vote {
+        app.handle_signal_event(SignalEvent::PollVoteReceived {
+            conv_id: G1_914.to_string(),
+            target_timestamp: T0_913,
+            voter: voter.key().to_string(),
+            voter_name: None,
+            option_indexes: vec![option],
+            vote_count: 1,
+        });
+    }
+    app.join_conversation(G1_914);
+    app.execute_action_by_hint(ActionMenuHint::Vote);
+    assert!(app.is_overlay(OverlayKind::PollVote));
+    assert_eq!(app.poll_vote.selections, ticked);
 }

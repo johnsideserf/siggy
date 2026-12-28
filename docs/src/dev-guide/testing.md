@@ -169,6 +169,11 @@ conversation management, and mode transitions.
 
 Signal client tests cover JSON-RPC parsing and event routing.
 
+## End-to-end tests
+
+`python3 scripts/e2e/run.py` runs the real binary against a strict fake
+signal-cli (Linux only). See [End-to-end Tests](e2e-testing.md).
+
 ## Demo mode for manual testing
 
 ```sh

@@ -10,6 +10,7 @@
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -20,12 +21,16 @@ use uuid::Uuid;
 /// Maximum size of the stderr capture buffer (~1 MB).
 const MAX_STDERR_LEN: usize = 1_000_000;
 
-use super::parse::{parse_rpc_result, parse_signal_event};
+use super::parse::{OLDER_GROUPS, OWN_PROFILE, parse_rpc_result, parse_signal_event};
 use crate::config::Config;
 use crate::signal::types::*;
 
 /// Maximum age for pending RPC entries before they are considered stale.
 const PENDING_REQUEST_TTL: Duration = Duration::from_secs(60);
+
+/// Longest wait for the end of stderr after stdout has ended. Both end with
+/// the process, unless a child of signal-cli keeps stderr open.
+const STDERR_GRACE: Duration = Duration::from_millis(500);
 
 // Compiled but unused under the native feature: see the impl note below.
 #[cfg_attr(feature = "native-backend", allow(dead_code))]
@@ -36,6 +41,10 @@ pub struct SignalClient {
     account: String,
     pending_requests: Arc<Mutex<HashMap<String, (String, Instant)>>>,
     stderr_buffer: Arc<Mutex<String>>,
+    /// signal-cli has answered a request or delivered an event (#918).
+    answered: Arc<AtomicBool>,
+    /// signal-cli's stdout has ended: nothing sent from now on is answered.
+    ended: Arc<AtomicBool>,
 }
 
 // Under the native feature the signal-cli adapter and the signal-cli
@@ -73,13 +82,40 @@ impl SignalClient {
         let pending_requests: Arc<Mutex<HashMap<String, (String, Instant)>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let pending_clone = Arc::clone(&pending_requests);
+        let answered = Arc::new(AtomicBool::new(false));
+        let ended = Arc::new(AtomicBool::new(false));
+
+        // Stderr reader task — capture signal-cli error output
+        let stderr_buffer: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let stderr_clone = Arc::clone(&stderr_buffer);
+        let stderr_task = tokio::spawn(async move {
+            let reader = BufReader::new(stderr);
+            let mut lines = reader.lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                crate::debug_log::logf(format_args!("signal-cli stderr: {line}"));
+                if let Ok(mut buf) = stderr_clone.lock() {
+                    if !buf.is_empty() {
+                        buf.push('\n');
+                    }
+                    buf.push_str(&line);
+                    if buf.len() > MAX_STDERR_LEN {
+                        let drain_to = buf.len() - MAX_STDERR_LEN / 2;
+                        buf.drain(..drain_to);
+                    }
+                }
+            }
+        });
 
         // Stdout reader task — parse JSON-RPC messages from signal-cli
+        let (answered_flag, ended_flag) = (Arc::clone(&answered), Arc::clone(&ended));
         tokio::spawn(async move {
             let reader = BufReader::new(stdout);
             let mut lines = reader.lines();
 
             while let Ok(Some(line)) = lines.next_line().await {
+                if !answered_flag.load(Ordering::SeqCst) && shows_running(&line, &pending_clone) {
+                    answered_flag.store(true, Ordering::SeqCst);
+                }
                 let Some(event) = handle_stdout_line(&line, &pending_clone, &download_dir) else {
                     continue;
                 };
@@ -97,12 +133,17 @@ impl SignalClient {
 
             // stdout hit EOF: signal-cli exited. Fail any in-flight sends so their
             // local messages leave the Sending state, then emit an explicit
-            // Disconnected before the channel closes (#497).
+            // Disconnected before the channel closes (#497). `ended` comes
+            // first: a request registered after the drain is refused by
+            // send_rpc instead of waiting forever (#918).
+            ended_flag.store(true, Ordering::SeqCst);
             for event in drain_pending_as_failures(&pending_clone) {
                 if event_tx.send(event).await.is_err() {
                     return;
                 }
             }
+            // The reason for the exit is on stderr; give it time to be read.
+            let _ = tokio::time::timeout(STDERR_GRACE, stderr_task).await;
             let _ = event_tx.send(SignalEvent::Disconnected).await;
         });
 
@@ -122,27 +163,6 @@ impl SignalClient {
             }
         });
 
-        // Stderr reader task — capture signal-cli error output
-        let stderr_buffer: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
-        let stderr_clone = Arc::clone(&stderr_buffer);
-        tokio::spawn(async move {
-            let reader = BufReader::new(stderr);
-            let mut lines = reader.lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                crate::debug_log::logf(format_args!("signal-cli stderr: {line}"));
-                if let Ok(mut buf) = stderr_clone.lock() {
-                    if !buf.is_empty() {
-                        buf.push('\n');
-                    }
-                    buf.push_str(&line);
-                    if buf.len() > MAX_STDERR_LEN {
-                        let drain_to = buf.len() - MAX_STDERR_LEN / 2;
-                        buf.drain(..drain_to);
-                    }
-                }
-            }
-        });
-
         Ok(Self {
             child,
             stdin_tx,
@@ -150,7 +170,17 @@ impl SignalClient {
             account: config.account.clone(),
             pending_requests,
             stderr_buffer,
+            answered,
+            ended,
         })
+    }
+
+    /// Whether this process has shown that it works. signal-cli checks the
+    /// account, over the network, before it reads requests or receives
+    /// messages, and exits if that fails. So a started process proves
+    /// nothing, but any reply or notification does (#918).
+    pub fn has_answered(&self) -> bool {
+        self.answered.load(Ordering::SeqCst)
     }
 
     /// Set the target field on params for recipient/groupId based on is_group.
@@ -170,8 +200,34 @@ impl SignalClient {
     /// rpc id with `method` so the stdout reader can correlate the response.
     /// Returns the rpc id so callers that need to track the send (send_message,
     /// send_edit_message) can correlate the result.
+    ///
+    /// Fails if signal-cli has exited. The check comes after registering, so
+    /// a request is either refused here or settled by the reader: answered,
+    /// or failed by its last drain. Never both.
     async fn send_rpc(&self, method: &str, params: serde_json::Value) -> Result<String> {
-        send_rpc_impl(&self.stdin_tx, &self.pending_requests, method, params).await
+        let id = send_rpc_impl(&self.stdin_tx, &self.pending_requests, method, params).await;
+        if self.ended.load(Ordering::SeqCst) {
+            let settled = id.as_ref().is_ok_and(|id| {
+                self.pending_requests
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(id)
+                    .is_none()
+            });
+            if !settled {
+                anyhow::bail!("signal-cli is not running");
+            }
+        }
+        id
+    }
+
+    /// Whether the RPC `id` still awaits signal-cli's reply. False once the
+    /// reply was read, or after the stale-entry sweep dropped it.
+    pub fn is_request_pending(&self, id: &str) -> bool {
+        self.pending_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(id)
     }
 
     /// Add a textStyle param with signal-cli's "start:length:STYLE" strings
@@ -292,14 +348,14 @@ impl SignalClient {
         recipient: &str,
         is_group: bool,
         target_timestamp: i64,
-    ) -> Result<()> {
+    ) -> Result<SendToken> {
         let mut params = serde_json::json!({
             "targetTimestamp": target_timestamp,
             "account": self.account,
         });
         Self::set_target(&mut params, recipient, is_group);
-        self.send_rpc("remoteDelete", params).await?;
-        Ok(())
+        let id = self.send_rpc("remoteDelete", params).await?;
+        Ok(SendToken::new(id))
     }
 
     pub async fn send_pin_message(
@@ -309,7 +365,7 @@ impl SignalClient {
         target_author: &str,
         target_timestamp: i64,
         pin_duration: i64,
-    ) -> Result<()> {
+    ) -> Result<SendToken> {
         let mut params = serde_json::json!({
             "targetAuthor": target_author,
             "targetTimestamp": target_timestamp,
@@ -317,8 +373,8 @@ impl SignalClient {
             "account": self.account,
         });
         Self::set_target(&mut params, recipient, is_group);
-        self.send_rpc("sendPinMessage", params).await?;
-        Ok(())
+        let id = self.send_rpc("sendPinMessage", params).await?;
+        Ok(SendToken::new(id))
     }
 
     pub async fn send_unpin_message(
@@ -327,7 +383,7 @@ impl SignalClient {
         is_group: bool,
         target_author: &str,
         target_timestamp: i64,
-    ) -> Result<()> {
+    ) -> Result<SendToken> {
         let mut params = serde_json::json!({
             "targetAuthor": target_author,
             "targetTimestamp": target_timestamp,
@@ -335,22 +391,29 @@ impl SignalClient {
             "account": self.account,
         });
         Self::set_target(&mut params, recipient, is_group);
-        self.send_rpc("sendUnpinMessage", params).await?;
-        Ok(())
+        let id = self.send_rpc("sendUnpinMessage", params).await?;
+        Ok(SendToken::new(id))
     }
 
-    pub async fn list_groups(&self) -> Result<()> {
+    /// Ask for the group list; returns the RPC id, like [`Self::list_contacts`].
+    pub async fn list_groups(&self) -> Result<String> {
         self.send_rpc("listGroups", serde_json::json!({ "account": self.account }))
-            .await?;
-        Ok(())
+            .await
     }
 
-    pub async fn list_contacts(&self) -> Result<()> {
+    /// Ask for the contact list; returns the RPC id (#887: the contact
+    /// refresh gate tracks it to keep one refresh in flight).
+    pub async fn list_contacts(&self) -> Result<String> {
         self.send_rpc(
             "listContacts",
             serde_json::json!({ "account": self.account }),
         )
-        .await?;
+        .await
+    }
+
+    /// Ask signal-cli for its version ([`SignalEvent::EngineVersion`]).
+    pub async fn version(&self) -> Result<()> {
+        self.send_rpc("version", serde_json::json!({})).await?;
         Ok(())
     }
 
@@ -409,7 +472,7 @@ impl SignalClient {
         target_author: &str,
         target_timestamp: i64,
         remove: bool,
-    ) -> Result<()> {
+    ) -> Result<SendToken> {
         let params = build_send_reaction_params(
             &self.account,
             recipient,
@@ -419,8 +482,8 @@ impl SignalClient {
             target_timestamp,
             remove,
         );
-        self.send_rpc("sendReaction", params).await?;
-        Ok(())
+        let id = self.send_rpc("sendReaction", params).await?;
+        Ok(SendToken::new(id))
     }
 
     pub async fn send_typing(&self, recipient: &str, is_group: bool, stop: bool) -> Result<()> {
@@ -450,14 +513,14 @@ impl SignalClient {
         recipient: &str,
         is_group: bool,
         response_type: &str,
-    ) -> Result<()> {
+    ) -> Result<SendToken> {
         let mut params = serde_json::json!({
             "type": response_type,
             "account": self.account,
         });
         Self::set_target(&mut params, recipient, is_group);
-        self.send_rpc("sendMessageRequestResponse", params).await?;
-        Ok(())
+        let id = self.send_rpc("sendMessageRequestResponse", params).await?;
+        Ok(SendToken::new(id))
     }
 
     /// Set the disappearing message timer for a 1:1 contact.
@@ -465,14 +528,14 @@ impl SignalClient {
         &self,
         recipient: &str,
         seconds: i64,
-    ) -> Result<()> {
+    ) -> Result<SendToken> {
         let params = build_update_contact_expiration_params(&self.account, recipient, seconds);
-        self.send_rpc("updateContact", params).await?;
-        Ok(())
+        let id = self.send_rpc("updateContact", params).await?;
+        Ok(SendToken::new(id))
     }
 
     /// Create a new group with the given name (optionally with initial members).
-    pub async fn create_group(&self, name: &str, members: &[String]) -> Result<()> {
+    pub async fn create_group(&self, name: &str, members: &[String]) -> Result<SendToken> {
         let mut params = serde_json::json!({
             "name": name,
             "account": self.account,
@@ -480,95 +543,114 @@ impl SignalClient {
         if !members.is_empty() {
             params["members"] = serde_json::json!(members);
         }
-        self.send_rpc("updateGroup", params).await?;
-        Ok(())
+        let id = self.send_rpc("updateGroup", params).await?;
+        Ok(SendToken::new(id))
     }
 
     /// Add members to an existing group.
-    pub async fn add_group_members(&self, group_id: &str, members: &[String]) -> Result<()> {
+    pub async fn add_group_members(&self, group_id: &str, members: &[String]) -> Result<SendToken> {
         let params = serde_json::json!({
             "groupId": group_id,
             "members": members,
             "account": self.account,
         });
-        self.send_rpc("updateGroup", params).await?;
-        Ok(())
+        let id = self.send_rpc("updateGroup", params).await?;
+        Ok(SendToken::new(id))
     }
 
     /// Remove members from an existing group.
-    pub async fn remove_group_members(&self, group_id: &str, members: &[String]) -> Result<()> {
+    pub async fn remove_group_members(
+        &self,
+        group_id: &str,
+        members: &[String],
+    ) -> Result<SendToken> {
         let params = serde_json::json!({
             "groupId": group_id,
             "removeMembers": members,
             "account": self.account,
         });
-        self.send_rpc("updateGroup", params).await?;
-        Ok(())
+        let id = self.send_rpc("updateGroup", params).await?;
+        Ok(SendToken::new(id))
     }
 
     /// Rename an existing group.
-    pub async fn rename_group(&self, group_id: &str, name: &str) -> Result<()> {
+    pub async fn rename_group(&self, group_id: &str, name: &str) -> Result<SendToken> {
         let params = serde_json::json!({
             "groupId": group_id,
             "name": name,
             "account": self.account,
         });
-        self.send_rpc("updateGroup", params).await?;
-        Ok(())
+        let id = self.send_rpc("updateGroup", params).await?;
+        Ok(SendToken::new(id))
     }
 
-    /// Update the user's Signal profile.
-    pub async fn update_profile(
-        &self,
-        given_name: &str,
-        family_name: &str,
-        about: &str,
-        about_emoji: &str,
-    ) -> Result<()> {
+    /// Ask for our own profile. signal-cli fetches it from the server, and
+    /// the answer becomes [`SignalEvent::OwnProfile`]. `allRecipients` is
+    /// needed because our own account may not count as a contact.
+    pub async fn load_own_profile(&self) -> Result<SendToken> {
         let params = serde_json::json!({
             "account": self.account,
-            "givenName": given_name,
-            "familyName": family_name,
-            "about": about,
-            "aboutEmoji": about_emoji,
+            "recipient": [self.account],
+            "allRecipients": true,
         });
-        self.send_rpc("updateProfile", params).await?;
-        Ok(())
+        self.send_rpc(OWN_PROFILE, params).await.map(SendToken::new)
+    }
+
+    /// Update the user's Signal profile. signal-cli keeps a field that is
+    /// left out and clears one that is "" (ProfileHelper.setProfile), so only
+    /// the `changes` go out (#917).
+    pub async fn update_profile(&self, changes: &ProfileChanges) -> Result<SendToken> {
+        let mut params = serde_json::json!({ "account": self.account });
+        for (key, change) in ["givenName", "familyName", "about", "aboutEmoji"]
+            .into_iter()
+            .zip(changes)
+        {
+            if let Some(value) = change {
+                params[key] = value.as_str().into();
+            }
+        }
+        self.send_rpc("updateProfile", params)
+            .await
+            .map(SendToken::new)
     }
 
     /// Block a contact or group.
-    pub async fn block_contact(&self, recipient: &str, is_group: bool) -> Result<()> {
+    pub async fn block_contact(&self, recipient: &str, is_group: bool) -> Result<SendToken> {
         let params = build_block_params(&self.account, recipient, is_group);
-        self.send_rpc("block", params).await?;
-        Ok(())
+        let id = self.send_rpc("block", params).await?;
+        Ok(SendToken::new(id))
     }
 
     /// Unblock a contact or group.
-    pub async fn unblock_contact(&self, recipient: &str, is_group: bool) -> Result<()> {
+    pub async fn unblock_contact(&self, recipient: &str, is_group: bool) -> Result<SendToken> {
         let params = build_block_params(&self.account, recipient, is_group);
-        self.send_rpc("unblock", params).await?;
-        Ok(())
+        let id = self.send_rpc("unblock", params).await?;
+        Ok(SendToken::new(id))
     }
 
     /// Leave (quit) a group.
-    pub async fn quit_group(&self, group_id: &str) -> Result<()> {
+    pub async fn quit_group(&self, group_id: &str) -> Result<SendToken> {
         let params = serde_json::json!({
             "groupId": group_id,
             "account": self.account,
         });
-        self.send_rpc("quitGroup", params).await?;
-        Ok(())
+        let id = self.send_rpc("quitGroup", params).await?;
+        Ok(SendToken::new(id))
     }
 
     /// Set the disappearing message timer for a group.
-    pub async fn send_update_group_expiration(&self, group_id: &str, seconds: i64) -> Result<()> {
+    pub async fn send_update_group_expiration(
+        &self,
+        group_id: &str,
+        seconds: i64,
+    ) -> Result<SendToken> {
         let params = serde_json::json!({
             "groupId": group_id,
             "expiration": seconds,
             "account": self.account,
         });
-        self.send_rpc("updateGroup", params).await?;
-        Ok(())
+        let id = self.send_rpc("updateGroup", params).await?;
+        Ok(SendToken::new(id))
     }
 
     pub async fn send_poll_create(
@@ -607,24 +689,20 @@ impl SignalClient {
         poll_timestamp: i64,
         options: &[i64],
         vote_count: i64,
-    ) -> Result<()> {
-        let option_arr: Vec<serde_json::Value> =
-            options.iter().map(|&o| serde_json::json!(o)).collect();
-
+    ) -> Result<SendToken> {
+        // signal-cli has no default for voteCount: it throws without one
+        // (#912).
         let mut params = serde_json::json!({
             "pollAuthor": poll_author,
             "pollTimestamp": poll_timestamp,
-            "option": option_arr,
+            "option": options,
+            "voteCount": vote_count,
             "account": self.account,
         });
         Self::set_target(&mut params, recipient, is_group);
 
-        if vote_count != 1 {
-            params["voteCount"] = serde_json::json!(vote_count);
-        }
-
-        self.send_rpc("sendPollVote", params).await?;
-        Ok(())
+        let id = self.send_rpc("sendPollVote", params).await?;
+        Ok(SendToken::new(id))
     }
 
     pub async fn send_poll_terminate(
@@ -632,14 +710,14 @@ impl SignalClient {
         recipient: &str,
         is_group: bool,
         poll_timestamp: i64,
-    ) -> Result<()> {
+    ) -> Result<SendToken> {
         let mut params = serde_json::json!({
             "pollTimestamp": poll_timestamp,
             "account": self.account,
         });
         Self::set_target(&mut params, recipient, is_group);
-        self.send_rpc("sendPollTerminate", params).await?;
-        Ok(())
+        let id = self.send_rpc("sendPollTerminate", params).await?;
+        Ok(SendToken::new(id))
     }
 
     /// Returns accumulated stderr output from the signal-cli process.
@@ -660,11 +738,16 @@ impl SignalClient {
 
     /// Wait up to `timeout` for signal-cli to either stay alive (ready) or exit early
     /// (likely unregistered). Returns `true` if the process is still running, `false`
-    /// if it exited during the window.
+    /// if it exited during the window; its stderr has then been read.
     pub async fn wait_for_ready(&mut self, timeout: Duration) -> bool {
         let start = Instant::now();
         while start.elapsed() < timeout {
             if self.try_child_exit().is_some() {
+                // The reader ends the channel once stderr has been read.
+                let exited = Instant::now();
+                while !self.event_rx.is_closed() && exited.elapsed() < 2 * STDERR_GRACE {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
                 return false;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -760,8 +843,32 @@ fn build_block_params(account: &str, recipient: &str, is_group: bool) -> serde_j
     }
 }
 
+/// Methods whose dispatch registers an undo (`PendingState::undos`, #912), or
+/// keeps the user's input until it is saved (`updateProfile`, #917): each one
+/// always ends in a `RequestFinished`, so the change made here is either kept
+/// or undone.
+fn is_undoable(method: &str) -> bool {
+    matches!(
+        method,
+        "sendPollVote"
+            | "sendPollTerminate"
+            | "sendReaction"
+            | "sendPinMessage"
+            | "sendUnpinMessage"
+            | "remoteDelete"
+            | "updateContact"
+            | "updateGroup"
+            | "quitGroup"
+            | "block"
+            | "unblock"
+            | "sendMessageRequestResponse"
+            | "updateProfile"
+    )
+}
+
 /// Drain `pending` and turn every tracked send method (`send` / `sendPollCreate`,
-/// the ones dispatch_send registers) into a `SendFailed` event. Called when the
+/// the ones dispatch_send registers) into a `SendFailed` event, and every
+/// undoable one into a failed `RequestFinished`. Called when the
 /// stdout reader exits so in-flight sends do not hang in the Sending state
 /// forever after the child dies (#497). Recovers from a poisoned lock (REL-002).
 fn drain_pending_as_failures(
@@ -769,11 +876,35 @@ fn drain_pending_as_failures(
 ) -> Vec<SignalEvent> {
     let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
     map.drain()
-        .filter(|(_, (method, _))| method == "send" || method == "sendPollCreate")
-        .map(|(id, _)| SignalEvent::SendFailed {
-            token: SendToken::new(id),
+        .filter_map(|(id, (method, _))| {
+            let token = SendToken::new(id);
+            if method == "send" || method == "sendPollCreate" {
+                Some(SignalEvent::SendFailed { token })
+            } else if is_undoable(&method) {
+                Some(SignalEvent::RequestFinished {
+                    token,
+                    error: Some("signal-cli stopped".to_string()),
+                })
+            } else {
+                None
+            }
         })
         .collect()
+}
+
+/// Whether a stdout line shows that signal-cli is up: a notification, or a
+/// reply (an error reply too) to one of the `pending` requests.
+fn shows_running(line: &str, pending: &Mutex<HashMap<String, (String, Instant)>>) -> bool {
+    let Ok(resp) = serde_json::from_str::<JsonRpcResponse>(line) else {
+        return false;
+    };
+    resp.method.is_some()
+        || resp.id.is_some_and(|id| {
+            pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&id)
+        })
 }
 
 /// Parse one JSON-RPC line from signal-cli's stdout into an optional event.
@@ -785,7 +916,8 @@ fn drain_pending_as_failures(
 /// - the correlated or parsed event otherwise.
 ///
 /// A correlated RPC error on a tracked send method (`send` / `sendPollCreate`)
-/// becomes `SendFailed` so the local message can leave the Sending state; other
+/// becomes `SendFailed` so the local message can leave the Sending state; any
+/// reply to an [`is_undoable`] method becomes `RequestFinished`; other
 /// RPC errors surface to the status bar (#486). Correlation recovers from a
 /// poisoned `pending` lock instead of dropping the match, mirroring the
 /// send-side REL-002 fix so a panic elsewhere can't strand in-flight sends.
@@ -812,14 +944,28 @@ fn handle_stdout_line(
     let pending_method = rpc_id.as_ref().and_then(|id| {
         let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
         let method = map.remove(id).map(|(m, _)| m);
-        // Sweep stale entries (signal-cli never responded).
-        map.retain(|_, (_, ts)| ts.elapsed() < PENDING_REQUEST_TTL);
+        // Sweep stale entries (signal-cli never responded). An undoable one
+        // stays: dropping it would leave a change here that failed.
+        map.retain(|_, (method, ts)| is_undoable(method) || ts.elapsed() < PENDING_REQUEST_TTL);
+        if method.as_deref() == Some("updateGroup") && resp.error.is_none() {
+            for (waiting, _) in map.values_mut().filter(|(m, _)| m == "listGroups") {
+                *waiting = OLDER_GROUPS.to_string();
+            }
+        }
         method
     });
 
     if let Some(method) = pending_method {
         if let Some(ref err) = resp.error {
             crate::debug_log::logf(format_args!("rpc error: method={method} error={err:?}"));
+        }
+        if is_undoable(&method) {
+            return rpc_id.map(|id| SignalEvent::RequestFinished {
+                token: SendToken::new(id),
+                error: resp.error.map(|err| err.message),
+            });
+        }
+        if let Some(ref err) = resp.error {
             // Routing a tracked send method to the generic Error arm would leak
             // the pending entry and leave the local message in Sending forever.
             if method == "send" || method == "sendPollCreate" {
@@ -842,11 +988,15 @@ fn handle_stdout_line(
 /// Send a JSON-RPC envelope to signal-cli's stdin and register the rpc id
 /// with `method` for response correlation. Returns the rpc id.
 ///
-/// Ordering matters: the entry only lands in `pending_requests` after the
-/// stdin write succeeds. If we registered before the write, a serialize or
-/// channel failure would leak an orphaned entry that sat in the map until the
-/// 60s TTL sweep, and callers waiting on the correlated event (SendTimestamp
-/// / SendFailed) would silently never hear back. See issue #434.
+/// Ordering matters both ways:
+/// - The id is registered *before* the line goes to the stdin channel. Once
+///   the line is in the channel, signal-cli can answer and the stdout reader
+///   correlate the reply before this task resumes; registering afterwards
+///   dropped those replies, so a fast send error left the message in Sending
+///   forever (#844).
+/// - If the channel send fails, the entry is removed again, so it can't sit
+///   orphaned until the 60s TTL sweep (#434). Serialization happens before
+///   registering, so a serialize error never touches the map.
 ///
 /// Extracted from `SignalClient::send_rpc` so it can be unit-tested without
 /// spawning a real signal-cli process.
@@ -857,35 +1007,91 @@ async fn send_rpc_impl(
     params: serde_json::Value,
 ) -> Result<String> {
     let id = Uuid::new_v4().to_string();
+    // Our own profile is a listContacts too, but its answer is read differently.
+    let wire_method = if method == OWN_PROFILE {
+        "listContacts"
+    } else {
+        method
+    };
     let request = JsonRpcRequest {
         jsonrpc: "2.0".to_string(),
-        method: method.to_string(),
+        method: wire_method.to_string(),
         id: id.clone(),
         params: Some(params),
     };
     let json = serde_json::to_string(&request)?;
-    stdin_tx
-        .send(json)
-        .await
-        .with_context(|| format!("Failed to send {method} to signal-cli stdin"))?;
-    match pending_requests.lock() {
-        Ok(mut map) => {
-            map.insert(id.clone(), (method.to_string(), Instant::now()));
-        }
-        Err(poisoned) => {
-            // The mutex is poisoned (another task panicked while holding it).
-            // We've already written the request to stdin, so signal-cli will
-            // respond -- recover the inner data and insert anyway so the
-            // response is still correlatable. Log loudly so the next debug
-            // capture surfaces it.
+    // A poisoned mutex (another task panicked while holding it) must not drop
+    // the registration: signal-cli will still answer, so recover the inner
+    // data and register anyway. Log loudly so the next debug capture shows it.
+    let lock_map = || {
+        pending_requests.lock().unwrap_or_else(|poisoned| {
             crate::debug_log::logf(format_args!(
-                "send_rpc: pending_requests mutex poisoned, recovering and registering {method} (id={id})"
+                "send_rpc: pending_requests mutex poisoned, recovering ({method}, id={id})"
             ));
-            let mut map = poisoned.into_inner();
-            map.insert(id.clone(), (method.to_string(), Instant::now()));
-        }
+            poisoned.into_inner()
+        })
+    };
+    lock_map().insert(id.clone(), (method.to_string(), Instant::now()));
+    if let Err(e) = stdin_tx.send(json).await {
+        lock_map().remove(&id);
+        return Err(
+            anyhow::Error::new(e).context(format!("Failed to send {method} to signal-cli stdin"))
+        );
     }
     Ok(id)
+}
+
+#[cfg(all(test, feature = "signal-cli-backend"))]
+impl SignalClient {
+    /// Test seam: drop `id` from the pending map, as signal-cli's reply to
+    /// it would.
+    pub(crate) fn answer_for_test(&self, id: &str) {
+        self.pending_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+    }
+    /// Test seam: the event the stdout reader makes of signal-cli's `line`.
+    pub(crate) fn read_line_for_test(&self, line: &str) -> Option<SignalEvent> {
+        handle_stdout_line(line, &self.pending_requests, Path::new("."))
+    }
+    /// Test seam: the events the stdout reader sends when signal-cli exits.
+    pub(crate) fn exit_for_test(&self) -> Vec<SignalEvent> {
+        drain_pending_as_failures(&self.pending_requests)
+    }
+
+    /// Test seam: signal-cli has exited.
+    pub(crate) fn end_for_test(&self) {
+        self.ended.store(true, Ordering::SeqCst);
+    }
+
+    /// Test seam: a client whose JSON-RPC lines land on the returned
+    /// receiver instead of a signal-cli stdin, so adapter tests can assert
+    /// what goes on the wire. The child is a copy of the test binary that
+    /// runs no tests and exits (portable; no signal-cli needed).
+    pub(crate) fn for_test(account: &str) -> (Self, mpsc::Receiver<String>) {
+        let (stdin_tx, stdin_rx) = mpsc::channel(64);
+        let (_event_tx, event_rx) = mpsc::channel(1);
+        let child = Command::new(std::env::current_exe().expect("test binary path"))
+            .args(["--exact", "__siggy_no_such_test__"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn placeholder child");
+        let client = Self {
+            child,
+            stdin_tx,
+            event_rx,
+            account: account.to_string(),
+            pending_requests: Arc::new(Mutex::new(HashMap::new())),
+            stderr_buffer: Arc::new(Mutex::new(String::new())),
+            answered: Arc::default(),
+            ended: Arc::default(),
+        };
+        (client, stdin_rx)
+    }
 }
 
 #[cfg(test)]
@@ -895,7 +1101,7 @@ mod tests {
     /// Happy path: stdin write succeeds, pending_requests gains one entry
     /// whose method matches the call.
     #[tokio::test]
-    async fn send_rpc_impl_registers_after_successful_send() {
+    async fn send_rpc_impl_registers_on_successful_send() {
         let (tx, mut rx) = mpsc::channel::<String>(8);
         let pending = Arc::new(Mutex::new(HashMap::new()));
 
@@ -911,6 +1117,59 @@ mod tests {
         let (method, _) = map.get(&id).expect("pending entry");
         assert_eq!(method, "listContacts");
         assert_eq!(map.len(), 1);
+    }
+
+    /// #844 regression: the id must already be in `pending_requests` when the
+    /// line becomes visible to the stdin writer. signal-cli can answer (and the
+    /// stdout reader correlate) before `send_rpc_impl` gets past its
+    /// `send().await`; registering after the send dropped those replies, and a
+    /// fast send error left the message in Sending forever.
+    ///
+    /// Deterministic: the "writer" thread holds the map lock while it waits
+    /// for the line. If the id were registered after the send, the line would
+    /// arrive while the insert is still blocked on that lock, and the id would
+    /// be missing.
+    #[tokio::test]
+    async fn send_rpc_impl_registers_before_the_line_is_visible() {
+        let (tx, mut rx) = mpsc::channel::<String>(8);
+        let pending: Arc<Mutex<HashMap<String, (String, Instant)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+
+        let pending_w = Arc::clone(&pending);
+        let writer = std::thread::spawn(move || {
+            let check = |line: &str, map: &HashMap<String, (String, Instant)>| {
+                let v: serde_json::Value = serde_json::from_str(line).expect("json line");
+                let id = v["id"].as_str().expect("id").to_string();
+                map.contains_key(&id)
+            };
+            let deadline = Instant::now() + std::time::Duration::from_millis(300);
+            {
+                let map = pending_w.lock().unwrap();
+                locked_tx.send(()).unwrap();
+                while Instant::now() < deadline {
+                    if let Ok(line) = rx.try_recv() {
+                        return check(&line, &map);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            // Nothing arrived while we held the lock: the sender is waiting
+            // to register first. Release it and take the line.
+            let line = rx.blocking_recv().expect("stdin payload");
+            let map = pending_w.lock().unwrap();
+            check(&line, &map)
+        });
+        locked_rx.recv().unwrap();
+
+        send_rpc_impl(&tx, &pending, "send", serde_json::json!({}))
+            .await
+            .expect("send_rpc_impl");
+
+        assert!(
+            writer.join().unwrap(),
+            "the rpc id must be registered before the line reaches the writer"
+        );
     }
 
     /// REL-001 regression: when the channel receiver is dropped, send() fails
@@ -931,6 +1190,29 @@ mod tests {
             "pending_requests must stay empty when stdin send fails (got {} entries)",
             map.len()
         );
+    }
+
+    /// #918: signal-cli exits while a request is on its way to stdin. If the
+    /// reader has settled it by then, an event says how it ended, and
+    /// refusing it as well would report it twice.
+    #[cfg(feature = "signal-cli-backend")]
+    #[tokio::test]
+    async fn a_request_is_settled_once_when_signal_cli_exits() {
+        let (client, mut wire) = SignalClient::for_test("+10000000000");
+        for _ in 0..64 {
+            client.stdin_tx.send(String::new()).await.unwrap(); // stdin is full
+        }
+        let exit = async {
+            tokio::task::yield_now().await;
+            client.end_for_test();
+            let events = client.exit_for_test();
+            wire.recv().await.unwrap(); // the request fits now
+            events
+        };
+        let vote = client.send_poll_vote("+12025550101", false, "+12025550101", 1, &[0], 1);
+        let (sent, events) = tokio::join!(vote, exit);
+        assert_eq!(events.len(), 1, "the reader settled it");
+        assert!(sent.is_ok(), "{sent:?}");
     }
 
     /// REL-002 regression: a poisoned mutex used to silently drop the
@@ -968,6 +1250,40 @@ mod tests {
 
     fn pending_map() -> Mutex<HashMap<String, (String, Instant)>> {
         Mutex::new(HashMap::new())
+    }
+
+    /// #918: what counts as proof that signal-cli is up.
+    #[test]
+    fn a_reply_to_us_or_a_notification_shows_that_signal_cli_runs() {
+        let pending = pending_map();
+        pending.lock().unwrap().insert(
+            "ours".to_string(),
+            ("listContacts".to_string(), Instant::now()),
+        );
+        for (line, expected) in [
+            (r#"{"jsonrpc":"2.0","result":[],"id":"ours"}"#, true),
+            (
+                r#"{"jsonrpc":"2.0","error":{"code":-3,"message":"no net","data":null},"id":"ours"}"#,
+                true,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{}}}"#,
+                true,
+            ),
+            (r#"{"jsonrpc":"2.0","result":[],"id":"other"}"#, false),
+            (
+                r#"{"jsonrpc":"2.0","error":{"code":-32700,"message":"parse","data":null},"id":null}"#,
+                false,
+            ),
+            ("Picked up JAVA_TOOL_OPTIONS: -Xmx256m", false),
+            ("", false),
+        ] {
+            assert_eq!(shows_running(line, &pending), expected, "{line}");
+        }
+        assert!(
+            pending.lock().unwrap().contains_key("ours"),
+            "only looks, the reply is still to be handled"
+        );
     }
 
     #[test]
@@ -1075,6 +1391,25 @@ mod tests {
         let map = pending.lock().unwrap();
         assert!(!map.contains_key("stale"), "stale entry must be swept");
         assert!(!map.contains_key("fresh"), "correlated id consumed");
+    }
+
+    /// A vote answered after more than the TTL must still be undone or
+    /// kept, so its entry outlives the sweep (#912).
+    #[test]
+    fn the_sweep_keeps_a_request_whose_outcome_matters() {
+        let pending = pending_map();
+        let old = Instant::now() - PENDING_REQUEST_TTL - Duration::from_secs(1);
+        for (id, method) in [("vote", "sendPollVote"), ("typing", "sendTyping")] {
+            pending
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), (method.to_string(), old));
+        }
+        let line = r#"{"jsonrpc":"2.0","id":"other","result":[]}"#;
+        let _ = handle_stdout_line(line, &pending, Path::new("."));
+        let map = pending.lock().unwrap();
+        assert!(map.contains_key("vote"));
+        assert!(!map.contains_key("typing"));
     }
 
     #[test]

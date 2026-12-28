@@ -15,6 +15,14 @@ use std::path::{Path, PathBuf};
 // Core types
 // ---------------------------------------------------------------------------
 
+/// Two-key Normal-mode sequences handled by `handle_normal_key` outside the
+/// binding map (pressing the prefix twice). Listed here so overlays can show
+/// them; keep in sync with the `pending_normal_key` match there.
+pub const NORMAL_SEQUENCES: &[(char, KeyAction)] = &[
+    ('g', KeyAction::ScrollToTop),
+    ('d', KeyAction::DeleteMessage),
+];
+
 /// All configurable key actions across the three binding modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -175,15 +183,30 @@ impl KeyBindings {
         result
     }
 
-    /// Human-readable display string for the first binding of an action.
-    /// Falls back to "?" if unbound.
-    pub fn display_key(&self, action: KeyAction) -> String {
-        let bindings = self.keys_for_action(action);
-        if let Some((_, combo)) = bindings.first() {
-            format_key_combo(combo)
-        } else {
-            "?".to_string()
+    /// Human-readable label for the key that triggers an action: its first
+    /// binding, else its Normal-mode prefix sequence (`gg` / `dd`, see
+    /// [`NORMAL_SEQUENCES`]), else `None` when nothing triggers it. Callers
+    /// pick their own placeholder for `None`; `"?"` read as "press ?" (#848).
+    pub fn key_label(&self, action: KeyAction) -> Option<String> {
+        if let Some((_, combo)) = self.keys_for_action(action).first() {
+            return Some(format_key_combo(combo));
         }
+        NORMAL_SEQUENCES
+            .iter()
+            .find(|&&(_, a)| a == action)
+            .filter(|&&(prefix, _)| self.sequence_prefix_free(prefix))
+            .map(|&(prefix, _)| format!("{prefix}{prefix}"))
+    }
+
+    /// The `gg` / `dd` handler in `handle_normal_key` only sees a prefix key
+    /// that resolved to no Normal-mode action, so a profile that binds the
+    /// bare key (or binds it globally) disables the sequence.
+    fn sequence_prefix_free(&self, prefix: char) -> bool {
+        let combo = KeyCombo {
+            modifiers: KeyModifiers::NONE,
+            code: KeyCode::Char(prefix),
+        };
+        !self.normal.contains_key(&combo) && !self.global.contains_key(&combo)
     }
 
     /// Apply user overrides on top of the current bindings.
@@ -1152,11 +1175,59 @@ mod tests {
     }
 
     #[test]
-    fn display_key_for_action() {
+    fn key_label_for_action() {
         let kb = default_profile();
-        assert_eq!(kb.display_key(KeyAction::Quit), "Ctrl+c");
-        assert_eq!(kb.display_key(KeyAction::ScrollDown), "Ctrl+e");
-        assert_eq!(kb.display_key(KeyAction::Privacy), "F12");
+        assert_eq!(kb.key_label(KeyAction::Quit).as_deref(), Some("Ctrl+c"));
+        assert_eq!(
+            kb.key_label(KeyAction::ScrollDown).as_deref(),
+            Some("Ctrl+e")
+        );
+        assert_eq!(kb.key_label(KeyAction::Privacy).as_deref(), Some("F12"));
+    }
+
+    /// #848: gg / dd are prefix sequences handled outside the binding map,
+    /// so the label must come from them when the action has no binding.
+    #[test]
+    fn key_label_shows_normal_mode_sequences() {
+        let kb = default_profile();
+        assert_eq!(kb.key_label(KeyAction::ScrollToTop).as_deref(), Some("gg"));
+        assert_eq!(
+            kb.key_label(KeyAction::DeleteMessage).as_deref(),
+            Some("dd")
+        );
+        assert_eq!(kb.key_label(KeyAction::Quit).as_deref(), Some("Ctrl+c"));
+    }
+
+    /// A real binding wins over the sequence (Emacs binds DeleteMessage to
+    /// Alt+d), and an unbound action has no label instead of "?".
+    #[test]
+    fn key_label_prefers_bindings_and_reports_unbound() {
+        let emacs = emacs_profile();
+        assert_eq!(
+            emacs.key_label(KeyAction::DeleteMessage).as_deref(),
+            Some("Alt+d")
+        );
+        let kb = default_profile();
+        assert_eq!(kb.key_label(KeyAction::ToggleSidebar), None);
+    }
+
+    /// Binding plain `g` in Normal mode swallows the prefix, so gg no longer
+    /// works and must not be advertised.
+    #[test]
+    fn key_label_drops_a_sequence_whose_prefix_is_rebound() {
+        let mut kb = default_profile();
+        kb.normal.insert(
+            KeyCombo {
+                modifiers: KeyModifiers::NONE,
+                code: KeyCode::Char('g'),
+            },
+            KeyAction::ScrollToBottom,
+        );
+        assert_eq!(kb.key_label(KeyAction::ScrollToTop), None);
+        assert_eq!(
+            kb.key_label(KeyAction::DeleteMessage).as_deref(),
+            Some("dd")
+        );
     }
 
     #[test]

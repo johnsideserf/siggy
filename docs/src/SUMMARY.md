@@ -27,6 +27,7 @@
 - [Database Schema](dev-guide/database.md)
 - [signal-cli Protocol](dev-guide/protocol.md)
 - [Testing](dev-guide/testing.md)
+- [End-to-end Tests](dev-guide/e2e-testing.md)
 - [Contributing](dev-guide/contributing.md)
 - [CI & Releases](dev-guide/ci-releases.md)
 - [Roadmap](dev-guide/roadmap.md)

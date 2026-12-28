@@ -81,12 +81,14 @@ fn item_attachment_pointers(
     };
     match &content.body {
         ContentBody::DataMessage(dm) => dm.attachments.clone(),
-        ContentBody::SynchronizeMessage(sm) => sm
-            .sent
-            .as_ref()
-            .and_then(|sent| sent.message.as_ref())
-            .map(|dm| dm.attachments.clone())
-            .unwrap_or_default(),
+        ContentBody::SynchronizeMessage(sm) => match &sm.content {
+            Some(proto::sync_message::Content::Sent(sent)) => sent
+                .message
+                .as_ref()
+                .map(|dm| dm.attachments.clone())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        },
         _ => Vec::new(),
     }
 }
@@ -182,7 +184,8 @@ mod tests {
             sender,
             destination: Aci::from(OWN_ACI.parse::<uuid::Uuid>().unwrap()).into(),
             sender_device: 1u32.try_into().unwrap(),
-            timestamp: DateTime::from_timestamp_millis(1_700_000_000_000).unwrap(),
+            pni_verified: None,
+            client_timestamp: DateTime::from_timestamp_millis(1_700_000_000_000).unwrap(),
             server_timestamp: DateTime::from_timestamp_millis(1_700_000_000_500).unwrap(),
             needs_receipt: false,
             unidentified_sender: false,

@@ -8,6 +8,9 @@ on:
     branches: [master, "release/**"]
   pull_request:
     branches: [master, "release/**"]
+  # Manual runs, and ci-catchup.yml for master heads merged by GitHub
+  # auto-merge (those merges start no push run).
+  workflow_dispatch:
 
 # A new push to a PR cancels the PR's run in progress. Runs on master and
 # release branches are never cancelled, so every merge commit gets a result.
@@ -85,6 +88,32 @@ jobs:
       - name: Test
         shell: bash
         run: bash scripts/check-test-tmpdir.sh
+
+  # The real binary in tmux against a strict fake signal-cli (#934). Linux
+  # only: the harness needs tmux and ps. Not in the required-check set (see
+  # note on the native lane below).
+  e2e:
+    name: End-to-end
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y tmux
+
+      - name: Build
+        run: cargo build --locked
+
+      - name: Test the fake signal-cli
+        run: python3 scripts/e2e/test_fake.py
+
+      - name: Run the scenarios
+        run: python3 scripts/e2e/run.py
 
   # MSRV canary (#668): Cargo.toml declares rust-version so users on an old
   # toolchain get a clean "requires rustc X" error instead of an E0658 deep

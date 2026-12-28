@@ -17,6 +17,14 @@ use super::super::centered_popup;
 use crate::app::App;
 use crate::keybindings::KeyAction;
 
+/// Shown in place of a key for an action nothing triggers.
+const UNBOUND: &str = "\u{2014}";
+/// Minimum space between the longest key and its description.
+const KEY_GAP: usize = 2;
+/// Keep the old 20-column key column as a floor so short profiles don't
+/// make the popup jump in width.
+const MIN_KEY_COL: usize = 20;
+
 /// Takes `&mut App` to write back the clamped scroll offset and the content
 /// height (`app.scroll.help`), which the key handler pages by.
 pub(in crate::ui) fn draw_help(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -42,8 +50,9 @@ pub(in crate::ui) fn draw_help(frame: &mut Frame, app: &mut App, area: Rect) {
         ("/quit", "Exit siggy"),
     ];
 
-    // Dynamic shortcuts from active keybindings
-    let dk = |a: KeyAction| kb.display_key(a);
+    // Dynamic shortcuts from active keybindings. Unbound actions show a dash
+    // (not "?", which reads as "press ?"; #848).
+    let dk = |a: KeyAction| kb.key_label(a).unwrap_or_else(|| UNBOUND.to_string());
     let nav_keys = format!(
         "{} / {}",
         dk(KeyAction::NextConversation),
@@ -62,7 +71,7 @@ pub(in crate::ui) fn draw_help(frame: &mut Frame, app: &mut App, area: Rect) {
     let quit_key = dk(KeyAction::Quit);
     let lock_key = dk(KeyAction::Lock);
     let privacy_key = dk(KeyAction::Privacy);
-    let palette_key = dk(KeyAction::CommandPalette);
+    let palette_key = kb.key_label(KeyAction::CommandPalette);
     let mut shortcuts: Vec<(String, &str)> = vec![
         (nav_keys, "Next / prev conversation"),
         ("Up / Down".to_string(), "Recall input history"),
@@ -73,9 +82,8 @@ pub(in crate::ui) fn draw_help(frame: &mut Frame, app: &mut App, area: Rect) {
         (privacy_key, "Scramble the display"),
         (quit_key, "Warn, clear draft, or quit"),
     ];
-    // Unbound in some profiles (e.g. Emacs, where Ctrl+P is line-up);
-    // display_key returns "?" for unbound actions.
-    if palette_key != "?" {
+    // Unbound in some profiles (e.g. Emacs, where Ctrl+P is line-up).
+    if let Some(palette_key) = palette_key {
         shortcuts.insert(0, (palette_key, "Command palette"));
     }
 
@@ -169,9 +177,31 @@ pub(in crate::ui) fn draw_help(frame: &mut Frame, app: &mut App, area: Rect) {
         ("||text||", "Spoiler"),
     ];
 
-    let key_col_width = 20;
-    let desc_col_width = 28;
-    let pref_width = (key_col_width + desc_col_width + 6) as u16;
+    // Size both columns to the longest entry so nothing is cut off and a key
+    // always has a gap before its description (#848). centered_popup still
+    // clamps the popup to the terminal.
+    let all_rows = || {
+        commands
+            .iter()
+            .map(|&(k, d)| (k, d))
+            .chain(shortcuts.iter().map(|(k, d)| (k.as_str(), *d)))
+            .chain(formatting.iter().map(|&(k, d)| (k, d)))
+            .chain(vim.iter().map(|(k, d)| (k.as_str(), *d)))
+            .chain(cli.iter().map(|&(k, d)| (k, d)))
+    };
+    let width_of = |s: &str| Span::raw(s).width();
+    let key_col_width = all_rows()
+        .map(|(k, _)| width_of(k) + KEY_GAP)
+        .max()
+        .unwrap_or(0)
+        .max(MIN_KEY_COL);
+    let desc_col_width = all_rows()
+        .map(|(_, d)| width_of(d))
+        .chain([width_of(&profile_label)])
+        .max()
+        .unwrap_or(0);
+    // 2 indent + columns + 2 borders + 2 padding.
+    let pref_width = u16::try_from(key_col_width + desc_col_width + 6).unwrap_or(u16::MAX);
 
     let header_style = Style::default()
         .fg(theme.accent_secondary)

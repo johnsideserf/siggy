@@ -48,7 +48,7 @@ the database file rather than leaving it recoverable in free pages.
 
 | File | Contents | Location |
 |------|----------|----------|
-| `siggy.db` | Message history, contacts, groups | Platform config directory |
+| `siggy.db` | Message history, contacts, groups | Platform data directory (`~/.local/share/siggy/` on Linux) |
 | `siggy.db-wal` | Recent uncommitted writes | Same directory |
 | `config.toml` | Settings (no phone number) | Platform config directory |
 | `secrets.toml` | Phone number (`0600` on Unix) | Same directory as `config.toml` |

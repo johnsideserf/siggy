@@ -7,4 +7,10 @@
 
 pub(crate) mod input;
 pub(crate) mod keys;
+#[cfg(test)]
+mod own_rows_tests;
+pub(crate) mod profile;
+pub(crate) mod resend;
+pub(crate) mod revisions;
 pub(crate) mod signal;
+pub(crate) mod undo;
