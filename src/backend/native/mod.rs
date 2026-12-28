@@ -338,11 +338,19 @@ impl Backend for NativeBackend {
                 // (recipient, local_ts_ms); here the wire timestamp is the
                 // token (KTD-4).
                 let Ok(target_timestamp) = u64::try_from(edit_timestamp) else {
-                    app.status_message = "Edit not sent: invalid target message".to_string();
+                    let why = crate::signal::types::SendFailure {
+                        error: Some("invalid target message".to_string()),
+                        ..Default::default()
+                    };
+                    handlers::outcome::edit_failed(app, &recipient, local_ts_ms, &why);
                     return;
                 };
                 if self.engine.is_none() {
-                    app.status_message = "Edit not sent: not connected".to_string();
+                    let why = crate::signal::types::SendFailure {
+                        error: Some("not connected".to_string()),
+                        ..Default::default()
+                    };
+                    handlers::outcome::edit_failed(app, &recipient, local_ts_ms, &why);
                     return;
                 }
                 let wire_ts = self.next_wire_ts();
@@ -363,7 +371,7 @@ impl Backend for NativeBackend {
                 );
                 let command = send::SendCommand::Edit(send::OutgoingEdit {
                     token: token.clone(),
-                    recipient,
+                    recipient: recipient.clone(),
                     is_group,
                     target_timestamp,
                     body,
@@ -372,7 +380,11 @@ impl Backend for NativeBackend {
                 });
                 if engine.commands.send(command).is_err() {
                     app.pending.sends.remove(&token);
-                    app.status_message = "Edit not sent: native engine stopped".to_string();
+                    let why = crate::signal::types::SendFailure {
+                        error: Some("native engine stopped".to_string()),
+                        ..Default::default()
+                    };
+                    handlers::outcome::edit_failed(app, &recipient, local_ts_ms, &why);
                 }
             }
             SendRequest::RemoteDelete {
@@ -2246,11 +2258,10 @@ mod tests {
     }
 
     /// Composer → engine for an edit of an own, already-confirmed message,
-    /// then both engine outcomes: as on signal-cli, the edit's token only
-    /// clears its pending entry - the edited row keeps its timestamp, body
-    /// and Sent status whether the edit is confirmed or fails.
+    /// then both engine outcomes, as on signal-cli: the edited row keeps its
+    /// timestamp and Sent status, and a failed edit is undone (#856).
     #[tokio::test]
-    async fn edit_outcomes_leave_the_edited_row_alone_like_signal_cli() {
+    async fn edit_outcomes_are_like_signal_cli() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = file_backed_app(dir.path());
         let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
@@ -2273,6 +2284,7 @@ mod tests {
 
         // Each edit names the latest revision that went out (#915).
         let mut latest_ts = original_ts;
+        let mut shown = "helo".to_string();
         for outcome in ["failed", "confirmed", "failed", "failed"] {
             app.editing_message = Some(crate::app::EditTarget {
                 timestamp_ms: original_ts,
@@ -2289,6 +2301,7 @@ mod tests {
             assert_eq!(edit.target_timestamp as i64, latest_ts, "{outcome}");
             let event = if outcome == "confirmed" {
                 latest_ts = edit.timestamp_ms as i64;
+                shown = "hello (confirmed)".to_string();
                 SignalEvent::SendTimestamp {
                     token: edit.token.clone(),
                     server_ts: edit.timestamp_ms as i64,
@@ -2296,6 +2309,7 @@ mod tests {
             } else {
                 SignalEvent::SendFailed {
                     token: edit.token.clone(),
+                    why: Default::default(),
                 }
             };
             app.handle_signal_event(event);
@@ -2303,8 +2317,8 @@ mod tests {
             assert!(app.pending.sends.is_empty(), "{outcome}: entry cleared");
             let msg = app.store.conversations[conv].messages.last().unwrap();
             assert_eq!(msg.timestamp_ms, original_ts, "{outcome}: id unchanged");
-            assert_eq!(msg.body, format!("hello ({outcome})"));
-            assert!(msg.is_edited);
+            assert_eq!(msg.body, shown);
+            assert_eq!(msg.is_edited, latest_ts != original_ts);
             assert_eq!(
                 msg.status,
                 Some(crate::signal::types::MessageStatus::Sent),

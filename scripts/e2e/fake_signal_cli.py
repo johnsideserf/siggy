@@ -23,6 +23,7 @@ A rule is {"method": M} plus any of:
   fail    how it fails: "internal" and "captcha" work for every method,
           "network" for those that need the server, "untrusted" and
           "rate-limit" for those that send to people (see account.py)
+  to      with "fail": only for this person (a uuid); the others get it
   silent  true: never answer
 
 An exit is {"code": N, "stderr": TEXT, "after": SECONDS}.
@@ -111,6 +112,7 @@ class Fake:
             scripted = "fail" in rule  # malformed params are never excused
             with self.state_lock:
                 try:
+                    self.account.fail_only = rule.get("to")
                     reply["result"] = self.account.run(method, command, values, rule.get("fail"))
                 finally:
                     self.save()

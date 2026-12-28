@@ -23,7 +23,8 @@ use crate::domain::Undo;
 use crate::person_name::shown_name;
 use crate::signal::types::{
     Contact, Group, IdentityInfo, LinkPreview, Mention, MessageStatus, PollData, PollVote,
-    ProfileNameEntry, Reaction, ReceiptKind, SignalEvent, SignalMessage, StyleType, TextStyle,
+    ProfileNameEntry, Reaction, ReceiptKind, SendFailure, SendToken, SignalEvent, SignalMessage,
+    StyleType, TextStyle,
 };
 
 use super::revisions;
@@ -112,10 +113,16 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
         SignalEvent::SendTimestamp { token, server_ts } => {
             handle_send_timestamp(app, &token, server_ts);
         }
-        SignalEvent::SendFailed { token } => {
-            app.status_message = "send failed".to_string();
-            handle_send_failed(app, &token);
+        SignalEvent::SentPartly {
+            token,
+            server_ts,
+            undelivered,
+            total,
+        } => {
+            handle_send_timestamp(app, &token, server_ts);
+            super::outcome::sent_partly(app, &undelivered, total);
         }
+        SignalEvent::SendFailed { token, why } => handle_send_failed(app, &token, &why),
         SignalEvent::RequestFinished { token, error } => {
             if !super::profile::finish_save(app, &token, error.as_deref()) {
                 super::undo::finish(app, &token, error.as_deref());
@@ -2466,8 +2473,8 @@ fn handle_send_timestamp(app: &mut App, token: &crate::signal::types::SendToken,
         let effective_ts = if server_ts != 0 { server_ts } else { local_ts };
         // An edit of ours changes no row's timestamp; it adds a revision.
         let edited_row = app.pending.edits.remove(&(conv_id.clone(), local_ts));
-        if let Some(row) = edited_row {
-            revisions::record(app, &conv_id, row, server_ts);
+        if let Some(edit) = &edited_row {
+            revisions::record(app, &conv_id, edit.row, server_ts);
         }
         let mut found = false;
         if edited_row.is_none()
@@ -2564,13 +2571,11 @@ fn handle_send_timestamp(app: &mut App, token: &crate::signal::types::SendToken,
     }
 }
 
-fn handle_send_failed(app: &mut App, token: &crate::signal::types::SendToken) {
+fn handle_send_failed(app: &mut App, token: &SendToken, why: &SendFailure) {
     // A pasted image stays until siggy exits, so it can be sent again (#812).
     app.pending_paste_cleanups.remove(token);
-    if let Some(send) = app.pending.sends.remove(token)
-        && app.pending.edits.remove(&send).is_none()
-    {
-        mark_send_failed(app, &send.0, send.1);
+    if let Some((conv_id, local_ts)) = app.pending.sends.remove(token) {
+        super::outcome::failed(app, &conv_id, local_ts, why);
     }
 }
 

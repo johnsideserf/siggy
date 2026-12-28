@@ -17,7 +17,7 @@ use crate::domain::EngineStart;
 use crate::handlers::{self, undo};
 use crate::link;
 use crate::signal::client::SignalClient;
-use crate::signal::types::{LinkState, SignalEvent};
+use crate::signal::types::{LinkState, SendFailure, SignalEvent};
 
 use super::Backend;
 
@@ -428,11 +428,14 @@ impl Backend for SignalCliBackend<'_> {
                         }
                     }
                     Err(e) => {
-                        app.status_message = format!("send error: {e}");
                         // The request never reached signal-cli, so no SendFailed event
                         // will ever arrive - mark the optimistic message Failed here
                         // or it stays in Sending forever (#486).
-                        handlers::signal::mark_send_failed(app, &recipient, local_ts_ms);
+                        let why = SendFailure {
+                            error: Some(e.to_string()),
+                            ..Default::default()
+                        };
+                        handlers::outcome::failed(app, &recipient, local_ts_ms, &why);
                     }
                 }
             }
@@ -497,7 +500,11 @@ impl Backend for SignalCliBackend<'_> {
                             .insert(token, (recipient.to_string(), local_ts_ms));
                     }
                     Err(e) => {
-                        app.status_message = format!("edit error: {e}");
+                        let why = SendFailure {
+                            error: Some(e.to_string()),
+                            ..Default::default()
+                        };
+                        handlers::outcome::edit_failed(app, &recipient, local_ts_ms, &why);
                     }
                 }
             }
@@ -1036,7 +1043,10 @@ mod tests {
         let message = &app.store.conversations[alice].messages[0];
         assert_eq!(message.status, Some(MessageStatus::Failed));
         assert!(app.pending.sends.is_empty());
-        assert_eq!(app.status_message, "send error: signal-cli is not running");
+        assert_eq!(
+            app.status_message,
+            "Message not sent: signal-cli is not running"
+        );
     }
 
     /// #918: why it can't be started, short enough for the status bar.

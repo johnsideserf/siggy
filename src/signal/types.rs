@@ -247,8 +247,16 @@ pub enum SignalEvent {
         token: SendToken,
         server_ts: i64,
     },
+    /// Sent, but not to everyone: `undelivered` of `total` people.
+    SentPartly {
+        token: SendToken,
+        server_ts: i64,
+        undelivered: Vec<Undelivered>,
+        total: usize,
+    },
     SendFailed {
         token: SendToken,
+        why: SendFailure,
     },
     /// The outcome of a request that changes something here
     /// (`PendingState::undos`, #912): `error` says why it failed.
@@ -425,7 +433,16 @@ impl SignalEvent {
             Self::SendTimestamp { token, server_ts } => {
                 format!("SendTimestamp(token={token}, ts={server_ts})",)
             }
-            Self::SendFailed { token } => format!("SendFailed(token={token})"),
+            Self::SentPartly {
+                token,
+                undelivered,
+                total,
+                ..
+            } => format!(
+                "SentPartly(token={token}, undelivered={} of {total})",
+                undelivered.len()
+            ),
+            Self::SendFailed { token, .. } => format!("SendFailed(token={token})"),
             Self::RequestFinished { token, error } => {
                 format!("RequestFinished(token={token}, ok={})", error.is_none())
             }
@@ -660,6 +677,37 @@ pub struct JsonRpcResponse {
 pub struct JsonRpcError {
     pub code: i64,
     pub message: String,
+    /// A send that reached nobody has its `response` here.
+    #[serde(default)]
+    pub data: Option<serde_json::Value>,
+}
+
+/// Why a message didn't reach someone (signal-cli's
+/// `JsonSendMessageResult.Type`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendProblem {
+    /// Their safety number changed and has to be trusted first.
+    Identity,
+    RateLimit,
+    /// Signal asks for a captcha.
+    Captcha,
+    Network,
+    Unregistered,
+    Other,
+}
+
+/// Someone a message didn't reach. `person` is their number, else uuid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Undelivered {
+    pub person: Option<String>,
+    pub problem: SendProblem,
+}
+
+/// Why a send failed, as far as the engine says.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SendFailure {
+    pub error: Option<String>,
+    pub undelivered: Vec<Undelivered>,
 }
 
 /// A body range mention from signal-cli's bodyRanges array.

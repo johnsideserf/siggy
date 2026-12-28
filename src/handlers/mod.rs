@@ -7,6 +7,7 @@
 
 pub(crate) mod input;
 pub(crate) mod keys;
+pub(crate) mod outcome;
 #[cfg(test)]
 mod own_rows_tests;
 pub(crate) mod profile;

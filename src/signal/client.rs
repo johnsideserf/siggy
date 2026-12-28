@@ -884,7 +884,13 @@ fn drain_pending_as_failures(
         .filter_map(|(id, (method, _))| {
             let token = SendToken::new(id);
             if is_send(&method) {
-                Some(SignalEvent::SendFailed { token })
+                Some(SignalEvent::SendFailed {
+                    token,
+                    why: SendFailure {
+                        error: Some("signal-cli stopped".to_string()),
+                        ..Default::default()
+                    },
+                })
             } else if is_undoable(&method) {
                 Some(SignalEvent::RequestFinished {
                     token,
@@ -980,6 +986,7 @@ fn handle_stdout_line(
             if is_send(&method) {
                 rpc_id.map(|id| SignalEvent::SendFailed {
                     token: SendToken::new(id),
+                    why: crate::signal::parse::send_failure(err),
                 })
             } else {
                 Some(SignalEvent::Error(format!("{method}: {}", err.message)))
@@ -1353,7 +1360,7 @@ mod tests {
         let line = r#"{"jsonrpc":"2.0","id":"send-1","error":{"code":-1,"message":"boom"}}"#;
         let ev = handle_stdout_line(line, &pending, Path::new("."));
         assert!(
-            matches!(ev, Some(SignalEvent::SendFailed { token }) if token == SendToken::new("send-1")),
+            matches!(ev, Some(SignalEvent::SendFailed { token, .. }) if token == SendToken::new("send-1")),
             "a tracked send method error must route to SendFailed"
         );
         assert!(!pending.lock().unwrap().contains_key("send-1"));
@@ -1451,7 +1458,7 @@ mod tests {
         let mut failed: Vec<String> = events
             .into_iter()
             .map(|e| match e {
-                SignalEvent::SendFailed { token } => token.to_string(),
+                SignalEvent::SendFailed { token, .. } => token.to_string(),
                 other => panic!("expected SendFailed, got {other:?}"),
             })
             .collect();
@@ -1482,7 +1489,7 @@ mod tests {
         let line = r#"{"jsonrpc":"2.0","id":"p-1","error":{"code":-1,"message":"x"}}"#;
         let ev = handle_stdout_line(line, &pending, Path::new("."));
         assert!(
-            matches!(ev, Some(SignalEvent::SendFailed { token }) if token == SendToken::new("p-1")),
+            matches!(ev, Some(SignalEvent::SendFailed { token, .. }) if token == SendToken::new("p-1")),
             "correlation must survive a poisoned pending lock (REL-002)"
         );
     }
