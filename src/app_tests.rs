@@ -7744,6 +7744,39 @@ fn resend_refuses_an_attachment_it_has_no_record_of(mut app: App) {
     assert!(app.status_message.contains("attach the file again"));
 }
 
+/// A resent disappearing message gets its full time again, here and after a
+/// restart. Its timer runs from this send for everyone else too (#972).
+#[rstest]
+#[case::disappearing(60)]
+#[case::staying(0)]
+fn a_resend_starts_the_timer_again(mut app: App, #[case] seconds: i64) {
+    let before = chrono::Utc::now().timestamp_millis();
+    app.store
+        .get_or_create_conversation("+1", "Alice", false, &app.db);
+    app.active_conversation = Some("+1".to_string());
+    let sent = before - 55_000;
+    let message = DisplayMessage {
+        status: Some(MessageStatus::Failed),
+        expires_in_seconds: seconds,
+        expiration_start_ms: if seconds > 0 { sent } else { 0 },
+        ..outgoing_sending_msg(sent, "hi")
+    };
+    app.on_message_added("+1", message, WireQuote::default(), 0);
+
+    app.scroll.focused_index = Some(0);
+    crate::handlers::resend::resend_selected(&mut app).expect("resend");
+
+    let stored = app.db.load_messages_page("+1", 10, 0).unwrap();
+    for message in [&app.store.conversations["+1"].messages[0], &stored[0]] {
+        assert_eq!(message.status, Some(MessageStatus::Sending));
+        if seconds > 0 {
+            assert!(message.expiration_start_ms >= before);
+        } else {
+            assert_eq!(message.expiration_start_ms, 0);
+        }
+    }
+}
+
 /// Whatever was sent first is what a resend sends, also after a restart.
 #[rstest]
 #[case::plain("hello", false, &[])]
@@ -18361,38 +18394,5 @@ fn failed_edits_are_undone(mut app: App, #[case] answers: &[(usize, bool)], #[ca
         assert_eq!(message.body, shown);
         assert_eq!(message.is_edited, shown != "zero");
         assert_eq!(message.status, Some(MessageStatus::Sent));
-    }
-}
-
-/// A resent disappearing message gets its full time again, here and after a
-/// restart. Its timer runs from this send for everyone else too (#972).
-#[rstest]
-#[case::disappearing(60)]
-#[case::staying(0)]
-fn a_resend_starts_the_timer_again(mut app: App, #[case] seconds: i64) {
-    let before = chrono::Utc::now().timestamp_millis();
-    app.store
-        .get_or_create_conversation("+1", "Alice", false, &app.db);
-    app.active_conversation = Some("+1".to_string());
-    let sent = before - 55_000;
-    let message = DisplayMessage {
-        status: Some(MessageStatus::Failed),
-        expires_in_seconds: seconds,
-        expiration_start_ms: if seconds > 0 { sent } else { 0 },
-        ..outgoing_sending_msg(sent, "hi")
-    };
-    app.on_message_added("+1", message, WireQuote::default(), 0);
-
-    app.scroll.focused_index = Some(0);
-    crate::handlers::resend::resend_selected(&mut app).expect("resend");
-
-    let stored = app.db.load_messages_page("+1", 10, 0).unwrap();
-    for message in [&app.store.conversations["+1"].messages[0], &stored[0]] {
-        assert_eq!(message.status, Some(MessageStatus::Sending));
-        if seconds > 0 {
-            assert!(message.expiration_start_ms >= before);
-        } else {
-            assert_eq!(message.expiration_start_ms, 0);
-        }
     }
 }
