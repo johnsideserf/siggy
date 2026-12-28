@@ -1796,6 +1796,8 @@ async fn run_app<B: backend::Backend>(
         .checked_sub(Duration::from_millis(80))
         .unwrap_or_else(Instant::now);
     let mut needs_redraw = true;
+    // Read, but not handled before the next draw.
+    let mut held_key: Option<Event> = None;
     let mut last_title: Option<String> = None;
     let mut reconnect = backend::reconnect::Supervisor::default();
     // Auto-lock idle tracking (#438): reset on every keypress (not mouse).
@@ -1875,6 +1877,7 @@ async fn run_app<B: backend::Backend>(
                 app.image.prev_visible_images.clear();
             }
             terminal.draw(|frame| ui::draw(frame, &mut app))?;
+            app.scroll.drawn_offset = app.scroll.offset;
             // Post-draw work that needs cursor hidden: OSC8 links use MoveTo,
             // and non-Sixel native images write escape sequences. Sixel emit
             // happens outside sync and handles its own cursor.
@@ -2001,10 +2004,24 @@ async fn run_app<B: backend::Backend>(
         } else {
             POLL_TIMEOUT
         };
-        let mut had_terminal_event = event::poll(poll_timeout)?;
+        let mut had_terminal_event = held_key.is_some() || event::poll(poll_timeout)?;
         while had_terminal_event {
             diag_term_event = diag_term_event.wrapping_add(1);
-            match event::read()? {
+            let (terminal_event, was_held) = match held_key.take() {
+                Some(key) => (key, true),
+                None => (event::read()?, false),
+            };
+            // A key acts on what is highlighted, which only drawing finds
+            // out after scrolling (#972). It waits once, never longer.
+            if !was_held
+                && matches!(terminal_event, Event::Key(_))
+                && app.scroll.is_ahead_of_screen()
+            {
+                held_key = Some(terminal_event);
+                needs_redraw = true;
+                break;
+            }
+            match terminal_event {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     needs_redraw = true;
                     last_activity = Instant::now();
