@@ -17662,7 +17662,9 @@ mod attachment_rows {
     #[rstest]
     fn a_saved_file_is_found_again(
         #[values(NUMBERED_913, ME_913)] from: Peer913,
-        #[values("my look.png", "a](b) -> c.png", "plan (1).pdf")] name: &str,
+        // Windows allows no `>` in a file name.
+        #[values("my look.png", if cfg!(windows) { "a](b) - c.png" } else { "a](b) -> c.png" }, "plan (1).pdf")]
+        name: &str,
         #[values(Page::First, Page::Older)] page: Page,
     ) {
         let (mut app, db_path, downloads) = app_with_downloads();
