@@ -886,7 +886,7 @@ fn append_entries(app: &mut App, r: &ResolvedMessage) -> bool {
         };
         let wq = entry_wire_quote.take().unwrap_or_default();
         if app
-            .on_message_added(&r.conv_id, display, wq, true, entry_seq as i64)
+            .on_message_added(&r.conv_id, display, wq, entry_seq as i64)
             .is_some()
         {
             any_new = true;
@@ -1191,7 +1191,7 @@ fn queue_trigger_reply(app: &mut App, conv_id: String, is_group: bool, text: Str
         image_dims: None,
         preview_image_dims: None,
     };
-    app.on_message_added(&conv_id, echo, WireQuote::default(), false, 0);
+    app.on_message_added(&conv_id, echo, WireQuote::default(), 0);
     app.pending
         .trigger_sends
         .push(crate::app::SendRequest::Message {
@@ -1251,7 +1251,7 @@ pub(super) fn handle_system_message(
         image_dims: None,
         preview_image_dims: None,
     };
-    app.on_message_added(conv_id, msg, WireQuote::default(), true, 0);
+    app.on_message_added(conv_id, msg, WireQuote::default(), 0);
 }
 
 fn handle_reaction(

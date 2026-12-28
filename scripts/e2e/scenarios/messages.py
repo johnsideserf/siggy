@@ -86,6 +86,22 @@ def receipts_update_status(t):
     t.stored([(READ,)], status)
 
 
+def answer_to_a_clock_ahead(t):
+    """An answer to someone whose clock is ahead is still marked sent and read."""
+    status = "SELECT status FROM messages WHERE body = 'at noon'"
+    t.start()
+    t.open_chat(ALICE)
+    t.receive(message(ALICE, t.timestamp() + 30_000, "lunch?"))
+    t.receive(message(ALICE, t.timestamp() + 30_000, "or dinner?"))
+    t.sees("lunch?", "or dinner?")
+    t.submit("at noon")
+    sent = t.delivered("send", message="at noon")["timestamp"]
+    t.sees_line("○", "<you>", "at noon")
+    t.receive(receipt(ALICE, t.timestamp(), "read", sent))
+    t.stored([(READ,)], status)
+    t.no_longer_sees("○")
+
+
 def edit_own_message(t):
     """Editing a sent message replaces it here and for the recipient."""
     t.start()
