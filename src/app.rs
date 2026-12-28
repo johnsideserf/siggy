@@ -139,7 +139,7 @@ impl App {
 
     /// Common hook for all message insertions. Handles the side effects shared
     /// by the incoming, local-send, poll, and system-message paths:
-    /// - Inserts into the conversation store (ordered by timestamp or appended)
+    /// - Inserts into the conversation store (ordered by timestamp)
     /// - Bumps `last_read_index` if the insert came before the read marker
     /// - Increments `expiring_msg_count` when the message has a disappearing timer
     /// - Persists to the database
@@ -169,7 +169,6 @@ impl App {
         conv_id: &str,
         msg: DisplayMessage,
         wire_quote: WireQuote,
-        ordered_insert: bool,
         entry_seq: i64,
     ) -> Option<usize> {
         // Snapshot the fields we need for DB persistence before the message moves.
@@ -246,12 +245,11 @@ impl App {
         // Insert into the in-memory store.
         let (insert_idx, unarchived) = {
             let conv = self.store.conversations.get_mut(conv_id)?;
-            let pos = if ordered_insert {
-                conv.messages
-                    .partition_point(|m| m.timestamp_ms <= timestamp_ms)
-            } else {
-                conv.messages.len()
-            };
+            // Always in order, as lookups by timestamp need: a message just
+            // received can be ahead of our clock (#948).
+            let pos = conv
+                .messages
+                .partition_point(|m| m.timestamp_ms <= timestamp_ms);
             conv.messages.insert(pos, msg);
             // Any new message pulls the conversation out of the archive (#611).
             let unarchived = conv.archived;
@@ -262,9 +260,8 @@ impl App {
             db_warn(self.db.set_archived(conv_id, false), "set_archived");
         }
 
-        // Bump the read marker when an ordered insert lands before it.
-        if ordered_insert
-            && let Some(read_idx) = self.store.last_read_index.get_mut(conv_id)
+        // Bump the read marker when the message lands before it.
+        if let Some(read_idx) = self.store.last_read_index.get_mut(conv_id)
             && insert_idx <= *read_idx
         {
             *read_idx += 1;

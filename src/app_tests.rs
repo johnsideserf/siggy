@@ -9189,7 +9189,6 @@ fn send_confirm_timestamp_rewrite_survives_reload() {
         conv_id,
         outgoing_sending_msg(local_ts, "hello"),
         WireQuote::default(),
-        false,
         0,
     );
     app.pending
@@ -9225,7 +9224,6 @@ fn send_failed_status_survives_reload() {
         conv_id,
         outgoing_sending_msg(local_ts, "doomed"),
         WireQuote::default(),
-        false,
         0,
     );
     app.pending
@@ -9257,7 +9255,7 @@ fn receipt_upgrades_persist_across_reload() {
     let ts = 1_700_000_000_000_i64;
     let mut msg = outgoing_sending_msg(ts, "hello");
     msg.status = Some(MessageStatus::Sent);
-    app.on_message_added(conv_id, msg, WireQuote::default(), false, 0);
+    app.on_message_added(conv_id, msg, WireQuote::default(), 0);
 
     app.handle_signal_event(SignalEvent::ReceiptReceived {
         sender: conv_id.to_string(),
@@ -9287,7 +9285,7 @@ fn out_of_order_receipt_does_not_downgrade_after_reload() {
     let ts = 1_700_000_000_000_i64;
     let mut msg = outgoing_sending_msg(ts, "hello");
     msg.status = Some(MessageStatus::Sent);
-    app.on_message_added(conv_id, msg, WireQuote::default(), false, 0);
+    app.on_message_added(conv_id, msg, WireQuote::default(), 0);
 
     // Read arrives before Delivery (receipts are not ordered on the wire).
     app.handle_signal_event(SignalEvent::ReceiptReceived {
@@ -10409,7 +10407,7 @@ fn messages_sent_here_in_one_millisecond_are_all_shown() {
             body: body.to_string(),
             ..reply.clone()
         };
-        let added = app.on_message_added(OURS_915.conv(), reply, WireQuote::default(), false, 0);
+        let added = app.on_message_added(OURS_915.conv(), reply, WireQuote::default(), 0);
         assert!(added.is_some(), "{body}");
     }
     assert_eq!(own_bodies_915(&app, &db_path), ["v0", "one", "two"]);
@@ -18201,4 +18199,58 @@ fn the_vote_menu_opens_with_our_vote_ticked(
     app.execute_action_by_hint(ActionMenuHint::Vote);
     assert!(app.is_overlay(OverlayKind::PollVote));
     assert_eq!(app.poll_vote.selections, ticked);
+}
+
+// --- Answering someone whose clock is ahead (#948) ---
+
+/// Our answer is older than the message it answers. It still finds its reply.
+#[rstest]
+#[case::sent(true, "hi", MessageStatus::Read)]
+#[case::failed(false, "hi", MessageStatus::Failed)]
+#[case::poll(true, "/poll \"Lunch?\" \"Yes\" \"No\"", MessageStatus::Read)]
+fn an_answer_to_a_message_from_the_future(
+    mut app: App,
+    #[case] arrives: bool,
+    #[case] text: &str,
+    #[case] expected: MessageStatus,
+) {
+    // Two of them: among two messages the old lookup found ours by luck.
+    for (seconds, text) in [(30, "lunch?"), (31, "or dinner?")] {
+        let mut question = make_msg("+1", Some(text), None, false);
+        question.timestamp = chrono::Utc::now() + chrono::Duration::seconds(seconds);
+        app.handle_signal_event(SignalEvent::MessageReceived(question));
+    }
+    app.active_conversation = Some("+1".to_string());
+
+    app.input.buffer = text.to_string();
+    app.input.cursor = text.len();
+    let local_ts = match app.handle_input() {
+        Some(SendRequest::Message { local_ts_ms, .. })
+        | Some(SendRequest::PollCreate { local_ts_ms, .. }) => local_ts_ms,
+        _ => panic!("nothing sent"),
+    };
+    let token = SendToken::new("rpc-948");
+    app.pending
+        .sends
+        .insert(token.clone(), ("+1".to_string(), local_ts));
+    if arrives {
+        let server_ts = local_ts + 5;
+        app.handle_signal_event(SignalEvent::SendTimestamp { token, server_ts });
+        app.handle_signal_event(SignalEvent::ReceiptReceived {
+            sender: "+1".to_string(),
+            receipt_type: ReceiptKind::Read,
+            timestamps: vec![server_ts],
+        });
+    } else {
+        app.handle_signal_event(SignalEvent::SendFailed { token });
+    }
+
+    let shown = &app.store.conversations["+1"].messages;
+    let stored = app.db.load_messages_page("+1", 10, 0).unwrap();
+    for messages in [shown, &stored] {
+        assert!(messages.is_sorted_by_key(|m| m.timestamp_ms));
+        let ours: Vec<_> = messages.iter().filter(|m| m.is_outgoing()).collect();
+        assert_eq!(ours.len(), 1);
+        assert_eq!(ours[0].status, Some(expected));
+    }
 }

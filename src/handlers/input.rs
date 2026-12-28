@@ -354,7 +354,6 @@ fn send_text(app: &mut App, raw_text: String) -> Option<SendRequest> {
             body: quote_body.clone(),
             timestamp: quote_timestamp,
         },
-        false,
         0,
     );
     // Stored like a received message's, so a mention rebuild and mention
@@ -1167,7 +1166,7 @@ fn create_poll(
         image_dims: None,
         preview_image_dims: None,
     };
-    app.on_message_added(&conv_id, poll_msg, WireQuote::default(), false, 0);
+    app.on_message_added(&conv_id, poll_msg, WireQuote::default(), 0);
     app.db_warn_visible(
         app.db
             .upsert_poll_data(&conv_id, local_ts_ms, &RowAuthor::Me, &poll_data_for_db),
