@@ -92,8 +92,28 @@ pub fn append_footer(
     )));
 }
 
-/// Filter `(id, name)` pairs by a case-insensitive substring match on either
-/// field (an empty filter matches all), sorted by name. This is the shared
+/// Whether a person matches what was typed: a part of their name, or of their
+/// number or username. `filter` is in lower case, and matches all if empty.
+///
+/// A uuid is not searched. It isn't shown next to a name, and short text such
+/// as "be" is in many of them, so it would pick someone else (#920). Without
+/// a name it is what is shown, and then its start matches.
+pub fn matches_person(id: &str, name: &str, filter: &str) -> bool {
+    if filter.is_empty() {
+        return true;
+    }
+    let (id, name) = (id.to_lowercase(), name.to_lowercase());
+    if id.starts_with(['+', '@']) {
+        name.contains(filter) || id.contains(filter)
+    } else if name == id {
+        id.starts_with(filter)
+    } else {
+        name.contains(filter)
+    }
+}
+
+/// Filter `(id, name)` pairs with [`matches_person`], case-insensitive
+/// (an empty filter matches all), sorted by name. This is the shared
 /// body of the contacts / add-member / remove-member type-to-filter pickers
 /// (#499); callers pre-build the source pairs with their own exclusions
 /// (non-empty name, existing members, self) and pass them in.
@@ -104,11 +124,7 @@ pub fn filter_name_number_pairs(
     let filter = filter.to_lowercase();
     let mut out: Vec<(String, String)> = pairs
         .into_iter()
-        .filter(|(number, name)| {
-            filter.is_empty()
-                || name.to_lowercase().contains(&filter)
-                || number.to_lowercase().contains(&filter)
-        })
+        .filter(|(id, name)| matches_person(id, name, &filter))
         .collect();
     out.sort_by_key(|(_, name)| name.to_lowercase());
     out
@@ -273,6 +289,27 @@ mod tests {
         let (visible, offset) = scroll_layout(10, 2, 10);
         assert_eq!(visible, 8);
         assert_eq!(offset, 3); // 10 - 8 + 1
+    }
+
+    /// "be" is in Aaron's uuid, which nobody sees. It means Ben (#920).
+    #[test]
+    fn a_uuid_is_not_searched_for_names() {
+        let aaron = "0be40000-0000-4000-8000-000000000001";
+        let pairs = |name: &str| {
+            [
+                (aaron.to_string(), name.to_string()),
+                ("+1".to_string(), "Ben".to_string()),
+            ]
+        };
+        let found = |name: &str, filter: &str| -> Vec<String> {
+            let found = filter_name_number_pairs(pairs(name), filter);
+            found.into_iter().map(|(_, name)| name).collect()
+        };
+        assert_eq!(found("Aaron", "be"), ["Ben"]);
+        assert_eq!(found("Aaron", "aar"), ["Aaron"]);
+        // Someone without a name is shown by uuid.
+        assert_eq!(found(aaron, "be"), ["Ben"]);
+        assert_eq!(found(aaron, "0be4"), [aaron]);
     }
 
     #[test]

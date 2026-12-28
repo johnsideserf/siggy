@@ -3675,10 +3675,7 @@ impl App {
                             .map(str::to_string)
                             .unwrap_or_else(|| member_phone.clone());
                         let uuid = self.store.number_to_uuid.get(member_phone).cloned();
-                        if filter_lower.is_empty()
-                            || name.to_lowercase().contains(&filter_lower)
-                            || member_phone.contains(&filter_lower)
-                        {
+                        if list_overlay::matches_person(member_phone, &name, &filter_lower) {
                             candidates.push((member_phone.clone(), name, uuid));
                         }
                     }
@@ -3691,10 +3688,7 @@ impl App {
                     .map(str::to_string)
                     .unwrap_or_else(|| conv_id.clone());
                 let uuid = self.store.number_to_uuid.get(conv_id).cloned();
-                if filter_lower.is_empty()
-                    || name.to_lowercase().contains(&filter_lower)
-                    || conv_id.contains(&filter_lower)
-                {
+                if list_overlay::matches_person(conv_id, &name, &filter_lower) {
                     candidates.push((conv_id.clone(), name, uuid));
                 }
             }
