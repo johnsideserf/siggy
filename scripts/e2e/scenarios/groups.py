@@ -237,6 +237,17 @@ def member_without_number(t):
     [mention] = t.rpc("request", "send")[-1]["params"]["mention"]
     assert mention.endswith(CAROL.uuid), mention
 
+    # What is typed isn't looked for in her uuid, which nobody sees.
+    t.submit("/group")
+    t.sees("Members")
+    t.press("r")
+    t.sees("Remove")
+    t.type("0")
+    t.sees("Alice")
+    t.no_longer_sees("  Carol")
+    t.press("Escape")
+    t.press("Escape")
+
     # So does a quote of her message.
     asked = t.timestamp()
     t.receive(message(CAROL, asked, "who has the rope?", CLUB))
