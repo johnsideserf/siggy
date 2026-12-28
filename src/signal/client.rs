@@ -843,6 +843,11 @@ fn build_block_params(account: &str, recipient: &str, is_group: bool) -> serde_j
     }
 }
 
+/// Methods that send a message of ours, which waits in Sending for the reply.
+fn is_send(method: &str) -> bool {
+    matches!(method, "send" | "sendPollCreate")
+}
+
 /// Methods whose dispatch registers an undo (`PendingState::undos`, #912), or
 /// keeps the user's input until it is saved (`updateProfile`, #917): each one
 /// always ends in a `RequestFinished`, so the change made here is either kept
@@ -878,7 +883,7 @@ fn drain_pending_as_failures(
     map.drain()
         .filter_map(|(id, (method, _))| {
             let token = SendToken::new(id);
-            if method == "send" || method == "sendPollCreate" {
+            if is_send(&method) {
                 Some(SignalEvent::SendFailed { token })
             } else if is_undoable(&method) {
                 Some(SignalEvent::RequestFinished {
@@ -945,8 +950,12 @@ fn handle_stdout_line(
         let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
         let method = map.remove(id).map(|(m, _)| m);
         // Sweep stale entries (signal-cli never responded). An undoable one
-        // stays: dropping it would leave a change here that failed.
-        map.retain(|_, (method, ts)| is_undoable(method) || ts.elapsed() < PENDING_REQUEST_TTL);
+        // stays: dropping it would leave a change here that failed. So does a
+        // send, which can take minutes with a large file: without its entry, a
+        // message that arrived would look failed after a restart (#926).
+        map.retain(|_, (method, ts)| {
+            is_send(method) || is_undoable(method) || ts.elapsed() < PENDING_REQUEST_TTL
+        });
         if method.as_deref() == Some("updateGroup") && resp.error.is_none() {
             for (waiting, _) in map.values_mut().filter(|(m, _)| m == "listGroups") {
                 *waiting = OLDER_GROUPS.to_string();
@@ -968,7 +977,7 @@ fn handle_stdout_line(
         if let Some(ref err) = resp.error {
             // Routing a tracked send method to the generic Error arm would leak
             // the pending entry and leave the local message in Sending forever.
-            if method == "send" || method == "sendPollCreate" {
+            if is_send(&method) {
                 rpc_id.map(|id| SignalEvent::SendFailed {
                     token: SendToken::new(id),
                 })
@@ -1375,7 +1384,7 @@ mod tests {
             map.insert(
                 "stale".to_string(),
                 (
-                    "send".to_string(),
+                    "listGroups".to_string(),
                     Instant::now() - PENDING_REQUEST_TTL - Duration::from_secs(1),
                 ),
             );
@@ -1394,12 +1403,18 @@ mod tests {
     }
 
     /// A vote answered after more than the TTL must still be undone or
-    /// kept, so its entry outlives the sweep (#912).
+    /// kept, and a message still shown as sent, so their entries outlive the
+    /// sweep (#912, #926).
     #[test]
     fn the_sweep_keeps_a_request_whose_outcome_matters() {
         let pending = pending_map();
         let old = Instant::now() - PENDING_REQUEST_TTL - Duration::from_secs(1);
-        for (id, method) in [("vote", "sendPollVote"), ("typing", "sendTyping")] {
+        for (id, method) in [
+            ("vote", "sendPollVote"),
+            ("message", "send"),
+            ("poll", "sendPollCreate"),
+            ("typing", "sendTyping"),
+        ] {
             pending
                 .lock()
                 .unwrap()
@@ -1408,7 +1423,9 @@ mod tests {
         let line = r#"{"jsonrpc":"2.0","id":"other","result":[]}"#;
         let _ = handle_stdout_line(line, &pending, Path::new("."));
         let map = pending.lock().unwrap();
-        assert!(map.contains_key("vote"));
+        for id in ["vote", "message", "poll"] {
+            assert!(map.contains_key(id), "{id}");
+        }
         assert!(!map.contains_key("typing"));
     }
 
