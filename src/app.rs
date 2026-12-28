@@ -4484,8 +4484,9 @@ impl App {
     }
 
     /// The message an action applies to: the one the open overlay is about
-    /// (`None` once that is gone, #944), else the focused one, else the
-    /// newest.
+    /// (`None` once that is gone, #944), else the focused one, else, when
+    /// scrolled up in Normal mode, the highlighted one on the screen (#949),
+    /// else the newest.
     pub fn selected_message(&self) -> Option<&DisplayMessage> {
         let conv_id = self.active_conversation.as_ref()?;
         let conv = self.store.conversations.get(conv_id)?;
@@ -4500,6 +4501,14 @@ impl App {
         let conv_id = self.active_conversation.as_ref()?;
         let newest = self.store.conversations.get(conv_id)?.messages.len();
         let newest = newest.checked_sub(1)?;
+        if self.scroll.focused_index.is_none()
+            && self.scroll.offset > 0
+            && self.mode == InputMode::Normal
+        {
+            // `None` until it is drawn: better nothing than a message that
+            // isn't on the screen.
+            return self.find_target(self.scroll.on_screen.as_ref()?);
+        }
         Some(self.scroll.focused_index.unwrap_or(newest))
     }
 
@@ -4543,9 +4552,13 @@ impl App {
             return;
         }
 
-        // Bootstrap: if no message is focused yet, pick the last non-system message
-        // and enter scroll mode so the highlight becomes visible.
-        let current = match self.scroll.focused_index {
+        // Bootstrap: if no message is focused yet, go on from the one highlighted
+        // while scrolling, or pick the last non-system message and enter scroll
+        // mode so the highlight becomes visible.
+        let on_screen = (self.scroll.offset > 0)
+            .then(|| self.find_target(self.scroll.on_screen.as_ref()?))
+            .flatten();
+        let current = match self.scroll.focused_index.or(on_screen) {
             Some(i) => i,
             None => {
                 let start = (0..total).rev().find(|&i| !conv.messages[i].is_system);

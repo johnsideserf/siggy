@@ -298,9 +298,13 @@ Certain Signal events display as system messages (dimmed, centered) in the chat:
 ![Focused message](../focussed-message.png)
 
 When scrolling in Normal mode, the focused message gets a subtle dark background
-highlight. This makes it clear which message `r` (react) and `y`/`Y` (copy) will
-target. Use `k`/`j` to move to the previous or next message, skipping date
-separators and system messages. The first press highlights the newest message.
+highlight. This makes it clear which message `r` (react), `y`/`Y` (copy) and the
+other message keys will target. Use `k`/`j` to move to the previous or next
+message, skipping date separators and system messages. The first press highlights
+the newest message.
+
+After scrolling with `Page Up`, `Ctrl+U`, `gg` or the mouse wheel, the newest
+message on the screen is highlighted, and `k`/`j` move on from there.
 
 ### Jump to quoted message
 

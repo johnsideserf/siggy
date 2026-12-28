@@ -874,6 +874,7 @@ fn draw_messages(frame: &mut Frame, app: &mut App, area: Rect) {
     // j/k line-scrolling (where we derive focus for display but don't persist it, to avoid
     // the "ensure visible" logic snapping the viewport back on the next frame).
     let render_focus;
+    let mut on_screen = None;
     if app.mode == InputMode::Normal
         && (app.scroll.offset > 0 || app.scroll.focused_index.is_some())
     {
@@ -889,14 +890,27 @@ fn draw_messages(frame: &mut Frame, app: &mut App, area: Rect) {
             app.scroll.focused_time = messages.get(fi).map(|m| m.timestamp);
             render_focus = Some(fi);
         } else {
-            // Viewport-only scroll (Ctrl-E/Y, Ctrl-D/U) — no highlight without explicit focus.
-            render_focus = None;
+            // Viewport-only scroll (Page Up, gg, Ctrl-U, the wheel): what an
+            // action applies to is on the screen, and shown (#949).
+            let newest = newest_on_screen(
+                &line_heights,
+                &line_msg_idx,
+                scroll_y,
+                available_height,
+                |i| messages.get(i).is_some_and(|m| !m.is_system),
+            );
+            on_screen = newest
+                .zip(app.active_conversation.as_deref())
+                .and_then(|(i, conv_id)| crate::domain::MessageTarget::new(conv_id, messages, i));
+            app.scroll.focused_time = newest.and_then(|i| messages.get(i)).map(|m| m.timestamp);
+            render_focus = newest;
         }
     } else {
         app.scroll.focused_index = None;
         app.scroll.focused_time = None;
         render_focus = None;
     };
+    app.scroll.on_screen = on_screen;
 
     // Compute screen positions for native protocol image overlay (before lines is consumed)
     if !image_records.is_empty() {
@@ -1269,6 +1283,36 @@ pub(crate) fn focus_line_span(
     msg_start.map(|s| (s, msg_end))
 }
 
+/// The newest message that is fully within the viewport, else the newest that
+/// is partly in it. `eligible` tells which message indices count.
+fn newest_on_screen(
+    line_heights: &[usize],
+    line_msg_idx: &[Option<usize>],
+    scroll_y: usize,
+    available_height: usize,
+    eligible: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let bottom = scroll_y + available_height;
+    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    let mut top = 0usize;
+    for (&height, msg) in line_heights.iter().zip(line_msg_idx) {
+        let end = top + height;
+        if let Some(i) = msg.filter(|&i| eligible(i)) {
+            match spans.last_mut() {
+                Some(last) if last.0 == i => last.2 = end,
+                _ => spans.push((i, top, end)),
+            }
+        }
+        top = end;
+    }
+    let whole = |&&(_, start, end): &&(usize, usize, usize)| start >= scroll_y && end <= bottom;
+    let part = |&&(_, start, end): &&(usize, usize, usize)| start < bottom && end > scroll_y;
+    let newest = spans.iter().rev().find(whole);
+    newest
+        .or_else(|| spans.iter().rev().find(part))
+        .map(|&(i, ..)| i)
+}
+
 pub(crate) fn ensure_focus_visible(
     msg_start: usize,
     msg_end: usize,
@@ -1293,6 +1337,32 @@ mod tests {
     use super::*;
     use crate::signal::types::{PollData, PollOption, PollVote, Reaction};
     use crate::theme::default_theme;
+
+    /// Rows of (message, height): 0 is two lines tall, 1 a system row, 2 has
+    /// a wrapped line, 3 is taller than the viewport.
+    #[rstest::rstest]
+    #[case::top(0, 4, Some(0))]
+    #[case::the_last_whole_one(0, 7, Some(2))]
+    #[case::cut_off_at_the_bottom(0, 6, Some(0))]
+    #[case::only_a_part_fits(8, 4, Some(3))]
+    #[case::only_a_system_row(3, 1, None)]
+    fn the_newest_message_on_the_screen(
+        #[case] scroll_y: usize,
+        #[case] height: usize,
+        #[case] expected: Option<usize>,
+    ) {
+        let rows = [
+            (None, 1),
+            (Some(0), 1),
+            (Some(0), 1),
+            (Some(1), 1),
+            (Some(2), 3),
+            (Some(3), 9),
+        ];
+        let (messages, heights): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+        let newest = newest_on_screen(&heights, &messages, scroll_y, height, |i| i != 1);
+        assert_eq!(newest, expected);
+    }
 
     // --- line_heights_cache_key (#490) ---
 

@@ -30,6 +30,11 @@ pub struct ScrollState {
     pub focused_time: Option<DateTime<Utc>>,
     /// Index of the focused message in the active conversation (set during draw).
     pub focused_index: Option<usize>,
+    /// The newest message on the screen, while scrolled up in Normal mode
+    /// without a focused one (set during draw). It is highlighted, and
+    /// actions apply to it. Unlike a focus it doesn't hold the viewport, so
+    /// scrolling goes on line by line (#949).
+    pub on_screen: Option<super::MessageTarget>,
     /// The message the open overlay is about (#944). While set, it is the
     /// selected one. `App::open_overlay` sets it, `App::close_overlay`
     /// clears it.
