@@ -1,6 +1,6 @@
 """Group chats."""
 
-from records import ALICE, CAROL, CLUB, edit, message, reaction, remote_delete
+from records import ALICE, BOB, CAROL, CLUB, ME, admin_delete, edit, message, reaction, remote_delete
 
 
 def group_chat(t):
@@ -35,6 +35,43 @@ def group_message_changes(t):
     t.sees_line("👍", "1")
     t.sees_line("[deleted]")
     t.no_longer_sees("oops")
+
+
+def admin_deletes(t):
+    """A message a group admin removes disappears, whoever wrote it."""
+    t.allow_errors("sendReceipt")  # read_receipt_without_number, #920
+    t.start()
+    t.open_chat(CLUB)
+    t.submit("my bad joke")
+    mine = t.delivered("send", groupId=CLUB.id, message="my bad joke")["timestamp"]
+    t.sees_line("○", "my bad joke")
+    bobs, carols, kept, early = (t.timestamp() for _ in range(4))
+    t.receive(
+        message(BOB, bobs, "bob's advert", CLUB),
+        message(CAROL, carols, "carol's advert", CLUB),
+        message(BOB, kept, "see you at six", CLUB),
+    )
+    t.sees("bob's advert", "carol's advert", "see you at six")
+    t.receive(
+        message(ALICE, t.timestamp(), group=CLUB, **admin_delete(ME, mine)),
+        message(ALICE, t.timestamp(), group=CLUB, **admin_delete(BOB, bobs)),
+        message(ALICE, t.timestamp(), group=CLUB, **admin_delete(CAROL, carols)),
+        # Names the wrong author, so nothing goes.
+        message(ALICE, t.timestamp(), group=CLUB, **admin_delete(CAROL, kept)),
+        # Overtakes the message it removes.
+        message(ALICE, t.timestamp(), group=CLUB, **admin_delete(BOB, early)),
+        message(BOB, early, "one more advert", CLUB),
+    )
+    deleted = "SELECT is_deleted FROM messages WHERE timestamp_ms = ?"
+    for timestamp in (mine, bobs, carols, early):
+        t.stored([(1,)], deleted, timestamp)
+    t.stored([(0,)], deleted, kept)
+    for text in ("my bad joke", "bob's advert", "carol's advert", "one more advert"):
+        t.no_longer_sees(text)
+    t.restart()
+    t.open_chat(CLUB)
+    t.sees("see you at six", "[deleted]")
+    t.no_longer_sees("bob's advert")
 
 
 def react_in_group(t):

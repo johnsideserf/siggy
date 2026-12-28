@@ -266,6 +266,12 @@ def remote_delete(target):
     return {"remoteDelete": {"targetTimestamp": target, "timestamp": target}}
 
 
+def admin_delete(author, target):
+    """JsonAdminDelete: a group admin removes `author`'s message."""
+    record = {**_address("targetAuthor", author), "targetTimestamp": target, "targetSentTimestamp": target}
+    return {"adminDelete": record}
+
+
 def poll_create(question, *options, multiple=True):
     """JsonPollCreate. There is no text: `message` stays null."""
     return {"pollCreate": {"question": question, "allowMultiple": multiple, "options": list(options)}}
