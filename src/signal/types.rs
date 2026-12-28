@@ -282,8 +282,10 @@ pub enum SignalEvent {
         #[allow(dead_code)]
         is_outgoing: bool,
     },
+    /// A message was deleted for everyone, by its author or by a group admin.
     RemoteDeleteReceived {
         conv_id: String,
+        /// The author of the deleted message, also when an admin deleted it.
         #[allow(dead_code)]
         sender: String,
         target_timestamp: i64,

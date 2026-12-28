@@ -11,7 +11,8 @@ use super::envelope::{
     dropped_no_destination, dropped_no_sender, envelope_source, sent_destination,
 };
 use super::helpers::{
-    format_expiration, parse_attachment, parse_link_previews, parse_mentions, parse_text_styles,
+    first_str, format_expiration, parse_attachment, parse_link_previews, parse_mentions,
+    parse_text_styles,
 };
 use super::poll::{parse_poll_create, parse_poll_terminate, parse_poll_vote};
 
@@ -348,7 +349,7 @@ fn parse_common_message_fields(
 
 /// Match the shared early-return event types from a `dataMessage` /
 /// `sentMessage` payload: pinMessage, unpinMessage, remoteDelete,
-/// isExpirationUpdate, and group UPDATE-without-body.
+/// adminDelete, isExpirationUpdate, and group UPDATE-without-body.
 ///
 /// `destination` is the precomputed `sent_destination` for the sync path
 /// (or `None` for the receive path). It is inserted into the conv_id
@@ -445,6 +446,32 @@ fn parse_data_payload_event(
         return Some(Some(SignalEvent::RemoteDeleteReceived {
             conv_id: resolve_conv_id(&sender),
             sender,
+            target_timestamp,
+        }));
+    }
+
+    // A group admin removed a member's message. signal-cli has checked that
+    // the sender is an admin, so the delete counts as the author's own (#921).
+    if let Some(admin_delete) = data.get("adminDelete") {
+        let target_timestamp = admin_delete
+            .get("targetTimestamp")
+            .and_then(|v| v.as_i64())?;
+        if sender.is_none() {
+            return Some(dropped_no_sender("admin delete"));
+        }
+        // Only groups have admins, and only the named author's message goes.
+        let (Some(conv_id), Some(author)) = (
+            group_id,
+            first_str(admin_delete, &["targetAuthorNumber", "targetAuthorUuid"]),
+        ) else {
+            crate::debug_log::logf(format_args!(
+                "admin delete with no group or author: dropped"
+            ));
+            return Some(None);
+        };
+        return Some(Some(SignalEvent::RemoteDeleteReceived {
+            conv_id: conv_id.to_string(),
+            sender: author.to_string(),
             target_timestamp,
         }));
     }

@@ -415,6 +415,26 @@ fn golden_remote_delete_incoming() {
     }
 }
 
+// Pins: a group admin's delete of a member's message arrives as
+// dataMessage.adminDelete naming that member, who becomes the event's
+// sender (#921).
+#[test]
+fn golden_admin_delete_incoming() {
+    let frame = r#"{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"source":"+15551234567","sourceNumber":"+15551234567","sourceUuid":"abcdef12-3456-7890-abcd-ef1234567890","sourceName":"Alice","sourceDevice":2,"timestamp":1700000070000,"dataMessage":{"timestamp":1700000070000,"message":null,"expiresInSeconds":0,"viewOnce":false,"adminDelete":{"targetAuthor":"+15559876543","targetAuthorNumber":"+15559876543","targetAuthorUuid":"99999999-8888-7777-6666-555555555555","targetTimestamp":1700000010000,"targetSentTimestamp":1700000010000},"groupInfo":{"groupId":"dGVzdGdyb3VwaWQ=","groupName":"Test Group","revision":7,"type":"DELIVER"}}},"account":"+15550000000","subscription":0}}"#;
+    match parse_notification(frame) {
+        SignalEvent::RemoteDeleteReceived {
+            conv_id,
+            sender,
+            target_timestamp,
+        } => {
+            assert_eq!(conv_id, "dGVzdGdyb3VwaWQ=");
+            assert_eq!(sender, "+15559876543");
+            assert_eq!(target_timestamp, 1700000010000);
+        }
+        other => panic!("Expected RemoteDeleteReceived, got {other:?}"),
+    }
+}
+
 // Pins: a bodyless groupInfo type=UPDATE frame becomes the "Group updated"
 // system message keyed by the group id.
 #[test]
