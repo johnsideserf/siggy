@@ -6,6 +6,7 @@
 //! for the main event loop to forward to `signal-cli`.
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 
@@ -301,51 +302,18 @@ fn send_text(app: &mut App, raw_text: String) -> Option<SendRequest> {
         raw_with_prefix(prefix, &wire)
     });
 
-    let now = Utc::now();
-    let local_ts_ms = now.timestamp_millis();
     let (quote, quote_timestamp, quote_author, quote_body) = build_outgoing_quote(app);
-
-    let out_expires = app
-        .store
-        .conversations
-        .get(&conv_id)
-        .map(|c| c.expiration_timer)
-        .unwrap_or(0);
-    let out_expiry_start = if out_expires > 0 { local_ts_ms } else { 0 };
-
     let outgoing_msg = DisplayMessage {
-        sender: "you".to_string(),
-        timestamp: now,
-        body: display_body,
-        is_system: false,
-        // Rendered in the background by `App::ensure_active_images` (#762).
-        image_lines: None,
         image_path: outgoing_image_path,
-        status: Some(MessageStatus::Sending),
-        timestamp_ms: local_ts_ms,
-        reactions: Vec::new(),
         mention_ranges,
         style_ranges,
         body_raw: raw.as_ref().map(|(b, _)| b.clone()),
         mentions: raw.as_ref().map(|(_, m)| m.clone()).unwrap_or_default(),
         quote,
-        is_edited: false,
-        is_deleted: false,
-        is_pinned: false,
-        sender_id: app.account.clone(),
-        // One row for the attachment and its caption together: the text
-        // row of this message.
-        is_attachment: false,
-        expires_in_seconds: out_expires,
-        expiration_start_ms: out_expiry_start,
-        poll_data: None,
-        poll_votes: Vec::new(),
         preview: preview.clone(),
-        preview_image_lines: None,
-        preview_image_path: None,
-        image_dims: None,
-        preview_image_dims: None,
+        ..new_outgoing(app, &conv_id, display_body)
     };
+    let local_ts_ms = outgoing_msg.timestamp_ms;
     app.on_message_added(
         &conv_id,
         outgoing_msg,
@@ -373,13 +341,7 @@ fn send_text(app: &mut App, raw_text: String) -> Option<SendRequest> {
     app.scroll.offset = 0;
     app.scroll.focused_index = None;
     app.reply_target = None;
-    if let Some(path) = attachment.as_ref() {
-        app.db_warn_visible(
-            app.db
-                .record_outgoing_attachment(&conv_id, local_ts_ms, &path.to_string_lossy()),
-            "record_outgoing_attachment",
-        );
-    }
+    record_attachment(app, &conv_id, local_ts_ms, attachment.as_deref());
     Some(SendRequest::Message {
         recipient: conv_id,
         body: wire.body,
@@ -392,6 +354,90 @@ fn send_text(app: &mut App, raw_text: String) -> Option<SendRequest> {
         quote_timestamp,
         quote_author,
         quote_body,
+    })
+}
+
+/// A plain message of ours, about to be sent to `conv_id`.
+fn new_outgoing(app: &App, conv_id: &str, body: String) -> DisplayMessage {
+    let now = Utc::now();
+    let local_ts_ms = now.timestamp_millis();
+    let conv = app.store.conversations.get(conv_id);
+    let expires = conv.map_or(0, |c| c.expiration_timer);
+    DisplayMessage {
+        sender: "you".to_string(),
+        timestamp: now,
+        body,
+        is_system: false,
+        // Rendered in the background by `App::ensure_active_images` (#762).
+        image_lines: None,
+        image_path: None,
+        status: Some(MessageStatus::Sending),
+        timestamp_ms: local_ts_ms,
+        reactions: Vec::new(),
+        mention_ranges: Vec::new(),
+        style_ranges: Vec::new(),
+        body_raw: None,
+        mentions: Vec::new(),
+        quote: None,
+        is_edited: false,
+        is_deleted: false,
+        is_pinned: false,
+        sender_id: app.account.clone(),
+        // One row for the attachment and its caption together: the text
+        // row of this message.
+        is_attachment: false,
+        expires_in_seconds: expires,
+        expiration_start_ms: if expires > 0 { local_ts_ms } else { 0 },
+        poll_data: None,
+        poll_votes: Vec::new(),
+        preview: None,
+        preview_image_lines: None,
+        preview_image_path: None,
+        image_dims: None,
+        preview_image_dims: None,
+    }
+}
+
+/// Remember the file of a message of ours, to send it again if it fails.
+fn record_attachment(app: &mut App, conv_id: &str, local_ts_ms: i64, file: Option<&Path>) {
+    if let Some(path) = file {
+        app.db_warn_visible(
+            app.db
+                .record_outgoing_attachment(conv_id, local_ts_ms, &path.to_string_lossy()),
+            "record_outgoing_attachment",
+        );
+    }
+}
+
+/// Show `text` and `attachment` as a message of ours in `conv_id`, which need
+/// not be the open chat, and build its request. The text is sent as it is.
+pub(super) fn send_plain(
+    app: &mut App,
+    conv_id: String,
+    text: String,
+    attachment: Option<PathBuf>,
+) -> Option<SendRequest> {
+    let is_group = app.store.conversations.get(&conv_id)?.is_group;
+    let (body, image_path) = build_outgoing_attachment_body(app, &text, attachment.as_deref());
+    let message = DisplayMessage {
+        image_path,
+        ..new_outgoing(app, &conv_id, body)
+    };
+    let local_ts_ms = message.timestamp_ms;
+    app.on_message_added(&conv_id, message, WireQuote::default(), 0);
+    record_attachment(app, &conv_id, local_ts_ms, attachment.as_deref());
+    Some(SendRequest::Message {
+        recipient: conv_id,
+        body: text,
+        is_group,
+        local_ts_ms,
+        mentions: Vec::new(),
+        text_styles: Vec::new(),
+        attachment,
+        preview: None,
+        quote_timestamp: None,
+        quote_author: None,
+        quote_body: None,
     })
 }
 

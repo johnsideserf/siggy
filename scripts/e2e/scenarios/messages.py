@@ -530,6 +530,7 @@ def forward_a_file(t):
         "message": "[Forwarded]",
         "attachment": [saved],
     }
+    t.stored([("[image: sunset.png] [Forwarded]",)], "SELECT body FROM messages WHERE sender = 'you'")
     # The file goes while the picker is open.
     t.press("f")
     t.sees("Forward to")
@@ -545,6 +546,39 @@ def forward_a_file(t):
     t.press("n")
     t.catch_up(ALICE)
     assert len(t.rpc("request", "send")) == 1
+
+
+def forward_shows_up(t):
+    """A forward shows in the chat it went to. If it failed, it can be resent."""
+    t.start()
+    t.open_chat(BOB)
+    t.open_chat(ALICE)
+    t.receive(message(ALICE, t.timestamp(), "the code is 4711"))
+    t.sees("the code is 4711")
+    t.normal_mode()
+    t.rules({"method": "send", "fail": "network"})
+    t.press("f")
+    t.sees("Forward to")
+    t.type("Bob")
+    t.press("Enter")
+    assert "error" in t.requested("send", recipient=[BOB.number])
+    t.press("i")
+    t.no_longer_sees("Press i to type")
+    t.open_chat(BOB)
+    t.sees_line("✗", "<you>", "[Forwarded]")
+    t.sees("the code is 4711")
+
+    t.rules()
+    t.restart()
+    t.open_chat(BOB)
+    t.normal_mode()
+    t.press("Enter")
+    t.sees("Actions", "Resend")
+    t.press("s")
+    t.sees_line("○", "<you>", "[Forwarded]")
+    first, again = (request["params"] for request in t.rpc("request", "send"))
+    assert first == again and first["message"] == "[Forwarded]\nthe code is 4711", again
+    t.stored([(1,)], "SELECT COUNT(*) FROM messages WHERE conversation_id = ?", BOB.number)
 
 
 def reply_to_a_file(t):
