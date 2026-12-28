@@ -318,7 +318,7 @@ fn parse_common_message_fields(
     // Strip U+FFFC mention placeholders from quote text.
     let quote = data.get("quote").and_then(|q| {
         let q_ts = q.get("id").and_then(|v| v.as_i64())?;
-        let q_author = q.get("authorNumber").and_then(|v| v.as_str())?.to_string();
+        let q_author = first_str(q, &["authorNumber", "authorUuid"])?.to_string();
         let q_body = q
             .get("text")
             .and_then(|v| v.as_str())

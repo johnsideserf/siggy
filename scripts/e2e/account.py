@@ -264,7 +264,8 @@ class Account:
         return [records.group_listing(group, self.state["people"]) for group in groups]
 
     def _listIdentities(self, p):
-        return []
+        verified = self.state.get("verified", [])
+        return [records.identity(self.state["people"][uuid], uuid in verified) for uuid in self.state["contacts"]]
 
     def _version(self, p):
         return {"version": self.state["version"]}
@@ -327,6 +328,9 @@ class Account:
         [uuid] = self._registered([p["recipient"]])
         if not p["trust-all-known-keys"] and p["verified-safety-number"] is None:
             raise user_error("You need to specify the fingerprint/safety number you have verified")
+        if p["verified-safety-number"] not in (None, records.safety_number(uuid)):
+            raise user_error("Failed to set the trust for this number")
+        self.state.setdefault("verified", []).append(uuid)
         return {}
 
     def _sendMessageRequestResponse(self, p):

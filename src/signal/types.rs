@@ -124,6 +124,13 @@ pub struct IdentityInfo {
     pub added_timestamp: i64,
 }
 
+impl IdentityInfo {
+    /// Whose identity it is: their number, else their uuid (#920).
+    pub fn person(&self) -> Option<&str> {
+        self.number.as_deref().or(self.uuid.as_deref())
+    }
+}
+
 /// A single emoji reaction on a message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reaction {

@@ -2412,8 +2412,9 @@ fn handle_identity_list(app: &mut App, identities: Vec<IdentityInfo>) {
     // Populate the trust level cache
     app.identity_trust.clear();
     for id in &identities {
-        if let Some(ref number) = id.number {
-            app.identity_trust.insert(number.clone(), id.trust_level);
+        if let Some(person) = id.person() {
+            app.identity_trust
+                .insert(person.to_string(), id.trust_level);
         }
     }
     // If verify overlay is open, refresh the displayed identities
@@ -2432,18 +2433,14 @@ fn handle_identity_list(app: &mut App, identities: Vec<IdentityInfo>) {
                 let members: HashSet<&str> = group.members.iter().map(|s| s.as_str()).collect();
                 app.verify.identities = identities
                     .iter()
-                    .filter(|id| {
-                        id.number
-                            .as_ref()
-                            .is_some_and(|n| members.contains(n.as_str()))
-                    })
+                    .filter(|id| id.person().is_some_and(|p| members.contains(p)))
                     .cloned()
                     .collect();
             }
         } else {
             app.verify.identities = identities
                 .iter()
-                .filter(|id| id.number.as_deref() == Some(conv_id.as_str()))
+                .filter(|id| id.person() == Some(conv_id.as_str()))
                 .cloned()
                 .collect();
         }
