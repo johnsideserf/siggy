@@ -78,6 +78,10 @@ by [@diegoQuinas](https://github.com/diegoQuinas). Thank you!
   missing from group member lists, mentions and `/verify`, quotes of their
   messages were dropped, and read receipts to them failed
   ([#920](https://github.com/johnsideserf/siggy/issues/920)).
+- **Read receipts no longer go missing.** In a chat you had already
+  read before, new messages often counted as read before you opened it. The
+  sender got no receipt, your phone kept showing the chat as unread, and the
+  "new messages" line was missing. If you turned receipts off, they stay off.
 - **Delivered messages no longer show as failed.** This happened when a send took
   over a minute, for example with a large file, and when you answered someone
   whose clock is ahead of yours
