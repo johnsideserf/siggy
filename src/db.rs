@@ -1323,16 +1323,24 @@ impl Database {
         Ok(())
     }
 
-    /// Flip a failed message of ours back to Sending for a resend (#812).
-    pub fn mark_message_sending(&self, conv_id: &str, timestamp_ms: i64) -> Result<()> {
+    /// Flip a failed message of ours back to Sending for a resend at
+    /// `now_ms` (#812). A disappearing one starts its timer again (#972).
+    pub fn mark_message_sending(
+        &self,
+        conv_id: &str,
+        timestamp_ms: i64,
+        now_ms: i64,
+    ) -> Result<()> {
         self.conn.execute(
-            "UPDATE messages SET status = ?3
+            "UPDATE messages SET status = ?3,
+                 expiration_start_ms = CASE WHEN expires_in_seconds > 0 THEN ?5 ELSE 0 END
              WHERE conversation_id = ?1 AND timestamp_ms = ?2 AND status = ?4",
             params![
                 conv_id,
                 timestamp_ms,
                 MessageStatus::Sending.to_i32(),
-                MessageStatus::Failed.to_i32()
+                MessageStatus::Failed.to_i32(),
+                now_ms
             ],
         )?;
         Ok(())

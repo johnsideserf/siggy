@@ -130,10 +130,16 @@ pub(crate) fn resend_selected(app: &mut App) -> Option<SendRequest> {
     if let Some(status) = status {
         app.status_message = status;
     }
+    let now_ms = chrono::Utc::now().timestamp_millis();
     let conv = app.store.conversations.get_mut(&conv_id)?;
-    conv.messages[index].status = Some(MessageStatus::Sending);
+    let msg = &mut conv.messages[index];
+    msg.status = Some(MessageStatus::Sending);
+    if msg.expires_in_seconds > 0 {
+        // For everyone else the timer starts with this send.
+        msg.expiration_start_ms = now_ms;
+    }
     app.db_warn_visible(
-        app.db.mark_message_sending(&conv_id, local_ts_ms),
+        app.db.mark_message_sending(&conv_id, local_ts_ms, now_ms),
         "mark_message_sending",
     );
     Some(request)
