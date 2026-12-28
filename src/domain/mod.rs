@@ -43,7 +43,9 @@ pub use overlays::{
     ProfileOverlayState, SettingsOverlayState, SettingsProfileOverlayState, SidebarFilterState,
     ThemePickerState, VerifyOverlayState,
 };
-pub use pending::{BufferedReceipt, EngineStart, PendingState, READ_SYNC_BATCH};
+pub use pending::{
+    BufferedReceipt, EngineStart, MessageText, PendingEdit, PendingState, READ_SYNC_BATCH,
+};
 pub use reaction::ReactionState;
 pub use scroll::ScrollState;
 pub use search::{SearchAction, SearchState};

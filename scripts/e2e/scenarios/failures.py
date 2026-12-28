@@ -2,7 +2,7 @@
 
 import os
 
-from records import ALICE, CLUB, ME, message, reaction
+from records import ALICE, BOB, CLUB, ME, message, reaction
 
 from .messages import _edit_twice
 
@@ -13,13 +13,18 @@ def failed_sends(t):
     """A send that nobody got is marked failed, whatever the reason."""
     t.start()
     t.open_chat(ALICE)
-    for reason, code in (("network", -1), ("untrusted", -4), ("rate-limit", -5)):
+    for reason, code, says in (
+        ("network", -1, "Signal could not be reached for Alice"),
+        ("untrusted", -4, "the safety number of Alice changed, check it in /verify"),
+        ("rate-limit", -5, "Signal limits how much you can send, try later"),
+    ):
         t.rules({"method": "send", "fail": reason})
         t.submit(f"lost to {reason}")
         error = t.requested("send", message=f"lost to {reason}")["error"]
         assert error["code"] == code and error["data"]["response"]["results"]
         t.sees_line("✗", "<you>", f"lost to {reason}")
         t.stored([(FAILED,)], "SELECT status FROM messages WHERE body = ?", f"lost to {reason}")
+        t.sees(f"Message not sent: {says}")
     t.rules()
     t.submit("back online")
     t.delivered("send", message="back online")
@@ -565,3 +570,40 @@ def _resend(t):
     t.sees("Actions", "Resend")
     t.press("s")
     t.no_longer_sees("Actions")
+
+
+def partly_failed_send(t):
+    """A group message that missed someone says whom, and why."""
+    t.start()
+    t.open_chat(CLUB)
+    t.rules({"method": "send", "fail": "untrusted", "to": BOB.uuid})
+    t.submit("climbing at 6")
+    t.delivered("send", message="climbing at 6")
+    t.sees_line("○", "<you>", "climbing at 6")
+    t.sees("Not delivered to 1 of ", "the safety number of Bob changed, check it in /verify")
+
+
+def failed_edit(t):
+    """A failed edit is undone here, and what was typed is kept."""
+    query = "SELECT body, is_edited FROM messages"
+    t.start()
+    t.open_chat(ALICE)
+    t.submit("see you at 5")
+    t.delivered("send", message="see you at 5")
+    t.normal_mode()
+    t.rules({"method": "send", "fail": "network"})
+    t.press("e")
+    t.no_longer_sees("Press i to type")
+    t.press("BSpace")
+    t.type("7")
+    t.press("Enter")
+    assert "error" in t.requested("send", message="see you at 7")
+    t.sees("Edit not sent: Signal could not be reached for Alice")
+    t.sees_line("<you>", "see you at 5")
+    t.stored([("see you at 5", 0)], query)
+    # It is back in the composer, so Enter tries again.
+    t.sees("see you at 7")
+    t.rules()
+    t.press("Enter")
+    t.sees_line("<you>", "(edited)", "see you at 7")
+    t.stored([("see you at 7", 1)], query)

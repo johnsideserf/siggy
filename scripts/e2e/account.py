@@ -75,6 +75,7 @@ class Account:
         self.state = state
         self.notify = notify  # called with a notification to write
         self._last_timestamp = 0
+        self.fail_only = None  # uuid of the one person a scripted failure is for
 
     def run(self, method, command, p, failure=None):
         """Run one command. `p` maps dest names to values. Raises RpcError."""
@@ -179,7 +180,9 @@ class Account:
         failed_type = _RESULT_TYPES.get(failure)
         results = []
         for address, group_id in addresses:
-            kind = failed_type or ("SUCCESS" if address["registered"] else "UNREGISTERED_FAILURE")
+            kind = "SUCCESS" if address["registered"] else "UNREGISTERED_FAILURE"
+            if failed_type and self.fail_only in (None, address["uuid"]):
+                kind = failed_type
             retry_after = 60 if kind == "RATE_LIMIT_FAILURE" else None
             results.append(records.send_result(address, kind, group_id, retry_after))
         response = {"timestamp": self.next_timestamp(), "results": results}

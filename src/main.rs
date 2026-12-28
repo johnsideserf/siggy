@@ -214,7 +214,16 @@ async fn run_send_oneshot<H: Headless>(
                 Some(signal::types::SignalEvent::SendTimestamp { token: t, .. }) if t == token => {
                     return Some(true);
                 }
-                Some(signal::types::SignalEvent::SendFailed { token: t }) if t == token => {
+                Some(signal::types::SignalEvent::SentPartly {
+                    token: t,
+                    undelivered,
+                    total,
+                    ..
+                }) if t == token => {
+                    eprintln!("not delivered to {} of {total}", undelivered.len());
+                    return Some(true);
+                }
+                Some(signal::types::SignalEvent::SendFailed { token: t, .. }) if t == token => {
                     return Some(false);
                 }
                 Some(_) => continue,
@@ -2221,6 +2230,7 @@ mod tests {
             SignalEvent::SyncComplete,
             SignalEvent::SendFailed {
                 token: SendToken::new("other"),
+                why: Default::default(),
             },
             SignalEvent::SendTimestamp {
                 token: SendToken::new("tok"),
@@ -2241,6 +2251,7 @@ mod tests {
     async fn send_oneshot_reports_rejection() {
         let mut engine = ScriptedEngine::new(vec![SignalEvent::SendFailed {
             token: SendToken::new("tok"),
+            why: Default::default(),
         }]);
         assert!(!run_send_oneshot(&mut engine, "grp==", "hi").await.unwrap());
         assert_eq!(engine.sent, [("grp==".into(), "hi".into(), true)]);

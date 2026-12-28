@@ -565,6 +565,7 @@ async fn ensure_manager<'a>(
                             event_tx,
                             SignalEvent::SendFailed {
                                 token: token.clone(),
+                                why: Default::default(),
                             },
                         );
                     }
@@ -729,14 +730,26 @@ async fn send_one(
             "native send: no wire identity for {}",
             debug_log::mask_phone(&recipient_key)
         ));
-        emit(&event_tx, SignalEvent::SendFailed { token });
+        emit(
+            &event_tx,
+            SignalEvent::SendFailed {
+                token,
+                why: Default::default(),
+            },
+        );
         return;
     };
     let attachments = match attachment_pointers(&manager, outgoing.attachment.as_deref()).await {
         Ok(pointers) => pointers,
         Err(e) => {
             debug_log::logf(format_args!("native send: attachment failed: {e}"));
-            emit(&event_tx, SignalEvent::SendFailed { token });
+            emit(
+                &event_tx,
+                SignalEvent::SendFailed {
+                    token,
+                    why: Default::default(),
+                },
+            );
             return;
         }
     };
@@ -779,14 +792,14 @@ async fn drive_send<F, T, E>(
             }),
             Err(e) => {
                 debug_log::logf(format_args!("native send failed: {e}"));
-                emit(&event_tx, SignalEvent::SendFailed { token });
+                emit(&event_tx, SignalEvent::SendFailed { token, why: Default::default() });
             }
         },
         _ = tokio::time::sleep(SEND_TIMEOUT) => {
             // KTD-4: report the timeout, but keep driving the future - a
             // late Ok upgrades Failed → Sent exactly once via the
             // dedicated status route (#486).
-            emit(&event_tx, SignalEvent::SendFailed { token: token.clone() });
+            emit(&event_tx, SignalEvent::SendFailed { token: token.clone(), why: Default::default() });
             match send.await {
                 Ok(_) => emit(&event_tx, SignalEvent::SendTimestamp {
                     token,
@@ -863,14 +876,26 @@ async fn send_group_one(
         debug_log::logf(format_args!(
             "native group send: no master key for group {group_id}"
         ));
-        emit(&event_tx, SignalEvent::SendFailed { token });
+        emit(
+            &event_tx,
+            SignalEvent::SendFailed {
+                token,
+                why: Default::default(),
+            },
+        );
         return;
     };
     let attachments = match attachment_pointers(&manager, outgoing.attachment.as_deref()).await {
         Ok(pointers) => pointers,
         Err(e) => {
             debug_log::logf(format_args!("native group send: attachment failed: {e}"));
-            emit(&event_tx, SignalEvent::SendFailed { token });
+            emit(
+                &event_tx,
+                SignalEvent::SendFailed {
+                    token,
+                    why: Default::default(),
+                },
+            );
             return;
         }
     };
@@ -1031,7 +1056,13 @@ async fn send_edit(
                 "native edit: no master key for group {}",
                 debug_log::mask_phone(&edit.recipient)
             ));
-            emit(&event_tx, SignalEvent::SendFailed { token });
+            emit(
+                &event_tx,
+                SignalEvent::SendFailed {
+                    token,
+                    why: Default::default(),
+                },
+            );
             return;
         };
         // group_v2 goes INSIDE the edit's data message (Signal clients and
@@ -1057,7 +1088,13 @@ async fn send_edit(
                 "native edit: no wire identity for {}",
                 debug_log::mask_phone(&edit.recipient)
             ));
-            emit(&event_tx, SignalEvent::SendFailed { token });
+            emit(
+                &event_tx,
+                SignalEvent::SendFailed {
+                    token,
+                    why: Default::default(),
+                },
+            );
             return;
         };
         let stored = thread_timer(&manager, &Thread::Contact(recipient)).await;
@@ -1500,7 +1537,7 @@ mod tests {
         .await;
         assert!(matches!(
             rx.try_recv().unwrap().event,
-            SignalEvent::SendFailed { token: t } if t == token
+            SignalEvent::SendFailed { token: t, .. } if t == token
         ));
     }
 

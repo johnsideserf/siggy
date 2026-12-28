@@ -16,6 +16,66 @@ fn join_name_parts(given: Option<&str>, family: Option<&str>) -> Option<String> 
     }
 }
 
+/// The people in a send's `results` it didn't reach, and how many there are.
+/// signal-cli lists one result per person (`JsonSendMessageResult`).
+fn undelivered(response: &serde_json::Value) -> (Vec<Undelivered>, usize) {
+    let results = response.get("results").and_then(|v| v.as_array());
+    let results = results.map_or(&[][..], Vec::as_slice);
+    let failed = results.iter().filter_map(|result| {
+        let problem = match str_field(result, "type")? {
+            "SUCCESS" => return None,
+            // It has no type of its own, only the token to solve it with.
+            _ if str_field(result, "token").is_some() => SendProblem::Captcha,
+            "IDENTITY_FAILURE" => SendProblem::Identity,
+            "RATE_LIMIT_FAILURE" => SendProblem::RateLimit,
+            "NETWORK_FAILURE" => SendProblem::Network,
+            "UNREGISTERED_FAILURE" => SendProblem::Unregistered,
+            _ => SendProblem::Other,
+        };
+        let address = result.get("recipientAddress");
+        let id = |key| address.and_then(|a| str_field(a, key)).map(str::to_string);
+        Some(Undelivered {
+            person: id("number").or_else(|| id("uuid")),
+            problem,
+        })
+    });
+    (failed.collect(), results.len())
+}
+
+/// Why a send failed: signal-cli's error, with the results if it got as far
+/// as sending (`SendMessageResultUtils.outputResult`).
+pub fn send_failure(error: &JsonRpcError) -> SendFailure {
+    let response = error.data.as_ref().and_then(|data| data.get("response"));
+    SendFailure {
+        error: Some(error.message.clone()),
+        undelivered: response.map_or_else(Vec::new, |response| undelivered(response).0),
+    }
+}
+
+/// The answer to a `send` or `sendPollCreate`.
+fn sent(result: &serde_json::Value, rpc_id: Option<&str>) -> Option<SignalEvent> {
+    let token = SendToken::new(rpc_id?.to_string());
+    // The server-assigned time (ms epoch).
+    let server_ts = result
+        .get("timestamp")
+        .and_then(|v| v.as_i64())
+        .or_else(|| result.as_i64())
+        .unwrap_or(0);
+    let (mut undelivered, total) = undelivered(result);
+    // Groups keep members who left Signal. Every message would say so.
+    undelivered.retain(|missed| missed.problem != SendProblem::Unregistered);
+    Some(if undelivered.is_empty() {
+        SignalEvent::SendTimestamp { token, server_ts }
+    } else {
+        SignalEvent::SentPartly {
+            token,
+            server_ts,
+            undelivered,
+            total,
+        }
+    })
+}
+
 fn str_field<'a>(obj: &'a serde_json::Value, key: &str) -> Option<&'a str> {
     obj.get(key).and_then(|v| v.as_str())
 }
@@ -58,19 +118,7 @@ pub fn parse_rpc_result(
     rpc_id: Option<&str>,
 ) -> Option<SignalEvent> {
     match method {
-        "send" => {
-            let id = rpc_id?.to_string();
-            // signal-cli send response includes result.timestamp (server-assigned ms epoch)
-            let server_ts = result
-                .get("timestamp")
-                .and_then(|v| v.as_i64())
-                .or_else(|| result.as_i64())
-                .unwrap_or(0);
-            Some(SignalEvent::SendTimestamp {
-                token: SendToken::new(id),
-                server_ts,
-            })
-        }
+        "send" | "sendPollCreate" => sent(result, rpc_id),
         "listContacts" => {
             let arr = result.as_array()?;
             let contacts: Vec<Contact> = arr
@@ -245,18 +293,6 @@ pub fn parse_rpc_result(
                 .collect();
             Some(SignalEvent::UserStatusList(statuses))
         }
-        "sendPollCreate" => {
-            let id = rpc_id?.to_string();
-            let server_ts = result
-                .get("timestamp")
-                .and_then(|v| v.as_i64())
-                .or_else(|| result.as_i64())
-                .unwrap_or(0);
-            Some(SignalEvent::SendTimestamp {
-                token: SendToken::new(id),
-                server_ts,
-            })
-        }
         "sendReaction"
         | "remoteDelete"
         | "sendTyping"
@@ -273,5 +309,55 @@ pub fn parse_rpc_result(
         | "sendPollTerminate"
         | "trust" => None, // fire-and-forget, no action needed
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod send_result_tests {
+    use super::*;
+
+    /// One result as signal-cli 0.14.10 writes it (`JsonSendMessageResult`).
+    fn result(kind: &str, number: Option<&str>, token: Option<&str>) -> serde_json::Value {
+        let mut result = serde_json::json!({
+            "recipientAddress": { "uuid": "u-1", "number": number, "username": null },
+            "type": kind,
+        });
+        if let Some(token) = token {
+            result["token"] = token.into();
+        }
+        result
+    }
+
+    #[test]
+    fn a_send_tells_whom_it_missed() {
+        let response = serde_json::json!({ "timestamp": 5, "results": [
+            result("SUCCESS", Some("+1"), None),
+            result("UNREGISTERED_FAILURE", Some("+2"), None),
+            result("NETWORK_FAILURE", None, None),
+            // The type is a fallback when there is a captcha to solve.
+            result("IDENTITY_FAILURE", Some("+3"), Some("captcha-token")),
+        ] });
+        let Some(SignalEvent::SentPartly {
+            server_ts,
+            undelivered,
+            total,
+            ..
+        }) = parse_rpc_result("send", &response, Some("rpc"))
+        else {
+            panic!("expected SentPartly");
+        };
+        assert_eq!((server_ts, total), (5, 4));
+        let missed = |person: &str, problem| Undelivered {
+            person: Some(person.to_string()),
+            problem,
+        };
+        // Someone who left Signal isn't worth a warning at every message.
+        assert_eq!(
+            undelivered,
+            [
+                missed("u-1", SendProblem::Network),
+                missed("+3", SendProblem::Captcha)
+            ]
+        );
     }
 }

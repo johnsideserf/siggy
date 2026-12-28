@@ -10,7 +10,8 @@
 use std::collections::{HashMap, VecDeque};
 
 use super::send::{InFlight, SendRequest};
-use crate::signal::types::{ReceiptKind, SendToken, SignalEvent};
+use crate::conversation_store::DisplayMessage;
+use crate::signal::types::{Mention, ReceiptKind, SendToken, SignalEvent, StyleType};
 
 /// A receipt that arrived before the message it targets was matchable
 /// (typically before the `SendTimestamp` that rewrites the local timestamp
@@ -36,6 +37,53 @@ pub enum EngineStart {
     Retry { attempt: u32, max: u32 },
     /// One of the restarts after those, which go on for as long as it takes.
     SlowRetry,
+}
+
+/// The text of a message, as [`DisplayMessage`] has it.
+#[derive(Debug, Clone)]
+pub struct MessageText {
+    pub body: String,
+    pub style_ranges: Vec<(usize, usize, StyleType)>,
+    pub mention_ranges: Vec<(usize, usize)>,
+    pub body_raw: Option<String>,
+    pub mentions: Vec<Mention>,
+    pub is_edited: bool,
+}
+
+impl MessageText {
+    pub fn of(message: &DisplayMessage) -> Self {
+        Self {
+            body: message.body.clone(),
+            style_ranges: message.style_ranges.clone(),
+            mention_ranges: message.mention_ranges.clone(),
+            body_raw: message.body_raw.clone(),
+            mentions: message.mentions.clone(),
+            is_edited: message.is_edited,
+        }
+    }
+
+    pub fn put_back(&self, message: &mut DisplayMessage) {
+        message.body = self.body.clone();
+        message.style_ranges = self.style_ranges.clone();
+        message.mention_ranges = self.mention_ranges.clone();
+        message.body_raw = self.body_raw.clone();
+        message.mentions = self.mentions.clone();
+        message.is_edited = self.is_edited;
+    }
+}
+
+/// An edit of ours that shows already, and what undoes it if it fails (#856).
+#[derive(Debug, Clone)]
+pub struct PendingEdit {
+    /// The rowid of the edited message, and its own timestamp.
+    pub row: i64,
+    pub timestamp_ms: i64,
+    pub before: MessageText,
+    /// The body it shows now.
+    pub sent: String,
+    /// What was typed, with the mentions picked in it.
+    pub typed: String,
+    pub picks: Vec<(String, Option<String>)>,
 }
 
 /// State for in-flight signal-cli work awaiting confirmation or dispatch.
@@ -84,10 +132,10 @@ pub struct PendingState {
     /// [`Self::MAX_EARLY_CHANGES`].
     pub early_changes: VecDeque<SignalEvent>,
     /// Our edits that are on their way (#915): their entry in
-    /// [`Self::sends`] -> the row of the edited message. The answer brings
+    /// [`Self::sends`] -> what it changed. The answer brings
     /// the edit's timestamp. Read it through [`Self::newest_edit_of`], as an
     /// edit that never went out leaves its entry here.
-    pub edits: HashMap<(String, i64), i64>,
+    pub edits: HashMap<(String, i64), PendingEdit>,
     /// Each request on its way whose outcome changes something here (#912),
     /// in the order they were sent. Filed by the backend's dispatch,
     /// removed by the request's `RequestFinished`.
@@ -215,14 +263,12 @@ impl PendingState {
         taken
     }
 
-    /// Our edit sent at `local_ts_ms` changes the message in row
-    /// `message_rowid`.
-    pub fn track_edit(&mut self, conv_id: &str, local_ts_ms: i64, message_rowid: i64) {
+    /// Our edit sent at `local_ts_ms` is on its way.
+    pub fn track_edit(&mut self, conv_id: &str, local_ts_ms: i64, edit: PendingEdit) {
         let sends = &self.sends;
         self.edits
             .retain(|edit, _| sends.values().any(|send| send == edit));
-        self.edits
-            .insert((conv_id.to_string(), local_ts_ms), message_rowid);
+        self.edits.insert((conv_id.to_string(), local_ts_ms), edit);
     }
 
     /// When the newest edit of a message that is still on its way was made
@@ -230,7 +276,10 @@ impl PendingState {
     pub fn newest_edit_of(&self, message_rowid: i64) -> Option<i64> {
         self.sends
             .values()
-            .filter(|send| self.edits.get(*send) == Some(&message_rowid))
+            .filter(|send| {
+                let edit = self.edits.get(*send);
+                edit.is_some_and(|edit| edit.row == message_rowid)
+            })
             .map(|(_, local_ts_ms)| *local_ts_ms)
             .max()
     }

@@ -1634,12 +1634,28 @@ impl Database {
         style_ranges: &[(usize, usize, StyleType)],
         raw: Option<(&str, &[Mention])>,
     ) -> Result<()> {
+        self.set_message_body(conv_id, timestamp_ms, author, body, style_ranges, raw, true)
+    }
+
+    /// The same, saying whether the message counts as edited then: undoing a
+    /// failed edit may take that back (#856).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_message_body(
+        &self,
+        conv_id: &str,
+        timestamp_ms: i64,
+        author: &RowAuthor,
+        body: &str,
+        style_ranges: &[(usize, usize, StyleType)],
+        raw: Option<(&str, &[Mention])>,
+        is_edited: bool,
+    ) -> Result<()> {
         let (body_raw, mentions_json) = match raw {
             Some((body_raw, mentions)) => (Some(body_raw), Some(serde_json::to_string(mentions)?)),
             None => (None, None),
         };
         self.update_message_rows(
-            "body = ?3, is_edited = 1, style_ranges = ?4, body_raw = ?5, mentions_json = ?6",
+            "body = ?3, style_ranges = ?4, body_raw = ?5, mentions_json = ?6, is_edited = ?7",
             conv_id,
             timestamp_ms,
             author,
@@ -1649,6 +1665,7 @@ impl Database {
                 &style_ranges_json(style_ranges),
                 &body_raw,
                 &mentions_json,
+                &is_edited,
             ],
         )
     }

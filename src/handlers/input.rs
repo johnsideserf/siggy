@@ -12,7 +12,7 @@ use chrono::Utc;
 use crate::app::{App, EditTarget, GroupMenuState, OverlayKind, SendRequest, WireQuote};
 use crate::conversation_store::{DisplayMessage, Quote, db_warn};
 use crate::db::RowAuthor;
-use crate::domain::EmojiPickerSource;
+use crate::domain::{EmojiPickerSource, MessageText, PendingEdit};
 use crate::input::{self, InputAction};
 use crate::mute::MuteState;
 use crate::signal::types::{IdentityInfo, Mention, MessageStatus, PollData, PollOption, StyleType};
@@ -622,6 +622,7 @@ fn try_send_edit(
     let attachment_prefix = text_row.and_then(|msg| {
         outgoing_attachment_prefix(&msg.body, msg.image_path.as_deref()).map(str::to_string)
     });
+    let before = text_row.map(MessageText::of)?;
     let composed = compose_text(app, text);
     let display_markup = &composed.markup;
     let display_body = match &attachment_prefix {
@@ -639,7 +640,7 @@ fn try_send_edit(
         .collect();
     let mention_ranges = composed.mention_ranges(prefix_len);
     let wire = composed.wire(app);
-    app.autocomplete.pending_mentions.clear();
+    let picks = std::mem::take(&mut app.autocomplete.pending_mentions);
     // The edit's raw body + mentions replace the old ones (none clears
     // them), so a mention rebuild re-resolves the edit, not the text it
     // replaced (#867). The raw body keeps the prefix, as on send.
@@ -668,7 +669,15 @@ fn try_send_edit(
     );
     let local_ts_ms = Utc::now().timestamp_millis();
     if let Ok(Some(row)) = app.db.revised_row(&edit_conv_id, edit_ts, &RowAuthor::Me) {
-        app.pending.track_edit(&edit_conv_id, local_ts_ms, row);
+        let edit = PendingEdit {
+            row,
+            timestamp_ms: edit_ts,
+            before,
+            sent: display_body,
+            typed: text.to_string(),
+            picks,
+        };
+        app.pending.track_edit(&edit_conv_id, local_ts_ms, edit);
     }
     let edit_timestamp = super::revisions::latest(app, &edit_conv_id, edit_ts, &RowAuthor::Me);
     Some(SendRequest::Edit {

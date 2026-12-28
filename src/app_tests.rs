@@ -2252,6 +2252,7 @@ fn send_failed_sets_failed_status(mut app: App) {
 
     app.handle_signal_event(SignalEvent::SendFailed {
         token: SendToken::new("rpc-1"),
+        why: Default::default(),
     });
 
     assert_eq!(
@@ -2293,7 +2294,10 @@ fn a_failed_send_keeps_its_pasted_image(mut app: App) {
     let sentinel = Instant::now() + std::time::Duration::from_secs(PASTE_CLEANUP_SENTINEL_SECS);
     app.pending_paste_cleanups
         .insert(token.clone(), (PathBuf::from("pasted.png"), sentinel));
-    app.handle_signal_event(SignalEvent::SendFailed { token });
+    app.handle_signal_event(SignalEvent::SendFailed {
+        token,
+        why: Default::default(),
+    });
     assert!(app.pending_paste_cleanups.is_empty(), "nothing deletes it");
 }
 
@@ -9232,6 +9236,7 @@ fn send_failed_status_survives_reload() {
 
     app.handle_signal_event(SignalEvent::SendFailed {
         token: SendToken::new("rpc-1"),
+        why: Default::default(),
     });
 
     drop(app);
@@ -17032,6 +17037,7 @@ fn a_failed_edit_gives_way_to_a_phone_edit() {
     edit_here_915(&mut app, OURS_915, "here", "a");
     app.handle_signal_event(SignalEvent::SendFailed {
         token: SendToken::new("a"),
+        why: Default::default(),
     });
     OURS_915.edit(&mut app, T0_913, T1_915);
     assert_text_915(&app, &db_path, OURS_915, "v1");
@@ -18242,7 +18248,10 @@ fn an_answer_to_a_message_from_the_future(
             timestamps: vec![server_ts],
         });
     } else {
-        app.handle_signal_event(SignalEvent::SendFailed { token });
+        app.handle_signal_event(SignalEvent::SendFailed {
+            token,
+            why: Default::default(),
+        });
     }
 
     let shown = &app.store.conversations["+1"].messages;
@@ -18252,5 +18261,60 @@ fn an_answer_to_a_message_from_the_future(
         let ours: Vec<_> = messages.iter().filter(|m| m.is_outgoing()).collect();
         assert_eq!(ours.len(), 1);
         assert_eq!(ours[0].status, Some(expected));
+    }
+}
+
+// --- Edits that fail (#856) ---
+
+/// Edits can overlap, and answers come in any order. What shows in the end
+/// is the last text that went out, here and after a restart.
+#[rstest]
+#[case::both_work(&[(0, true), (1, true)], "two")]
+#[case::first_fails(&[(0, false), (1, true)], "two")]
+#[case::second_fails(&[(0, true), (1, false)], "one")]
+#[case::second_fails_first(&[(1, false), (0, true)], "one")]
+#[case::both_fail(&[(0, false), (1, false)], "zero")]
+#[case::both_fail_the_other_way(&[(1, false), (0, false)], "zero")]
+fn failed_edits_are_undone(mut app: App, #[case] answers: &[(usize, bool)], #[case] shown: &str) {
+    push_outgoing(&mut app, "+1", "zero", MessageStatus::Sent, 1000);
+    let mut tokens = Vec::new();
+    for (i, text) in ["one", "two"].into_iter().enumerate() {
+        app.editing_message = Some(EditTarget {
+            timestamp_ms: 1000,
+            conv_id: "+1".to_string(),
+            original: String::new(),
+        });
+        app.input.buffer = text.to_string();
+        app.input.cursor = text.len();
+        let Some(SendRequest::Edit { local_ts_ms, .. }) = app.handle_input() else {
+            panic!("expected Edit");
+        };
+        let token = SendToken::new(format!("edit-{i}"));
+        app.pending
+            .sends
+            .insert(token.clone(), ("+1".to_string(), local_ts_ms));
+        tokens.push(token);
+        // Two edits in one millisecond would share their entry.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    for &(edit, works) in answers {
+        let token = tokens[edit].clone();
+        app.handle_signal_event(if works {
+            SignalEvent::SendTimestamp {
+                token,
+                server_ts: 2000 + edit as i64,
+            }
+        } else {
+            SignalEvent::SendFailed {
+                token,
+                why: Default::default(),
+            }
+        });
+    }
+    let stored = app.db.load_messages_page("+1", 10, 0).unwrap();
+    for message in [&app.store.conversations["+1"].messages[0], &stored[0]] {
+        assert_eq!(message.body, shown);
+        assert_eq!(message.is_edited, shown != "zero");
+        assert_eq!(message.status, Some(MessageStatus::Sent));
     }
 }
