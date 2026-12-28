@@ -3805,6 +3805,78 @@ fn apply_mention_autocomplete(mut app: App) {
 }
 
 #[rstest]
+fn emoji_shortcode_autocomplete(mut app: App) {
+    app.input.buffer = "hi :jo".to_string();
+    app.input.cursor = app.input.buffer.len();
+    app.update_autocomplete();
+
+    assert!(app.is_overlay(OverlayKind::Autocomplete));
+    assert_eq!(app.autocomplete.mode, AutocompleteMode::Emoji);
+    assert_eq!(app.autocomplete.emoji_candidates[0].1, "joy");
+    assert_eq!(app.autocomplete.emoji_candidates[0].0, "😂");
+
+    app.apply_autocomplete();
+    assert_eq!(app.input.buffer, "hi 😂");
+    assert_eq!(app.input.cursor, "hi 😂".len());
+    assert!(!app.is_overlay(OverlayKind::Autocomplete));
+}
+
+#[rstest]
+fn emoji_shortcode_keeps_text_after_cursor(mut app: App) {
+    app.input.buffer = "hi :joy there".to_string();
+    app.input.cursor = "hi :jo".len();
+    app.update_autocomplete();
+    assert_eq!(app.autocomplete.mode, AutocompleteMode::Emoji);
+
+    app.apply_autocomplete();
+    assert_eq!(app.input.buffer, "hi 😂y there");
+}
+
+#[rstest]
+fn emoji_popup_stays_closed_inside_a_finished_shortcode(mut app: App) {
+    app.input.buffer = "x :heart: y".to_string();
+    for cursor in ["x :he".len(), "x :heart".len()] {
+        app.input.cursor = cursor;
+        app.update_autocomplete();
+        assert!(!app.is_overlay(OverlayKind::Autocomplete));
+    }
+}
+
+/// Enter inserts from the popup, so a smiley must not open it.
+#[rstest]
+#[case::smiley("nice :DD", None)]
+#[case::smiley_pp("nice :pp", None)]
+#[case::two_letters("nice :ok", Some("ok"))]
+#[case::inside_a_name("nice :bear", Some("bear"))]
+#[case::only_inside_a_name("nice :eddy", Some("teddy_bear"))]
+fn emoji_shortcodes_and_smileys(mut app: App, #[case] text: &str, #[case] first: Option<&str>) {
+    app.input.buffer = text.to_string();
+    app.input.cursor = text.len();
+    app.update_autocomplete();
+    let found = app.autocomplete.emoji_candidates.first();
+    assert_eq!(found.map(|(_, code)| code.as_str()), first);
+    assert_eq!(app.is_overlay(OverlayKind::Autocomplete), first.is_some());
+}
+
+#[rstest]
+fn emoji_shortcode_does_not_trigger_on_url_or_short_prefix(mut app: App) {
+    app.input.buffer = "see https://example.com".to_string();
+    app.input.cursor = app.input.buffer.len();
+    app.update_autocomplete();
+    assert!(!app.is_overlay(OverlayKind::Autocomplete));
+
+    app.input.buffer = "hi :j".to_string();
+    app.input.cursor = app.input.buffer.len();
+    app.update_autocomplete();
+    assert!(!app.is_overlay(OverlayKind::Autocomplete));
+
+    app.input.buffer = "hi :not_a_real_emoji_xyz".to_string();
+    app.input.cursor = app.input.buffer.len();
+    app.update_autocomplete();
+    assert!(!app.is_overlay(OverlayKind::Autocomplete));
+}
+
+#[rstest]
 fn prepare_outgoing_mentions(mut app: App) {
     app.autocomplete.pending_mentions = vec![("Alice".to_string(), Some("uuid-alice".to_string()))];
 

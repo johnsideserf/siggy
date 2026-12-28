@@ -71,6 +71,18 @@ your screen and for the recipient:
   backticks.
 - a style marker inside the name (`@*Bob*`).
 
+### Emoji shortcodes
+
+Type `:` and at least two letters of a shortcode (`:joy`, `:sweat_smile`) to
+open a completion popup. Arrow keys move the selection. Tab or Enter inserts
+the emoji and leaves the rest of the message in place, so Enter sends only
+once the popup is closed. Esc closes it. From three letters on, the popup also
+finds shortcodes that contain them. A finished `:shortcode:` is still replaced
+when the message is sent.
+
+A single colon, or a colon inside a word, a time or a URL, doesn't open the
+popup. `/emoji` at the start of the line opens the full picker.
+
 ### Message reactions
 
 React to any message with `r` in Normal mode to open the emoji picker. Navigate
