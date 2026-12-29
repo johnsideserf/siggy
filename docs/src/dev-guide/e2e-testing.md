@@ -74,6 +74,10 @@ def edit_received(t):
 - `t.rules(...)` makes the fake delay, fail or never answer a method.
   `t.kill_signal_cli()` ends it, and `t.signal_cli_exits_on_start(...)` makes
   its next starts fail before it answers anything.
+- A rule with `hold` runs the request at once and answers late, with what is out
+  of date by then. `delay` runs it late.
+- `t.phone_blocks(ALICE, CLUB)` and `t.phone_unblocks(...)` block and unblock
+  people and groups on the phone. signal-cli only announces the first.
 - `t.group_changes(group, by=ALICE, expiration=3600)` changes a group on the
   server as one of its members and sends the update signal-cli would.
 - `t.run("--send", ALICE.number, "hi")` runs siggy without its TUI until it

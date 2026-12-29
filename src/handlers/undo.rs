@@ -96,15 +96,23 @@ pub(crate) fn of(app: &App, request: &SendRequest) -> Option<Undo> {
             poll_timestamp: *poll_timestamp,
             previous: false,
         },
-        SendRequest::Block { recipient, .. } => Undo::Block {
+        SendRequest::Block {
+            recipient,
+            is_group,
+        } => Undo::Block {
             conv_id: recipient.clone(),
+            is_group: *is_group,
             blocked: true,
             previous: false,
         },
-        SendRequest::Unblock { recipient, .. } => Undo::Block {
+        SendRequest::Unblock {
+            recipient,
+            is_group,
+        } => Undo::Block {
             conv_id: recipient.clone(),
+            is_group: *is_group,
             blocked: false,
-            previous: true,
+            previous: app.blocked.unblock_was_own(recipient),
         },
         SendRequest::MessageRequestResponse {
             recipient,
@@ -201,6 +209,7 @@ pub(crate) fn settle(app: &mut App, sent: anyhow::Result<SendToken>, undo: Optio
         }
         Err(e) => {
             let text = failed_text(&undo);
+            block_answered(app, &undo, false);
             revert(app, undo);
             app.status_message = format!("{text}: {e}");
         }
@@ -239,6 +248,7 @@ pub(crate) fn finish(app: &mut App, token: &SendToken, error: Option<&str>) {
                     ..
                 }
         );
+        block_answered(app, &undo, !superseded);
         // Both of two pins get their line in the chat.
         if !superseded || matches!(undo, Undo::Pin { .. }) {
             succeed(app, undo);
@@ -251,11 +261,19 @@ pub(crate) fn finish(app: &mut App, token: &SendToken, error: Option<&str>) {
         && reason.starts_with("Failed to sync ")
     {
         supersede(&mut undos[..at], &undo);
+        block_answered(app, &undo, !superseded);
         let done = if blocked { "Blocked" } else { "Unblocked" };
         app.status_message = format!("{done}, but your other devices were not told: {reason}");
         return;
     }
 
+    block_answered(app, &undo, false);
+    if let Undo::Block { is_group, .. } = undo {
+        // What a list said about it in the meantime was not used.
+        app.pending.groups_refresh_now |= is_group;
+        app.pending.contacts_refresh_now |= !is_group;
+    }
+    let undos = &mut app.pending.undos;
     let mut text = failed_text(&undo);
     let later = undos[at..].iter_mut().find(|f| same_target(&f.undo, &undo));
     if superseded || later.is_some() {
@@ -269,6 +287,39 @@ pub(crate) fn finish(app: &mut App, token: &SendToken, error: Option<&str>) {
         revert(app, undo);
     }
     app.status_message = format!("{text}: {reason}");
+}
+
+/// The chats with a block or unblock on its way.
+pub(super) fn blocks_on_their_way(app: &App) -> Vec<String> {
+    let undos = app.pending.undos.iter();
+    undos
+        .filter_map(|in_flight| match &in_flight.undo {
+            Undo::Block { conv_id, .. } => Some(conv_id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Keep the engine's block list (#895) up to date with the answer to a block
+/// or unblock. `counts`: it worked, and no later one did before it.
+fn block_answered(app: &mut App, undo: &Undo, counts: bool) {
+    let Undo::Block {
+        conv_id,
+        is_group,
+        blocked,
+        ..
+    } = undo
+    else {
+        return;
+    };
+    let still_lifted = app.pending.undos.iter().any(|in_flight| {
+        matches!(in_flight.undo, Undo::Block { blocked: false, .. })
+            && same_target(&in_flight.undo, undo)
+    });
+    let done = counts.then_some(*blocked);
+    let is = app.store.is_account(conv_id);
+    app.blocked
+        .answered(conv_id, *is_group, done, still_lifted, is);
 }
 
 /// No answer will come any more for what is still on its way.

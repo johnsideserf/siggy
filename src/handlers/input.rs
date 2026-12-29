@@ -1015,7 +1015,7 @@ fn block(app: &mut App) -> Option<SendRequest> {
         .get(&conv_id)
         .map(|c| c.is_group)
         .unwrap_or(false);
-    if app.blocked.conversations.contains(&conv_id) {
+    if app.is_blocked(&conv_id) {
         let name = app
             .store
             .conversations
@@ -1052,29 +1052,40 @@ fn unblock(app: &mut App) -> Option<SendRequest> {
         .get(&conv_id)
         .map(|c| c.is_group)
         .unwrap_or(false);
-    if app.blocked.conversations.remove(&conv_id) {
-        let name = app
-            .store
-            .conversations
-            .get(&conv_id)
-            .map(|c| c.name.as_str())
-            .unwrap_or(&conv_id);
-        app.status_message = block_status("unblocked", name, app.blocked.sync_gated);
-        db_warn(app.db.set_blocked(&conv_id, false), "set_blocked");
-        Some(SendRequest::Unblock {
-            recipient: conv_id,
-            is_group,
-        })
-    } else {
-        let name = app
-            .store
-            .conversations
-            .get(&conv_id)
-            .map(|c| c.name.as_str())
-            .unwrap_or(&conv_id);
-        app.status_message = format!("{name} is not blocked");
-        None
+    let name = app
+        .store
+        .conversations
+        .get(&conv_id)
+        .map(|c| c.name.as_str())
+        .unwrap_or(&conv_id);
+    let is = app.store.is_account(&conv_id);
+    let on_phone = app.blocked.is_blocked_by_engine(&is);
+    let own = app.blocked.remove_own(&is);
+    for id in &own {
+        db_warn(app.db.set_blocked(id, false), "set_blocked");
     }
+    let sync_gated = app.blocked.sync_gated;
+    app.status_message = match (own.is_empty(), on_phone) {
+        (true, false) => format!("{name} is not blocked"),
+        // Only the phone can end its own blocks then (#895).
+        (true, true) if sync_gated => {
+            format!("{name} is blocked on your phone. Unblock this chat there.")
+        }
+        (false, true) if sync_gated => format!(
+            "unblocked {name} on this device, but your phone still blocks this chat. Unblock it there."
+        ),
+        _ => block_status("unblocked", name, sync_gated),
+    };
+    if own.is_empty() && (!on_phone || sync_gated) {
+        return None;
+    }
+    if !sync_gated {
+        app.blocked.lift(&conv_id, !own.is_empty(), &is);
+    }
+    Some(SendRequest::Unblock {
+        recipient: conv_id.clone(),
+        is_group,
+    })
 }
 
 fn verify(app: &mut App) -> Option<SendRequest> {

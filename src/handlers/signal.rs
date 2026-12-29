@@ -22,9 +22,9 @@ use crate::db::{Database, PinChange, RowAuthor};
 use crate::domain::Undo;
 use crate::person_name::shown_name;
 use crate::signal::types::{
-    Contact, Group, IdentityInfo, LinkPreview, Mention, MessageStatus, PollData, PollVote,
-    ProfileNameEntry, Reaction, ReceiptKind, SendFailure, SendToken, SignalEvent, SignalMessage,
-    Sticker, StyleType, TextStyle,
+    BlockReport, Contact, Group, IdentityInfo, LinkPreview, Mention, MessageStatus, PollData,
+    PollVote, ProfileNameEntry, Reaction, ReceiptKind, SendFailure, SendToken, SignalEvent,
+    SignalMessage, Sticker, StyleType, TextStyle,
 };
 
 use super::revisions;
@@ -341,6 +341,11 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
         }
         SignalEvent::ContactsSynced => app.pending.contacts_refresh_now = true,
         SignalEvent::GroupsSynced => app.pending.groups_refresh_now = true,
+        SignalEvent::BlockList(report) => handle_block_list(app, report),
+        SignalEvent::BlocksSynced => {
+            app.pending.contacts_refresh_now = true;
+            app.pending.groups_refresh_now = true;
+        }
         SignalEvent::Disconnected => {
             // The signal-cli child exited. Any in-flight sends were already
             // failed via SendFailed events emitted just before this one. Mark
@@ -1033,7 +1038,7 @@ fn update_active_read_state(app: &mut App, r: &ResolvedMessage, conv_accepted: b
             // Our own devices learn of every read (#861); the contact only
             // when the receipt gates allow it.
             app.queue_single_read_sync(&r.sender_id, r.msg_ts_ms);
-            if conv_accepted && !app.blocked.conversations.contains(&r.conv_id) {
+            if conv_accepted && !app.is_blocked(&r.conv_id) {
                 app.queue_single_read_receipt(&r.sender_id, r.msg_ts_ms);
             }
         }
@@ -1099,8 +1104,7 @@ struct NewMessages<'a> {
 /// that conversation type notifies) and one desktop notification.
 fn notify_new_messages(app: &mut App, m: &NewMessages, conv_accepted: bool) {
     let is_muted = app.is_muted_at(m.conv_id, Utc::now());
-    let not_muted_or_blocked =
-        conv_accepted && !is_muted && !app.blocked.conversations.contains(m.conv_id);
+    let not_muted_or_blocked = conv_accepted && !is_muted && !app.is_blocked(m.conv_id);
     let type_enabled = if m.is_group {
         app.notifications.notify_group
     } else {
@@ -1229,7 +1233,7 @@ fn run_triggers(
     is_group: bool,
     turn: Turn,
 ) {
-    if app.blocked.conversations.contains(conv_id) {
+    if app.is_blocked(conv_id) {
         return;
     }
     // Its sender deleted it, and the delete came first.
@@ -2340,6 +2344,17 @@ fn catch_up_promoted_request(app: &mut App, conv_id: &str) {
     );
 }
 
+/// Whom the engine blocks (#895). What it says about a chat that siggy has
+/// stored as blocked goes for that block too.
+fn handle_block_list(app: &mut App, report: BlockReport) {
+    let on_their_way = super::undo::blocks_on_their_way(app);
+    let store = &app.store;
+    let same = |a: &str, b: &str| store.same_account(a, b);
+    for id in app.blocked.apply(report, &on_their_way, same) {
+        app.db_warn_visible(app.db.set_blocked(&id, false), "set_blocked");
+    }
+}
+
 fn handle_contact_list(app: &mut App, contacts: Vec<Contact>) {
     app.loading = false;
     app.startup_status.clear();
@@ -2372,6 +2387,9 @@ fn handle_contact_list(app: &mut App, contacts: Vec<Contact>) {
             let focused = app.focused_target();
             app.store.rekey_conversation(&app.db, uuid, &key, &display);
             app.pending.rekey(uuid, &key);
+            if app.blocked.rekey(uuid, &key) {
+                app.db_warn_visible(app.db.set_blocked(&key, true), "set_blocked");
+            }
             if active {
                 app.active_conversation = Some(key.clone());
             }

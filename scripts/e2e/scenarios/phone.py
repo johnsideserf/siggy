@@ -1,6 +1,20 @@
 """What the user does on their phone reaches siggy as sync messages."""
 
-from records import ALICE, BOB, CAROL, CLUB, ME, call, message, phone_edited, phone_read, phone_sent, reaction
+from records import (
+    ALICE,
+    BOB,
+    CAROL,
+    CLUB,
+    ME,
+    STRANGER,
+    call,
+    contacts_sync,
+    message,
+    phone_edited,
+    phone_read,
+    phone_sent,
+    reaction,
+)
 
 # Messages a chat has beyond its read marker.
 UNREAD = """
@@ -80,6 +94,82 @@ def call_ends_while_closed(t):
     t.restart()
     t.stored([(2,)], lines)
     t.stored([(0,)], "SELECT COUNT(*) FROM ringing_calls")
+
+
+def blocked_on_phone(t):
+    """Whoever is blocked on the phone shows as blocked here too: a contact,
+    one without a number, a stranger and a group (#895)."""
+    chats = {ALICE: "Alice x", CAROL: "Carol x", STRANGER: "Sam (1) x", CLUB: "#Climbing Club x"}
+    stored = "SELECT DISTINCT blocked FROM conversations"
+    t.account(strangers=[STRANGER])
+    t.start()
+    t.receive(message(STRANGER, t.timestamp(), "you won a prize"))
+    for person in (ALICE, CAROL, BOB):
+        t.open_chat(person)
+    t.catch_up(BOB)
+    assert not any(marked in t.pane() for marked in chats.values())
+    t.phone_blocks(*chats)
+    t.sees(*chats.values())
+    t.stored([(0,)], stored)  # signal-cli keeps this list, not siggy
+    t.restart()
+    t.sees(*chats.values())
+
+    # Here it can be undone for every device.
+    t.open_chat(ALICE)
+    t.submit("/unblock")
+    t.delivered("unblock", recipient=[ALICE.id])
+    t.sees("unblocked Alice")
+    t.no_longer_sees("Alice x")
+    assert not t.account_state()["contacts"][ALICE.uuid]["blocked"]
+    t.phone_unblocks(CAROL, STRANGER, CLUB)
+    t.restart()
+    t.open_chat(BOB)
+    t.catch_up(BOB)
+    assert not any(marked in t.pane() for marked in chats.values())
+
+
+def unblocked_on_phone(t):
+    """Unblocking on the phone also ends a block that was made in siggy."""
+    stored = "SELECT id FROM conversations WHERE blocked = 1"
+    t.start()
+    for chat in (ALICE, CLUB):
+        t.open_chat(chat)
+        t.submit("/block")
+        t.sees(f"blocked {chat.name}")
+    t.delivered("block", recipient=[ALICE.id])
+    t.delivered("block", groupId=[CLUB.id])
+    t.restart()
+    t.sees("Alice x", "#Climbing Club x")
+    t.phone_unblocks(ALICE)
+    t.restart()
+    t.stored([(CLUB.id,)], stored)
+    t.no_longer_sees("Alice x")
+    t.sees("#Climbing Club x")
+
+
+def block_outlasts_an_older_list(t):
+    """signal-cli read its contacts before the block and answers after it."""
+    t.start()
+    t.open_chat(BOB)
+    t.open_chat(ALICE)
+    t.rules({"method": "listContacts", "hold": 3})
+    t.receive(contacts_sync(t.timestamp()))
+    held = t.eventually(lambda: t.rpc("held", "listContacts"), "signal-cli has read its contacts")[0]["id"]
+    t.rules()
+    t.submit("/block")
+    t.delivered("block", recipient=[ALICE.id])
+
+    def older_list():
+        return any(entry["reply"]["id"] == held for entry in t.rpc("reply", "listContacts"))
+
+    assert not older_list(), "it is still on its way"
+    t.eventually(older_list, "the older list")
+    t.open_chat(BOB)
+    t.catch_up(BOB)
+    t.sees("Alice x")
+    t.stored([(ALICE.id,)], "SELECT id FROM conversations WHERE blocked = 1")
+    t.restart()
+    t.sees("Alice x")
 
 
 def read_on_phone(t):

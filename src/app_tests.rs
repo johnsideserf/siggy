@@ -6421,6 +6421,179 @@ fn block_unblock_already_in_state(
     assert!(app.status_message.contains(expected_msg));
 }
 
+// --- Blocks the engine reports (#895) ---
+
+const BLOCKED_895: &str = "+12025550101";
+const BLOCKED_UUID_895: &str = "00000000-0000-4000-8000-000000000101";
+
+/// The native engine's report: everyone presage has as blocked.
+fn blocked_on_phone_895(people: &[&str], groups: &[&str]) -> SignalEvent {
+    let list = |ids: &[&str]| {
+        let chats = ids.iter().map(|id| crate::signal::types::ListedChat {
+            ids: vec![id.to_string()],
+            blocked: Some(true),
+        });
+        Some(chats.collect())
+    };
+    SignalEvent::BlockList(crate::signal::types::BlockReport {
+        people: list(people),
+        groups: list(groups),
+        asked_at: None,
+    })
+}
+
+fn command_895(app: &mut App, text: &str) -> Option<SendRequest> {
+    app.input.buffer = text.to_string();
+    app.input.cursor = text.len();
+    app.handle_input()
+}
+
+/// An open chat on the native engine, which can't block for the phone.
+fn native_chat_895(app: &mut App) {
+    app.store
+        .get_or_create_conversation(BLOCKED_895, "Alice", false, &app.db);
+    app.active_conversation = Some(BLOCKED_895.to_string());
+    app.blocked.sync_gated = true;
+}
+
+/// Each report replaces the one before. siggy's own blocks are not in it,
+/// and stay.
+#[rstest]
+fn a_native_report_replaces_the_last_one_and_keeps_our_own_blocks(mut app: App) {
+    app.store
+        .get_or_create_conversation("+1", "Bob", false, &app.db);
+    app.blocked.conversations.insert("+1".to_string());
+    app.db.set_blocked("+1", true).unwrap();
+    app.handle_signal_event(blocked_on_phone_895(&[BLOCKED_895], &["g1"]));
+    for id in ["+1", BLOCKED_895, "g1"] {
+        assert!(app.is_blocked(id), "{id}");
+    }
+    app.handle_signal_event(blocked_on_phone_895(&[], &[]));
+    assert!(app.is_blocked("+1"));
+    assert!(db_blocked(&app, "+1"));
+    assert!(!app.is_blocked(BLOCKED_895));
+    assert!(!app.is_blocked("g1"));
+}
+
+#[rstest]
+fn native_unblock_of_a_phone_block_says_where_to_do_it(mut app: App) {
+    native_chat_895(&mut app);
+    app.handle_signal_event(blocked_on_phone_895(&[BLOCKED_895], &[]));
+    assert!(command_895(&mut app, "/unblock").is_none());
+    assert_eq!(
+        app.status_message,
+        "Alice is blocked on your phone. Unblock this chat there."
+    );
+    assert!(app.is_blocked(BLOCKED_895), "nothing has changed");
+    assert!(command_895(&mut app, "/block").is_none());
+    assert_eq!(app.status_message, "Alice is already blocked");
+    assert!(!db_blocked(&app, BLOCKED_895));
+}
+
+#[rstest]
+fn native_unblock_of_both_blocks_removes_ours_and_names_the_phones(mut app: App) {
+    native_chat_895(&mut app);
+    assert!(command_895(&mut app, "/block").is_some());
+    app.handle_signal_event(blocked_on_phone_895(&[BLOCKED_895], &[]));
+    let request = command_895(&mut app, "/unblock");
+    assert!(matches!(request, Some(SendRequest::Unblock { .. })));
+    assert_eq!(
+        app.status_message,
+        "unblocked Alice on this device, but your phone still blocks this chat. Unblock it there."
+    );
+    assert!(app.blocked.conversations.is_empty());
+    assert!(!db_blocked(&app, BLOCKED_895));
+    assert!(app.is_blocked(BLOCKED_895));
+}
+
+/// A chat that moves from its uuid to its number stays blocked, whoever
+/// blocks it, now and after a restart.
+#[rstest]
+fn a_block_follows_its_chat_to_the_number(
+    #[values(false, true)] own: bool,
+    #[values(false, true)] number_chat_exists: bool,
+) {
+    let (mut app, db_path) = app_with_file_db();
+    app.store
+        .get_or_create_conversation(BLOCKED_UUID_895, "Alice", false, &app.db);
+    if number_chat_exists {
+        app.store
+            .get_or_create_conversation(BLOCKED_895, "Alice", false, &app.db);
+    }
+    if own {
+        app.blocked
+            .conversations
+            .insert(BLOCKED_UUID_895.to_string());
+        app.db.set_blocked(BLOCKED_UUID_895, true).unwrap();
+    } else {
+        app.handle_signal_event(blocked_on_phone_895(&[BLOCKED_UUID_895], &[]));
+    }
+    app.handle_signal_event(SignalEvent::ContactList(vec![Contact {
+        number: Some(BLOCKED_895.to_string()),
+        name: Some("Alice".to_string()),
+        uuid: Some(BLOCKED_UUID_895.to_string()),
+        username: None,
+        expiration_timer: None,
+    }]));
+    assert!(!app.store.conversations.contains_key(BLOCKED_UUID_895));
+    assert!(app.is_blocked(BLOCKED_895));
+    let ours: Vec<&String> = app.blocked.conversations.iter().collect();
+    assert_eq!(ours, if own { vec![BLOCKED_895] } else { vec![] });
+    drop(app);
+    assert_eq!(restart_852(&db_path).is_blocked(BLOCKED_895), own);
+}
+
+/// Deleting a chat ends siggy's own block, as before, and not the phone's.
+#[rstest]
+fn a_deleted_chat_keeps_only_the_phones_block(mut app: App, #[values(false, true)] phone: bool) {
+    native_chat_895(&mut app);
+    command_895(&mut app, "/block");
+    if phone {
+        app.handle_signal_event(blocked_on_phone_895(&[BLOCKED_895], &[]));
+    }
+    app.delete_active_conversation();
+    assert!(app.blocked.conversations.is_empty());
+    assert_eq!(app.is_blocked(BLOCKED_895), phone);
+}
+
+/// Everything siggy leaves out for a chat it blocked, for the phone's too.
+#[rstest]
+fn a_phone_block_counts_wherever_a_block_does(mut app: App) {
+    native_chat_895(&mut app);
+    app.send_read_receipts = true;
+    app.set_connected();
+    let sidebar = |app: &mut App| {
+        let backend = ratatui::backend::TestBackend::new(100, 20);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        let cells = terminal.backend().buffer().content().to_vec();
+        cells.iter().map(|c| c.symbol()).collect::<String>()
+    };
+    assert!(!sidebar(&mut app).contains("Alice x"));
+    app.pending
+        .read_receipts
+        .push((BLOCKED_895.to_string(), vec![1]));
+    app.handle_signal_event(blocked_on_phone_895(&[BLOCKED_895], &[]));
+    assert!(sidebar(&mut app).contains("Alice x"));
+    assert!(app.take_read_receipts().is_empty(), "a queued receipt");
+    app.sync.active = false;
+    app.active_conversation = None;
+    let rule = "[[trigger]]\nmatch = \"ping\"\nreply = \"pong\"\nrate_limit_secs = 0\n";
+    app.triggers = crate::trigger::TriggerEngine::from_toml_str(rule, 0);
+    app.handle_signal_event(SignalEvent::MessageReceived(SignalMessage {
+        body: Some("ping".to_string()),
+        ..msg_from(BLOCKED_895)
+    }));
+    assert!(app.pending.trigger_sends.is_empty(), "an automatic answer");
+    app.queue_read_receipts_for_conv(BLOCKED_895, 0);
+    assert!(app.pending.read_receipts.is_empty(), "a read chat");
+    app.active_conversation = Some(BLOCKED_895.to_string());
+    app.mode = InputMode::Insert;
+    assert!(app.handle_paste("hi".to_string()).is_none(), "typing");
+    let key = app.handle_insert_key(KeyModifiers::NONE, KeyCode::Char('a'));
+    assert!(key.is_none(), "typing");
+}
+
 #[rstest]
 #[case("/block", "no active conversation")]
 #[case("/unblock", "no active conversation")]

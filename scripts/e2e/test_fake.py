@@ -15,6 +15,7 @@ import queue
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 
 import records
@@ -181,6 +182,45 @@ class Fake(unittest.TestCase):
         self.assert_error(reply, -32603, "Failed to sync block to linked devices: ")
         contacts = fake.call("listContacts")["result"]
         self.assertEqual([c["name"] for c in contacts if c["isBlocked"]], [ALICE.name])
+
+    def test_a_blocked_stranger_is_listed_without_a_name(self):
+        fake = self.start()
+        fake.call("block", recipient=[STRANGER.number])
+        [sam] = [c for c in fake.call("listContacts")["result"] if c["uuid"] == STRANGER.uuid]
+        self.assertEqual((sam["name"], sam["isBlocked"], sam["profileSharing"]), ("", True, False))
+        self.assertEqual(sam["profile"]["givenName"], STRANGER.name)
+
+    def test_blocked_on_the_phone(self):
+        fake = self.start()
+        orders = [
+            {"contact": {"uuid": STRANGER.uuid, "blocked": True}},
+            {"group": {"id": CLUB.id, "blocked": True}},
+            {"frame": records.blocks_sync(1, STRANGER, CAROL, CLUB)},
+        ]
+        with open(os.path.join(fake.directory, "inbox.jsonl"), "a", encoding="utf-8") as file:
+            file.write("".join(json.dumps(order) + "\n" for order in orders))
+        self.assertEqual(
+            fake.next()["params"]["envelope"]["syncMessage"],
+            {"blockedNumbers": [STRANGER.number, CAROL.uuid], "blockedGroupIds": [CLUB.id]},
+        )
+        listed = fake.call("listContacts")["result"] + fake.call("listGroups")["result"]
+        self.assertEqual([entry["name"] for entry in listed if entry["isBlocked"]], ["", CLUB.name])
+
+    def test_a_held_answer_is_from_before(self):
+        fake = self.start([{"method": "listContacts", "hold": 0.5}])
+        fake.send("listContacts")
+        log = os.path.join(fake.directory, "rpc.jsonl")
+        deadline = time.monotonic() + WAIT
+        while time.monotonic() < deadline:
+            if os.path.exists(log):
+                with open(log, encoding="utf-8") as file:
+                    if '"held"' in file.read():
+                        break
+            time.sleep(0.01)
+        fake.send("block", recipient=[ALICE.number])
+        first, second = fake.next(), fake.next()
+        self.assertEqual([first["id"], second["id"]], ["block", "listContacts"])
+        self.assertFalse(any(contact["isBlocked"] for contact in second["result"]))
 
     def test_bad_requests(self):
         fake = self.start()

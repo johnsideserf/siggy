@@ -21,7 +21,9 @@ use uuid::Uuid;
 /// Maximum size of the stderr capture buffer (~1 MB).
 const MAX_STDERR_LEN: usize = 1_000_000;
 
-use super::parse::{OLDER_GROUPS, OWN_PROFILE, parse_rpc_result, parse_signal_event};
+use super::parse::{
+    OLDER_GROUPS, OWN_PROFILE, parse_block_report, parse_rpc_result, parse_signal_event,
+};
 use crate::config::Config;
 use crate::signal::types::*;
 
@@ -131,18 +133,16 @@ impl SignalClient {
                 if !answered_flag.load(Ordering::SeqCst) && shows_running(&line, &pending_clone) {
                     answered_flag.store(true, Ordering::SeqCst);
                 }
-                let Some(event) = handle_stdout_line(&line, &pending_clone, &download_dir) else {
-                    continue;
-                };
+                for event in stdout_line_events(&line, &pending_clone, &download_dir) {
+                    if crate::debug_log::redact() {
+                        crate::debug_log::logf(format_args!("event: {}", event.redacted_summary()));
+                    } else {
+                        crate::debug_log::logf(format_args!("event: {event:?}"));
+                    }
 
-                if crate::debug_log::redact() {
-                    crate::debug_log::logf(format_args!("event: {}", event.redacted_summary()));
-                } else {
-                    crate::debug_log::logf(format_args!("event: {event:?}"));
-                }
-
-                if event_tx.send(event).await.is_err() {
-                    return;
+                    if event_tx.send(event).await.is_err() {
+                        return;
+                    }
                 }
             }
 
@@ -955,7 +955,30 @@ fn shows_running(line: &str, pending: &Mutex<HashMap<String, (String, Instant)>>
         })
 }
 
-/// Parse one JSON-RPC line from signal-cli's stdout into an optional event.
+/// The events of one line from signal-cli's stdout. A contact or group list
+/// also says who is blocked, which comes first (#895).
+fn stdout_line_events(
+    line: &str,
+    pending: &Mutex<HashMap<String, (String, Instant)>>,
+    download_dir: &Path,
+) -> impl Iterator<Item = SignalEvent> {
+    let mut blocks = None;
+    let event = parse_stdout_line(line, pending, download_dir, &mut blocks);
+    blocks.map(SignalEvent::BlockList).into_iter().chain(event)
+}
+
+/// The line's own event, without what a list says about blocks.
+#[cfg(test)]
+fn handle_stdout_line(
+    line: &str,
+    pending: &Mutex<HashMap<String, (String, Instant)>>,
+    download_dir: &Path,
+) -> Option<SignalEvent> {
+    parse_stdout_line(line, pending, download_dir, &mut None)
+}
+
+/// Parse one JSON-RPC line from signal-cli's stdout into an optional event,
+/// and what it says about blocks into `blocks`.
 ///
 /// Pure given the shared `pending` correlation map and `download_dir`, so it can
 /// be unit-tested without spawning signal-cli. Returns:
@@ -969,10 +992,11 @@ fn shows_running(line: &str, pending: &Mutex<HashMap<String, (String, Instant)>>
 /// RPC errors surface to the status bar (#486). Correlation recovers from a
 /// poisoned `pending` lock instead of dropping the match, mirroring the
 /// send-side REL-002 fix so a panic elsewhere can't strand in-flight sends.
-fn handle_stdout_line(
+fn parse_stdout_line(
     line: &str,
     pending: &Mutex<HashMap<String, (String, Instant)>>,
     download_dir: &Path,
+    blocks: &mut Option<BlockReport>,
 ) -> Option<SignalEvent> {
     if line.trim().is_empty() {
         return None;
@@ -989,9 +1013,13 @@ fn handle_stdout_line(
     // Correlate against a pending request by id. Notifications carry no id and
     // fall through to parse_signal_event.
     let rpc_id = resp.id.clone();
+    let mut asked_at = None;
     let pending_method = rpc_id.as_ref().and_then(|id| {
         let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
-        let method = map.remove(id).map(|(m, _)| m);
+        let method = map.remove(id).map(|(method, sent)| {
+            asked_at = Some(sent);
+            method
+        });
         // Sweep stale entries (signal-cli never responded). An undoable one
         // stays: dropping it would leave a change here that failed. So does a
         // send, which can take minutes with a large file: without its entry, a
@@ -1033,9 +1061,9 @@ fn handle_stdout_line(
                 Some(SignalEvent::Error(format!("{method}: {}", err.message)))
             }
         } else {
-            resp.result
-                .as_ref()
-                .and_then(|result| parse_rpc_result(&method, result, rpc_id.as_deref()))
+            let result = resp.result.as_ref()?;
+            *blocks = parse_block_report(&method, result, asked_at);
+            parse_rpc_result(&method, result, rpc_id.as_deref())
         }
     } else {
         parse_signal_event(&resp, download_dir)
@@ -1112,6 +1140,11 @@ impl SignalClient {
     pub(crate) fn read_line_for_test(&self, line: &str) -> Option<SignalEvent> {
         handle_stdout_line(line, &self.pending_requests, Path::new("."))
     }
+    /// Test seam: every event the stdout reader makes of signal-cli's `line`.
+    pub(crate) fn read_all_for_test(&self, line: &str) -> Vec<SignalEvent> {
+        stdout_line_events(line, &self.pending_requests, Path::new(".")).collect()
+    }
+
     /// Test seam: the events the stdout reader sends when signal-cli exits.
     pub(crate) fn exit_for_test(&self) -> Vec<SignalEvent> {
         drain_pending_as_failures(&self.pending_requests)

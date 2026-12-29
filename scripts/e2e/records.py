@@ -53,15 +53,16 @@ CLUB = Group(
 # --- Answers to requests ---------------------------------------------------
 
 
-def contact(person, *, blocked=False, expiration=0, unregistered=False, profile=None):
+def contact(person, *, blocked=False, expiration=0, named=True, sharing=True, unregistered=False, profile=None):
     """JsonContact, as ListContactsCommand fills it. `profile` has the names
-    and about texts if they differ from the default ones."""
+    and about texts if they differ from the default ones. For someone the user
+    hasn't `named`, Contact.getName returns an empty text."""
     return {
         "number": person["number"],
         "uuid": person["uuid"],
         "username": person["username"],
-        "name": person["name"],
-        "givenName": person["name"],
+        "name": person["name"] if named else "",
+        "givenName": person["name"] if named else None,
         "familyName": None,
         "nickName": None,
         "nickGivenName": None,
@@ -72,7 +73,7 @@ def contact(person, *, blocked=False, expiration=0, unregistered=False, profile=
         "isBlocked": blocked,
         "isHidden": False,
         "messageExpirationTime": expiration,
-        "profileSharing": True,
+        "profileSharing": sharing,
         "unregistered": unregistered,
         "profile": {
             "lastUpdateTimestamp": 1700000000000,
@@ -251,6 +252,14 @@ def phone_read(timestamp, *read):
 def contacts_sync(timestamp):
     """JsonSyncMessage announcing that the contact list was stored."""
     return envelope(ME, timestamp, syncMessage={"type": "CONTACTS_SYNC"})
+
+
+def blocks_sync(timestamp, *blocked):
+    """JsonSyncMessage with everyone the phone blocks: people by
+    RecipientAddress.getLegacyIdentifier, groups by id."""
+    people = [chat.id for chat in blocked if isinstance(chat, Person)]
+    groups = [chat.id for chat in blocked if isinstance(chat, Group)]
+    return envelope(ME, timestamp, syncMessage={"blockedNumbers": people, "blockedGroupIds": groups})
 
 
 def call(sender, timestamp, call_id, hangup=None):

@@ -4,6 +4,8 @@
 //! [`Contact`], [`Group`], JSON-RPC framing structs, and the per-message
 //! status / trust / reaction value types.
 
+use std::time::Instant;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -435,6 +437,12 @@ pub enum SignalEvent {
     /// has stored it: time to list them again (#925).
     ContactsSynced,
     GroupsSynced,
+    /// Whom the engine blocks (#895). Comes before the list it was read
+    /// from, so that nobody it names is announced first.
+    BlockList(BlockReport),
+    /// The phone sent its block list, and the engine has stored it: time to
+    /// list contacts and groups again.
+    BlocksSynced,
     /// The signal-cli stdout reader reached EOF (the child exited). Emitted
     /// explicitly so the app can mark itself disconnected and fail any in-flight
     /// sends, instead of relying solely on the mpsc channel closing (#497).
@@ -593,6 +601,8 @@ impl SignalEvent {
             Self::SyncComplete => "SyncComplete".to_string(),
             Self::ContactsSynced => "ContactsSynced".to_string(),
             Self::GroupsSynced => "GroupsSynced".to_string(),
+            Self::BlockList(report) => format!("BlockList(count={})", report.blocked_count()),
+            Self::BlocksSynced => "BlocksSynced".to_string(),
             Self::Disconnected => "Disconnected".to_string(),
         }
     }
@@ -862,6 +872,33 @@ impl Contact {
     /// present, else the ACI uuid. `None` only for malformed entries.
     pub fn key(&self) -> Option<&str> {
         self.number.as_deref().or(self.uuid.as_deref())
+    }
+}
+
+/// What the engine says about who is blocked (#895). `None` for a kind of
+/// chat the report is not about.
+#[derive(Debug, Clone, Default)]
+pub struct BlockReport {
+    pub people: Option<Vec<ListedChat>>,
+    pub groups: Option<Vec<ListedChat>>,
+    /// When signal-cli was asked for the list. It answers in any order, so
+    /// the list may be from before a block that was answered since.
+    pub asked_at: Option<Instant>,
+}
+
+/// One person or group in a [`BlockReport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedChat {
+    /// Every id the engine has for them: a person's number and uuid.
+    pub ids: Vec<String>,
+    /// `None` if the engine doesn't say.
+    pub blocked: Option<bool>,
+}
+
+impl BlockReport {
+    pub fn blocked_count(&self) -> usize {
+        let listed = self.people.iter().chain(&self.groups).flatten();
+        listed.filter(|chat| chat.blocked == Some(true)).count()
     }
 }
 

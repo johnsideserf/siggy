@@ -1028,6 +1028,16 @@ impl ConversationStore {
             || self.number_to_uuid.get(b).is_some_and(|uuid| uuid == a)
     }
 
+    /// Whether an id is [`Self::same_account`] with `id`, for comparing one
+    /// chat with many ids: a number's uuid is looked up once.
+    pub fn is_account<'a>(&'a self, id: &'a str) -> impl Fn(&str) -> bool + 'a {
+        let uuid = self.number_to_uuid.get(id).filter(|uuid| *uuid != id);
+        move |other| match uuid {
+            Some(uuid) => other == id || other == uuid,
+            None => self.same_account(id, other),
+        }
+    }
+
     /// Every wire id `id` is [`Self::same_account`] with: `id` itself, plus
     /// the uuid the lists pair a number with, or the numbers paired with a
     /// uuid.

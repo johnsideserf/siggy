@@ -17,7 +17,7 @@ import tempfile
 import time
 
 from account import new_state
-from records import ALICE, BOB, CAROL, CLUB, ME, Group, group_update, message
+from records import ALICE, BOB, CAROL, CLUB, ME, Group, blocks_sync, group_update, message
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOCKET = os.environ.get("SIGGY_E2E_TMUX_SOCKET", "rel")
@@ -243,6 +243,23 @@ class Session:
         """`by` changes the group on the server. `state` as in account.py."""
         self._order(group={"id": group.id, **state})
         self.receive(group_update(by, self.timestamp(), group))
+
+    def _phone_sets_blocked(self, chats, blocked):
+        for chat in chats:
+            if isinstance(chat, Group):
+                self._order(group={"id": chat.id, "blocked": blocked})
+            else:
+                self._order(contact={"uuid": chat.uuid, "blocked": blocked, "sharing": not blocked})
+
+    def phone_blocks(self, *chats):
+        """The user blocks people and groups on the phone. signal-cli stores
+        that, then announces the phone's list."""
+        self._phone_sets_blocked(chats, True)
+        self.receive(blocks_sync(self.timestamp(), *chats))
+
+    def phone_unblocks(self, *chats):
+        """signal-cli learns of it from the storage service, and says nothing."""
+        self._phone_sets_blocked(chats, False)
 
     def rules(self, *rules):
         """Script the fake, see fake_signal_cli.py. Applies to later requests."""
