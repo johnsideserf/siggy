@@ -835,6 +835,9 @@ impl ConversationStore {
                 db.upsert_conversation(id, name, is_group),
                 "upsert_conversation",
             );
+            // A group left in siggy is archived in the database only. Its chat
+            // opens again once we are back in it.
+            db_warn(db.set_archived(id, false), "set_archived");
             let timer = self.direct_timers.get(id).filter(|_| !is_group);
             let expiration_timer = timer.map_or(0, |timer| timer.seconds);
             if expiration_timer > 0 {

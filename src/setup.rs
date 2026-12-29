@@ -216,11 +216,17 @@ pub async fn run_setup(
                 // Offer to clear data of an earlier link first. Runs once per
                 // account, not on link retries.
                 if !reset_checked {
-                    if !offer_account_reset(terminal, &working_config).await? {
-                        step = Step::Account;
-                        continue;
+                    match offer_account_reset(terminal, &working_config).await? {
+                        BeforeLinking::Link => reset_checked = true,
+                        BeforeLinking::AlreadyLinked => {
+                            step = Step::Preferences;
+                            continue;
+                        }
+                        BeforeLinking::Back => {
+                            step = Step::Account;
+                            continue;
+                        }
                     }
-                    reset_checked = true;
                 }
 
                 // Run linking flow
@@ -832,10 +838,8 @@ pub(crate) async fn delete_local_account_data(config: &Config) -> Result<()> {
         if output.status.success() {
             return Ok(());
         }
-        // The last line of stderr is the reason; warnings can come before it.
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        match stderr.lines().rev().find(|line| !line.trim().is_empty()) {
-            Some(reason) => anyhow::bail!("{}", reason.trim()),
+        match link::last_line(&String::from_utf8_lossy(&output.stderr)) {
+            Some(reason) => anyhow::bail!("{reason}"),
             None => anyhow::bail!(
                 "signal-cli deleteLocalAccountData exited with {:?}",
                 output.status.code()
@@ -912,24 +916,36 @@ fn draw_status_message(frame: &mut ratatui::Frame, message: &str) {
     frame.render_widget(msg, line);
 }
 
-/// What the user chose on the [`draw_relink_confirm`] screen.
+/// What the user chose on the [`draw_relink_confirm`] or [`draw_link_unknown`]
+/// screen.
 #[derive(Debug, PartialEq)]
 enum RelinkChoice {
     Reset,
     Keep,
+    Retry,
     Back,
 }
 
 /// No default on Enter: one choice deletes data, the other can bring old
-/// account details back.
-fn relink_choice(modifiers: KeyModifiers, code: KeyCode) -> Option<RelinkChoice> {
+/// account details back. The data can only be reset once its link is `gone`.
+fn relink_choice(gone: bool, modifiers: KeyModifiers, code: KeyCode) -> Option<RelinkChoice> {
     match (modifiers, code) {
         (KeyModifiers::CONTROL, KeyCode::Char('c')) | (_, KeyCode::Esc) => Some(RelinkChoice::Back),
         (KeyModifiers::CONTROL, _) => None,
-        (_, KeyCode::Char('y' | 'Y')) => Some(RelinkChoice::Reset),
+        (_, KeyCode::Char('y' | 'Y')) if gone => Some(RelinkChoice::Reset),
+        (_, KeyCode::Char('r' | 'R')) if !gone => Some(RelinkChoice::Retry),
         (_, KeyCode::Char('n' | 'N')) => Some(RelinkChoice::Keep),
         _ => None,
     }
+}
+
+/// How to go on after [`offer_account_reset`].
+#[derive(Debug, PartialEq)]
+pub(crate) enum BeforeLinking {
+    Link,
+    /// The device is linked after all.
+    AlreadyLinked,
+    Back,
 }
 
 /// Before linking: if the engine still has data of an earlier link for this
@@ -937,39 +953,53 @@ fn relink_choice(modifiers: KeyModifiers, code: KeyCode) -> Option<RelinkChoice>
 ///
 /// signal-cli reuses such data. That can fail with a server conflict (#603),
 /// and it sends old account details, like a username that no longer exists,
-/// to the phone. Returns `false` if the user went back.
+/// to the phone. But the offer is only made if signal-cli says that the link
+/// is gone. Callers also get here when it couldn't check, for example offline,
+/// and then the data may belong to a link that still works.
 pub(crate) async fn offer_account_reset(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     config: &Config,
-) -> Result<bool> {
+) -> Result<BeforeLinking> {
     if !account_exists_locally(&config.account) {
-        return Ok(true);
+        return Ok(BeforeLinking::Link);
     }
-    let mut error: Option<String> = None;
-    loop {
-        terminal.draw(|frame| draw_relink_confirm(frame, &config.account, error.as_deref()))?;
-        if !event::poll(Duration::from_millis(50))? {
-            continue;
-        }
-        let Event::Key(key) = event::read()? else {
-            continue;
+    'check: loop {
+        terminal.draw(|frame| draw_status_message(frame, "Checking the existing link..."))?;
+        let unknown = match link::check_old_link(config).await {
+            link::OldLink::Works => return Ok(BeforeLinking::AlreadyLinked),
+            link::OldLink::Gone => None,
+            link::OldLink::Unknown(reason) => Some(reason),
         };
-        if key.kind != KeyEventKind::Press {
-            continue;
-        }
-        match relink_choice(key.modifiers, key.code) {
-            Some(RelinkChoice::Reset) => {
-                terminal.draw(|frame| {
-                    draw_status_message(frame, "Clearing existing account data...");
-                })?;
-                match delete_local_account_data(config).await {
-                    Ok(()) => return Ok(true),
-                    Err(e) => error = Some(e.to_string()),
-                }
+        let mut error: Option<String> = None;
+        loop {
+            terminal.draw(|frame| match &unknown {
+                None => draw_relink_confirm(frame, &config.account, error.as_deref()),
+                Some(reason) => draw_link_unknown(frame, &config.account, reason),
+            })?;
+            if !event::poll(Duration::from_millis(50))? {
+                continue;
             }
-            Some(RelinkChoice::Keep) => return Ok(true),
-            Some(RelinkChoice::Back) => return Ok(false),
-            None => {}
+            let Event::Key(key) = event::read()? else {
+                continue;
+            };
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            match relink_choice(unknown.is_none(), key.modifiers, key.code) {
+                Some(RelinkChoice::Reset) => {
+                    terminal.draw(|frame| {
+                        draw_status_message(frame, "Clearing existing account data...");
+                    })?;
+                    match delete_local_account_data(config).await {
+                        Ok(()) => return Ok(BeforeLinking::Link),
+                        Err(e) => error = Some(e.to_string()),
+                    }
+                }
+                Some(RelinkChoice::Keep) => return Ok(BeforeLinking::Link),
+                Some(RelinkChoice::Retry) => continue 'check,
+                Some(RelinkChoice::Back) => return Ok(BeforeLinking::Back),
+                None => {}
+            }
         }
     }
 }
@@ -1008,6 +1038,37 @@ fn draw_relink_confirm(frame: &mut ratatui::Frame, account: &str, error: Option<
         Style::default().fg(Color::Gray),
     )));
 
+    draw_account_data_box(frame, lines);
+}
+
+/// Shown instead of [`draw_relink_confirm`] if the engine couldn't say whether
+/// the link of the existing data still works.
+fn draw_link_unknown(frame: &mut ratatui::Frame, account: &str, reason: &str) {
+    let lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("Could not check whether {account} is still linked here."),
+            Style::default().fg(Color::Yellow),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            reason.to_string(),
+            Style::default().fg(Color::Red),
+        )),
+        Line::from(""),
+        Line::from("If you are offline, try again later. Nothing has been changed."),
+        Line::from(""),
+        Line::from(Span::styled(
+            "r try again | n link again anyway | Esc go back",
+            Style::default().fg(Color::Gray),
+        )),
+    ];
+    draw_account_data_box(frame, lines);
+}
+
+/// A centered box, as high as its wrapped text.
+fn draw_account_data_box(frame: &mut ratatui::Frame, lines: Vec<Line>) {
+    let warning = Style::default().fg(Color::Yellow);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -1367,15 +1428,25 @@ mod tests {
 
     #[test]
     fn relink_choice_has_no_default() {
-        let key = |code| relink_choice(KeyModifiers::NONE, code);
-        assert_eq!(key(KeyCode::Char('y')), Some(RelinkChoice::Reset));
-        assert_eq!(key(KeyCode::Char('n')), Some(RelinkChoice::Keep));
-        assert_eq!(key(KeyCode::Esc), Some(RelinkChoice::Back));
-        assert_eq!(key(KeyCode::Enter), None);
-        assert_eq!(key(KeyCode::Char(' ')), None);
-        let control = |code| relink_choice(KeyModifiers::CONTROL, code);
-        assert_eq!(control(KeyCode::Char('c')), Some(RelinkChoice::Back));
-        assert_eq!(control(KeyCode::Char('y')), None);
+        for gone in [true, false] {
+            let key = |code| relink_choice(gone, KeyModifiers::NONE, code);
+            assert_eq!(key(KeyCode::Char('n')), Some(RelinkChoice::Keep));
+            assert_eq!(key(KeyCode::Esc), Some(RelinkChoice::Back));
+            assert_eq!(key(KeyCode::Enter), None);
+            assert_eq!(key(KeyCode::Char(' ')), None);
+            let control = |code| relink_choice(gone, KeyModifiers::CONTROL, code);
+            assert_eq!(control(KeyCode::Char('c')), Some(RelinkChoice::Back));
+            assert_eq!(control(KeyCode::Char('y')), None);
+        }
+    }
+
+    #[test]
+    fn data_can_only_be_reset_once_its_link_is_gone() {
+        let key = |gone, code| relink_choice(gone, KeyModifiers::NONE, KeyCode::Char(code));
+        assert_eq!(key(true, 'y'), Some(RelinkChoice::Reset));
+        assert_eq!(key(false, 'y'), None);
+        assert_eq!(key(true, 'r'), None);
+        assert_eq!(key(false, 'r'), Some(RelinkChoice::Retry));
     }
 
     #[test]

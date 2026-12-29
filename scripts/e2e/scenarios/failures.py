@@ -412,17 +412,44 @@ def start_offline(t):
     t.sees_line("<Alice>", "online again?")
 
 
-def _unlinked_with_old_data(t):
-    """The phone has removed this device, but signal-cli still has its data."""
+def _old_data(t, stderr):
+    """signal-cli has data for the account, and exits like this at every start."""
     directory = os.path.join(t.root, "data", "signal-cli", "data")
     os.makedirs(directory)
     with open(os.path.join(directory, "accounts.json"), "w", encoding="utf-8") as file:
         json.dump({"accounts": [{"path": "123456", "number": ME.number, "uuid": ME.uuid}], "version": 2}, file)
     with open(os.path.join(directory, "123456"), "w", encoding="utf-8") as file:
         file.write("{}")
-    t.signal_cli_exits_on_start(stderr=f"Error while checking account {ME.number}: Authorization failed!")
+    t.signal_cli_exits_on_start(stderr=stderr)
+    return directory
+
+
+def _unlinked_with_old_data(t):
+    """The phone has removed this device, but signal-cli still has its data."""
+    directory = _old_data(t, f"Error while checking account {ME.number}: Authorization failed!")
     t.start(wait=False)
     return directory
+
+
+def working_link_is_not_reset(t):
+    """If signal-cli fails for another reason, the link may still work. Then
+    siggy says why and never offers to delete its data."""
+    directory = _old_data(t, "WARN  App - first\nConfig file was created by a more recent version")
+    t.start(wait=False)
+    t.sees("Could not check whether", "Config file was created by a more recent version", "r try again")
+    assert "reset" not in t.pane()
+    t.press("y")
+    t.never(lambda: t.rpc("reset") or t.rpc("link"), "y does something", seconds=1)
+    probes = len(t.rpc("probe"))
+    t.press("r")
+    t.eventually(lambda: len(t.rpc("probe")) > probes, "a second check")
+    t.sees("Could not check whether")
+    # The problem is solved: no linking needed.
+    t.signal_cli_works_again()
+    t.press("r")
+    t.sees("● connected")
+    assert not t.rpc("link") and not t.rpc("reset")
+    assert os.path.exists(os.path.join(directory, "123456"))
 
 
 def relink_resets_old_data(t):

@@ -261,6 +261,9 @@ class Session:
             failure["times"] = times
         self._order(exit_on_start=failure)
 
+    def signal_cli_works_again(self):
+        self._order(exit_on_start=None)
+
     def _fake_state(self):
         with open(os.path.join(self.fake_dir, "state.json"), encoding="utf-8") as file:
             return json.load(file)

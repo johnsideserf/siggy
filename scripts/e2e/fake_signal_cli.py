@@ -245,6 +245,13 @@ class Fake:
             self.delete_local_account_data(me["number"])
         if arguments == ["link", "-n", "siggy"]:
             self.link(me["number"])
+        if arguments == ["-a", me["number"], "listContacts"]:
+            # siggy only looks at whether this works, and why not.
+            self.receives = False
+            self.read_inbox()
+            self.record("probe")
+            self.check_account()
+            self.exit()
         self.record("start", arguments=arguments)
         if arguments == ["-a", me["number"], "jsonRpc", "--receive-mode", "manual"]:
             self.receives = False

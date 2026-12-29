@@ -1252,19 +1252,20 @@ async fn run_with_engine(
     {
         signal_client.shutdown().await?;
 
-        if !setup::offer_account_reset(terminal, config).await? {
-            return Ok(());
-        }
-        match link::run_linking_flow(terminal, config).await {
-            Ok(link::LinkResult::Success) => {}
-            Ok(link::LinkResult::Cancelled) => {
-                return Ok(());
-            }
-            Err(e) => {
-                let msg = format!("{e}");
-                show_error_screen(terminal, "Device Linking Failed", &msg).await?;
-                return Ok(());
-            }
+        match setup::offer_account_reset(terminal, config).await? {
+            setup::BeforeLinking::Link => match link::run_linking_flow(terminal, config).await {
+                Ok(link::LinkResult::Success) => {}
+                Ok(link::LinkResult::Cancelled) => {
+                    return Ok(());
+                }
+                Err(e) => {
+                    let msg = format!("{e}");
+                    show_error_screen(terminal, "Device Linking Failed", &msg).await?;
+                    return Ok(());
+                }
+            },
+            setup::BeforeLinking::AlreadyLinked => {}
+            setup::BeforeLinking::Back => return Ok(()),
         }
 
         // Re-spawn after successful linking
