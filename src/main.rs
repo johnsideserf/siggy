@@ -2222,7 +2222,7 @@ async fn run_app<B: backend::Backend>(
         if handlers::calls::expire(&mut app, Instant::now()) {
             needs_redraw = true;
         }
-        let find = signal::parse::helpers::sticker_local_path;
+        let find = handlers::stickers::find_file;
         if handlers::stickers::look(&mut app, Instant::now(), find) {
             needs_redraw = true;
         }

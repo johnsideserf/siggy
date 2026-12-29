@@ -38,14 +38,21 @@ pub(super) fn wait_for(app: &mut App, sticker: Option<&Sticker>, conv_id: &str, 
 
 /// Look for the pictures with `find`, which returns path and size, once a
 /// second. Returns whether there is a new one to show.
-pub(crate) fn look(app: &mut App, now: Instant, find: impl Fn(&Sticker) -> Option<String>) -> bool {
+pub(crate) fn look(
+    app: &mut App,
+    now: Instant,
+    find: impl Fn(&Sticker) -> Option<(String, u64)>,
+) -> bool {
     let mut found = Vec::new();
     app.pending.stickers.retain_mut(|waiting| {
         if now.saturating_duration_since(waiting.checked) < INTERVAL {
             return true;
         }
         waiting.checked = now;
-        if let Some(path) = find(&waiting.sticker) {
+        let file = find(&waiting.sticker).filter(|(_, size)| *size > 0);
+        let size = file.as_ref().map(|(_, size)| *size);
+        let is_complete = std::mem::replace(&mut waiting.size, size) == size;
+        if let Some((path, _)) = file.filter(|_| is_complete) {
             let conv_id = waiting.conv_id.clone();
             found.push((conv_id, waiting.timestamp_ms, waiting.sticker.clone(), path));
             return false;
@@ -57,6 +64,13 @@ pub(crate) fn look(app: &mut App, now: Instant, find: impl Fn(&Sticker) -> Optio
         show(app, &conv_id, timestamp_ms, &sticker, &path);
     }
     any
+}
+
+/// The picture of `sticker` as [`look`] wants it.
+pub(crate) fn find_file(sticker: &Sticker) -> Option<(String, u64)> {
+    let path = crate::signal::parse::helpers::sticker_local_path(sticker)?;
+    let size = std::fs::metadata(&path).ok()?.len();
+    Some((path, size))
 }
 
 fn show(app: &mut App, conv_id: &str, timestamp_ms: i64, sticker: &Sticker, path: &str) {
@@ -75,6 +89,8 @@ fn show(app: &mut App, conv_id: &str, timestamp_ms: i64, sticker: &Sticker, path
     row.image_path = Some(path.to_string());
     row.is_attachment = true;
     let (author, body) = (RowAuthor::of_row(row), row.body.clone());
+    // As many messages as before, but one with a picture to draw.
+    app.image.scan_signature = None;
     app.db_warn_visible(
         app.db.set_file_body(conv_id, timestamp_ms, &author, &body),
         "set_file_body",

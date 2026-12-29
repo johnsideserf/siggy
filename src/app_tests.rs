@@ -10507,13 +10507,18 @@ fn a_sticker_shows_once_its_pack_is_there() {
     let start = Instant::now();
     let at = |secs| start + Duration::from_secs(secs);
     assert!(!stickers::look(&mut app, at(2), |_| None));
-    let only_fish_missing =
-        |s: &crate::signal::types::Sticker| (*s != sticker("🐟")).then(|| "/tmp/ab/1".to_string());
-    assert!(
-        !stickers::look(&mut app, at(2), only_fish_missing),
-        "once a second"
-    );
-    assert!(stickers::look(&mut app, at(4), only_fish_missing));
+    // All but the fish are there, and still growing at first.
+    let find = |size: u64| {
+        move |s: &crate::signal::types::Sticker| {
+            let is_fish = s.emoji.as_deref() == Some("🐟");
+            (!is_fish).then(|| ("/tmp/ab/1".to_string(), size))
+        }
+    };
+    for (secs, size) in [(4, 0), (6, 10), (8, 20)] {
+        assert!(!stickers::look(&mut app, at(secs), find(size)), "{secs}");
+    }
+    assert!(!stickers::look(&mut app, at(8), find(20)), "once a second");
+    assert!(stickers::look(&mut app, at(10), find(20)));
     let shown = |app: &App, ts| msg_852(app, GROUP_866, ts).body.clone();
     assert_eq!(shown(&app, 1000), "[image: sticker 🎉](file:///tmp/ab/1)");
     assert_eq!(

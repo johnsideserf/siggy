@@ -8,6 +8,7 @@ from records import (
     ALICE,
     BOB,
     CAROL,
+    CLUB,
     ME,
     STRANGER,
     attachment,
@@ -595,9 +596,9 @@ def early_reaction_and_unread_count(t):
     score = attachment("fictional-id.txt", "text/plain", "score.txt", 10)
     t.receive(message(BOB, t.timestamp(), None, CLUB, **reaction("🎉", ALICE, sent)))
     t.receive(message(ALICE, sent, "we won", CLUB, **score))
-    t.sees_line("Climbing Club", "(1)")
+    t.sees_line("Climbing Club", "(1")  # the sidebar cuts it off here
     t.restart()
-    t.sees_line("Climbing Club", "(1)")
+    t.sees_line("Climbing Club", "(1")  # the sidebar cuts it off here
 
 
 def _picture_rows(t):
