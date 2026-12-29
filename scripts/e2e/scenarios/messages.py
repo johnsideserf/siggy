@@ -152,10 +152,10 @@ def messages_siggy_can_only_name(t):
     t.account(strangers=[STRANGER])
     t.start()
     t.receive(message(STRANGER, t.timestamp(), isProfileKeyUpdate=True))
-    t.receive(message(ALICE, t.timestamp(), **shared_contact("Ada", "+120****0177")))
+    t.receive(message(ALICE, t.timestamp(), **shared_contact("Ada", "+12025550177")))
     t.receive(message(ALICE, t.timestamp(), **payment("for lunch")))
-    t.receive(phone_sent(ALICE, t.timestamp(), **shared_contact("Bea", "+120****0178")))
-    bodies = ["[Contact: Ada, +120****0177]", "[Payment: for lunch]", "[Contact: Bea, +120****0178]"]
+    t.receive(phone_sent(ALICE, t.timestamp(), **shared_contact("Bea", "+12025550178")))
+    bodies = ["[Contact: Ada, +12025550177]", "[Payment: for lunch]", "[Contact: Bea, +12025550178]"]
     t.stored([(body,) for body in bodies], "SELECT body FROM messages ORDER BY timestamp_ms")
     t.stored([(ALICE.number,)], "SELECT id FROM conversations WHERE NOT is_group")
     t.open_chat(ALICE)

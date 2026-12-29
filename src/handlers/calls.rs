@@ -126,7 +126,7 @@ mod tests {
     fn a_call_shows_how_it_ended(#[case] end: Option<CallStep>, #[case] expected: &str) {
         let config = crate::test_support::test_tempdir().join("config.toml");
         let db = Database::open_in_memory().unwrap();
-        let mut app = App::new("+100****0000".to_string(), db, &config);
+        let mut app = App::new("+10000000000".to_string(), db, &config);
         let start = Instant::now();
         for _ in 0..2 {
             ring(&mut app, "7", CallStep::Offer { is_video: true }, 1000);

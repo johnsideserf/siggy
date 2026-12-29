@@ -1637,7 +1637,7 @@ mod wire_tests {
     /// `trust` and `sendReceipt` take one person, so not a list (#920).
     #[test]
     fn trust_wire_shape() {
-        let params = build_trust_params("+155****0000", "u-1", "12345");
+        let params = build_trust_params("+15550000000", "u-1", "12345");
         assert_eq!(params["recipient"], json!("u-1"));
         assert_eq!(params["verifiedSafetyNumber"], json!("12345"));
     }
