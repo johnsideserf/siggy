@@ -165,6 +165,7 @@ pub fn parse_rpc_result(
                         name,
                         uuid,
                         username,
+                        expiration_timer: obj.get("messageExpirationTime").and_then(|v| v.as_i64()),
                     })
                 })
                 .collect();

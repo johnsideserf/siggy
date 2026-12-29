@@ -657,6 +657,15 @@ impl crate::signal::types::Reaction {
     }
 }
 
+/// The disappearing-message timer of a 1:1 chat.
+#[derive(Debug, Clone, Copy)]
+pub struct DirectTimer {
+    pub seconds: i64,
+    /// Seen in a message or set here since siggy started, and not only in
+    /// the contact list. The list may have been read before that change.
+    pub is_live: bool,
+}
+
 /// A conversation (1:1 or group)
 #[derive(Debug, Clone)]
 pub struct Conversation {
@@ -758,6 +767,9 @@ pub struct ConversationStore {
     pub conversation_order: Vec<String>,
     /// Contact/group name lookup (number/id → display name).
     pub contact_names: HashMap<String, String>,
+    /// The disappearing-message timers of 1:1 chats, whether there is a chat
+    /// here yet or not (id → timer, #929).
+    pub direct_timers: HashMap<String, DirectTimer>,
     /// Signal profile names of non-contacts (id → name; U16 PR D): the
     /// native `ProfileNames` event, and on both engines the sender names
     /// envelopes carry (#887). A display fallback after `contact_names`,
@@ -795,6 +807,7 @@ impl ConversationStore {
             conversations: HashMap::new(),
             conversation_order: Vec::new(),
             contact_names: HashMap::new(),
+            direct_timers: HashMap::new(),
             profile_names: HashMap::new(),
             uuid_to_name: HashMap::new(),
             number_to_uuid: HashMap::new(),
@@ -822,6 +835,14 @@ impl ConversationStore {
                 db.upsert_conversation(id, name, is_group),
                 "upsert_conversation",
             );
+            let timer = self.direct_timers.get(id).filter(|_| !is_group);
+            let expiration_timer = timer.map_or(0, |timer| timer.seconds);
+            if expiration_timer > 0 {
+                db_warn(
+                    db.update_expiration_timer(id, expiration_timer),
+                    "update_expiration_timer",
+                );
+            }
             self.conversations.insert(
                 id.to_string(),
                 Conversation {
@@ -830,7 +851,7 @@ impl ConversationStore {
                     messages: Vec::new(),
                     unread: 0,
                     is_group,
-                    expiration_timer: 0,
+                    expiration_timer,
                     accepted: true,
                     archived: false,
                 },
@@ -884,6 +905,9 @@ impl ConversationStore {
         }
 
         // Lookups that referenced the retired key follow the conversation.
+        if let Some(timer) = self.direct_timers.remove(from) {
+            self.direct_timers.entry(to.to_string()).or_insert(timer);
+        }
         if let Some(display) = self.contact_names.remove(from) {
             self.contact_names.entry(to.to_string()).or_insert(display);
         }

@@ -774,6 +774,9 @@ pub struct Contact {
     pub uuid: Option<String>,
     /// Signal username with discriminator (e.g. `alice.42`), without `@` (#612).
     pub username: Option<String>,
+    /// The chat's disappearing-message timer in seconds, 0 when off. `None`
+    /// if the list doesn't say.
+    pub expiration_timer: Option<i64>,
 }
 
 impl Contact {

@@ -28,12 +28,14 @@ fn contact_list_does_not_create_conversations(mut app: App) {
             name: Some("Alice".to_string()),
             uuid: None,
             username: None,
+            expiration_timer: None,
         },
         Contact {
             number: Some("+2".to_string()),
             name: Some("Bob".to_string()),
             uuid: None,
             username: None,
+            expiration_timer: None,
         },
     ]));
 
@@ -201,6 +203,7 @@ fn contact_name_updates_existing_conversation(mut app: App) {
         name: Some("Alice".to_string()),
         uuid: None,
         username: None,
+        expiration_timer: None,
     }]));
 
     assert_eq!(app.store.conversations["+15551234567"].name, "Alice");
@@ -225,6 +228,7 @@ fn contact_without_name_does_not_overwrite_existing_name(mut app: App) {
         name: None,
         uuid: None,
         username: None,
+        expiration_timer: None,
     }]));
 
     assert_eq!(app.store.conversations["+1"].name, "Alice");
@@ -240,6 +244,7 @@ fn message_uses_contact_name_lookup(mut app: App) {
         name: Some("Alice".to_string()),
         uuid: None,
         username: None,
+        expiration_timer: None,
     }]));
     assert!(app.store.conversations.is_empty());
 
@@ -295,6 +300,7 @@ fn no_duplicate_on_repeated_messages(mut app: App) {
         name: Some("Alice".to_string()),
         uuid: None,
         username: None,
+        expiration_timer: None,
     }]));
 
     for _ in 0..3 {
@@ -2753,12 +2759,14 @@ fn reaction_targets_sender_id_when_two_contacts_share_a_name(mut app: App) {
             name: Some("Alice".to_string()),
             uuid: None,
             username: None,
+            expiration_timer: None,
         },
         Contact {
             number: Some("+15550000002".to_string()),
             name: Some("Alice".to_string()),
             uuid: None,
             username: None,
+            expiration_timer: None,
         },
     ]));
     receive_group_msg(&mut app, "+15550000001", Some("Alice"), 1_000);
@@ -3045,12 +3053,14 @@ fn two_contacts(app: &mut App, second_name: &str) {
             name: Some("Alice".to_string()),
             uuid: None,
             username: None,
+            expiration_timer: None,
         },
         Contact {
             number: Some("+15550000002".to_string()),
             name: Some(second_name.to_string()),
             uuid: None,
             username: None,
+            expiration_timer: None,
         },
     ]));
 }
@@ -3593,12 +3603,14 @@ fn contact_list_resolves_reactions_and_quotes(mut app: App) {
             name: Some("Alice".to_string()),
             uuid: None,
             username: None,
+            expiration_timer: None,
         },
         Contact {
             number: Some("+2".to_string()),
             name: Some("Bob".to_string()),
             uuid: None,
             username: None,
+            expiration_timer: None,
         },
     ]));
 
@@ -3698,6 +3710,7 @@ fn mention_reresolves_when_contact_arrives_after_message(mut app: App) {
         name: Some("Bob".to_string()),
         uuid: Some("bbbbbbbb-2222-2222-2222-222222222222".to_string()),
         username: None,
+        expiration_timer: None,
     }]));
 
     // Mention should now resolve to the real name.
@@ -3971,6 +3984,7 @@ fn contact_list_builds_uuid_maps(mut app: App) {
         name: Some("Alice".to_string()),
         uuid: Some("uuid-alice".to_string()),
         username: None,
+        expiration_timer: None,
     }]));
 
     assert_eq!(app.store.uuid_to_name.get("uuid-alice").unwrap(), "Alice");
@@ -3985,6 +3999,7 @@ fn contact_list_builds_username_maps(mut app: App) {
             name: Some("Alice".to_string()),
             uuid: Some("uuid-alice".to_string()),
             username: Some("alice.42".to_string()),
+            expiration_timer: None,
         },
         // Username-only contact: no phone number, keyed by uuid (#612)
         Contact {
@@ -3992,6 +4007,7 @@ fn contact_list_builds_username_maps(mut app: App) {
             name: Some("Carol".to_string()),
             uuid: Some("uuid-carol".to_string()),
             username: Some("carol.99".to_string()),
+            expiration_timer: None,
         },
     ]));
 
@@ -4015,6 +4031,7 @@ fn contact_list_username_only_without_profile_name_displays_handle(mut app: App)
         name: None,
         uuid: Some("uuid-dave".to_string()),
         username: Some("dave.7".to_string()),
+        expiration_timer: None,
     }]));
 
     // No profile name → the @handle is the identity we can show (#612)
@@ -4153,6 +4170,7 @@ fn join_known_username_opens_conversation(mut app: App) {
         name: Some("Carol".to_string()),
         uuid: Some("uuid-carol".to_string()),
         username: Some("carol.99".to_string()),
+        expiration_timer: None,
     }]));
 
     app.join_conversation("@carol.99");
@@ -4241,6 +4259,7 @@ fn user_status_reuses_phone_keyed_identity(mut app: App) {
         name: Some("Alice".to_string()),
         uuid: Some("uuid-alice".to_string()),
         username: None,
+        expiration_timer: None,
     }]));
     app.join_conversation("@alice.42");
     assert!(app.pending.username_resolve.is_some());
@@ -4264,6 +4283,7 @@ fn contact_list_does_not_downgrade_learned_name(mut app: App) {
         name: Some("Carol".to_string()),
         uuid: Some("uuid-carol".to_string()),
         username: Some("carol.99".to_string()),
+        expiration_timer: None,
     }]));
     // Second sync without a profile name (e.g. profile fetch failed)
     app.handle_signal_event(SignalEvent::ContactList(vec![Contact {
@@ -4271,6 +4291,7 @@ fn contact_list_does_not_downgrade_learned_name(mut app: App) {
         name: None,
         uuid: Some("uuid-carol".to_string()),
         username: Some("carol.99".to_string()),
+        expiration_timer: None,
     }]));
 
     assert_eq!(app.store.contact_names.get("uuid-carol").unwrap(), "Carol");
@@ -4298,6 +4319,7 @@ fn contact_row_has_conversation_resolves_handles(mut app: App) {
         name: Some("Carol".to_string()),
         uuid: Some("uuid-carol".to_string()),
         username: Some("carol.99".to_string()),
+        expiration_timer: None,
     }]));
     app.store
         .get_or_create_conversation("uuid-carol", "Carol", false, &app.db);
@@ -4315,6 +4337,7 @@ fn join_autocomplete_includes_username_only_contacts(mut app: App) {
         name: Some("Carol".to_string()),
         uuid: Some("uuid-carol".to_string()),
         username: Some("carol.99".to_string()),
+        expiration_timer: None,
     }]));
     app.input.buffer = "/join car".to_string();
     app.update_autocomplete();
@@ -4352,6 +4375,7 @@ fn join_known_contact_key_creates_conversation(mut app: App) {
         name: Some("Carol".to_string()),
         uuid: Some("uuid-carol".to_string()),
         username: Some("carol.99".to_string()),
+        expiration_timer: None,
     }]));
 
     app.join_conversation("uuid-carol");
@@ -4371,12 +4395,14 @@ fn contacts_filter_shows_handle_for_username_only_contact(mut app: App) {
             name: Some("Alice".to_string()),
             uuid: Some("uuid-alice".to_string()),
             username: Some("alice.42".to_string()),
+            expiration_timer: None,
         },
         Contact {
             number: None,
             name: Some("Carol".to_string()),
             uuid: Some("uuid-carol".to_string()),
             username: Some("carol.99".to_string()),
+            expiration_timer: None,
         },
     ]));
 
@@ -4403,6 +4429,7 @@ fn display_title_appends_username_when_enabled(mut app: App) {
         name: Some("Alice".to_string()),
         uuid: Some("uuid-alice".to_string()),
         username: Some("alice.42".to_string()),
+        expiration_timer: None,
     }]));
     app.store
         .get_or_create_conversation("+1", "Alice", false, &app.db);
@@ -4423,6 +4450,7 @@ fn display_title_skips_username_when_name_is_the_handle(mut app: App) {
         name: None,
         uuid: Some("uuid-dave".to_string()),
         username: Some("dave.7".to_string()),
+        expiration_timer: None,
     }]));
     app.join_conversation("@dave.7");
 
@@ -5664,6 +5692,7 @@ fn triggers_catch_up_with_the_contact_list(
         uuid: None,
         name: Some("Alice".to_string()),
         username: None,
+        expiration_timer: None,
     }]);
     app.handle_signal_event(list.clone());
     app.handle_signal_event(list);
@@ -5974,6 +6003,7 @@ fn contact_sync_auto_accepts_matching_conversations(mut app: App) {
         name: Some("Alice".to_string()),
         uuid: None,
         username: None,
+        expiration_timer: None,
     }]));
     assert!(app.store.conversations["+1"].accepted);
 }
@@ -8383,12 +8413,14 @@ fn seed_same_name_group(app: &mut App, ts: i64) {
             name: Some("Alice".to_string()),
             uuid: None,
             username: None,
+            expiration_timer: None,
         },
         Contact {
             number: Some(IMPOSTOR_862.to_string()),
             name: Some("Alice".to_string()),
             uuid: None,
             username: None,
+            expiration_timer: None,
         },
     ]));
     let mut m = make_msg_with_ts(AUTHOR_862, Some("original"), Some(GROUP_862), false, ts);
@@ -8498,6 +8530,7 @@ fn author_keyed_by_uuid_then_number_may_mutate_after_rekey(mut app: App) {
         name: Some("Alice".to_string()),
         uuid: Some(AUTHOR_UUID_862.to_string()),
         username: None,
+        expiration_timer: None,
     }]));
     assert_eq!(msg_862(&app, AUTHOR_862, ts).sender_id, AUTHOR_UUID_862);
 
@@ -8521,6 +8554,7 @@ fn author_keyed_by_number_then_uuid_may_mutate(mut app: App) {
         name: Some("Alice".to_string()),
         uuid: Some(AUTHOR_UUID_862.to_string()),
         username: None,
+        expiration_timer: None,
     }]));
     let mut m = make_msg_with_ts(AUTHOR_862, Some("original"), Some(GROUP_862), false, ts);
     m.source_name = Some("Alice".to_string());
@@ -8545,6 +8579,7 @@ fn uuid_of_another_contact_may_not_mutate(mut app: App) {
         name: Some("Alice".to_string()),
         uuid: Some(impostor_uuid.to_string()),
         username: None,
+        expiration_timer: None,
     }]));
 
     edit_862(&mut app, GROUP_862, impostor_uuid, ts, "forged");
@@ -9563,6 +9598,7 @@ fn styled_incoming_with_mention_survives_reload() {
         name: Some("Bob".to_string()),
         uuid: Some("uuid-bob".to_string()),
         username: None,
+        expiration_timer: None,
     }]));
     let after = msg_852(&fresh, "+1", ts);
     assert_eq!(after.body, "@Bob is bold");
@@ -9783,6 +9819,7 @@ fn resolve_bob_852(app: &mut App, uuid: &str) {
         name: Some("Bob".to_string()),
         uuid: Some(uuid.to_string()),
         username: None,
+        expiration_timer: None,
     }]));
 }
 
@@ -9863,12 +9900,14 @@ fn styles_between_two_resolved_mentions_follow_their_segments_after_reload() {
             name: Some("Ann and Al".to_string()),
             uuid: Some(uuid_a.to_string()),
             username: None,
+            expiration_timer: None,
         },
         Contact {
             number: Some("+2".to_string()),
             name: Some("Bob Jones".to_string()),
             uuid: Some(BOB_UUID_852.to_string()),
             username: None,
+            expiration_timer: None,
         },
     ]));
     let after = msg_852(&fresh, "+1", ts);
@@ -9936,6 +9975,7 @@ fn name_carol_866(app: &mut App, name: &str) {
         name: Some(name.to_string()),
         uuid: Some(CAROL_UUID_866.to_string()),
         username: None,
+        expiration_timer: None,
     }]));
 }
 
@@ -10577,6 +10617,7 @@ fn race_contact() -> Contact {
         name: Some("Ada".to_string()),
         uuid: Some(RACE_UUID.to_string()),
         username: None,
+        expiration_timer: None,
     }
 }
 
@@ -12541,6 +12582,7 @@ fn contact_list_867(app: &mut App, number: &str, uuid: &str, name: &str) {
         name: Some(name.to_string()),
         uuid: Some(uuid.to_string()),
         username: None,
+        expiration_timer: None,
     }]));
 }
 
@@ -12892,12 +12934,14 @@ fn mention_highlights_set_by_a_contact_list_that_changes_nothing() {
             name: Some("A x @B".to_string()),
             uuid: Some(uuid_x.to_string()),
             username: None,
+            expiration_timer: None,
         },
         Contact {
             number: Some("+2".to_string()),
             name: Some("C".to_string()),
             uuid: Some(BOB_UUID_852.to_string()),
             username: None,
+            expiration_timer: None,
         },
     ]));
     let after = msg_852(&fresh, "+1", ts);
@@ -14303,6 +14347,7 @@ fn a_profile_named_request_stays_a_request_across_a_restart() {
         name: Some("Ada".to_string()),
         uuid: Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_string()),
         username: None,
+        expiration_timer: None,
     }]));
     fresh.handle_signal_event(profile_names_d(&[(STRANGER_D, "Bob")]));
 
@@ -14367,6 +14412,7 @@ fn a_contact_name_beats_a_profile_name(mut app: App, #[case] contacts_first: boo
         name: Some("Robert".to_string()),
         uuid: Some(STRANGER_D.to_string()),
         username: None,
+        expiration_timer: None,
     }]);
     if contacts_first {
         app.handle_signal_event(contacts);
@@ -14747,6 +14793,7 @@ fn delete_for_me_by_uuid_matches_rows_keyed_by_number(mut app: App) {
         name: Some("Alice".to_string()),
         uuid: Some(uuid.to_string()),
         username: None,
+        expiration_timer: None,
     }]));
     let ts = 1_700_000_000_600;
     receive_866(&mut app, ALICE_866, None, ts, Some("hi"), None, vec![]);
@@ -14908,6 +14955,7 @@ fn a_contacts_first_message_is_accepted_once_the_contact_list_lands(mut app: App
         name: Some("Mal (work)".to_string()),
         uuid: None,
         username: None,
+        expiration_timer: None,
     }]));
 
     let conv = &app.store.conversations[STRANGER_887];
@@ -14926,6 +14974,7 @@ fn a_known_contact_is_accepted_whatever_the_envelope_says(mut app: App) {
         name: Some("Mal (work)".to_string()),
         uuid: None,
         username: None,
+        expiration_timer: None,
     }]));
     stranger_says_887(&mut app, 1_000);
     let conv = &app.store.conversations[STRANGER_887];
@@ -14954,6 +15003,7 @@ fn a_conversation_accepted_before_887_stays_accepted() {
         name: Some("Ada".to_string()),
         uuid: None,
         username: None,
+        expiration_timer: None,
     }]));
     fresh.handle_signal_event(named_event_887("typing"));
     stranger_says_887(&mut fresh, 1_000);
@@ -15054,6 +15104,7 @@ fn only_a_new_request_wants_a_contact_refresh(mut app: App, #[case] kind: &str) 
                 name: Some("Mal".to_string()),
                 uuid: None,
                 username: None,
+                expiration_timer: None,
             }]));
             stranger_says_887(&mut app, 1_000);
         }
@@ -15126,6 +15177,7 @@ fn alice_is_a_contact_887(app: &mut App) {
         name: Some("Alice Cell".to_string()),
         uuid: None,
         username: None,
+        expiration_timer: None,
     }]));
 }
 
@@ -15386,6 +15438,7 @@ fn stranger_is_a_contact_892(app: &mut App) {
         name: Some("Mal (work)".to_string()),
         uuid: None,
         username: None,
+        expiration_timer: None,
     }]));
 }
 
@@ -16007,6 +16060,7 @@ fn a_read_sync_applies_once_the_contact_list_pairs_the_ids() {
         name: Some("Alice".to_string()),
         uuid: Some(ALICE_UUID_914.to_string()),
         username: None,
+        expiration_timer: None,
     }]));
     assert_unread_914(&app, &db_path, &[(G1_914, 0)]);
 }
@@ -17599,6 +17653,7 @@ fn race_contact_944() -> Contact {
         name: Some("Alice".to_string()),
         uuid: Some(NUMBERED_913.uuid.to_string()),
         username: None,
+        expiration_timer: None,
     }
 }
 
@@ -18435,6 +18490,77 @@ fn failed_edits_are_undone(mut app: App, #[case] answers: &[(usize, bool)], #[ca
 
 // --- A number that becomes known while something is on its way (#972) ---
 
+// --- Disappearing-message timers from the contact list (#929) ---
+
+fn contact_with_timer(seconds: Option<i64>) -> SignalEvent {
+    SignalEvent::ContactList(vec![Contact {
+        expiration_timer: seconds,
+        ..race_contact()
+    }])
+}
+
+fn timed_message(from: &str, ts: i64, seconds: i64) -> SignalEvent {
+    SignalEvent::MessageReceived(SignalMessage {
+        expires_in_seconds: seconds,
+        ..SignalMessage {
+            source: from.to_string(),
+            ..uuid_keyed_message(ts, "hi")
+        }
+    })
+}
+
+/// The list sets the timer of a chat that is open already, and of one that is
+/// opened later, also after a restart.
+#[rstest]
+#[case::known_chat(true, Some(3600), 3600)]
+#[case::later_chat(false, Some(3600), 3600)]
+#[case::switched_off(true, Some(0), 0)]
+#[case::the_list_does_not_say(true, None, 60)]
+fn the_contact_list_sets_the_timer(
+    #[case] exists: bool,
+    #[case] listed: Option<i64>,
+    #[case] expected: i64,
+) {
+    let (mut app, db_path) = app_with_file_db();
+    let open = |app: &mut App| {
+        app.store
+            .get_or_create_conversation(RACE_NUMBER, "Ada", false, &app.db);
+    };
+    if exists {
+        open(&mut app);
+        let conv = app.store.conversations.get_mut(RACE_NUMBER).unwrap();
+        conv.expiration_timer = 60;
+        app.db.update_expiration_timer(RACE_NUMBER, 60).unwrap();
+    }
+    app.handle_signal_event(contact_with_timer(listed));
+    open(&mut app);
+    assert_eq!(
+        app.store.conversations[RACE_NUMBER].expiration_timer,
+        expected
+    );
+    let stored = Database::open(&db_path)
+        .unwrap()
+        .load_conversations(1)
+        .unwrap();
+    assert_eq!(stored[0].expiration_timer, expected);
+}
+
+/// A list can be older than the newest message, so it doesn't undo what that
+/// said, also when it moves the chat to the person's number.
+#[rstest]
+#[case::by_number(RACE_NUMBER)]
+#[case::by_uuid(RACE_UUID)]
+fn the_contact_list_does_not_undo_a_newer_timer(mut app: App, #[case] from: &str) {
+    app.handle_signal_event(timed_message(from, 1_700_000_000_000, 60));
+    app.handle_signal_event(contact_with_timer(Some(3600)));
+    assert_eq!(app.store.conversations[RACE_NUMBER].expiration_timer, 60);
+    // Neither does it in a chat that was deleted and opened again.
+    app.store.conversations.remove(RACE_NUMBER);
+    app.store
+        .get_or_create_conversation(RACE_NUMBER, "Ada", false, &app.db);
+    assert_eq!(app.store.conversations[RACE_NUMBER].expiration_timer, 60);
+}
+
 /// A send and an edit still find their message once its chat is keyed by
 /// number.
 #[rstest]
@@ -18504,6 +18630,7 @@ fn a_failed_edit_is_undone_after_a_rename(mut app: App) {
             uuid: Some("u-bob".to_string()),
             name: Some(name.to_string()),
             username: None,
+            expiration_timer: None,
         }])
     };
     app.handle_signal_event(bob("Bob"));
