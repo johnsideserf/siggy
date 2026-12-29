@@ -7,7 +7,9 @@
 //! assemble the wire message. Edits (U15 PR 3) reuse the same builder for
 //! `EditMessage.data_message` ([`edit_message`]). Reactions and remote
 //! deletes build their own bodiless DataMessages ([`reaction_message`],
-//! [`delete_message`]); group sends of any kind add the group context with
+//! [`delete_message`]), and so do pins, votes and the ends of polls
+//! ([`action_message`]) and new polls ([`poll_message`], #999); group sends of
+//! any kind add the group context with
 //! [`with_group_context`]. U16 adds the non-DataMessage bodies: typing
 //! indicators ([`typing_message`]) and read receipts ([`read_receipt`];
 //! delivery receipts are presage's own since #777). presage persists
@@ -32,7 +34,7 @@ use presage::libsignal_service::protocol::Aci;
 use presage::libsignal_service::zkgroup::GroupMasterKeyBytes;
 
 use crate::debug_log;
-use crate::signal::types::{LinkPreview, StyleType};
+use crate::signal::types::{LinkPreview, SignalEvent, StyleType};
 
 /// A quoted reply target, as the composer names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,6 +260,283 @@ pub fn edit_message(target_sent_timestamp: u64, data_message: DataMessage) -> pr
     proto::EditMessage {
         target_sent_timestamp: Some(target_sent_timestamp),
         data_message: Some(data_message),
+    }
+}
+
+/// A pin, an unpin, a vote or the end of a poll (#999): each names a message
+/// that is already there, and shows here before it is sent. The authors are
+/// conversation keys (E.164 or ACI uuid). The constructors take what the app
+/// asks for and refuse what the wire has no place for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    Pin {
+        author: String,
+        target: u64,
+        /// `None` pins for good.
+        seconds: Option<u32>,
+    },
+    Unpin {
+        author: String,
+        target: u64,
+    },
+    Vote {
+        /// The poll's author, not the voter.
+        author: String,
+        target: u64,
+        options: Vec<u32>,
+        count: u32,
+    },
+    EndPoll {
+        target: u64,
+    },
+}
+
+impl Action {
+    /// `seconds` below 0 pins for good, as in signal-cli's `--pin-duration`.
+    pub fn pin(author: String, target: i64, seconds: i64) -> Result<Self, &'static str> {
+        let seconds = match seconds {
+            ..0 => None,
+            _ => Some(u32::try_from(seconds).map_err(|_| "invalid duration")?),
+        };
+        Ok(Self::Pin {
+            author,
+            target: action_target(target)?,
+            seconds,
+        })
+    }
+
+    pub fn unpin(author: String, target: i64) -> Result<Self, &'static str> {
+        Ok(Self::Unpin {
+            author,
+            target: action_target(target)?,
+        })
+    }
+
+    /// `options` are places in the poll's list, which has `option_count` of
+    /// them if siggy has the poll at hand. No options takes a vote back.
+    pub fn vote(
+        author: String,
+        target: i64,
+        options: &[i64],
+        count: i64,
+        option_count: Option<usize>,
+    ) -> Result<Self, &'static str> {
+        let place = |&option: &i64| {
+            u32::try_from(option)
+                .ok()
+                .filter(|&place| option_count.is_none_or(|n| (place as usize) < n))
+                .ok_or("the poll has no such option")
+        };
+        Ok(Self::Vote {
+            author,
+            target: action_target(target)?,
+            options: options.iter().map(place).collect::<Result<_, _>>()?,
+            count: u32::try_from(count).map_err(|_| "invalid vote count")?,
+        })
+    }
+
+    pub fn end_poll(target: i64) -> Result<Self, &'static str> {
+        Ok(Self::EndPoll {
+            target: action_target(target)?,
+        })
+    }
+
+    /// The conversation key that needs an ACI, if any.
+    pub fn author(&self) -> Option<&str> {
+        match self {
+            Self::Pin { author, .. } | Self::Unpin { author, .. } | Self::Vote { author, .. } => {
+                Some(author)
+            }
+            Self::EndPoll { .. } => None,
+        }
+    }
+
+    /// The event that the same action makes when another device of ours
+    /// (`account`) does it.
+    pub fn on_another_device(&self, conv_id: &str, account: &str) -> SignalEvent {
+        let conv_id = conv_id.to_string();
+        let us = account.to_string();
+        // Back from the i64 it was made of.
+        let signed = |target: u64| target as i64;
+        match self {
+            Self::Pin {
+                author,
+                target,
+                seconds,
+            } => SignalEvent::PinReceived {
+                conv_id,
+                sender: us,
+                sender_name: None,
+                target_author: author.clone(),
+                target_timestamp: signed(*target),
+                duration_seconds: seconds.map_or(-1, i64::from),
+            },
+            Self::Unpin { author, target } => SignalEvent::UnpinReceived {
+                conv_id,
+                sender: us,
+                sender_name: None,
+                target_author: author.clone(),
+                target_timestamp: signed(*target),
+            },
+            Self::Vote {
+                target,
+                options,
+                count,
+                ..
+            } => SignalEvent::PollVoteReceived {
+                conv_id,
+                target_timestamp: signed(*target),
+                voter: us,
+                voter_name: None,
+                option_indexes: options.iter().copied().map(i64::from).collect(),
+                vote_count: i64::from(*count),
+            },
+            Self::EndPoll { target } => SignalEvent::PollTerminated {
+                conv_id,
+                sender: us,
+                target_timestamp: signed(*target),
+            },
+        }
+    }
+}
+
+/// The timestamp that names the message something is done to. The receiving
+/// side drops one without it (`receive::target_timestamp`).
+fn action_target(timestamp: i64) -> Result<u64, &'static str> {
+    u64::try_from(timestamp)
+        .ok()
+        .filter(|&ts| ts > 0)
+        .ok_or("invalid target message")
+}
+
+/// What a client must know to show polls: `ProtocolVersion.POLLS` in the
+/// pinned SignalService.proto. Pins have no version there, so they set none.
+/// presage puts 0 on every 1:1 DataMessage (`Manager::send_message`), so only
+/// groups get this.
+const POLLS_VERSION: u32 = proto::data_message::ProtocolVersion::Polls as u32;
+
+/// The message that carries `action`, with the fields signal-cli fills
+/// (`ManagerImpl.sendPinMessage`, `sendUnpinMessage`, `sendPollVoteMessage`,
+/// `sendPollTerminateMessage`). `aci_for` maps a conversation key to an ACI;
+/// without one for the author there is no message. The author has only a
+/// binary field on the wire.
+pub fn action_message(
+    action: &Action,
+    aci_for: impl Fn(&str) -> Option<Uuid>,
+    timestamp_ms: u64,
+) -> Result<DataMessage, &'static str> {
+    use proto::data_message::pin_message::PinDuration;
+    use proto::data_message::{PinMessage, PollTerminate, PollVote, UnpinMessage};
+
+    let aci = |author: &str| {
+        aci_for(author)
+            .map(|aci| Some(aci.as_bytes().to_vec()))
+            .ok_or("no Signal identity for the message's author")
+    };
+    let mut message = DataMessage {
+        timestamp: Some(timestamp_ms),
+        ..Default::default()
+    };
+    match action {
+        Action::Pin {
+            author,
+            target,
+            seconds,
+        } => {
+            message.pin_message = Some(PinMessage {
+                target_author_aci_binary: aci(author)?,
+                target_sent_timestamp: Some(*target),
+                pin_duration: Some(match seconds {
+                    Some(seconds) => PinDuration::PinDurationSeconds(*seconds),
+                    None => PinDuration::PinDurationForever(true),
+                }),
+            });
+        }
+        Action::Unpin { author, target } => {
+            message.unpin_message = Some(UnpinMessage {
+                target_author_aci_binary: aci(author)?,
+                target_sent_timestamp: Some(*target),
+            });
+        }
+        Action::Vote {
+            author,
+            target,
+            options,
+            count,
+        } => {
+            message.required_protocol_version = Some(POLLS_VERSION);
+            message.poll_vote = Some(PollVote {
+                target_author_aci_binary: aci(author)?,
+                target_sent_timestamp: Some(*target),
+                option_indexes: options.clone(),
+                vote_count: Some(*count),
+            });
+        }
+        Action::EndPoll { target } => {
+            message.required_protocol_version = Some(POLLS_VERSION);
+            message.poll_terminate = Some(PollTerminate {
+                target_sent_timestamp: Some(*target),
+            });
+        }
+    }
+    Ok(message)
+}
+
+/// A new poll, as `/poll` makes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Poll {
+    pub question: String,
+    pub options: Vec<String>,
+    pub allow_multiple: bool,
+}
+
+impl Poll {
+    /// signal-cli's limits, in its words (`SendPollCreateCommand`). Java
+    /// counts in UTF-16 units.
+    pub fn check(&self) -> Result<(), String> {
+        const MAX_QUESTION: usize = 200;
+        const MAX_OPTION: usize = 100;
+        const MAX_OPTIONS: usize = 10;
+        let length = |text: &str| text.encode_utf16().count();
+        if self.question.trim().is_empty() {
+            return Err("Poll question must not be empty".to_string());
+        }
+        if length(&self.question) > MAX_QUESTION {
+            return Err(format!(
+                "Poll question exceeds the maximum length of {MAX_QUESTION} characters"
+            ));
+        }
+        if self.options.len() < 2 {
+            return Err("Poll needs at least two options".to_string());
+        }
+        if self.options.len() > MAX_OPTIONS {
+            return Err(format!("Poll cannot have more than {MAX_OPTIONS} options"));
+        }
+        for option in &self.options {
+            if option.is_empty() {
+                return Err("Poll options must not be empty".to_string());
+            }
+            if length(option) > MAX_OPTION {
+                return Err(format!(
+                    "Poll option \"{option}\" exceeds the maximum length of {MAX_OPTION} characters"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A new poll of ours (`ManagerImpl.sendPollCreateMessage`). It has no body.
+pub fn poll_message(poll: Poll, timestamp_ms: u64) -> DataMessage {
+    DataMessage {
+        timestamp: Some(timestamp_ms),
+        required_protocol_version: Some(POLLS_VERSION),
+        poll_create: Some(proto::data_message::PollCreate {
+            question: Some(poll.question),
+            allow_multiple: Some(poll.allow_multiple),
+            options: poll.options,
+        }),
+        ..Default::default()
     }
 }
 
@@ -2027,5 +2306,123 @@ mod tests {
             vec![1],
         );
         assert!(receive_from(OWN_ACI, ContentBody::SynchronizeMessage(sync), TS).is_empty());
+    }
+
+    // --- #999: pins and polls ---
+
+    /// Protobuf fields one after another, a person being their 16 bytes.
+    fn wire(message: &DataMessage) -> Vec<u8> {
+        use presage::libsignal_service::prelude::ProtobufMessage as _;
+        message.encode_to_vec()
+    }
+
+    fn bytes(parts: &[&[u8]]) -> Vec<u8> {
+        parts.concat()
+    }
+
+    /// What `ManagerImpl.sendPinMessage` and its siblings hand to Signal's
+    /// library: author and timestamp of the message, the options and the
+    /// count of a vote, seconds or "forever" for a pin (anything below 0).
+    /// 300 is `AC 02`, a day of seconds `80 A3 05`.
+    #[test]
+    fn actions_are_these_bytes() {
+        let bob = uuid(BOB_ACI);
+        let bob = bob.as_bytes().as_slice();
+        let by_number = || BOB_NUMBER.to_string();
+        let cases = [
+            (
+                Action::pin(by_number(), 300, 86_400),
+                bytes(&[
+                    &[0x38, 1, 0xDA, 1, 25, 0x0A, 16],
+                    bob,
+                    &[0x10, 0xAC, 2, 0x18, 0x80, 0xA3, 5],
+                ]),
+            ),
+            (
+                Action::pin(BOB_ACI.to_string(), 300, -1),
+                bytes(&[
+                    &[0x38, 1, 0xDA, 1, 23, 0x0A, 16],
+                    bob,
+                    &[0x10, 0xAC, 2, 0x20, 1],
+                ]),
+            ),
+            (
+                Action::pin(by_number(), 300, 0),
+                bytes(&[
+                    &[0x38, 1, 0xDA, 1, 23, 0x0A, 16],
+                    bob,
+                    &[0x10, 0xAC, 2, 0x18, 0],
+                ]),
+            ),
+            (
+                Action::unpin(by_number(), 300),
+                bytes(&[&[0x38, 1, 0xE2, 1, 21, 0x0A, 16], bob, &[0x10, 0xAC, 2]]),
+            ),
+            (
+                Action::vote(by_number(), 300, &[0, 2], 3, Some(3)),
+                bytes(&[
+                    &[0x38, 1, 0x60, 8, 0xD2, 1, 27, 0x0A, 16],
+                    bob,
+                    &[0x10, 0xAC, 2, 0x18, 0, 0x18, 2, 0x20, 3],
+                ]),
+            ),
+            (
+                Action::end_poll(300),
+                bytes(&[&[0x38, 1, 0x60, 8, 0xCA, 1, 3, 0x08, 0xAC, 2]]),
+            ),
+        ];
+        for (action, expected) in cases {
+            let action = action.unwrap();
+            let message = action_message(&action, aci_for, 1).unwrap();
+            assert_eq!(wire(&message), expected, "{action:?}");
+        }
+    }
+
+    /// As `ManagerImpl.sendPollCreateMessage`: no body.
+    #[test]
+    fn a_poll_is_these_bytes() {
+        for allow_multiple in [true, false] {
+            let poll = Poll {
+                question: "Q?".into(),
+                options: vec!["a".into(), "bc".into()],
+                allow_multiple,
+            };
+            let expected = bytes(&[
+                &[0x38, 1, 0x60, 8, 0xC2, 1, 13, 0x0A, 2],
+                b"Q?",
+                &[0x10, allow_multiple.into(), 0x1A, 1],
+                b"a",
+                &[0x1A, 2],
+                b"bc",
+            ]);
+            assert_eq!(wire(&poll_message(poll, 1)), expected);
+        }
+    }
+
+    #[test]
+    fn an_action_without_its_author_is_no_message() {
+        let unknown = || "+15559990404".to_string();
+        for action in [
+            Action::pin(unknown(), 300, -1),
+            Action::unpin(unknown(), 300),
+            Action::vote(unknown(), 300, &[0], 1, None),
+        ] {
+            let action = action.unwrap();
+            assert_eq!(action.author(), Some("+15559990404"));
+            assert!(action_message(&action, aci_for, 1).is_err(), "{action:?}");
+        }
+        assert_eq!(Action::end_poll(300).unwrap().author(), None);
+    }
+
+    /// An empty vote takes the vote back; signal-cli sends it too. Without
+    /// the poll at hand its options can't be checked.
+    #[test]
+    fn a_vote_is_for_options_the_poll_has() {
+        let vote = |options: &[i64], count| Action::vote("a".into(), 300, options, 1, count);
+        assert!(vote(&[], Some(2)).is_ok());
+        assert!(vote(&[1], Some(2)).is_ok());
+        assert!(vote(&[2], Some(2)).is_err());
+        assert!(vote(&[2], None).is_ok());
+        assert!(vote(&[-1], None).is_err());
     }
 }

@@ -9,8 +9,11 @@
 //! to groups and attachments, and U15 builds rich outgoing bodies in the
 //! pure [`outgoing`] layer. U16 adds typing, receipts, timers, message
 //! requests, and engine-side dropping of blocked traffic (blocks
-//! themselves stay on this device: [`Backend::supports_block_sync`]).
+//! themselves stay on this device: [`Backend::supports_block_sync`]). Pins
+//! and polls (#999) are sent as well as received.
 
+#[cfg(test)]
+mod action_tests;
 pub mod attachments;
 pub mod journal;
 pub mod linking;
@@ -24,14 +27,17 @@ pub mod send;
 pub mod store;
 pub mod supervisor;
 
+use anyhow::Context as _;
+
 use crate::app::{App, SendRequest};
 use crate::config::Config;
 use crate::debug_log;
 use crate::domain::Undo;
 use crate::handlers::{self, undo};
-use crate::signal::types::{LinkState, SignalEvent};
+use crate::signal::types::{LinkState, SendFailure, SendToken, SignalEvent};
 
 use super::Backend;
+use outgoing::Action;
 use supervisor::{EngineStatus, ReceiveEngine};
 
 /// User-facing engine name (flow gap G7).
@@ -65,6 +71,57 @@ impl NativeBackend {
         let ts = now.max(self.last_wire_ts + 1);
         self.last_wire_ts = ts;
         ts
+    }
+
+    /// Hand the engine a command that it answers by its token.
+    fn queue(
+        &mut self,
+        command: impl FnOnce(SendToken, u64) -> send::SendCommand,
+    ) -> anyhow::Result<SendToken> {
+        let wire_ts = self.next_wire_ts();
+        let engine = self.engine.as_ref().context("not connected")?;
+        let token = SendToken::new(wire_ts.to_string());
+        let command = command(token.clone(), wire_ts as u64);
+        let sent = engine.commands.send(command);
+        sent.map_err(|_| anyhow::anyhow!("native engine stopped"))?;
+        Ok(token)
+    }
+
+    /// Send a pin, an unpin, a vote or the end of a poll (#999). The app
+    /// shows it already. As with signal-cli the engine answers every one, and
+    /// `undo` waits for that; what can't go out has failed right away.
+    fn dispatch_action(
+        &mut self,
+        app: &mut App,
+        undo: Option<Undo>,
+        conv_id: &str,
+        is_group: bool,
+        action: Result<Action, &'static str>,
+    ) {
+        let sent = action.map_err(anyhow::Error::msg).and_then(|action| {
+            let again = action.on_another_device(conv_id, &app.account);
+            self.queue(|token, timestamp_ms| {
+                let kind = match &action {
+                    Action::Pin { .. } => "pin",
+                    Action::Unpin { .. } => "unpin",
+                    Action::Vote { .. } => "vote",
+                    Action::EndPoll { .. } => "poll end",
+                };
+                debug_log::logf(format_args!(
+                    "native action {timestamp_ms}: {kind} conv={} group={is_group}",
+                    debug_log::mask_phone(conv_id)
+                ));
+                send::SendCommand::Action(send::OutgoingAction {
+                    token,
+                    conv_id: conv_id.to_string(),
+                    is_group,
+                    action,
+                    again: Box::new(again),
+                    timestamp_ms,
+                })
+            })
+        });
+        undo::settle(app, sent, undo);
     }
 
     /// Publish the app's blocked set to the engine's receive filter (U16
@@ -180,6 +237,22 @@ fn apply_status(app: &mut App, status: &EngineStatus) {
     }
 }
 
+/// The engine is gone, so nothing that is on its way gets an answer any more:
+/// no message may stay in Sending, and no change that perhaps never went out
+/// may stay on screen.
+fn fail_unanswered(app: &mut App) {
+    const STOPPED: &str = "the native engine stopped";
+    let tokens: Vec<SendToken> = app.pending.sends.keys().cloned().collect();
+    for token in tokens {
+        let why = SendFailure {
+            error: Some(STOPPED.to_string()),
+            ..Default::default()
+        };
+        app.handle_signal_event(SignalEvent::SendFailed { token, why });
+    }
+    undo::fail_all(app, STOPPED);
+}
+
 /// A request can't go out: undo what it changed here, and say why.
 fn not_sent(app: &mut App, undo: Option<Undo>, status: String) {
     if let Some(undo) = undo {
@@ -222,12 +295,15 @@ impl Backend for NativeBackend {
     /// (group timers are gated app-side), message-request responses as a
     /// reported fire-and-forget sync to our own devices. Block and unblock
     /// send nothing (they stay on this device, app copy says so) and only
-    /// update the engine's receive filter. Everything else (pins, polls,
-    /// identities, profile, group admin) states its unit honestly instead
-    /// of silently dropping the request (KTD-10 spirit).
+    /// update the engine's receive filter. #999: a new poll is a tracked
+    /// send, and pins, unpins, votes and poll ends are undone if the engine
+    /// says that they failed ([`NativeBackend::dispatch_action`]).
+    /// Everything else (identities, profile, group admin) says that it isn't
+    /// implemented instead of silently dropping the request (KTD-10 spirit).
     async fn dispatch(&mut self, app: &mut App, req: SendRequest) {
-        // The engine reports no outcome that could be waited for: a change
-        // is applied once it is queued, and undone if it can't be (#916).
+        // For the kinds before #999 the engine reports no outcome that could
+        // be waited for: a change is applied once it is queued, and undone if
+        // it can't be (#916).
         let undo = undo::of(app, &req);
         match req {
             SendRequest::Message {
@@ -627,6 +703,100 @@ impl Backend for NativeBackend {
                     app.status_message = "Username lookup failed: not connected".to_string();
                 }
             },
+            SendRequest::Pin {
+                recipient,
+                is_group,
+                target_author,
+                target_timestamp,
+                pin_duration,
+            } => {
+                let action = Action::pin(target_author, target_timestamp, pin_duration);
+                self.dispatch_action(app, undo, &recipient, is_group, action);
+            }
+            SendRequest::Unpin {
+                recipient,
+                is_group,
+                target_author,
+                target_timestamp,
+            } => {
+                let action = Action::unpin(target_author, target_timestamp);
+                self.dispatch_action(app, undo, &recipient, is_group, action);
+            }
+            SendRequest::PollVote {
+                recipient,
+                is_group,
+                poll_author,
+                poll_timestamp,
+                option_indexes,
+                vote_count,
+                undo: _,
+            } => {
+                let conv = app.store.conversations.get_mut(&recipient);
+                let options = conv
+                    .and_then(|conv| conv.poll_at_mut(poll_timestamp)?.poll_data.as_ref())
+                    .map(|poll| poll.options.len());
+                let action = Action::vote(
+                    poll_author,
+                    poll_timestamp,
+                    &option_indexes,
+                    vote_count,
+                    options,
+                );
+                self.dispatch_action(app, undo, &recipient, is_group, action);
+            }
+            SendRequest::PollTerminate {
+                recipient,
+                is_group,
+                poll_timestamp,
+            } => {
+                let action = Action::end_poll(poll_timestamp);
+                self.dispatch_action(app, undo, &recipient, is_group, action);
+            }
+            SendRequest::PollCreate {
+                recipient,
+                is_group,
+                question,
+                options,
+                allow_multiple,
+                local_ts_ms,
+            } => {
+                let poll = outgoing::Poll {
+                    question,
+                    options,
+                    allow_multiple,
+                };
+                if let Err(e) = poll.check() {
+                    let why = SendFailure {
+                        error: Some(e),
+                        ..Default::default()
+                    };
+                    handlers::outcome::failed(app, &recipient, local_ts_ms, &why);
+                    return;
+                }
+                let sent = self.queue(|token, timestamp_ms| {
+                    debug_log::logf(format_args!(
+                        "native poll: to={} group={is_group} wire_ts={timestamp_ms} \
+                         local_ts={local_ts_ms}",
+                        debug_log::mask_phone(&recipient)
+                    ));
+                    send::SendCommand::PollCreate(send::OutgoingPoll {
+                        token,
+                        recipient: recipient.clone(),
+                        is_group,
+                        poll,
+                        timestamp_ms,
+                    })
+                });
+                match sent {
+                    Ok(token) => {
+                        app.pending.sends.insert(token, (recipient, local_ts_ms));
+                    }
+                    Err(e) => {
+                        app.status_message = format!("poll error: {e}");
+                        handlers::signal::mark_send_failed(app, &recipient, local_ts_ms);
+                    }
+                }
+            }
             other => {
                 let reason = format!(
                     "native engine: {} not implemented yet (#642)",
@@ -725,6 +895,7 @@ impl Backend for NativeBackend {
                         app.connection_error =
                             Some("native engine stopped unexpectedly".to_string());
                     }
+                    fail_unanswered(app);
                     break;
                 }
                 Err(_) => break,
@@ -1016,14 +1187,13 @@ mod tests {
         assert!(!backend.drain_events(&mut app));
     }
 
-    /// This engine can't send votes yet, so one must not stay on screen as
-    /// if it had been sent (#912).
+    /// A vote that didn't go out must not stay on screen as if it had (#912).
     #[tokio::test]
-    async fn a_vote_this_engine_cannot_send_is_undone() {
+    async fn a_vote_without_an_engine_is_undone() {
         use crate::signal::types::{PollData, PollOption};
         let dir = tempfile::tempdir().unwrap();
         let mut app = file_backed_app(dir.path());
-        let (_event_tx, _status_tx, _command_rx, mut backend) = engine_backend();
+        let mut backend = NativeBackend::new();
         let poll_data = PollData {
             question: "Lunch?".to_string(),
             options: vec![PollOption {
@@ -1048,7 +1218,10 @@ mod tests {
         assert!(app.db.load_poll_votes(&conv_id, ts).unwrap().is_empty());
         let conv = &app.store.conversations[&conv_id];
         assert!(conv.messages[0].poll_votes.is_empty());
-        assert!(app.status_message.contains("polls not implemented yet"));
+        assert_eq!(
+            app.status_message,
+            "Vote not sent, so it was undone: not connected"
+        );
     }
 
     /// This engine can't read or change the profile yet. It says so when the
@@ -1382,19 +1555,10 @@ mod tests {
         let mut app = file_backed_app(dir.path());
         let (_event_tx, _status_tx, _command_rx, mut backend) = engine_backend();
         backend
-            .dispatch(
-                &mut app,
-                SendRequest::Pin {
-                    recipient: "+15550001111".into(),
-                    is_group: false,
-                    target_author: "+15550001111".into(),
-                    target_timestamp: 1_700_000_000_000,
-                    pin_duration: 0,
-                },
-            )
+            .dispatch(&mut app, SendRequest::ListIdentities)
             .await;
         assert!(
-            app.status_message.contains("pins"),
+            app.status_message.contains("identity listing"),
             "capability copy names the operation: {}",
             app.status_message
         );
@@ -2150,7 +2314,7 @@ mod tests {
             ("accept", true, |app| {
                 app.handle_message_request_key(KeyCode::Char('a'))
             }),
-            ("pin", false, |app| {
+            ("pin", true, |app| {
                 app.execute_action_by_hint(ActionMenuHint::PinToggle);
                 app.handle_pin_duration_key(KeyCode::Enter)
             }),

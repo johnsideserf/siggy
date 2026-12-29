@@ -22,6 +22,9 @@
 //! 1:1 disappearing-timer change (fire-and-forget like reactions, failures
 //! reported) and stamps edits with the thread's stored timer, which
 //! presage leaves off EditMessages.
+//!
+//! Pins, unpins, votes and poll ends (#999) show before they are sent, so
+//! each is answered with one `RequestFinished`, which undoes it if it failed.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -40,9 +43,9 @@ use presage_store_sqlite::SqliteStore;
 use tokio::sync::mpsc;
 
 use crate::debug_log;
-use crate::signal::types::{SendToken, SignalEvent, UserStatus};
+use crate::signal::types::{SendFailure, SendToken, SignalEvent, UserStatus};
 
-use super::outgoing::{self, RichBody, WireRich};
+use super::outgoing::{self, Action, Poll, RichBody, WireRich};
 use super::supervisor::EngineEvent;
 
 /// KTD-4: native has no eventually-answering RPC peer; a hung websocket
@@ -88,6 +91,10 @@ pub enum SendCommand {
     Edit(OutgoingEdit),
     /// Remote delete ("delete for everyone") of an own message (U15).
     RemoteDelete(OutgoingDelete),
+    /// Pin, unpin, vote or end of a poll, 1:1 or group (#999).
+    Action(OutgoingAction),
+    /// New poll, 1:1 or group (#999).
+    PollCreate(OutgoingPoll),
     /// Typing START/STOP, 1:1 or group (U16). Sent one at a time through
     /// the typing queue so a STOP never overtakes its START.
     Typing(OutgoingTyping),
@@ -246,6 +253,36 @@ pub struct OutgoingReaction {
     pub timestamp_ms: u64,
 }
 
+/// One pin, unpin, vote or end of a poll (#999). It shows here already, and
+/// `token` names what undoes it (`PendingState::undos`), so every path must
+/// end in one `RequestFinished`.
+#[derive(Debug, Clone)]
+pub struct OutgoingAction {
+    pub token: SendToken,
+    /// Conversation key (E.164 or ACI uuid), or with `is_group` the base64
+    /// group id.
+    pub conv_id: String,
+    pub is_group: bool,
+    pub action: Action,
+    /// Does it again, for when it goes out after it was undone.
+    pub again: Box<SignalEvent>,
+    /// Wire timestamp, already uniqueness-adjusted by the adapter.
+    pub timestamp_ms: u64,
+}
+
+/// One new poll (#999), tracked by its token like a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingPoll {
+    pub token: SendToken,
+    /// Conversation key (E.164 or ACI uuid), or with `is_group` the base64
+    /// group id.
+    pub recipient: String,
+    pub is_group: bool,
+    pub poll: Poll,
+    /// Wire timestamp, already uniqueness-adjusted by the adapter.
+    pub timestamp_ms: u64,
+}
+
 /// How a conversation key converts back to a wire identity (the reverse of
 /// the KTD-6 selection rule). Pure so it unit-tests without a store.
 #[derive(Debug, PartialEq, Eq)]
@@ -338,6 +375,16 @@ pub(super) async fn run_send_loop(
                 let manager = manager.clone();
                 let event_tx = event_tx.clone();
                 tokio::task::spawn_local(send_delete(manager, delete, event_tx));
+            }
+            SendCommand::Action(action) => {
+                let manager = manager.clone();
+                let event_tx = event_tx.clone();
+                tokio::task::spawn_local(send_action(manager, action, event_tx));
+            }
+            SendCommand::PollCreate(poll) => {
+                let manager = manager.clone();
+                let event_tx = event_tx.clone();
+                tokio::task::spawn_local(send_poll(manager, poll, event_tx));
             }
             SendCommand::Typing(typing) => {
                 let queue = typing_queue.get_or_insert_with(|| {
@@ -560,7 +607,8 @@ async fn ensure_manager<'a>(
                 match command {
                     SendCommand::Message { token, .. }
                     | SendCommand::GroupMessage { token, .. }
-                    | SendCommand::Edit(OutgoingEdit { token, .. }) => {
+                    | SendCommand::Edit(OutgoingEdit { token, .. })
+                    | SendCommand::PollCreate(OutgoingPoll { token, .. }) => {
                         emit(
                             event_tx,
                             SignalEvent::SendFailed {
@@ -595,6 +643,9 @@ async fn ensure_manager<'a>(
                     }
                     SendCommand::MessageRequestResponse(_) => {
                         not_sent(event_tx, MESSAGE_REQUEST_RESPONSE, &e.to_string());
+                    }
+                    SendCommand::Action(OutgoingAction { token, .. }) => {
+                        finish_action(event_tx, token, Some(e.to_string()));
                     }
                     // Silent sends stay silent: the debug line above is
                     // their only trace.
@@ -791,7 +842,10 @@ async fn drive_send<F, T, E>(
                 server_ts: timestamp_ms as i64,
             }),
             Err(e) => {
-                debug_log::logf(format_args!("native send failed: {e}"));
+                debug_log::logf(format_args!(
+                    "native send failed: {}",
+                    without_ids(&e.to_string())
+                ));
                 emit(&event_tx, SignalEvent::SendFailed { token, why: Default::default() });
             }
         },
@@ -806,7 +860,8 @@ async fn drive_send<F, T, E>(
                     server_ts: timestamp_ms as i64,
                 }),
                 Err(e) => debug_log::logf(format_args!(
-                    "native send failed after timeout: {e}"
+                    "native send failed after timeout: {}",
+                    without_ids(&e.to_string())
                 )),
             }
         }
@@ -1159,6 +1214,184 @@ async fn send_delete(
     }
 }
 
+/// Who gets a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Destination {
+    Person(ServiceId),
+    Group(GroupMasterKeyBytes),
+}
+
+/// Find who gets `message`, and add the group to it if it is for one.
+async fn address(
+    manager: &Manager<SqliteStore, Registered>,
+    conv_id: &str,
+    is_group: bool,
+    message: DataMessage,
+) -> Result<(Destination, DataMessage), &'static str> {
+    if is_group {
+        let (master_key, revision) = resolve_group(manager, conv_id)
+            .await
+            .ok_or("group not found")?;
+        let message = outgoing::with_group_context(message, &master_key, revision);
+        return Ok((Destination::Group(master_key), message));
+    }
+    let recipient = resolve_recipient(manager, conv_id)
+        .await
+        .ok_or("no Signal identity for this conversation")?;
+    Ok((Destination::Person(recipient), message))
+}
+
+/// The message for `outgoing` and who gets it, from the store alone.
+pub(super) async fn prepare_action(
+    manager: &Manager<SqliteStore, Registered>,
+    outgoing: &OutgoingAction,
+) -> Result<(Destination, DataMessage), &'static str> {
+    let author = match outgoing.action.author() {
+        Some(key) => resolve_aci(manager, key).await,
+        None => None,
+    };
+    let message = outgoing::action_message(&outgoing.action, |_| author, outgoing.timestamp_ms)?;
+    address(manager, &outgoing.conv_id, outgoing.is_group, message).await
+}
+
+/// Like [`prepare_action`], for a poll.
+pub(super) async fn prepare_poll(
+    manager: &Manager<SqliteStore, Registered>,
+    outgoing: &OutgoingPoll,
+) -> Result<(Destination, DataMessage), &'static str> {
+    let message = outgoing::poll_message(outgoing.poll.clone(), outgoing.timestamp_ms);
+    address(manager, &outgoing.recipient, outgoing.is_group, message).await
+}
+
+async fn send_to(
+    manager: &mut Manager<SqliteStore, Registered>,
+    destination: Destination,
+    message: DataMessage,
+    timestamp_ms: u64,
+) -> Result<(), String> {
+    let sent = match destination {
+        Destination::Person(id) => manager.send_message(id, message, timestamp_ms).await,
+        Destination::Group(key) => {
+            manager
+                .send_message_to_group(&key, message, timestamp_ms)
+                .await
+        }
+    };
+    sent.map(drop).map_err(|e| e.to_string())
+}
+
+/// One pin, unpin, vote or end of a poll, one task (#999).
+async fn send_action(
+    mut manager: Manager<SqliteStore, Registered>,
+    outgoing: OutgoingAction,
+    event_tx: mpsc::UnboundedSender<EngineEvent>,
+) {
+    let ts = outgoing.timestamp_ms;
+    match prepare_action(&manager, &outgoing).await {
+        Ok((destination, message)) => {
+            let send = send_to(&mut manager, destination, message, ts);
+            drive_action(send, outgoing, &event_tx, SEND_TIMEOUT).await;
+        }
+        Err(why) => {
+            debug_log::logf(format_args!("native action {ts}: {why}"));
+            finish_action(&event_tx, &outgoing.token, Some(why.to_string()));
+        }
+    }
+}
+
+/// One new poll, one task (#999), tracked like a message.
+async fn send_poll(
+    mut manager: Manager<SqliteStore, Registered>,
+    outgoing: OutgoingPoll,
+    event_tx: mpsc::UnboundedSender<EngineEvent>,
+) {
+    let ts = outgoing.timestamp_ms;
+    match prepare_poll(&manager, &outgoing).await {
+        Ok((destination, message)) => {
+            let send = send_to(&mut manager, destination, message, ts);
+            drive_send(send, outgoing.token, ts, event_tx).await;
+        }
+        Err(why) => {
+            debug_log::logf(format_args!("native poll {ts}: {why}"));
+            let why = SendFailure {
+                error: Some(why.to_string()),
+                ..Default::default()
+            };
+            let token = outgoing.token;
+            emit(&event_tx, SignalEvent::SendFailed { token, why });
+        }
+    }
+}
+
+/// Answer the request `token`, which settles its undo.
+fn finish_action(
+    event_tx: &mpsc::UnboundedSender<EngineEvent>,
+    token: &SendToken,
+    error: Option<String>,
+) {
+    let token = token.clone();
+    emit(event_tx, SignalEvent::RequestFinished { token, error });
+}
+
+/// Drive the send of an action that already shows here: its outcome is the
+/// request's answer, as signal-cli's reply is. After `timeout` it counts as
+/// failed and is undone, but the send goes on, like a message's
+/// ([`drive_send`]). If it goes out after all, everyone else sees it, so it is
+/// done here again.
+async fn drive_action<F, T, E>(
+    send: F,
+    outgoing: OutgoingAction,
+    event_tx: &mpsc::UnboundedSender<EngineEvent>,
+    timeout: Duration,
+) where
+    F: std::future::Future<Output = Result<T, E>>,
+    E: std::fmt::Display,
+{
+    let ts = outgoing.timestamp_ms;
+    tokio::pin!(send);
+    match tokio::time::timeout(timeout, &mut send).await {
+        Ok(result) => {
+            let error = result.err().map(|e| without_ids(&e.to_string()));
+            match &error {
+                None => debug_log::logf(format_args!("native action {ts} sent")),
+                Some(e) => debug_log::logf(format_args!("native action {ts} failed: {e}")),
+            }
+            finish_action(event_tx, &outgoing.token, error);
+        }
+        Err(_) => {
+            let error = format!(
+                "no confirmation after {}s, it may still go out",
+                timeout.as_secs()
+            );
+            debug_log::logf(format_args!("native action {ts}: {error}"));
+            finish_action(event_tx, &outgoing.token, Some(error));
+            match send.await {
+                Ok(_) => {
+                    debug_log::logf(format_args!("native action {ts} sent after timeout"));
+                    emit(event_tx, *outgoing.again);
+                }
+                Err(e) => debug_log::logf(format_args!(
+                    "native action {ts} failed after timeout: {}",
+                    without_ids(&e.to_string())
+                )),
+            }
+        }
+    }
+}
+
+/// `text` without the people in it: presage's errors name them by uuid.
+fn without_ids(text: &str) -> String {
+    let in_id = |c: char| c.is_ascii_hexdigit() || c == '-';
+    let parts = text.split_inclusive(|c| !in_id(c)).map(|part| {
+        let id = part.trim_end_matches(|c| !in_id(c));
+        match id.parse::<Uuid>() {
+            Ok(_) => part.replace(id, "[id]"),
+            Err(_) => part.to_string(),
+        }
+    });
+    debug_log::mask_phones_in(&parts.collect::<String>())
+}
+
 /// The thread's stored disappearing timer as presage keeps it:
 /// `(seconds, version)`. presage stamps it on every outgoing bare
 /// DataMessage itself (`restore_thread_timer`) but not inside an
@@ -1361,6 +1594,7 @@ fn emit(event_tx: &mpsc::UnboundedSender<EngineEvent>, event: SignalEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use presage::libsignal_service::sender::MessageSenderError;
 
     /// Note to Self (Tier-3 finding, #642): the account's own number never
     /// appears in the synced contact list, so the contacts walk alone fails
@@ -1770,5 +2004,76 @@ mod tests {
             quick,
         )
         .await;
+    }
+
+    // --- #999: pins and polls ---
+
+    fn unpin(timestamp_ms: u64) -> OutgoingAction {
+        let action = Action::Unpin {
+            author: "a".into(),
+            target: 300,
+        };
+        OutgoingAction {
+            token: SendToken::new(timestamp_ms.to_string()),
+            conv_id: "a".into(),
+            is_group: false,
+            action,
+            again: Box::new(SignalEvent::Error("again".into())),
+            timestamp_ms,
+        }
+    }
+
+    /// One answer, whatever happens. A send that is still on its way counts
+    /// as failed after the timeout; if it goes out after all, the action
+    /// shows again.
+    #[tokio::test]
+    async fn an_action_always_gets_its_answer() {
+        let quick = Duration::from_millis(10);
+        let slow = Duration::from_millis(50);
+        let cases = [
+            (Duration::ZERO, Ok(()), None, false),
+            (Duration::ZERO, Err("offline"), Some("offline"), false),
+            (
+                Duration::ZERO,
+                Err("not <ACI:abcdef12-3456-7890-abcd-ef1234567890>"),
+                Some("not <ACI:[id]>"),
+                false,
+            ),
+            (slow, Ok(()), Some("no confirmation"), true),
+            (slow, Err("offline"), Some("no confirmation"), false),
+        ];
+        for (takes, result, said, again) in cases {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let send = async {
+                tokio::time::sleep(takes).await;
+                result
+            };
+            drive_action(send, unpin(7), &tx, quick).await;
+            let event = rx.try_recv().expect("an answer").event;
+            let SignalEvent::RequestFinished { token, error } = event else {
+                panic!("got {event:?}");
+            };
+            assert_eq!(token, SendToken::new("7".to_string()));
+            assert_eq!(error.is_some(), said.is_some(), "{error:?}");
+            assert!(error.unwrap_or_default().contains(said.unwrap_or_default()));
+            let late = rx.try_recv().ok().map(|e| e.event);
+            assert_eq!(late.is_some(), again, "{late:?}");
+            assert!(rx.try_recv().is_err(), "nothing else");
+        }
+    }
+
+    /// presage names people in its errors, which go to the log.
+    #[test]
+    fn errors_name_nobody() {
+        let error = MessageSenderError::NotFound {
+            service_id: Aci::from(Uuid::from_u128(0xabc)).into(),
+        };
+        let text = without_ids(&error.to_string());
+        assert!(text.starts_with("Recipient not found: "), "{text}");
+        assert!(!text.contains("0000"), "{text}");
+        assert_eq!(
+            without_ids("no +15551234567, cafe-bar added 2 of 3"),
+            "no +1***...567, cafe-bar added 2 of 3"
+        );
     }
 }
