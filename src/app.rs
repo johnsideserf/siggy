@@ -3003,6 +3003,19 @@ impl App {
             .push((sender_id.to_string(), vec![timestamp_ms]));
     }
 
+    /// The queued read receipts, once the engine can send them (#946). They
+    /// may have waited, so they go by the settings as they are now.
+    pub(crate) fn take_read_receipts(&mut self) -> Vec<(String, Vec<i64>)> {
+        if !self.connected {
+            return Vec::new();
+        }
+        let mut receipts = std::mem::take(&mut self.pending.read_receipts);
+        receipts.retain(|(recipient, _)| {
+            self.send_read_receipts && !self.blocked.conversations.contains(recipient)
+        });
+        receipts
+    }
+
     /// Build a Typing SendRequest for the active conversation, or None if no conversation is active.
     pub(crate) fn build_typing_request(&self, stop: bool) -> Option<SendRequest> {
         let conv_id = self.active_conversation.as_ref()?;

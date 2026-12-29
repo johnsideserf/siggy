@@ -167,6 +167,9 @@ pub struct SignalCliBackend<'a> {
     contact_refresh: ContactRefreshGate,
     /// When the last `listGroups` went out, and its RPC id.
     group_refresh: Option<(Instant, Option<String>)>,
+    /// Read receipts signal-cli may not have answered: RPC id, recipient,
+    /// timestamps (#946).
+    receipts: Vec<(String, String, Vec<i64>)>,
 }
 
 /// Shortest gap between two `listGroups` calls that events ask for. Short,
@@ -223,6 +226,7 @@ impl<'a> SignalCliBackend<'a> {
             client,
             contact_refresh: ContactRefreshGate::default(),
             group_refresh: None,
+            receipts: Vec::new(),
         }
     }
 
@@ -530,8 +534,15 @@ impl Backend for SignalCliBackend<'_> {
                 recipient,
                 timestamps,
             } => {
-                if let Err(e) = self.client.send_read_receipt(&recipient, &timestamps).await {
-                    debug_log::logf(format_args!("read receipt error: {e}"));
+                let client = &*self.client;
+                self.receipts
+                    .retain(|(id, ..)| client.is_request_pending(id));
+                match client.send_read_receipt(&recipient, &timestamps).await {
+                    Ok(id) => self.receipts.push((id, recipient, timestamps)),
+                    Err(e) => {
+                        debug_log::logf(format_args!("read receipt waits: {e}"));
+                        app.pending.read_receipts.push((recipient, timestamps));
+                    }
                 }
             }
             SendRequest::ReadSync { messages } => {
@@ -764,6 +775,11 @@ impl Backend for SignalCliBackend<'_> {
             // Normally nothing: the reader has settled every request, and
             // later ones are refused. This is for a reader that broke off.
             undo::fail_all(app, "signal-cli stopped");
+            for (id, recipient, timestamps) in std::mem::take(&mut self.receipts) {
+                if self.client.is_request_pending(&id) {
+                    app.pending.read_receipts.push((recipient, timestamps));
+                }
+            }
         }
         outcome.handled > 0
     }
@@ -1021,6 +1037,38 @@ mod tests {
         assert_eq!(app.connection_error, None);
         assert_eq!(app.status_message, "", "no notice either");
         assert!(methods(&mut wire).contains(&"listContacts".to_string()));
+    }
+
+    /// #946: signal-cli stops. What it hasn't answered goes out again, and
+    /// so does what it could not be asked any more.
+    #[tokio::test]
+    async fn unanswered_read_receipts_go_back_to_the_queue() {
+        let mut app = test_app();
+        let (mut client, mut wire) = SignalClient::for_test("+100****0000");
+        let receipt = |ts| SendRequest::ReadReceipt {
+            recipient: "+155****1111".into(),
+            timestamps: vec![ts],
+        };
+        let mut ids = Vec::new();
+        let mut backend = SignalCliBackend::new(&mut client);
+        for ts in [1, 2] {
+            backend.dispatch(&mut app, receipt(ts)).await;
+            let line: serde_json::Value = serde_json::from_str(&wire.try_recv().unwrap()).unwrap();
+            ids.push(line["id"].as_str().unwrap().to_string());
+        }
+        assert!(app.pending.read_receipts.is_empty());
+
+        backend.client.answer_for_test(&ids[0]);
+        let events = backend.client.exit_for_test();
+        assert!(events.is_empty(), "nothing to tell the user: {events:?}");
+        backend.client.end_for_test();
+        backend.dispatch(&mut app, receipt(3)).await;
+        backend.client.event_rx.close();
+        for _ in 0..2 {
+            backend.drain_events(&mut app);
+        }
+        let queued: Vec<_> = app.pending.read_receipts.iter().map(|r| &r.1[..]).collect();
+        assert_eq!(queued, [[3], [2]]);
     }
 
     /// #918: typed while signal-cli is down. The in-flight sends were failed

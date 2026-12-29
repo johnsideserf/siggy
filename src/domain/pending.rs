@@ -122,6 +122,7 @@ pub struct PendingState {
     /// Drained by the main loop.
     pub typing_stop: Option<SendRequest>,
     /// Queued read receipts to dispatch: `(recipient_phone, timestamps)`.
+    /// They wait here while the engine is down, see `App::take_read_receipts`.
     pub read_receipts: Vec<(String, Vec<i64>)>,
     /// Messages read here, to sync to our own devices (#861):
     /// `(author, timestamp)`. Not gated by `send_read_receipts`. Drained by
