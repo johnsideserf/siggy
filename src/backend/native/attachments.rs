@@ -20,7 +20,7 @@ use presage_store_sqlite::SqliteStore;
 
 use crate::debug_log;
 use crate::signal::parse::helpers::{place_attachment_bytes, sanitize_attachment_name};
-use crate::signal::types::SignalEvent;
+use crate::signal::types::{Attachment, SignalEvent, SignalMessage, Sticker};
 
 use super::receive;
 
@@ -40,7 +40,7 @@ pub(super) fn pointer_dest_name(ap: &proto::AttachmentPointer) -> String {
 /// Pairing is by index: the mapper walked the DataMessage's attachments
 /// in order, so event attachments align with the item's pointers.
 /// Failures leave local_path None - the message renders with the
-/// existing placeholder.
+/// existing placeholder. A sticker's picture is fetched the same way.
 pub(super) async fn hydrate(
     events: &mut [SignalEvent],
     item: &presage::model::messages::Received,
@@ -48,48 +48,84 @@ pub(super) async fn hydrate(
     store_file: &Path,
     download_dir: &Path,
 ) {
-    let pointers = item_attachment_pointers(item);
-    if pointers.is_empty() {
+    let Some(dm) = item_data_message(item) else {
         return;
-    }
+    };
     for event in events.iter_mut() {
-        let SignalEvent::MessageReceived(message) = event else {
-            continue;
+        let message = match event {
+            SignalEvent::MessageReceived(message) => message,
+            SignalEvent::PollCreated { message, .. } => message,
+            _ => continue,
         };
-        for (attachment, ap) in message.attachments.iter_mut().zip(pointers.iter()) {
+        for (attachment, ap) in message.attachments.iter_mut().zip(&dm.attachments) {
             if attachment.local_path.is_some() {
                 continue;
             }
-            if let Some(saved) = fetch_one(ap, manager, store_file, download_dir).await {
+            let name = pointer_dest_name(ap);
+            if let Some(bytes) = download(ap, manager, store_file).await
+                && let Some(saved) =
+                    save_bytes(&bytes, &name, &receive::attachment_id(ap), download_dir)
+            {
                 attachment.filename = Some(saved.name);
                 attachment.local_path = Some(saved.local_path);
                 attachment.created_by_siggy = saved.created_by_siggy;
             }
         }
+        // Taken either way: the app would wait for signal-cli to download
+        // the sticker's pack.
+        if let Some(sticker) = message.missing_sticker.take()
+            && let Some(ap) = dm.sticker.as_ref().and_then(|s| s.data.as_ref())
+            && let Some(bytes) = download(ap, manager, store_file).await
+        {
+            show_sticker(message, &sticker, ap, &bytes, download_dir);
+        }
     }
 }
 
-/// The DataMessage attachment pointers inside a received item, in mapper
-/// order - both the direct path and the sync-sent echo carry them.
-fn item_attachment_pointers(
-    item: &presage::model::messages::Received,
-) -> Vec<proto::AttachmentPointer> {
+/// What a sticker's picture is saved as. Its sender chooses the emoji, the
+/// ids and the file name, so none of them is used; [`save_bytes`] tells
+/// different pictures apart.
+const STICKER_FILE: &str = "sticker.webp";
+
+/// Save a sticker's picture and show it in place of its placeholder, as the
+/// row that the signal-cli build shows for a sticker whose pack it has
+/// (#610). If it can't be saved the placeholder stays.
+fn show_sticker(
+    message: &mut SignalMessage,
+    sticker: &Sticker,
+    ap: &proto::AttachmentPointer,
+    bytes: &[u8],
+    download_dir: &Path,
+) {
+    let id = receive::attachment_id(ap);
+    let Some(saved) = save_bytes(bytes, STICKER_FILE, &id, download_dir) else {
+        return;
+    };
+    message.body.take_if(|body| *body == sticker.placeholder());
+    message.attachments.push(Attachment {
+        id: format!("sticker:{}:{}", sticker.pack_id, sticker.id),
+        content_type: "image/webp".to_string(),
+        filename: Some(sticker.name()),
+        local_path: Some(saved.local_path),
+        created_by_siggy: saved.created_by_siggy,
+    });
+}
+
+/// The DataMessage inside a received item, ours from another device or
+/// someone else's: its attachments are in mapper order.
+fn item_data_message(item: &presage::model::messages::Received) -> Option<&proto::DataMessage> {
     use presage::libsignal_service::content::ContentBody;
     use presage::model::messages::Received;
     let Received::Content(content) = item else {
-        return Vec::new();
+        return None;
     };
     match &content.body {
-        ContentBody::DataMessage(dm) => dm.attachments.clone(),
+        ContentBody::DataMessage(dm) => Some(dm),
         ContentBody::SynchronizeMessage(sm) => match &sm.content {
-            Some(proto::sync_message::Content::Sent(sent)) => sent
-                .message
-                .as_ref()
-                .map(|dm| dm.attachments.clone())
-                .unwrap_or_default(),
-            _ => Vec::new(),
+            Some(proto::sync_message::Content::Sent(sent)) => sent.message.as_ref(),
+            _ => None,
         },
-        _ => Vec::new(),
+        _ => None,
     }
 }
 
@@ -102,13 +138,12 @@ struct Saved {
     created_by_siggy: bool,
 }
 
-async fn fetch_one(
+/// The decrypted bytes that `ap` points to.
+async fn download(
     ap: &proto::AttachmentPointer,
     manager: &mut Option<Manager<SqliteStore, Registered>>,
     store_file: &Path,
-    download_dir: &Path,
-) -> Option<Saved> {
-    let name = pointer_dest_name(ap);
+) -> Option<Vec<u8>> {
     if manager.is_none() {
         match super::send::load_manager(store_file).await {
             Ok(m) => *manager = Some(m),
@@ -118,23 +153,22 @@ async fn fetch_one(
             }
         }
     }
-    let bytes = match manager
+    match manager
         .as_ref()
         .expect("loaded above")
         .get_attachment(ap)
         .await
     {
-        Ok(bytes) => bytes,
+        Ok(bytes) => Some(bytes),
         Err(e) => {
             debug_log::logf(format_args!("attachment download failed: {e}"));
-            return None;
+            None
         }
-    };
-    save_bytes(&bytes, &name, &receive::attachment_id(ap), download_dir)
+    }
 }
 
 /// Write downloaded bytes into the download dir via the shared #793
-/// placement rules. Split from `fetch_one` so it is testable offline.
+/// placement rules. Split from `download` so it is testable offline.
 fn save_bytes(bytes: &[u8], name: &str, id: &str, download_dir: &Path) -> Option<Saved> {
     let (name, local_path, created_by_siggy) =
         place_attachment_bytes(bytes, name, id, download_dir);
@@ -268,6 +302,111 @@ mod tests {
         assert!(m.attachments[0].local_path.is_none());
         assert!(!m.attachments[0].created_by_siggy);
         assert_eq!(std::fs::read(&existing).unwrap(), b"user's own");
+    }
+
+    // --- stickers ---
+
+    /// A sticker message with whatever its sender put in it.
+    fn sticker_item(emoji: Option<&str>, file_name: Option<&str>) -> Received {
+        let dm = proto::DataMessage {
+            timestamp: Some(1_700_000_000_000),
+            sticker: Some(proto::data_message::Sticker {
+                pack_id: Some(vec![0xab; 16]),
+                pack_key: Some(vec![1; 32]),
+                sticker_id: Some(3),
+                data: Some(pointer(file_name, "image/webp", "../../stickerkey")),
+                emoji: emoji.map(str::to_string),
+            }),
+            ..Default::default()
+        };
+        Received::Content(Box::new(Content::from_body(dm, metadata_from(SENDER_ACI))))
+    }
+
+    fn only_message(events: &[SignalEvent]) -> &crate::signal::types::SignalMessage {
+        let [SignalEvent::MessageReceived(message)] = events else {
+            panic!("expected one message: {events:?}");
+        };
+        message
+    }
+
+    /// The picture takes the placeholder's place, as an image row like the
+    /// signal-cli build's. Nothing the sender wrote is in its path.
+    #[test]
+    fn a_stickers_picture_replaces_its_placeholder() {
+        let dir = tempfile::tempdir().unwrap();
+        let downloads = dir.path().join("downloads");
+        let item = sticker_item(Some("../\u{1F389}"), Some("../../.bashrc"));
+        let mut events = receive::map_received(&item, OWN_ACI, &NoopResolver);
+        assert_eq!(
+            only_message(&events).body.as_deref(),
+            Some("[Sticker: ../\u{1F389}]")
+        );
+        let SignalEvent::MessageReceived(message) = &mut events[0] else {
+            unreachable!();
+        };
+        let sticker = message.missing_sticker.take().expect("to be fetched");
+        let ap = pointer(Some("../../.bashrc"), "image/webp", "../../stickerkey");
+        show_sticker(message, &sticker, &ap, b"webp", &downloads);
+
+        assert_eq!(message.body, None);
+        let [picture] = &message.attachments[..] else {
+            panic!("one picture");
+        };
+        assert_eq!(picture.filename.as_deref(), Some("sticker ../\u{1F389}"));
+        assert_eq!(picture.content_type, "image/webp");
+        assert!(picture.created_by_siggy);
+        let path = downloads.join("sticker.webp");
+        assert_eq!(picture.local_path.as_deref(), path.to_str());
+        assert_eq!(std::fs::read(path).unwrap(), b"webp");
+
+        // The row that the signal-cli build shows for a sticker it has.
+        let config = dir.path().join("config.toml");
+        let db_path = dir.path().join("siggy.db");
+        let open = || {
+            let db = crate::db::Database::open(&db_path).unwrap();
+            let mut app = crate::app::App::new("+15550000000".to_string(), db, &config);
+            app.load_from_db().unwrap();
+            app
+        };
+        let mut app = open();
+        app.handle_signal_event(events[0].clone());
+        for app in [app, open()] {
+            let [row] = &app.store.conversations[SENDER_ACI].messages[..] else {
+                panic!("one row");
+            };
+            assert!(
+                row.body
+                    .starts_with("[image: sticker ../\u{1F389}](file://")
+            );
+            assert!(row.body.ends_with("/sticker.webp)"), "{}", row.body);
+            assert!(row.is_attachment);
+        }
+
+        // Another one doesn't take its place, and stays in the directory.
+        let other = save_bytes(b"other", STICKER_FILE, "../../stickerkey", &downloads).unwrap();
+        let other = std::path::PathBuf::from(other.local_path);
+        assert_eq!(other.parent(), Some(&*downloads));
+        assert_eq!(std::fs::read_dir(&downloads).unwrap().count(), 2);
+    }
+
+    /// Without the picture the placeholder stays, and nobody waits for a
+    /// file from signal-cli.
+    #[tokio::test]
+    async fn a_sticker_that_cannot_be_fetched_keeps_its_placeholder() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("acct").join("store.sqlite");
+        let downloads = dir.path().join("downloads");
+        let item = sticker_item(Some("\u{1F389}"), None);
+        let mut events = receive::map_received(&item, OWN_ACI, &NoopResolver);
+        assert!(only_message(&events).missing_sticker.is_some());
+        hydrate(&mut events, &item, &mut None, &store, &downloads).await;
+        crate::instance_lock::release_for_process(&super::super::store::lock_file_for(&store));
+
+        let message = only_message(&events);
+        assert_eq!(message.body.as_deref(), Some("[Sticker: \u{1F389}]"));
+        assert!(message.missing_sticker.is_none());
+        assert!(message.attachments.is_empty());
+        assert!(!downloads.exists());
     }
 
     #[test]

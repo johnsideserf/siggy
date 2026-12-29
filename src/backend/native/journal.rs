@@ -12,9 +12,9 @@
 //!
 //! The contract: the engine thread appends each
 //! mapped event here, on its own connection, before pulling the next
-//! stream item; the main thread deletes the row after committing the
-//! event's effects; startup replays leftovers, and the v16 entry_seq dedup
-//! index makes replays silent.
+//! stream item; the main thread deletes the row in the transaction that
+//! commits the event's effects; startup replays leftovers, and the v16
+//! entry_seq dedup index silences messages delivered twice.
 //!
 //! PLAN DEVIATION (documented for the U19 gate): plan U6 had the adapter
 //! writing finished rows straight into `messages` from its own connection.
@@ -37,7 +37,9 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
-use crate::signal::types::{Mention, ReceiptKind, SignalEvent, SignalMessage, TextStyle};
+use crate::signal::types::{
+    CallStep, Mention, PollData, ReceiptKind, SignalEvent, SignalMessage, TextStyle,
+};
 
 /// The journaled subset of [`SignalEvent`]: exactly the variants whose loss
 /// at a crash would be user-visible data loss. Transient events (typing,
@@ -111,6 +113,45 @@ pub enum JournalEvent {
         conv_id: String,
         target_author: String,
         target_timestamp: i64,
+    },
+    /// The kinds of #999, from here on.
+    Poll {
+        message: SignalMessage,
+        poll_data: PollData,
+    },
+    PollVote {
+        conv_id: String,
+        target_timestamp: i64,
+        voter: String,
+        voter_name: Option<String>,
+        option_indexes: Vec<i64>,
+        vote_count: i64,
+    },
+    PollEnd {
+        conv_id: String,
+        sender: String,
+        target_timestamp: i64,
+    },
+    Pin {
+        conv_id: String,
+        sender: String,
+        sender_name: Option<String>,
+        target_author: String,
+        target_timestamp: i64,
+        duration_seconds: i64,
+    },
+    Unpin {
+        conv_id: String,
+        sender: String,
+        sender_name: Option<String>,
+        target_author: String,
+        target_timestamp: i64,
+    },
+    Call {
+        conv_id: String,
+        call_id: String,
+        step: CallStep,
+        timestamp_ms: i64,
     },
 }
 
@@ -223,6 +264,73 @@ impl JournalEvent {
                 target_author: target_author.clone(),
                 target_timestamp: *target_timestamp,
             }),
+            SignalEvent::PollCreated { message, poll_data } => Some(Self::Poll {
+                message: message.clone(),
+                poll_data: poll_data.clone(),
+            }),
+            SignalEvent::PollVoteReceived {
+                conv_id,
+                target_timestamp,
+                voter,
+                voter_name,
+                option_indexes,
+                vote_count,
+            } => Some(Self::PollVote {
+                conv_id: conv_id.clone(),
+                target_timestamp: *target_timestamp,
+                voter: voter.clone(),
+                voter_name: voter_name.clone(),
+                option_indexes: option_indexes.clone(),
+                vote_count: *vote_count,
+            }),
+            SignalEvent::PollTerminated {
+                conv_id,
+                sender,
+                target_timestamp,
+            } => Some(Self::PollEnd {
+                conv_id: conv_id.clone(),
+                sender: sender.clone(),
+                target_timestamp: *target_timestamp,
+            }),
+            SignalEvent::PinReceived {
+                conv_id,
+                sender,
+                sender_name,
+                target_author,
+                target_timestamp,
+                duration_seconds,
+            } => Some(Self::Pin {
+                conv_id: conv_id.clone(),
+                sender: sender.clone(),
+                sender_name: sender_name.clone(),
+                target_author: target_author.clone(),
+                target_timestamp: *target_timestamp,
+                duration_seconds: *duration_seconds,
+            }),
+            SignalEvent::UnpinReceived {
+                conv_id,
+                sender,
+                sender_name,
+                target_author,
+                target_timestamp,
+            } => Some(Self::Unpin {
+                conv_id: conv_id.clone(),
+                sender: sender.clone(),
+                sender_name: sender_name.clone(),
+                target_author: target_author.clone(),
+                target_timestamp: *target_timestamp,
+            }),
+            SignalEvent::Call {
+                conv_id,
+                call_id,
+                step,
+                timestamp_ms,
+            } => Some(Self::Call {
+                conv_id: conv_id.clone(),
+                call_id: call_id.clone(),
+                step: *step,
+                timestamp_ms: *timestamp_ms,
+            }),
             _ => None,
         }
     }
@@ -325,6 +433,70 @@ impl JournalEvent {
                 conv_id,
                 target_author,
                 target_timestamp,
+            },
+            Self::Poll { message, poll_data } => SignalEvent::PollCreated { message, poll_data },
+            Self::PollVote {
+                conv_id,
+                target_timestamp,
+                voter,
+                voter_name,
+                option_indexes,
+                vote_count,
+            } => SignalEvent::PollVoteReceived {
+                conv_id,
+                target_timestamp,
+                voter,
+                voter_name,
+                option_indexes,
+                vote_count,
+            },
+            Self::PollEnd {
+                conv_id,
+                sender,
+                target_timestamp,
+            } => SignalEvent::PollTerminated {
+                conv_id,
+                sender,
+                target_timestamp,
+            },
+            Self::Pin {
+                conv_id,
+                sender,
+                sender_name,
+                target_author,
+                target_timestamp,
+                duration_seconds,
+            } => SignalEvent::PinReceived {
+                conv_id,
+                sender,
+                sender_name,
+                target_author,
+                target_timestamp,
+                duration_seconds,
+            },
+            Self::Unpin {
+                conv_id,
+                sender,
+                sender_name,
+                target_author,
+                target_timestamp,
+            } => SignalEvent::UnpinReceived {
+                conv_id,
+                sender,
+                sender_name,
+                target_author,
+                target_timestamp,
+            },
+            Self::Call {
+                conv_id,
+                call_id,
+                step,
+                timestamp_ms,
+            } => SignalEvent::Call {
+                conv_id,
+                call_id,
+                step,
+                timestamp_ms,
             },
         }
     }

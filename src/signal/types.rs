@@ -241,7 +241,8 @@ pub type ProfileFields = [String; 4];
 pub type ProfileChanges = [Option<String>; 4];
 
 /// What happened to an incoming call. Only its caller says so.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Serde: journaled by the native receive path (#999).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CallStep {
     /// It rings.
     Offer {
@@ -650,6 +651,24 @@ impl Sticker {
         match &self.emoji {
             Some(emoji) => format!("sticker {emoji}"),
             None => "sticker".to_string(),
+        }
+    }
+}
+
+impl SignalMessage {
+    /// The event for this message: a poll if it carries one, whose question
+    /// then is its text.
+    pub fn into_event(mut self, poll_data: Option<PollData>) -> SignalEvent {
+        let Some(poll_data) = poll_data else {
+            return SignalEvent::MessageReceived(self);
+        };
+        self.body = Some(poll_data.message_body());
+        // Offsets into the text just replaced.
+        self.mentions.clear();
+        self.text_styles.clear();
+        SignalEvent::PollCreated {
+            message: self,
+            poll_data,
         }
     }
 }

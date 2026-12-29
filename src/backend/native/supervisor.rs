@@ -390,6 +390,7 @@ async fn run_session(
             )
             .await;
         };
+        read_group_admins(&store_handle, &mut resolver, &item).await;
         match process_item(&item, &own_aci, &resolver, blocked, sinks, hydrate).await {
             Err(end) => return end,
             // Dropped (blocked): no profile fetch for them either.
@@ -514,6 +515,34 @@ async fn reload_directory(
     let resolver = load_resolver(store, own_aci, own_e164).await;
     emit_directory(store, &resolver, own_aci, own_e164, event_tx).await;
     resolver
+}
+
+/// Before an admin delete is mapped, read from the store who the admins of
+/// its group are. Before presage yields the item it fetches the group if the
+/// message names a newer revision than the stored one, which is also when
+/// signal-cli does. The resolver's own snapshot can be older than that. If
+/// the group can't be read it has no admins, and the delete is dropped.
+async fn read_group_admins(store: &SqliteStore, resolver: &mut StoreResolver, item: &Received) {
+    use presage::libsignal_service::groups_v2::Role;
+    let Some(master_key) = receive::admin_delete_group(item) else {
+        return;
+    };
+    resolver.group_admins = None;
+    let Some(group_id) = receive::derive_group_id(&master_key) else {
+        return;
+    };
+    match store.group(master_key).await {
+        Ok(Some(group)) => {
+            let admins = group
+                .members
+                .iter()
+                .filter(|m| m.role == Role::Administrator);
+            let admins = admins.map(|m| m.aci.service_id_string()).collect();
+            resolver.group_admins = Some((group_id, admins));
+        }
+        Ok(None) => debug_log::log("admin delete: its group isn't in the store"),
+        Err(e) => debug_log::logf(format_args!("admin delete: store group read failed: {e}")),
+    }
 }
 
 /// Queue a fetch for everyone the store knows a profile key for whose
@@ -647,6 +676,9 @@ pub(super) struct StoreResolver {
     /// (they name in `by_aci`, so the app accepts them), but their name
     /// ranks like a profile name: the latest fetched profile name wins.
     fallback_named: HashSet<String>,
+    /// A group's id and its admins' ACIs, for the admin delete at hand
+    /// ([`read_group_admins`]).
+    group_admins: Option<(String, HashSet<String>)>,
 }
 
 impl StoreResolver {
@@ -743,6 +775,12 @@ impl IdentityResolver for StoreResolver {
         }
         Some(stored)
     }
+
+    fn is_group_admin(&self, group_id: &str, aci: &str) -> bool {
+        self.group_admins
+            .as_ref()
+            .is_some_and(|(group, admins)| group == group_id && admins.contains(aci))
+    }
 }
 
 /// Whether a synced contact's stored name is only a storage-service
@@ -823,6 +861,7 @@ async fn load_resolver(store: &SqliteStore, own_aci: &str, own_e164: &str) -> St
         by_aci,
         profiles,
         fallback_named,
+        group_admins: None,
     }
 }
 
@@ -1655,6 +1694,113 @@ mod tests {
             .last()
             .unwrap();
         assert_eq!(row.expires_in_seconds, 5);
+    }
+
+    fn admin_delete(ts: u64) -> proto::DataMessage {
+        proto::DataMessage {
+            admin_delete: Some(proto::data_message::AdminDelete {
+                target_author_aci_binary: Some(uuid(CAROL).as_bytes().to_vec()),
+                target_sent_timestamp: Some(1),
+            }),
+            timestamp: Some(ts),
+            ..Default::default()
+        }
+    }
+
+    /// Who may delete others' messages is read from the store with each
+    /// admin delete, which presage updates before it yields a message:
+    /// what held at the start of the session may not hold any more.
+    #[tokio::test]
+    async fn admin_deletes_count_from_the_groups_current_admins() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = profile_store(dir.path()).await;
+        let mut resolver = load_resolver(&store, OWN, OWN_NUMBER).await;
+        let members = [(ALICE, K1), (CAROL, K2), (OWN, K3)];
+        for (admins, sender, allowed) in [
+            (&[][..], ALICE, false),
+            (&[ALICE, OWN], ALICE, true),
+            (&[ALICE, OWN], CAROL, false),
+            // Not in the group at all.
+            (&[ALICE, OWN], BOB, false),
+            // Alice was one until now.
+            (&[CAROL], ALICE, false),
+            (&[CAROL], CAROL, true),
+            // Our own phone's transcript needs none.
+            (&[], OWN, true),
+        ] {
+            fx::save_group_with_admins(&store, MASTER_KEY, "Crew", &members, admins).await;
+            let delete = in_group(admin_delete(2));
+            let item = match sender {
+                OWN => item(OWN, 2, own_transcript(ALICE, delete)),
+                _ => item(sender, 2, delete),
+            };
+            read_group_admins(&store, &mut resolver, &item).await;
+            let events = receive::map_received(&item, OWN, &resolver);
+            let case = format!("{sender} with {admins:?}");
+            match &events[..] {
+                [
+                    SignalEvent::RemoteDeleteReceived {
+                        conv_id, sender, ..
+                    },
+                ] => {
+                    assert!(allowed, "{case}");
+                    assert_eq!((conv_id, sender.as_str()), (&group_id(), CAROL));
+                }
+                [] => assert!(!allowed, "{case}"),
+                other => panic!("{case}: {other:?}"),
+            }
+        }
+    }
+
+    /// A group that the store doesn't have has no admins, and what is known
+    /// of one group says nothing about another.
+    #[tokio::test]
+    async fn an_admin_delete_in_an_unknown_group_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = profile_store(dir.path()).await;
+        let mut resolver = load_resolver(&store, OWN, OWN_NUMBER).await;
+        let members = [(ALICE, K1), (OWN, K3)];
+        fx::save_group_with_admins(&store, MASTER_KEY, "Crew", &members, &[ALICE]).await;
+        let known = item(ALICE, 2, in_group(admin_delete(2)));
+        read_group_admins(&store, &mut resolver, &known).await;
+        assert!(resolver.is_group_admin(&group_id(), ALICE));
+        assert!(!resolver.is_group_admin("another group", ALICE));
+
+        for key in [vec![8; 32], vec![7; 5], vec![]] {
+            let mut delete = in_group(admin_delete(2));
+            delete.group_v2.as_mut().unwrap().master_key = Some(key);
+            let item = item(ALICE, 2, delete);
+            read_group_admins(&store, &mut resolver, &item).await;
+            assert!(receive::map_received(&item, OWN, &resolver).is_empty());
+            assert!(!resolver.is_group_admin(&group_id(), ALICE), "forgotten");
+        }
+    }
+
+    /// Calls and the kinds of #999 are dropped with everything else from a
+    /// blocked contact, before the journal.
+    #[tokio::test]
+    async fn a_blocked_contacts_calls_and_polls_are_dropped() {
+        let ring = || proto::CallMessage {
+            offer: Some(proto::call_message::Offer {
+                id: Some(1),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut poll = text(2);
+        poll.poll_create = Some(proto::data_message::PollCreate {
+            question: Some("?".into()),
+            ..Default::default()
+        });
+        let mut rig = Rig::new(&[ALICE_NUMBER]);
+        rig.feed(item(ALICE, 1, ring())).await;
+        rig.feed(item(ALICE, 2, in_group(poll.clone()))).await;
+        assert!(rig.events().is_empty());
+        assert_eq!(rig.journal_rows(), 0);
+        rig.feed(item(BOB, 1, ring())).await;
+        rig.feed(item(BOB, 2, in_group(poll))).await;
+        assert_eq!(rig.events().len(), 2);
+        assert_eq!(rig.journal_rows(), 2);
     }
 
     /// presage has fetched a changed group by the time it yields the

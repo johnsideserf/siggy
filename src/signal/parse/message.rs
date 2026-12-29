@@ -7,6 +7,7 @@ use chrono::DateTime;
 
 use crate::signal::types::*;
 
+use super::described::{self, SharedContact};
 use super::envelope::{
     dropped_no_destination, dropped_no_sender, envelope_source, sent_destination,
 };
@@ -135,20 +136,7 @@ pub(super) fn parse_data_message(
         crate::debug_log::log("data message with nothing to show: dropped");
         return None;
     }
-    Some(message_event(message, poll_data))
-}
-
-/// The event for `message`: a poll if it carries one, whose question then
-/// is its text.
-fn message_event(mut message: SignalMessage, poll_data: Option<PollData>) -> SignalEvent {
-    let Some(poll_data) = poll_data else {
-        return SignalEvent::MessageReceived(message);
-    };
-    message.body = Some(poll_data.message_body());
-    // Offsets into the text just replaced.
-    message.mentions.clear();
-    message.text_styles.clear();
-    SignalEvent::PollCreated { message, poll_data }
+    Some(message.into_event(poll_data))
 }
 
 pub(super) fn parse_sent_sync(
@@ -211,7 +199,7 @@ pub(super) fn parse_sent_sync(
         previews: common.previews,
         missing_sticker: common.missing_sticker,
     };
-    Some(message_event(message, poll_data))
+    Some(message.into_event(poll_data))
 }
 
 /// Whether a `dataMessage` / `sentMessage` payload names its group. The
@@ -242,41 +230,15 @@ struct CommonMessageFields {
 
 /// What a message without text holds, if siggy can only name it (#922).
 fn described_content(data: &serde_json::Value) -> Option<String> {
-    // The sender chose it all, so it stays on one line and in its brackets.
-    let clean = |text: &str| {
-        let text = text.replace(['[', ']'], " ");
-        text.split_whitespace().collect::<Vec<_>>().join(" ")
-    };
     if let Some(contacts) = data.get("contacts").and_then(|v| v.as_array()) {
-        let described = contacts.iter().map(|contact| {
-            let mut parts = vec![shared_contact_name(contact)];
-            for kind in ["phone", "email"] {
-                let values = contact.get(kind).and_then(|v| v.as_array());
-                let values = values.into_iter().flatten();
-                parts.extend(values.filter_map(|v| first_str(v, &["value"]).map(str::to_string)));
-            }
-            let parts: Vec<String> = parts.iter().map(|p| clean(p)).collect();
-            let known: Vec<&str> = parts.iter().map(String::as_str).collect();
-            match known.iter().any(|part| !part.is_empty()) {
-                true => {
-                    let known: Vec<_> = known.into_iter().filter(|p| !p.is_empty()).collect();
-                    format!("[Contact: {}]", known.join(", "))
-                }
-                false => "[Contact]".to_string(),
-            }
-        });
-        let described: Vec<String> = described.collect();
-        if !described.is_empty() {
-            return Some(described.join("\n"));
+        let contacts: Vec<_> = contacts.iter().map(shared_contact).collect();
+        if let Some(text) = described::contacts(&contacts) {
+            return Some(text);
         }
     }
     if let Some(payment) = data.get("payment").filter(|v| !v.is_null()) {
-        let note = clean(first_str(payment, &["note"]).unwrap_or_default());
-        return Some(if note.is_empty() {
-            "[Payment]".to_string()
-        } else {
-            format!("[Payment: {note}]")
-        });
+        let note = first_str(payment, &["note"]).unwrap_or_default();
+        return Some(described::payment(note));
     }
     let unknown = unknown_content(data);
     if unknown.is_empty() {
@@ -286,18 +248,22 @@ fn described_content(data: &serde_json::Value) -> Option<String> {
     Some("[Unsupported message]".to_string())
 }
 
-fn shared_contact_name(contact: &serde_json::Value) -> String {
-    let name = |keys: &[&str]| {
-        let name = contact.get("name");
-        let parts = keys.iter().filter_map(|key| first_str(name?, &[key]));
-        parts.collect::<Vec<_>>().join(" ")
+fn shared_contact(contact: &serde_json::Value) -> SharedContact<'_> {
+    let name = |key: &str| first_str(contact.get("name")?, &[key]);
+    let values = |kind: &str| {
+        let values = contact.get(kind).and_then(|v| v.as_array());
+        let values = values.into_iter().flatten();
+        values.filter_map(|v| first_str(v, &["value"]))
     };
-    let full = name(&["prefix", "given", "middle", "family", "suffix"]);
-    [full, name(&["nickname"])]
-        .into_iter()
-        .find(|name| !name.is_empty())
-        .or_else(|| first_str(contact, &["organization"]).map(str::to_string))
-        .unwrap_or_default()
+    SharedContact {
+        name: ["prefix", "given", "middle", "family", "suffix"]
+            .into_iter()
+            .filter_map(name)
+            .collect(),
+        nickname: name("nickname"),
+        organization: first_str(contact, &["organization"]),
+        addresses: values("phone").chain(values("email")).collect(),
+    }
 }
 
 /// The keys of a data message that a newer signal-cli has added and that say
@@ -439,7 +405,7 @@ fn parse_common_message_fields(
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
-        body = Some("[View-once message]".to_string());
+        body = Some(described::VIEW_ONCE.to_string());
         attachments = Vec::new();
         previews = Vec::new();
         missing_sticker = None;
