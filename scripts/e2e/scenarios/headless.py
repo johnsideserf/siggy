@@ -7,12 +7,18 @@ from records import ALICE, BOB, CAROL, Group, message
 PLUS = Group("+3Rk0w6Yb1mPz9sQeT5uVhXaCdEfGjKlMnOpQrStUv8=", "Plus Club", (ALICE, BOB))
 
 
+def _send(t, to, text, **target):
+    """--send works, and asked signal-cli to send to `target`."""
+    done = t.run("--send", to, text)
+    assert (done.returncode, done.stdout) == (0, "sent\n"), done
+    params = t.rpc("request", "send")[-1]["params"]
+    assert {"message": text, **target}.items() <= params.items(), params
+
+
 def send_leaves_messages_on_the_server(t):
     """What arrives while --send runs is still there for siggy (#930)."""
     t.receive(message(ALICE, t.timestamp(), "did you see this"))
-    done = t.run("--send", BOB.number, "build passed")
-    assert (done.returncode, done.stdout) == (0, "sent\n"), done
-    t.delivered("send", message="build passed", recipient=[BOB.number])
+    _send(t, BOB.number, "build passed", recipient=[BOB.number])
     t.start()
     t.open_chat(ALICE)
     t.sees_line("<Alice>", "did you see this")
@@ -27,10 +33,8 @@ def send_to_ids_from_the_list(t):
     t.stop()
     ids = {line.split("\t")[-1] for line in t.run("--list").stdout.splitlines()}
     assert {CAROL.uuid, PLUS.id} <= ids, ids
-    for chat, target in ((CAROL, {"recipient": [CAROL.uuid]}), (PLUS, {"groupId": PLUS.id})):
-        done = t.run("--send", chat.id, f"for {chat.name}")
-        assert done.returncode == 0, done
-        t.delivered("send", message=f"for {chat.name}", **target)
+    _send(t, CAROL.uuid, "for Carol", recipient=[CAROL.uuid])
+    _send(t, PLUS.id, "for the club", groupId=PLUS.id)
 
 
 def headless_modes_say_why_they_stopped(t):
