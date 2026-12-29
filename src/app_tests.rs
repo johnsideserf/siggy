@@ -3699,6 +3699,7 @@ fn mention_reresolves_when_contact_arrives_after_message(mut app: App) {
         quote: None,
         expires_in_seconds: 0,
         previews: Vec::new(),
+        missing_sticker: None,
     };
     app.handle_signal_event(SignalEvent::MessageReceived(msg));
 
@@ -4086,6 +4087,7 @@ fn incoming_message_resolves_mentions(mut app: App) {
         quote: None,
         expires_in_seconds: 0,
         previews: Vec::new(),
+        missing_sticker: None,
     };
     app.handle_signal_event(SignalEvent::MessageReceived(msg));
 
@@ -5547,6 +5549,7 @@ fn msg_from(source: &str) -> SignalMessage {
         quote: None,
         expires_in_seconds: 0,
         previews: Vec::new(),
+        missing_sticker: None,
     }
 }
 
@@ -6817,6 +6820,7 @@ fn make_msg(
         quote: None,
         expires_in_seconds: 0,
         previews: Vec::new(),
+        missing_sticker: None,
     }
 }
 
@@ -10400,6 +10404,133 @@ fn an_empty_edit_of_a_text_is_ignored(mut app: App) {
     edit_862(&mut app, ALICE_866, ALICE_866, ts, "");
     let expected = [row_866(ALICE_866, "hello", false, false)];
     assert_eq!(live_rows_866(&app, ALICE_866, ts), expected);
+}
+
+// --- #931: the same live as after a restart ---
+
+/// What a chat shows of its messages, live and after a restart, and how many
+/// are unread.
+fn live_and_restarted_931(app: &App, db_path: &std::path::Path) -> [String; 2] {
+    let fresh = restart_852(db_path);
+    [app, &fresh].map(|app| {
+        let conv = &app.store.conversations[GROUP_866];
+        let rows = conv.messages.iter().map(|m| {
+            let quote = m.quote.as_ref().map(|q| q.body.as_str());
+            let emojis: Vec<_> = m.reactions.iter().map(|r| r.emoji.as_str()).collect();
+            format!("{} {quote:?} {emojis:?}", m.body)
+        });
+        let rows: Vec<_> = rows.collect();
+        let first_unread = app.store.last_read_index.get(GROUP_866).copied();
+        format!(
+            "{} unread from {}: {rows:?}",
+            conv.unread,
+            first_unread.unwrap_or(0)
+        )
+    })
+}
+
+#[test]
+fn a_message_with_files_counts_once() {
+    let (mut app, db_path) = app_with_file_db();
+    let files = || vec![image_866("a.png"), image_866("b.png")];
+    let group = Some(GROUP_866);
+    receive_866(&mut app, ALICE_866, group, 1000, Some("one"), None, files());
+    receive_866(&mut app, BOB_866, group, 1000, Some("two"), None, files());
+    receive_866(&mut app, ALICE_866, group, 2000, None, None, files());
+    let [live, restarted] = live_and_restarted_931(&app, &db_path);
+    assert!(live.starts_with("3 unread from 0"), "{live}");
+    assert_eq!(live, restarted);
+
+    // Read up to the last one.
+    app.active_conversation = Some(GROUP_866.to_string());
+    app.mark_read();
+    app.active_conversation = None;
+    app.store.conversations.get_mut(GROUP_866).unwrap().unread = 0;
+    receive_866(&mut app, BOB_866, group, 3000, Some("new"), None, files());
+    let [live, restarted] = live_and_restarted_931(&app, &db_path);
+    assert!(live.starts_with("1 unread from 8"), "{live}");
+    assert_eq!(live, restarted);
+}
+
+#[test]
+fn a_reply_without_text_shows_its_quote() {
+    let (mut app, db_path) = app_with_file_db();
+    let mut reply = make_msg_with_ts(ALICE_866, None, Some(GROUP_866), false, 2000);
+    reply.attachments = vec![image_866("a.png"), image_866("b.png")];
+    reply.quote = Some((1000, BOB_866.to_string(), "which one?".to_string()));
+    app.handle_signal_event(SignalEvent::MessageReceived(reply));
+    let [live, restarted] = live_and_restarted_931(&app, &db_path);
+    assert_eq!(live.matches("which one?").count(), 1, "{live}");
+    assert_eq!(live, restarted);
+}
+
+#[test]
+fn a_reaction_that_comes_first_waits_for_its_message() {
+    let (mut app, db_path) = app_with_file_db();
+    group_text_866(&mut app, BOB_866, 1000, "earlier");
+    name_carol_866(&mut app, "Carol");
+    app.handle_signal_event(SignalEvent::ReactionReceived {
+        conv_id: GROUP_866.to_string(),
+        emoji: "🎉".to_string(),
+        sender: CAROL_UUID_866.to_string(),
+        sender_name: Some("Carol".to_string()),
+        target_author: ALICE_866.to_string(),
+        target_timestamp: 2000,
+        is_remove: false,
+    });
+    group_text_866(&mut app, ALICE_866, 2000, "we won");
+    let message = msg_852(&app, GROUP_866, 2000);
+    assert_eq!(message.reactions.len(), 1);
+    assert_eq!(message.reactions[0].sender, "Carol");
+    let [live, restarted] = live_and_restarted_931(&app, &db_path);
+    assert_eq!(live, restarted);
+}
+
+#[test]
+fn a_sticker_shows_once_its_pack_is_there() {
+    use crate::handlers::stickers;
+    use std::time::{Duration, Instant};
+    let (mut app, db_path) = app_with_file_db();
+    let sticker = |emoji: &str| crate::signal::types::Sticker {
+        pack_id: "ab".to_string(),
+        id: 1,
+        emoji: Some(emoji.to_string()),
+    };
+    for (ts, emoji) in [(1000, "🎉"), (2000, "👍"), (3000, "🐟")] {
+        let missing = sticker(emoji);
+        let text = missing.placeholder();
+        let mut message = make_msg_with_ts(ALICE_866, Some(&text), Some(GROUP_866), false, ts);
+        message.missing_sticker = Some(missing);
+        app.handle_signal_event(SignalEvent::MessageReceived(message));
+    }
+    delete_862(&mut app, GROUP_866, ALICE_866, 2000);
+    let start = Instant::now();
+    let at = |secs| start + Duration::from_secs(secs);
+    assert!(!stickers::look(&mut app, at(2), |_| None));
+    // All but the fish are there, and still growing at first.
+    let find = |size: u64| {
+        move |s: &crate::signal::types::Sticker| {
+            let is_fish = s.emoji.as_deref() == Some("🐟");
+            (!is_fish).then(|| ("/tmp/ab/1".to_string(), size))
+        }
+    };
+    for (secs, size) in [(4, 0), (6, 10), (8, 20)] {
+        assert!(!stickers::look(&mut app, at(secs), find(size)), "{secs}");
+    }
+    assert!(!stickers::look(&mut app, at(8), find(20)), "once a second");
+    assert!(stickers::look(&mut app, at(10), find(20)));
+    let shown = |app: &App, ts| msg_852(app, GROUP_866, ts).body.clone();
+    assert_eq!(shown(&app, 1000), "[image: sticker 🎉](file:///tmp/ab/1)");
+    assert_eq!(
+        msg_852(&app, GROUP_866, 1000).image_path.as_deref(),
+        Some("/tmp/ab/1")
+    );
+    assert_eq!(shown(&app, 2000), "[deleted]");
+    assert_eq!(shown(&app, 3000), "[Sticker: 🐟]");
+    assert_eq!(shown(&restart_852(&db_path), 1000), shown(&app, 1000));
+    // Given up.
+    stickers::look(&mut app, at(300), |_| None);
+    assert!(app.pending.stickers.is_empty());
 }
 
 #[test]

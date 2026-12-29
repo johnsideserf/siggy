@@ -2617,15 +2617,22 @@ impl App {
             let msg_count = conv.messages.len();
             // The first unread message. Our own can come after it, e.g. one
             // we forwarded to this chat without opening it.
-            let read_index = match conv.unread.checked_sub(1) {
-                None => msg_count,
-                Some(earlier) => {
-                    let mut unread = (0..msg_count)
-                        .rev()
-                        .filter(|&i| conv.messages[i].counts_as_unread());
-                    unread.nth(earlier).unwrap_or(0)
+            let mut read_index = msg_count;
+            let mut unread = std::collections::HashSet::new();
+            for (i, m) in conv.messages.iter().enumerate().rev() {
+                if m.counts_as_unread() {
+                    // A message can have several rows.
+                    let row = (m.timestamp_ms == 0).then_some(i);
+                    unread.insert((m.timestamp_ms, &m.sender_id, &m.sender, row));
+                    if unread.len() > conv.unread {
+                        break;
+                    }
+                    read_index = i;
                 }
-            };
+            }
+            if unread.len() < conv.unread {
+                read_index = 0;
+            }
 
             // Demote stale Sending messages to Failed. A row stuck in Sending
             // means no SendTimestamp ever confirmed it: the app exited before

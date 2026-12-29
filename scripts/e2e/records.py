@@ -322,6 +322,11 @@ def shared_contact(given, phone):
     return {"contacts": [{"name": name, "phone": numbers, "organization": None}]}
 
 
+def sticker(pack, number, emoji):
+    """JsonSticker"""
+    return {"sticker": {"packId": pack, "stickerId": number, "emoji": emoji}}
+
+
 def payment(note):
     """JsonPayment"""
     return {"payment": {"note": note, "receipt": "AAAA"}}

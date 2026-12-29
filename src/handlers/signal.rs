@@ -24,13 +24,13 @@ use crate::person_name::shown_name;
 use crate::signal::types::{
     Contact, Group, IdentityInfo, LinkPreview, Mention, MessageStatus, PollData, PollVote,
     ProfileNameEntry, Reaction, ReceiptKind, SendFailure, SendToken, SignalEvent, SignalMessage,
-    StyleType, TextStyle,
+    Sticker, StyleType, TextStyle,
 };
 
 use super::revisions;
 
 /// Convert a local file path to a file:/// URI (forward slashes, for terminal Ctrl+Click).
-fn path_to_file_uri(path: &str) -> String {
+pub(super) fn path_to_file_uri(path: &str) -> String {
     let normalized = path.replace('\\', "/");
     if normalized.starts_with('/') {
         format!("file://{normalized}")
@@ -390,6 +390,8 @@ struct ResolvedMessage {
     msg_status: Option<MessageStatus>,
     msg_expires_in: i64,
     msg_expiration_start: i64,
+    /// See [`SignalMessage::missing_sticker`].
+    missing_sticker: Option<Sticker>,
     /// One entry per DisplayMessage to append: text body first (if any),
     /// then one entry per attachment, in push order.
     entries: Vec<ResolvedEntry>,
@@ -620,6 +622,12 @@ fn resolve_incoming(app: &App, msg: &SignalMessage) -> Option<ResolvedMessage> {
         }
     }
 
+    // A reply without text: the quote goes with the first file, where a restart
+    // shows it too (#931).
+    if let Some(first) = entries.first_mut().filter(|entry| entry.is_attachment) {
+        first.quote = msg_quote.as_ref().map(|(quote, ..)| quote.clone());
+    }
+
     let raw_body_for_mentions_db = if had_mentions {
         msg.body
             .as_ref()
@@ -667,6 +675,7 @@ fn resolve_incoming(app: &App, msg: &SignalMessage) -> Option<ResolvedMessage> {
             .collect(),
         wire_quote,
         poll_data: None,
+        missing_sticker: msg.missing_sticker.clone(),
         notification_preview_body: msg.body.clone(),
         source_to_remember,
     })
@@ -696,11 +705,27 @@ fn push_resolved(app: &mut App, r: &ResolvedMessage, is_active: bool) -> (bool, 
     }
     refresh_sidebar_after_move(app, &r.conv_id);
     persist_message_extras(app, r);
+    show_early_reactions(app, r);
+    super::stickers::wait_for(app, r.missing_sticker.as_ref(), &r.conv_id, r.msg_ts_ms);
 
     if is_active {
         update_active_read_state(app, r, conv_accepted);
     }
     (conv_accepted, true)
+}
+
+/// Show the reactions that arrived before their message (#931).
+fn show_early_reactions(app: &mut App, r: &ResolvedMessage) {
+    let Some(conv) = app.store.conversations.get_mut(&r.conv_id) else {
+        return;
+    };
+    let rows = &mut conv.messages;
+    let start = rows.partition_point(|m| m.timestamp_ms < r.msg_ts_ms);
+    let end = rows.partition_point(|m| m.timestamp_ms <= r.msg_ts_ms);
+    app.db.attach_reactions(&r.conv_id, &mut rows[start..end]);
+    if rows[start..end].iter().any(|m| !m.reactions.is_empty()) {
+        app.store.resolve_stored_names(&app.account);
+    }
 }
 
 /// Move this conversation to the top of the sidebar order. If the sidebar

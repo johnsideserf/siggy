@@ -127,6 +127,7 @@ pub(super) fn parse_data_message(
         quote: common.quote,
         expires_in_seconds: common.expires_in_seconds,
         previews: common.previews,
+        missing_sticker: common.missing_sticker,
     };
     // It would only open an empty chat. In a group it still shows that siggy
     // doesn't know the group yet.
@@ -208,6 +209,7 @@ pub(super) fn parse_sent_sync(
         quote: common.quote,
         expires_in_seconds: common.expires_in_seconds,
         previews: common.previews,
+        missing_sticker: common.missing_sticker,
     };
     Some(message_event(message, poll_data))
 }
@@ -228,6 +230,7 @@ struct CommonMessageFields {
     body: Option<String>,
     attachments: Vec<crate::signal::types::Attachment>,
     previews: Vec<crate::signal::types::LinkPreview>,
+    missing_sticker: Option<Sticker>,
     group_id: Option<String>,
     group_name: Option<String>,
     mentions: Vec<Mention>,
@@ -365,34 +368,30 @@ fn parse_common_message_fields(
 
     // Stickers render as inline images when signal-cli has the pack cached
     // locally (#610); otherwise fall back to the [Sticker: emoji] placeholder.
-    let sticker = data.get("sticker");
-    let sticker_emoji = sticker
-        .and_then(|s| s.get("emoji"))
-        .and_then(|v| v.as_str());
-    let sticker_attachment = sticker.and_then(|s| {
-        let pack_id = s.get("packId").and_then(|v| v.as_str())?;
-        let sticker_id = s.get("stickerId").and_then(|v| v.as_i64())?;
-        let local_path = super::helpers::sticker_local_path(pack_id, sticker_id)?;
+    let sticker = data.get("sticker").filter(|v| !v.is_null());
+    let sticker = sticker.map(|sticker| Sticker {
+        // Nothing on disk goes by this id if it is missing.
+        pack_id: first_str(sticker, &["packId"])
+            .unwrap_or_default()
+            .to_string(),
+        id: sticker
+            .get("stickerId")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(-1),
+        emoji: first_str(sticker, &["emoji"]).map(str::to_string),
+    });
+    let sticker_attachment = sticker.as_ref().and_then(|sticker| {
         Some(crate::signal::types::Attachment {
-            id: format!("sticker:{pack_id}:{sticker_id}"),
+            id: format!("sticker:{}:{}", sticker.pack_id, sticker.id),
             content_type: "image/webp".to_string(),
-            filename: Some(match sticker_emoji {
-                Some(emoji) => format!("sticker {emoji}"),
-                None => "sticker".to_string(),
-            }),
-            local_path: Some(local_path),
+            filename: Some(sticker.name()),
+            local_path: Some(super::helpers::sticker_local_path(sticker)?),
             // signal-cli's own sticker cache, never ours to delete.
             created_by_siggy: false,
         })
     });
-    let sticker_body = if sticker_attachment.is_some() {
-        None
-    } else {
-        sticker.map(|_| match sticker_emoji {
-            Some(emoji) => format!("[Sticker: {emoji}]"),
-            None => "[Sticker]".to_string(),
-        })
-    };
+    let mut missing_sticker = sticker.filter(|_| sticker_attachment.is_none());
+    let sticker_body = missing_sticker.as_ref().map(Sticker::placeholder);
 
     let mut body = data
         .get("message")
@@ -443,6 +442,7 @@ fn parse_common_message_fields(
         body = Some("[View-once message]".to_string());
         attachments = Vec::new();
         previews = Vec::new();
+        missing_sticker = None;
     }
 
     let mentions = parse_mentions(data);
@@ -477,6 +477,7 @@ fn parse_common_message_fields(
         body,
         attachments,
         previews,
+        missing_sticker,
         group_id,
         group_name,
         mentions,
