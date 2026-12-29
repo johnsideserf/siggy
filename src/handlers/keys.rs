@@ -20,7 +20,7 @@ use crate::app::{
 use crate::attachment_path::{self, ReceivedDirs};
 use crate::autocomplete::AutocompleteMode;
 use crate::conversation_store::DisplayMessage;
-use crate::db::RowAuthor;
+use crate::db::{PinChange, RowAuthor};
 use crate::domain::{
     EmojiPickerAction, EmojiPickerSource, MessageTarget, PaletteItem, PollVotePending, Undo,
 };
@@ -338,11 +338,17 @@ fn pin_selected(app: &mut App, duration: Option<i64>) -> Option<SendRequest> {
     let is_group = app.store.conversations.get(&recipient)?.is_group;
 
     // Optimistically (un)pin.
-    super::signal::set_pinned(app, &recipient, target_timestamp, duration.is_some());
+    let author = app.store.row_author(&target_author, &app.account);
+    let change = match duration {
+        Some(seconds) => PinChange::Pin {
+            until_ms: super::signal::pin_end(seconds),
+        },
+        None => PinChange::Unpin,
+    };
+    super::signal::set_pinned(app, &recipient, target_timestamp, &author, change);
     app.scroll.offset = 0;
     app.scroll.focused_index = None;
 
-    let author = app.store.row_author(&target_author, &app.account);
     let target_timestamp = revisions::latest(app, &recipient, target_timestamp, &author);
     Some(match duration {
         Some(pin_duration) => SendRequest::Pin {

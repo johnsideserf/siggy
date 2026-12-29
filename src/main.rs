@@ -2227,6 +2227,7 @@ async fn run_app<B: backend::Backend>(
         if last_expiry_sweep.elapsed() >= Duration::from_secs(10) {
             app.sweep_expired_messages();
             app.sweep_expired_mutes();
+            app.sweep_expired_pins(chrono::Utc::now().timestamp_millis());
             last_expiry_sweep = Instant::now();
             needs_redraw = true;
         }
