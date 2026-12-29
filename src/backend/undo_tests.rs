@@ -202,6 +202,7 @@ impl Rig {
             members: vec![ME.to_string(), ALICE.to_string()],
             member_uuids: Vec::new(),
             expiration_timer: None,
+            is_member: true,
         }]));
         app.handle_signal_event(SignalEvent::MessageReceived(message(
             if conv_id == GROUP { ALICE } else { conv_id },

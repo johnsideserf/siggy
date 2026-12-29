@@ -430,6 +430,10 @@ pub enum SignalEvent {
     /// notification digest, deferred read receipts, and viewport unpinning
     /// all key off this event.
     SyncComplete,
+    /// The phone sent its contact list, or its group list, and the engine
+    /// has stored it: time to list them again (#925).
+    ContactsSynced,
+    GroupsSynced,
     /// The signal-cli stdout reader reached EOF (the child exited). Emitted
     /// explicitly so the app can mark itself disconnected and fail any in-flight
     /// sends, instead of relying solely on the mpsc channel closing (#497).
@@ -586,6 +590,8 @@ impl SignalEvent {
             }
             Self::Error(e) => format!("Error({e})"),
             Self::SyncComplete => "SyncComplete".to_string(),
+            Self::ContactsSynced => "ContactsSynced".to_string(),
+            Self::GroupsSynced => "GroupsSynced".to_string(),
             Self::Disconnected => "Disconnected".to_string(),
         }
     }
@@ -848,4 +854,6 @@ pub struct Group {
     /// The group's disappearing-message timer in seconds, 0 when off. `None`
     /// if the list doesn't say, or was asked for before the timer changed.
     pub expiration_timer: Option<i64>,
+    /// Whether we are in it. signal-cli also lists groups we have left.
+    pub is_member: bool,
 }

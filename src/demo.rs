@@ -517,6 +517,7 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
             members: vec![alice_id.clone(), bob_id.clone(), dave_id.clone()],
             member_uuids: vec![],
             expiration_timer: None,
+            is_member: true,
         },
     );
     app.store.groups.insert(
@@ -527,6 +528,7 @@ pub(crate) fn populate_demo_data(app: &mut App, base_date: chrono::NaiveDate) {
             members: vec![mom_id, dad_id],
             member_uuids: vec![],
             expiration_timer: None,
+            is_member: true,
         },
     );
 

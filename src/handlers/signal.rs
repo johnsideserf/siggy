@@ -335,6 +335,8 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
                 app.end_sync();
             }
         }
+        SignalEvent::ContactsSynced => app.pending.contacts_refresh_now = true,
+        SignalEvent::GroupsSynced => app.pending.groups_refresh_now = true,
         SignalEvent::Disconnected => {
             // The signal-cli child exited. Any in-flight sends were already
             // failed via SendFailed events emitted just before this one. Mark
@@ -2435,11 +2437,41 @@ fn handle_profile_names(app: &mut App, entries: Vec<ProfileNameEntry>) {
     app.store.rebuild_mention_display(&app.db);
 }
 
+/// We are not in `group` any more, or never were. An old chat keeps its
+/// messages, but goes to the archive if we have left since siggy last knew us
+/// in it (#924).
+fn left_group(app: &mut App, group: &Group) {
+    let was_member = app.store.groups.remove(&group.id).is_some();
+    let is_open = app.active_conversation.as_ref() == Some(&group.id);
+    let Some(conv) = app.store.conversations.get_mut(&group.id) else {
+        return;
+    };
+    if conv.messages.is_empty() && !is_open {
+        // Older versions opened a chat for every listed group.
+        app.store.conversations.remove(&group.id);
+        app.store.conversation_order.retain(|id| id != &group.id);
+        db_warn(app.db.delete_conversation(&group.id), "delete_conversation");
+        return;
+    }
+    if !group.name.is_empty() {
+        conv.name = group.name.clone();
+    }
+    if was_member && !conv.archived {
+        conv.archived = true;
+        app.status_message = format!("You are no longer in \"{}\", chat archived", conv.name);
+        db_warn(app.db.set_archived(&group.id, true), "set_archived");
+    }
+}
+
 fn handle_group_list(app: &mut App, groups: Vec<Group>) {
     for group in groups {
         if app.store.closed_groups.contains(&group.id)
             && !app.store.conversations.contains_key(&group.id)
         {
+            continue;
+        }
+        if !group.is_member {
+            left_group(app, &group);
             continue;
         }
         // Store name in lookup for future message resolution

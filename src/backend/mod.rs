@@ -227,6 +227,7 @@ pub trait Backend {
     /// someone who is a contact after all gets accepted.
     async fn refresh_contacts_if_wanted(&mut self, app: &mut App) {
         app.pending.contacts_refresh = false;
+        app.pending.contacts_refresh_now = false;
     }
 
     /// Act on `app.pending.groups_refresh`, called every main-loop pass: a

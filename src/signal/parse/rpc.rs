@@ -223,6 +223,7 @@ pub fn parse_rpc_result(
                         members,
                         member_uuids,
                         expiration_timer: obj.get("messageExpirationTime").and_then(|v| v.as_i64()),
+                        is_member: obj.get("isMember").and_then(|v| v.as_bool()) != Some(false),
                     })
                 })
                 .collect();

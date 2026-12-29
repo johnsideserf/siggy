@@ -165,6 +165,9 @@ pub struct PendingState {
     /// list (signal-cli, debounced) or drops it; `handle_contact_list`
     /// then accepts any request whose sender turned out to be a contact.
     pub contacts_refresh: bool,
+    /// The contacts have just changed: list them without the debounce, which
+    /// is for guesses (#925).
+    pub contacts_refresh_now: bool,
     /// A group changed, or siggy met one it has not listed: re-read the
     /// group list, which has each group's name, members and disappearing
     /// timer. The main loop hands it to `Backend::refresh_groups_if_wanted`.
