@@ -17,6 +17,8 @@ pub mod linking;
 pub mod outgoing;
 pub mod profiles;
 pub mod receive;
+#[cfg(test)]
+mod receive_parity_tests;
 pub mod runtime;
 pub mod send;
 pub mod store;
@@ -27,7 +29,7 @@ use crate::config::Config;
 use crate::debug_log;
 use crate::domain::Undo;
 use crate::handlers::{self, undo};
-use crate::signal::types::LinkState;
+use crate::signal::types::{LinkState, SignalEvent};
 
 use super::Backend;
 use supervisor::{EngineStatus, ReceiveEngine};
@@ -101,8 +103,9 @@ impl Default for NativeBackend {
 
 /// KTD-2 crash recovery: replay journal rows the previous process
 /// persisted but never confirmed, through the same pipeline live events
-/// use. The v16 entry_seq dedup index makes rows whose effects already
-/// committed silent, so replaying after any crash point is safe.
+/// use. A row's effects and its deletion commit together
+/// ([`apply_journaled`]), and the v16 entry_seq dedup index silences a
+/// message that the server delivers again.
 fn replay_journal(app: &mut App) {
     let rows = match app.db.journal_pending() {
         Ok(rows) => rows,
@@ -120,7 +123,10 @@ fn replay_journal(app: &mut App) {
     ));
     for (id, payload) in rows {
         match serde_json::from_str::<journal::JournalEvent>(&payload) {
-            Ok(event) => app.handle_signal_event(event.into_signal()),
+            Ok(event) => {
+                apply_journaled(app, id, event.into_signal());
+                continue;
+            }
             // A row that survived a crash AND a version upgrade whose
             // schema drifted: log and drop (see journal.rs module docs for
             // why this residual window is accepted).
@@ -132,6 +138,20 @@ fn replay_journal(app: &mut App) {
             debug_log::logf(format_args!("journal replay: delete {id} failed: {e}"));
         }
     }
+}
+
+/// Handle an event and delete its journal row in one transaction, so that a
+/// crash leaves both or neither (#999). Applying an event twice isn't always
+/// silent: a pin's row is stamped with the time it is handled, which the
+/// dedup index can't recognise. The transaction is as short as the event's
+/// own writes, so the engine thread's journal appends only wait for those.
+fn apply_journaled(app: &mut App, id: i64, event: SignalEvent) {
+    app.db.begin_batch();
+    app.handle_signal_event(event);
+    if let Err(e) = app.db.journal_delete(id) {
+        debug_log::logf(format_args!("journal delete {id} failed: {e}"));
+    }
+    app.db.commit_batch();
 }
 
 /// Reflect the supervisor's latest connection status into app state.
@@ -677,24 +697,17 @@ impl Backend for NativeBackend {
             changed = true;
         }
 
-        // Deliberately NO begin_batch here (plan U6 topology): the engine
+        // Deliberately no batch around the loop (plan U6 topology): the engine
         // thread commits a journal append between every stream pull, and a
         // long-held main-thread batch transaction would stall those appends
-        // exactly when traffic is heaviest. Native drains autocommit per
+        // exactly when traffic is heaviest. Native drains commit per
         // event; the batching optimization (#489) stays signal-cli-internal.
         loop {
             match engine.events.try_recv() {
                 Ok(engine_event) => {
-                    let journal_id = engine_event.journal_id;
-                    app.handle_signal_event(engine_event.event);
-                    if let Some(id) = journal_id {
-                        // Effects are committed (autocommit above); the
-                        // journal row has served its purpose. A crash
-                        // between the two lines replays one event, which
-                        // dedup silences.
-                        if let Err(e) = app.db.journal_delete(id) {
-                            debug_log::logf(format_args!("journal delete {id} failed: {e}"));
-                        }
+                    match engine_event.journal_id {
+                        Some(id) => apply_journaled(app, id, engine_event.event),
+                        None => app.handle_signal_event(engine_event.event),
                     }
                     changed = true;
                 }

@@ -14,10 +14,12 @@
 //! Attachment pointers map to [`Attachment`] rows with no `local_path`;
 //! the supervisor downloads them afterwards (`attachments::hydrate`, U14).
 //!
-//! Deliberately unmapped for now (follow-up units): polls and pins (typed
-//! `DataMessage` fields - `pollCreate`/`pollVote`/`pollTerminate`,
-//! `pinMessage`/`unpinMessage` - in libsignal-service's proto; siggy just
-//! doesn't map them yet), calls, stories, payment/gift chrome.
+//! Polls, pins, stickers, shared contacts, payments, calls and admin deletes
+//! map to what the signal-cli parser makes of them (#999); the tests in
+//! `receive_parity_tests.rs` compare the two. A sticker's picture is
+//! fetched like an attachment and replaces its placeholder.
+//!
+//! Deliberately unmapped: stories, gift badges, group calls.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -29,9 +31,11 @@ use presage::libsignal_service::protocol::ServiceId;
 use presage::libsignal_service::zkgroup::groups::{GroupMasterKey, GroupSecretParams};
 use presage::model::messages::Received;
 
+use crate::signal::parse::described::{self, SharedContact};
 use crate::signal::parse::helpers::format_expiration;
 use crate::signal::types::{
-    Attachment, LinkPreview, Mention, ReceiptKind, SignalEvent, SignalMessage, StyleType, TextStyle,
+    Attachment, CallStep, LinkPreview, Mention, PollData, PollOption, ReceiptKind, SignalEvent,
+    SignalMessage, Sticker, StyleType, TextStyle,
 };
 
 /// Identity resolution the mapper borrows from the adapter (KTD-6). The
@@ -44,6 +48,12 @@ pub trait IdentityResolver {
     fn number_for_aci(&self, aci: &str) -> Option<String>;
     /// Display name for an ACI uuid, when known.
     fn name_for_aci(&self, aci: &str) -> Option<String>;
+    /// Whether the store says that this person is an admin of the group
+    /// (an id as [`derive_group_id`] makes it). Unknown means no: this is
+    /// what lets someone delete another member's message.
+    fn is_group_admin(&self, _group_id: &str, _aci: &str) -> bool {
+        false
+    }
 }
 
 /// KTD-6 peer key: E.164 when the store knows the number, else the ACI
@@ -75,6 +85,20 @@ pub fn derive_group_id(master_key: &[u8]) -> Option<String> {
     let bytes: [u8; 32] = master_key.try_into().ok()?;
     let params = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(bytes));
     Some(BASE64.encode(params.get_group_identifier()))
+}
+
+/// The master key of the group in which `item` deletes a member's message as
+/// an admin: whoever sent it, [`IdentityResolver::is_group_admin`] has to
+/// know the group's admins before the item is mapped.
+pub(super) fn admin_delete_group(item: &Received) -> Option<[u8; 32]> {
+    let Received::Content(content) = item else {
+        return None;
+    };
+    let ContentBody::DataMessage(dm) = &content.body else {
+        return None;
+    };
+    dm.admin_delete.as_ref()?;
+    dm.group_v2.as_ref()?.master_key.as_deref()?.try_into().ok()
 }
 
 /// Map one stream item to zero or more boundary events.
@@ -170,7 +194,8 @@ fn map_content(
         ContentBody::EditMessage(em) => {
             map_edit(em, &sender_aci, false, None, fallback_ts, resolver)
         }
-        // Calls, stories, decryption errors, PNI signatures, null keepalives:
+        ContentBody::CallMessage(call) => map_call(call, &sender_aci, fallback_ts, resolver),
+        // Stories, decryption errors, PNI signatures, null keepalives:
         // out of scope for the core receive path (plan Phase 3 decides which
         // earn UI surface).
         _ => vec![],
@@ -212,12 +237,16 @@ fn map_data_message(
     let sender = peer_id(sender_aci, resolver);
     let sender_name = resolver.name_for_aci(sender_aci);
     let ts_ms = dm.timestamp.map(|t| t as i64).unwrap_or(fallback_ts);
-    let conv_id = data_message_conv_id(dm, &sender, outgoing_destination, resolver);
     let group_id = dm
         .group_v2
         .as_ref()
         .and_then(|g| g.master_key.as_deref())
         .and_then(derive_group_id);
+    if dm.group_v2.is_some() && group_id.is_none() {
+        // Not a 1:1 message, and no way to tell which group's it is.
+        return dropped("group message", "group");
+    }
+    let conv_id = data_message_conv_id(dm, &sender, outgoing_destination, resolver);
 
     if let Some(reaction) = &dm.reaction {
         let target_author = service_id_from(
@@ -237,11 +266,112 @@ fn map_data_message(
         }];
     }
 
+    // The order of the kinds from here on is the signal-cli parser's.
+    if let Some(vote) = &dm.poll_vote {
+        let Some(target_timestamp) = target_timestamp(vote.target_sent_timestamp) else {
+            return dropped("poll vote", "target");
+        };
+        // The voter is the sender: the vote's author field names the poll's.
+        return vec![SignalEvent::PollVoteReceived {
+            conv_id,
+            target_timestamp,
+            voter: sender,
+            voter_name: sender_name,
+            option_indexes: vote.option_indexes.iter().copied().map(i64::from).collect(),
+            vote_count: vote.vote_count.map_or(1, i64::from),
+        }];
+    }
+    if let Some(end) = &dm.poll_terminate {
+        let Some(target_timestamp) = target_timestamp(end.target_sent_timestamp) else {
+            return dropped("poll end", "target");
+        };
+        return vec![SignalEvent::PollTerminated {
+            conv_id,
+            sender,
+            target_timestamp,
+        }];
+    }
+    let poll_data = match &dm.poll_create {
+        Some(poll) => match map_poll(poll) {
+            Some(poll_data) => Some(poll_data),
+            None => return dropped("poll", "question"),
+        },
+        None => None,
+    };
+
+    if let Some(pin) = &dm.pin_message {
+        use proto::data_message::pin_message::PinDuration;
+        let Some((target_author, target_timestamp)) = target(
+            pin.target_author_aci_binary.as_deref(),
+            pin.target_sent_timestamp,
+            resolver,
+        ) else {
+            return dropped("pin", "target");
+        };
+        return vec![SignalEvent::PinReceived {
+            conv_id,
+            sender,
+            sender_name,
+            target_author,
+            target_timestamp,
+            // As signal-cli writes it: 0 if the pin doesn't say.
+            duration_seconds: match pin.pin_duration {
+                Some(PinDuration::PinDurationForever(true)) => -1,
+                Some(PinDuration::PinDurationSeconds(seconds)) => i64::from(seconds),
+                Some(PinDuration::PinDurationForever(false)) | None => 0,
+            },
+        }];
+    }
+    if let Some(unpin) = &dm.unpin_message {
+        let Some((target_author, target_timestamp)) = target(
+            unpin.target_author_aci_binary.as_deref(),
+            unpin.target_sent_timestamp,
+            resolver,
+        ) else {
+            return dropped("unpin", "target");
+        };
+        return vec![SignalEvent::UnpinReceived {
+            conv_id,
+            sender,
+            sender_name,
+            target_author,
+            target_timestamp,
+        }];
+    }
+
     if let Some(delete) = &dm.delete {
         return vec![SignalEvent::RemoteDeleteReceived {
             conv_id,
             sender,
             target_timestamp: delete.target_sent_timestamp.unwrap_or(0) as i64,
+        }];
+    }
+
+    // An admin removed a member's message. Anyone can send this, so whether
+    // the sender may is checked here, as signal-cli does before it writes a
+    // frame (`IncomingMessageHandler.isNotAllowedToSendToGroup`). Like
+    // there, a transcript needs no check: our phone did it. The delete then
+    // counts as the author's own (#921), and the app checks that the message
+    // is theirs.
+    if let Some(delete) = &dm.admin_delete {
+        // Only groups have admins.
+        let Some(group_id) = group_id else {
+            return dropped("admin delete", "group");
+        };
+        let Some((target_author, target_timestamp)) = target(
+            delete.target_author_aci_binary.as_deref(),
+            delete.target_sent_timestamp,
+            resolver,
+        ) else {
+            return dropped("admin delete", "target");
+        };
+        if !is_outgoing && !resolver.is_group_admin(&group_id, sender_aci) {
+            return dropped("admin delete", "admin as its sender");
+        }
+        return vec![SignalEvent::RemoteDeleteReceived {
+            conv_id: group_id,
+            sender: target_author,
+            target_timestamp,
         }];
     }
 
@@ -261,19 +391,30 @@ fn map_data_message(
     }
 
     let has_body = dm.body.as_deref().is_some_and(|b| !b.is_empty());
-    if !has_body && dm.attachments.is_empty() {
+    let mut sticker = dm.sticker.as_ref().map(map_sticker);
+    // Stands in for the text of a message without one.
+    let mut placeholder = sticker
+        .as_ref()
+        .map(Sticker::placeholder)
+        .or_else(|| described_content(dm))
+        .filter(|_| !has_body);
+    if placeholder.is_some() && dm.is_view_once() {
+        placeholder = Some(described::VIEW_ONCE.to_string());
+        sticker = None;
+    }
+    if !has_body && dm.attachments.is_empty() && placeholder.is_none() && poll_data.is_none() {
         // Profile-key updates, typing chrome, reactions-only protos with
         // nothing displayable: nothing to emit.
         return vec![];
     }
 
     let (mentions, text_styles) = map_body_ranges(&dm.body_ranges);
-    vec![SignalEvent::MessageReceived(SignalMessage {
+    let message = SignalMessage {
         source: sender,
         source_name: sender_name,
         source_uuid: Some(sender_aci.to_string()),
         timestamp: DateTime::from_timestamp_millis(ts_ms).unwrap_or_default(),
-        body: dm.body.clone(),
+        body: placeholder.or_else(|| dm.body.clone()),
         attachments: dm.attachments.iter().map(map_attachment).collect(),
         group_id,
         group_name: None, // resolved by the supervisor from the store
@@ -302,8 +443,138 @@ fn map_data_message(
                 image_created_by_siggy: false,
             })
             .collect(),
-        missing_sticker: None,
-    })]
+        // Until `attachments::hydrate` has tried to fetch the picture.
+        missing_sticker: sticker,
+    };
+    vec![message.into_event(poll_data)]
+}
+
+/// Drop content that lacks something it needs, with one line that says what
+/// and nothing about anyone.
+fn dropped(kind: &str, missing: &str) -> Vec<SignalEvent> {
+    crate::debug_log::logf(format_args!(
+        "native receive: {kind} with no usable {missing}: dropped"
+    ));
+    vec![]
+}
+
+/// The timestamp that names the message something is aimed at.
+fn target_timestamp(timestamp: Option<u64>) -> Option<i64> {
+    timestamp
+        .and_then(|ts| i64::try_from(ts).ok())
+        .filter(|ts| *ts > 0)
+}
+
+/// The author's key and the timestamp of the message something is aimed at.
+/// The newer kinds have only the binary form of the author's id.
+fn target(
+    author: Option<&[u8]>,
+    timestamp: Option<u64>,
+    resolver: &impl IdentityResolver,
+) -> Option<(String, i64)> {
+    let author = service_id_from(author, None)?;
+    Some((peer_id(&author, resolver), target_timestamp(timestamp)?))
+}
+
+/// `None` for a poll without a question. A vote names the options by their
+/// place, so each keeps it.
+fn map_poll(poll: &proto::data_message::PollCreate) -> Option<PollData> {
+    Some(PollData {
+        question: poll.question.clone()?,
+        options: (0..)
+            .zip(&poll.options)
+            .map(|(id, text)| PollOption {
+                id,
+                text: text.clone(),
+            })
+            .collect(),
+        allow_multiple: poll.allow_multiple(),
+        closed: false,
+    })
+}
+
+/// The pack id only names the sticker: nothing is looked up by it here. The
+/// emoji is any text the sender likes, and siggy puts brackets around it.
+fn map_sticker(sticker: &proto::data_message::Sticker) -> Sticker {
+    let pack_id = sticker.pack_id.as_deref().filter(|id| id.len() == 16);
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect();
+    Sticker {
+        pack_id: pack_id.map(hex).unwrap_or_default(),
+        id: sticker.sticker_id.map_or(-1, i64::from),
+        emoji: Some(described::clean(sticker.emoji())).filter(|emoji| !emoji.is_empty()),
+    }
+}
+
+/// What a message without text holds, if siggy can only name it.
+fn described_content(dm: &proto::DataMessage) -> Option<String> {
+    use proto::data_message::payment::Item;
+    let contacts: Vec<_> = dm.contact.iter().map(map_shared_contact).collect();
+    described::contacts(&contacts).or_else(|| match dm.payment.as_ref()?.item.as_ref()? {
+        Item::Notification(payment) => Some(described::payment(payment.note())),
+        // Asks to turn payments on, or says that they are.
+        Item::Activation(_) => None,
+    })
+}
+
+fn map_shared_contact(contact: &proto::data_message::Contact) -> SharedContact<'_> {
+    // signal-cli writes a blank name as none.
+    fn known(text: &Option<String>) -> Option<&str> {
+        text.as_deref().filter(|t| !t.trim().is_empty())
+    }
+    let name = contact.name.as_ref();
+    let parts = name.map(|n| {
+        [
+            &n.prefix,
+            &n.given_name,
+            &n.middle_name,
+            &n.family_name,
+            &n.suffix,
+        ]
+    });
+    let phones = contact.number.iter().map(|phone| phone.value());
+    let emails = contact.email.iter().map(|email| email.value());
+    SharedContact {
+        name: parts.into_iter().flatten().filter_map(known).collect(),
+        nickname: name.and_then(|n| known(&n.nickname)),
+        organization: known(&contact.organization),
+        addresses: phones.chain(emails).collect(),
+    }
+}
+
+/// A step of an incoming 1:1 call, as the signal-cli parser reads it.
+/// Answers, ICE candidates and busy signals are about calls that this device
+/// makes, and a group's ring comes as `opaque`.
+fn map_call(
+    call: &proto::CallMessage,
+    sender_aci: &str,
+    timestamp_ms: i64,
+    resolver: &impl IdentityResolver,
+) -> Vec<SignalEvent> {
+    use proto::call_message::{hangup, offer};
+    let (id, step) = if let Some(offer) = &call.offer {
+        let is_video = offer.r#type() == offer::Type::OfferVideoCall;
+        (offer.id, CallStep::Offer { is_video })
+    } else if let Some(hangup) = &call.hangup {
+        // The caller's own hangup ends the call; the others tell our
+        // remaining devices what one of them did.
+        let step = match hangup.r#type() {
+            hangup::Type::HangupAccepted => CallStep::Answered,
+            hangup::Type::HangupDeclined | hangup::Type::HangupBusy => CallStep::Declined,
+            hangup::Type::HangupNormal | hangup::Type::HangupNeedPermission => CallStep::HungUp,
+        };
+        (hangup.id, step)
+    } else {
+        return vec![];
+    };
+    let Some(id) = id else {
+        return dropped("call", "id");
+    };
+    vec![SignalEvent::Call {
+        conv_id: peer_id(sender_aci, resolver),
+        call_id: id.to_string(),
+        step,
+        timestamp_ms,
+    }]
 }
 
 fn map_sync_message(
@@ -332,6 +603,16 @@ fn map_sync_message(
         )
         .map(|a| peer_id(&a, resolver))
         .or_else(|| sent.destination_e164.clone().filter(|e| !e.is_empty()));
+        // The last resort for a 1:1 chat is the sender, which here is this
+        // account: without a recipient or a group it would be filed under
+        // our own number, as in the signal-cli parser (#913).
+        let data = sent
+            .message
+            .as_ref()
+            .or_else(|| sent.edit_message.as_ref()?.data_message.as_ref());
+        if destination.is_none() && data.is_some_and(|dm| dm.group_v2.is_none()) {
+            return dropped("sent 1:1 transcript", "destination");
+        }
         let fallback_ts = sent.timestamp.unwrap_or(0) as i64;
         if let Some(dm) = &sent.message {
             return map_data_message(

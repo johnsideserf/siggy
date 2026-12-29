@@ -637,6 +637,16 @@ pub(super) mod fixtures {
         title: &str,
         members: &[(&str, KeyBytes)],
     ) {
+        save_group_with_admins(store, master_key, title, members, &[]).await;
+    }
+
+    pub(in crate::backend::native) async fn save_group_with_admins(
+        store: &SqliteStore,
+        master_key: [u8; 32],
+        title: &str,
+        members: &[(&str, KeyBytes)],
+        admins: &[&str],
+    ) {
         let group = Group {
             title: title.to_string(),
             avatar: String::new(),
@@ -647,7 +657,10 @@ pub(super) mod fixtures {
                 .iter()
                 .map(|(uuid, key)| Member {
                     aci: Aci::from(Uuid::parse_str(uuid).unwrap()),
-                    role: Role::Default,
+                    role: match admins.contains(uuid) {
+                        true => Role::Administrator,
+                        false => Role::Default,
+                    },
                     profile_key: ProfileKey::create(*key),
                     joined_at_revision: 0,
                     label: None,

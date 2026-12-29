@@ -123,7 +123,8 @@ All `send_*` methods build params and go through a shared `send_rpc` helper.
 
 JSON-RPC to `SignalEvent` parsing, split by concern: `envelope.rs`,
 `message.rs`, `helpers.rs` (attachments, mentions, text styles), `rpc.rs`,
-and `poll.rs`.
+`poll.rs`, and `described.rs` (the text for shared contacts, payments and
+view-once messages, which the native backend uses too).
 
 ### `signal/types.rs`
 

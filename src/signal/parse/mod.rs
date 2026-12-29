@@ -4,6 +4,7 @@
 //! - [`envelope`] -- top-level dispatch, typing/receipt/read-sync routing
 //! - [`message`] -- data messages, sent-sync, reactions, edits
 //! - [`poll`] -- poll create / vote / terminate
+//! - [`described`] -- the text for contacts, payments and view-once messages
 //! - [`rpc`] -- correlated RPC response shape converters
 //! - [`helpers`] -- attachments, mentions, styles, expiration formatting
 //!
@@ -17,6 +18,7 @@
 //! (e.g. `profileName` -> `contactName` -> `name`) or accept both object
 //! and bare-string member representations.
 
+pub(crate) mod described;
 pub(super) mod envelope;
 #[cfg(test)]
 mod fixtures;
