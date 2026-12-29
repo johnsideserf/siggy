@@ -15,6 +15,7 @@ from records import (
     edit,
     message,
     payment,
+    phone_read,
     phone_sent,
     pin,
     quote,
@@ -210,6 +211,28 @@ def caption_changes(t):
     t.no_longer_sees("wrong list")
     texts = "SELECT body, is_edited FROM messages WHERE NOT is_attachment ORDER BY timestamp_ms"
     t.stored([("for tonight", 1), ("", 1)], texts)
+
+
+def late_caption_is_not_unread(t):
+    """A caption added to a file later is no message of its own (#993)."""
+    t.start()
+    t.open_chat(ALICE)
+    photo, news, last = t.timestamp(), t.timestamp(), t.timestamp()
+    t.receive(message(ALICE, photo, **attachment("fictional-id.txt", "text/plain", "shopping.txt", 10)))
+    t.sees("shopping.txt")
+    t.open_chat(BOB)
+    t.receive(message(ALICE, news, "one"), message(ALICE, last, "two"))
+    t.sees("Alice (2)")
+    t.receive(edit(ALICE, t.timestamp(), photo, "for tonight"))
+    t.stored([(1,)], "SELECT COUNT(*) FROM messages WHERE body = 'for tonight'")
+    t.sees("Alice (2)")
+    # Read up to the first of the two.
+    t.receive(phone_read(t.timestamp(), (ALICE, news)))
+    t.sees("Alice (1)")
+    t.restart()
+    t.sees("Alice (1)")
+    t.receive(phone_read(t.timestamp(), (ALICE, last)))
+    t.no_longer_sees("Alice (")
 
 
 def pin_runs_out(t):
