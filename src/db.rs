@@ -1044,52 +1044,7 @@ impl Database {
         // Reverse so oldest first
         messages.reverse();
 
-        // Attach reactions
-        let mut ts_to_idx: HashMap<i64, Vec<usize>> = HashMap::new();
-        for (i, m) in messages.iter().enumerate() {
-            ts_to_idx.entry(m.timestamp_ms).or_default().push(i);
-        }
-        let page_range = messages
-            .first()
-            .map(|f| (f.timestamp_ms, messages[messages.len() - 1].timestamp_ms));
-        if let Some((min_ts, max_ts)) = page_range
-            && let Ok(reactions) = self.load_reactions_in_range(conv_id, min_ts, max_ts)
-        {
-            for (target_ts, target_author, emoji, sender) in reactions {
-                let idx = ts_to_idx.get(&target_ts).and_then(|idxs| {
-                    // The message's last row, as for a new reaction.
-                    idxs.iter()
-                        .rev()
-                        // The author's wire id first (#854); the display
-                        // name covers rows without one.
-                        .find(|&&i| messages[i].sender_id == target_author)
-                        .or_else(|| {
-                            idxs.iter().rev().find(|&&i| {
-                                let m = &messages[i];
-                                (m.sender_id.is_empty() && m.sender == target_author)
-                                    || m.is_outgoing()
-                            })
-                        })
-                        .or_else(|| idxs.last())
-                        .copied()
-                });
-                // Older versions left those of a deleted message (#942).
-                let target = idx.and_then(|i| messages.get_mut(i));
-                if let Some(msg) = target.filter(|msg| !msg.is_deleted) {
-                    let theirs = |r: &&mut Reaction| r.sender_id == sender;
-                    if let Some(existing) = msg.reactions.iter_mut().find(theirs) {
-                        existing.emoji = emoji;
-                    } else {
-                        // Named by `resolve_stored_names` once names are known.
-                        msg.reactions.push(Reaction {
-                            emoji,
-                            sender: sender.clone(),
-                            sender_id: sender,
-                        });
-                    }
-                }
-            }
-        }
+        self.attach_reactions(conv_id, &mut messages);
 
         // Attach poll votes
         for msg in &mut messages {
@@ -1556,13 +1511,18 @@ impl Database {
     pub fn unread_count(&self, conv_id: &str) -> Result<usize> {
         let last_read = self.read_marker(conv_id)?;
 
+        // Messages, not rows: text and files count once, as they do when
+        // they arrive (#931). The oldest rows have no time to tell them by.
         // Incoming only: your own sent messages are never "unread".
         // Without this, sending N messages and restarting showed an unread
         // badge of N with the divider above your own messages (#484).
         let count: i64 = self.conn.query_row(
             &format!(
-                "SELECT COUNT(*) FROM messages
-                 WHERE conversation_id = ?1 AND rowid > ?2 AND {UNREAD_ROW_SQL}"
+                "SELECT COUNT(*) FROM (
+                    SELECT DISTINCT timestamp_ms, sender_id, sender,
+                           CASE timestamp_ms WHEN 0 THEN rowid END
+                    FROM messages
+                    WHERE conversation_id = ?1 AND rowid > ?2 AND {UNREAD_ROW_SQL})"
             ),
             params![conv_id, last_read],
             |row| row.get(0),
@@ -1605,6 +1565,56 @@ impl Database {
             params![conv_id, target_ts_ms, target_author, sender],
         )?;
         Ok(())
+    }
+
+    /// Put the stored reactions to `messages`, which are in order, on them.
+    /// The senders are still named by their ids.
+    pub fn attach_reactions(&self, conv_id: &str, messages: &mut [DisplayMessage]) {
+        let mut ts_to_idx: HashMap<i64, Vec<usize>> = HashMap::new();
+        for (i, m) in messages.iter().enumerate() {
+            ts_to_idx.entry(m.timestamp_ms).or_default().push(i);
+        }
+        let page_range = messages
+            .first()
+            .map(|f| (f.timestamp_ms, messages[messages.len() - 1].timestamp_ms));
+        if let Some((min_ts, max_ts)) = page_range
+            && let Ok(reactions) = self.load_reactions_in_range(conv_id, min_ts, max_ts)
+        {
+            for (target_ts, target_author, emoji, sender) in reactions {
+                let idx = ts_to_idx.get(&target_ts).and_then(|idxs| {
+                    // The message's last row, as for a new reaction.
+                    idxs.iter()
+                        .rev()
+                        // The author's wire id first (#854); the display
+                        // name covers rows without one.
+                        .find(|&&i| messages[i].sender_id == target_author)
+                        .or_else(|| {
+                            idxs.iter().rev().find(|&&i| {
+                                let m = &messages[i];
+                                (m.sender_id.is_empty() && m.sender == target_author)
+                                    || m.is_outgoing()
+                            })
+                        })
+                        .or_else(|| idxs.last())
+                        .copied()
+                });
+                // Older versions left those of a deleted message (#942).
+                let target = idx.and_then(|i| messages.get_mut(i));
+                if let Some(msg) = target.filter(|msg| !msg.is_deleted) {
+                    let theirs = |r: &&mut Reaction| r.sender_id == sender;
+                    if let Some(existing) = msg.reactions.iter_mut().find(theirs) {
+                        existing.emoji = emoji;
+                    } else {
+                        // Named by `resolve_stored_names` once names are known.
+                        msg.reactions.push(Reaction {
+                            emoji,
+                            sender: sender.clone(),
+                            sender_id: sender,
+                        });
+                    }
+                }
+            }
+        }
     }
 
     /// Load reactions targeting messages within a timestamp range. Used by
@@ -2469,6 +2479,24 @@ impl Database {
             author,
             true,
             &[&json],
+        )
+    }
+
+    /// Turn the text row of `author`'s message into that of a file.
+    pub fn set_file_body(
+        &self,
+        conv_id: &str,
+        timestamp_ms: i64,
+        author: &RowAuthor,
+        body: &str,
+    ) -> Result<()> {
+        self.update_message_rows(
+            "body = ?3, is_attachment = 1",
+            conv_id,
+            timestamp_ms,
+            author,
+            true,
+            &[&body],
         )
     }
 

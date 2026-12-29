@@ -21,6 +21,7 @@ from records import (
     receipt,
     remote_delete,
     shared_contact,
+    sticker,
 )
 
 SENT, DELIVERED, READ = 3, 4, 5  # siggy's MessageStatus
@@ -568,6 +569,35 @@ def _save_png(path, side=16):
         file.write(chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0)))
         file.write(chunk(b"IDAT", zlib.compress(pixels)))
         file.write(chunk(b"IEND", b""))
+
+
+def sticker_of_a_new_pack(t):
+    """signal-cli downloads a pack after its first sticker arrives (#931)."""
+    t.start()
+    t.open_chat(ALICE)
+    t.receive(message(ALICE, t.timestamp(), **sticker("ab12", 3, "🐟")))
+    t.sees_line("<Alice>", "[Sticker: 🐟")
+    pack = os.path.join(t.root, "data", "signal-cli", "stickers", "ab12")
+    os.makedirs(pack)
+    _save_png(os.path.join(pack, "3"))
+    t.sees("[image: sticker 🐟")
+    t.eventually(lambda: _picture_rows(t), "the picture")
+    t.restart()
+    t.open_chat(ALICE)
+    t.eventually(lambda: _picture_rows(t), "the picture after a restart")
+
+
+def early_reaction_and_unread_count(t):
+    """The same before and after a restart (#931)."""
+    t.start()
+    t.open_chat(ALICE)
+    sent = t.timestamp()
+    score = attachment("fictional-id.txt", "text/plain", "score.txt", 10)
+    t.receive(message(BOB, t.timestamp(), None, CLUB, **reaction("🎉", ALICE, sent)))
+    t.receive(message(ALICE, sent, "we won", CLUB, **score))
+    t.sees_line("Climbing Club", "(1)")
+    t.restart()
+    t.sees_line("Climbing Club", "(1)")
 
 
 def _picture_rows(t):

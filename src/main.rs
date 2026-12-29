@@ -2222,6 +2222,10 @@ async fn run_app<B: backend::Backend>(
         if handlers::calls::expire(&mut app, Instant::now()) {
             needs_redraw = true;
         }
+        let find = signal::parse::helpers::sticker_local_path;
+        if handlers::stickers::look(&mut app, Instant::now(), find) {
+            needs_redraw = true;
+        }
 
         // Periodic sweep of expired disappearing messages and timed mutes (every 10s)
         if last_expiry_sweep.elapsed() >= Duration::from_secs(10) {
@@ -2413,6 +2417,7 @@ mod tests {
             quote: None,
             expires_in_seconds: 0,
             previews: Vec::new(),
+            missing_sticker: None,
         })
     }
 

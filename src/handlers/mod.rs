@@ -15,4 +15,5 @@ pub(crate) mod profile;
 pub(crate) mod resend;
 pub(crate) mod revisions;
 pub(crate) mod signal;
+pub(crate) mod stickers;
 pub(crate) mod undo;

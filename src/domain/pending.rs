@@ -115,6 +115,8 @@ pub struct PendingState {
     pub receipts: Vec<BufferedReceipt>,
     /// Incoming calls that ring, see `handlers::calls`.
     pub calls: Vec<crate::handlers::calls::RingingCall>,
+    /// Stickers without a picture so far, see `handlers::stickers`.
+    pub stickers: Vec<crate::handlers::stickers::WaitingSticker>,
     /// Queued typing-stop request from conversation switches.
     ///
     /// Drained by the main loop.
@@ -341,6 +343,9 @@ impl PendingState {
         self.calls
             .iter_mut()
             .for_each(|call| follow(&mut call.conv_id));
+        self.stickers
+            .iter_mut()
+            .for_each(|sticker| follow(&mut sticker.conv_id));
         for change in &mut self.early_changes {
             if let SignalEvent::EditReceived { conv_id, .. }
             | SignalEvent::RemoteDeleteReceived { conv_id, .. } = change

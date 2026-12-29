@@ -54,8 +54,8 @@ pub(super) fn sticker_relative_path(pack_id: &str, sticker_id: i64) -> Option<st
 /// Absolute path of a locally cached sticker file, or `None` when it is not
 /// on disk. signal-cli caches sticker packs as WebP files under
 /// `stickers/<packId>/<stickerId>` in one of [`signal_cli_dirs`].
-pub(super) fn sticker_local_path(pack_id: &str, sticker_id: i64) -> Option<String> {
-    let relative = sticker_relative_path(pack_id, sticker_id)?;
+pub(crate) fn sticker_local_path(sticker: &Sticker) -> Option<String> {
+    let relative = sticker_relative_path(&sticker.pack_id, sticker.id)?;
     signal_cli_dirs()
         .into_iter()
         .map(|base| base.join(&relative))

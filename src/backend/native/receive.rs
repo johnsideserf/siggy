@@ -302,6 +302,7 @@ fn map_data_message(
                 image_created_by_siggy: false,
             })
             .collect(),
+        missing_sticker: None,
     })]
 }
 
