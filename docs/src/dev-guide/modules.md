@@ -94,6 +94,8 @@ Event and key handling extracted from `app.rs`:
 - `handlers/outcome.rs` -- says why a send or an edit failed or missed someone,
   and undoes a failed edit.
 - `handlers/resend.rs` -- sends a failed message again as it was.
+- `handlers/chat_delete.rs` -- a chat deleted on another of our devices (native
+  only).
 - `handlers/revisions.rs` -- which message a timestamp names once messages are
   edited. Every timestamp from the wire goes through `original()`, every one
   in a request through `latest()`.

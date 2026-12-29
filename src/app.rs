@@ -19,7 +19,7 @@ pub use crate::autocomplete::AutocompleteMode;
 use crate::autocomplete::{AutocompleteState, emoji_matches};
 pub use crate::conversation_store::{Conversation, DisplayMessage, Quote};
 use crate::conversation_store::{ConversationStore, OUTGOING_SENDER, db_warn};
-use crate::db::{Database, RowAuthor};
+use crate::db::{Database, DeletedPart, RowAuthor};
 use crate::domain::{
     ActionMenuState, BlockState, ContactsOverlayState, EmojiPickerState, FilePickerState,
     ForwardOverlayState, GroupMenuOverlayState, ImageState, InputState, KeybindingsOverlayState,
@@ -2598,7 +2598,7 @@ impl App {
 
     /// Load conversations and messages from the database on startup
     /// Number of messages loaded per page (initial load + pagination batches).
-    const PAGE_SIZE: usize = 100;
+    pub(crate) const PAGE_SIZE: usize = 100;
 
     pub fn load_from_db(&mut self) -> anyhow::Result<()> {
         // Messages that expired while siggy was closed (or outside any
@@ -2615,24 +2615,7 @@ impl App {
         for mut conv in conv_data {
             let id = conv.id.clone();
             let msg_count = conv.messages.len();
-            // The first unread message. Our own can come after it, e.g. one
-            // we forwarded to this chat without opening it.
-            let mut read_index = msg_count;
-            let mut unread = std::collections::HashSet::new();
-            for (i, m) in conv.messages.iter().enumerate().rev() {
-                if m.counts_as_unread() {
-                    // A message can have several rows.
-                    let row = (m.timestamp_ms == 0).then_some(i);
-                    unread.insert((m.timestamp_ms, &m.sender_id, &m.sender, row));
-                    if unread.len() > conv.unread {
-                        break;
-                    }
-                    read_index = i;
-                }
-            }
-            if unread.len() < conv.unread {
-                read_index = 0;
-            }
+            let read_index = Self::first_unread(&conv);
 
             // Demote stale Sending messages to Failed. A row stuck in Sending
             // means no SendTimestamp ever confirmed it: the app exited before
@@ -2696,6 +2679,29 @@ impl App {
         Ok(())
     }
 
+    /// The index of the first unread message, going by how many are unread.
+    /// Our own can come after it, e.g. one we forwarded to this chat without
+    /// opening it.
+    fn first_unread(conv: &Conversation) -> usize {
+        let mut read_index = conv.messages.len();
+        let mut unread = std::collections::HashSet::new();
+        for (i, m) in conv.messages.iter().enumerate().rev() {
+            if m.counts_as_unread() {
+                // A message can have several rows.
+                let row = (m.timestamp_ms == 0).then_some(i);
+                unread.insert((m.timestamp_ms, &m.sender_id, &m.sender, row));
+                if unread.len() > conv.unread {
+                    break;
+                }
+                read_index = i;
+            }
+        }
+        if unread.len() < conv.unread {
+            read_index = 0;
+        }
+        read_index
+    }
+
     /// How many additional messages the render window grows by per
     /// extend_scrollback call when older messages are already in memory.
     const SCROLLBACK_EXTEND_CHUNK: usize = 50;
@@ -2740,24 +2746,28 @@ impl App {
             Some(id) if self.store.has_more_messages.contains(id) => id.clone(),
             _ => return,
         };
+        self.load_older_messages(&conv_id);
+    }
 
+    /// Load the page before the loaded messages of `conv_id`.
+    fn load_older_messages(&mut self, conv_id: &str) {
         let already_loaded = self
             .store
             .conversations
-            .get(&conv_id)
+            .get(conv_id)
             .map(|c| c.messages.len())
             .unwrap_or(0);
 
         let new_msgs = match self
             .db
-            .load_messages_page(&conv_id, Self::PAGE_SIZE, already_loaded)
+            .load_messages_page(conv_id, Self::PAGE_SIZE, already_loaded)
         {
             Ok(msgs) => msgs,
             Err(_) => return,
         };
 
         if new_msgs.len() < Self::PAGE_SIZE {
-            self.store.has_more_messages.remove(&conv_id);
+            self.store.has_more_messages.remove(conv_id);
         }
 
         if new_msgs.is_empty() {
@@ -2781,26 +2791,18 @@ impl App {
             .collect();
 
         // Prepend to conversation
-        if let Some(conv) = self.store.conversations.get_mut(&conv_id) {
+        if let Some(conv) = self.store.conversations.get_mut(conv_id) {
             processed.append(&mut conv.messages);
             conv.messages = processed;
         }
 
         // Shift message indexes that reference this conversation
-        if let Some(read_idx) = self.store.last_read_index.get_mut(&conv_id) {
+        if let Some(read_idx) = self.store.last_read_index.get_mut(conv_id) {
             *read_idx += prepend_count;
         }
-        if self.active_conversation.as_ref() == Some(&conv_id) {
-            if let Some(ref mut fi) = self.scroll.focused_index {
-                *fi += prepend_count;
-            }
-            // Quote jump-back positions index into the same message list.
-            for (_, saved) in &mut self.scroll.jump_stack {
-                if let Some(i) = saved {
-                    *i += prepend_count;
-                }
-            }
-        }
+        let active = self.active_conversation.as_deref() == Some(conv_id);
+        self.scroll
+            .follow(conv_id, active, |i| Some(i + prepend_count));
     }
 
     /// Resize sidebar by delta, clamped between 14..=40
@@ -3373,55 +3375,139 @@ impl App {
                 && m.expiration_start_ms + m.expires_in_seconds * 1000 < now_ms
         };
 
-        // Split-borrow the store so the read markers can be adjusted while
-        // iterating the conversations mutably.
-        let crate::conversation_store::ConversationStore {
-            conversations,
-            last_read_index,
-            ..
-        } = &mut self.store;
-
-        for (conv_id, conv) in conversations.iter_mut() {
-            // Pre-removal indices of the messages about to expire, ascending.
-            let removed_idxs: Vec<usize> = conv
-                .messages
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| expired(m))
-                .map(|(i, _)| i)
-                .collect();
-            if removed_idxs.is_empty() {
-                continue;
-            }
-            // How many removals sit strictly below a pre-removal index.
-            let removed_below = |idx: usize| removed_idxs.partition_point(|&r| r < idx);
-
-            conv.messages.retain(|m| !expired(m));
-            removed_count += removed_idxs.len();
-
-            // last_read_index, scroll.focused_index, and saved positions are
-            // positions into conv.messages; removals below them shift every
-            // later index down (#483). load_more_messages does the mirror
-            // adjustment on prepend.
-            if let Some(read_idx) = last_read_index.get_mut(conv_id) {
-                *read_idx = read_idx
-                    .saturating_sub(removed_below(*read_idx))
-                    .min(conv.messages.len());
-            }
-            // Where the focused message itself expired, drop the focus rather
-            // than silently moving it to a neighbor.
-            let active = self.active_conversation.as_deref() == Some(conv_id);
-            self.scroll.follow(conv_id, active, |i| {
-                let kept = removed_idxs.binary_search(&i).is_err();
-                kept.then(|| i - removed_below(i))
-            });
+        let conv_ids: Vec<String> = self.store.conversations.keys().cloned().collect();
+        for conv_id in conv_ids {
+            removed_count += self.drop_loaded_messages(&conv_id, expired);
         }
-
-        self.expiring_msg_count = self.expiring_msg_count.saturating_sub(removed_count);
 
         // Clean up DB, then the expired messages' attachment files.
         let purged = self.purge_expired_rows(now_ms);
         removed_count > 0 || purged
+    }
+
+    /// Remove the loaded messages of `conv_id` that are `gone`, and keep the
+    /// positions in the chat on the messages they are on. Returns how many.
+    fn drop_loaded_messages(
+        &mut self,
+        conv_id: &str,
+        gone: impl Fn(&DisplayMessage) -> bool,
+    ) -> usize {
+        let Some(conv) = self.store.conversations.get_mut(conv_id) else {
+            return 0;
+        };
+        // Pre-removal indices of the messages about to go, ascending.
+        let removed_idxs: Vec<usize> = conv
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| gone(m))
+            .map(|(i, _)| i)
+            .collect();
+        if removed_idxs.is_empty() {
+            return 0;
+        }
+        // How many removals sit strictly below a pre-removal index.
+        let removed_below = |idx: usize| removed_idxs.partition_point(|&r| r < idx);
+
+        let expiring = |conv: &Conversation| {
+            let messages = conv.messages.iter();
+            messages.filter(|m| m.expires_in_seconds > 0).count()
+        };
+        let before = expiring(conv);
+        conv.messages.retain(|m| !gone(m));
+        let removed_expiring = before - expiring(conv);
+        self.expiring_msg_count = self.expiring_msg_count.saturating_sub(removed_expiring);
+
+        // last_read_index, scroll.focused_index, and saved positions are
+        // positions into conv.messages; removals below them shift every
+        // later index down (#483). load_older_messages does the mirror
+        // adjustment on prepend.
+        if let Some(read_idx) = self.store.last_read_index.get_mut(conv_id) {
+            *read_idx = read_idx
+                .saturating_sub(removed_below(*read_idx))
+                .min(conv.messages.len());
+        }
+        // Where the focused message itself is gone, drop the focus rather
+        // than silently moving it to a neighbor.
+        let active = self.active_conversation.as_deref() == Some(conv_id);
+        self.scroll.follow(conv_id, active, |i| {
+            let kept = removed_idxs.binary_search(&i).is_err();
+            kept.then(|| i - removed_below(i))
+        });
+        removed_idxs.len()
+    }
+
+    /// Remove the messages of `conv_id` that another of our devices deleted
+    /// with the chat (#860): from the DB, loaded or not, and from memory.
+    /// Newer ones stay as they are. The downloaded files stay too, as when a
+    /// chat is deleted here; the images' cached thumbnails go. Returns
+    /// whether that worked; if not, nothing has changed.
+    pub(crate) fn remove_messages_up_to(&mut self, conv_id: &str, up_to_ms: i64) -> bool {
+        let sends = self.pending.sends.values();
+        let deleted = DeletedPart {
+            up_to_ms,
+            in_flight: sends
+                .filter(|(conv, _)| conv == conv_id)
+                .map(|(_, local_ts_ms)| *local_ts_ms)
+                .collect(),
+        };
+        let files = match self.db.delete_messages_up_to(conv_id, &deleted) {
+            Ok(files) => files,
+            Err(e) => {
+                self.db_warn_visible(Err::<(), _>(e), "delete_messages_up_to");
+                return false;
+            }
+        };
+        self.evict_thumbs_for_rows(&files);
+        let gone = |m: &DisplayMessage| {
+            deleted.covers(
+                m.timestamp_ms,
+                m.timestamp.timestamp_millis(),
+                m.status.is_some(),
+            )
+        };
+        let mut image_paths = Vec::new();
+        if let Some(conv) = self.store.conversations.get(conv_id) {
+            for m in conv.messages.iter().filter(|m| gone(m)) {
+                crate::thumb_cache::message_image_paths(m, &mut image_paths);
+            }
+        }
+        self.evict_thumbs_for(&image_paths);
+        self.drop_loaded_messages(conv_id, gone);
+
+        // As a restart has it: the newest page is loaded, the DB says what
+        // is unread, and an empty chat comes last. In the open chat nothing
+        // is unread, and the line above what was stays where it is.
+        let loaded = |app: &Self| {
+            let conv = app.store.conversations.get(conv_id);
+            conv.map(|conv| conv.messages.len())
+        };
+        if self.store.has_more_messages.contains(conv_id)
+            && loaded(self).is_some_and(|loaded| loaded < Self::PAGE_SIZE)
+        {
+            self.load_older_messages(conv_id);
+        }
+        let is_open = self.active_conversation.as_deref() == Some(conv_id);
+        if let Some(conv) = self.store.conversations.get_mut(conv_id)
+            && !is_open
+        {
+            conv.unread = self.db.unread_count(conv_id).unwrap_or(conv.unread);
+            let first_unread = Self::first_unread(conv);
+            let read_index = &mut self.store.last_read_index;
+            read_index.insert(conv_id.to_string(), first_unread);
+        }
+        if loaded(self) == Some(0) {
+            self.store.last_read_index.remove(conv_id);
+            let order = &mut self.store.conversation_order;
+            if let Some(place) = order.iter().position(|id| id == conv_id) {
+                order[place..].rotate_left(1);
+            }
+            if is_open {
+                self.scroll.offset = 0;
+                self.scroll.jump_stack.clear();
+            }
+        }
+        true
     }
 
     /// Delete every expired row from the DB, including rows never loaded
@@ -3596,42 +3682,7 @@ impl App {
             }
         };
 
-        // Its images' cached thumbnails go with it (#788): every row in the
-        // DB, plus whatever is in memory only.
-        let mut image_paths = Vec::new();
-        if let Some(conv) = self.store.conversations.get(&conv_id) {
-            for m in &conv.messages {
-                crate::thumb_cache::message_image_paths(m, &mut image_paths);
-            }
-        }
-        self.evict_thumbs_for(&image_paths);
-        match self.db.conversation_file_ref_rows(&conv_id) {
-            Ok(rows) => self.evict_thumbs_for_rows(&rows),
-            Err(e) => crate::debug_log::logf(format_args!("conversation_file_ref_rows: {e}")),
-        }
-
-        self.store.conversations.remove(&conv_id);
-        self.store.conversation_order.retain(|id| id != &conv_id);
-        self.store.last_read_index.remove(&conv_id);
-        self.store.has_more_messages.remove(&conv_id);
-        if self.store.groups.remove(&conv_id).is_some() {
-            self.store.closed_groups.insert(conv_id.clone());
-        }
-        self.scroll.positions.remove(&conv_id);
-        self.muted_conversations.remove(&conv_id);
-        self.blocked.conversations.remove(&conv_id);
-        self.db_warn_visible(self.db.delete_conversation(&conv_id), "delete_conversation");
-
-        self.active_conversation = None;
-        self.scroll.offset = 0;
-        self.scroll.focused_index = None;
-        self.pending_attachment = None;
-        self.reply_target = None;
-        self.editing_message = None;
-        self.reset_typing_with_stop();
-        if self.is_overlay(OverlayKind::SidebarFilter) {
-            self.refresh_sidebar_filter();
-        }
+        self.remove_conversation(&conv_id);
 
         self.status_message = format!("Deleted conversation \"{name}\"");
 
@@ -3643,6 +3694,53 @@ impl App {
             })
         } else {
             None
+        }
+    }
+
+    /// Remove a conversation from memory, the database and any cached side
+    /// tables, and leave it if it is open. Tells nobody.
+    pub(crate) fn remove_conversation(&mut self, conv_id: &str) {
+        // Its images' cached thumbnails go with it (#788): every row in the
+        // DB, plus whatever is in memory only.
+        let mut image_paths = Vec::new();
+        if let Some(conv) = self.store.conversations.get(conv_id) {
+            for m in &conv.messages {
+                crate::thumb_cache::message_image_paths(m, &mut image_paths);
+            }
+        }
+        self.evict_thumbs_for(&image_paths);
+        match self.db.conversation_file_ref_rows(conv_id) {
+            Ok(rows) => self.evict_thumbs_for_rows(&rows),
+            Err(e) => crate::debug_log::logf(format_args!("conversation_file_ref_rows: {e}")),
+        }
+
+        self.store.conversations.remove(conv_id);
+        self.store.conversation_order.retain(|id| id != conv_id);
+        self.store.last_read_index.remove(conv_id);
+        self.store.has_more_messages.remove(conv_id);
+        if self.store.groups.remove(conv_id).is_some() {
+            self.store.closed_groups.insert(conv_id.to_string());
+        }
+        self.scroll.positions.remove(conv_id);
+        self.muted_conversations.remove(conv_id);
+        self.blocked.conversations.remove(conv_id);
+        self.sync.suppressed_notifications.remove(conv_id);
+        self.db_warn_visible(self.db.delete_conversation(conv_id), "delete_conversation");
+
+        if self.active_conversation.as_deref() == Some(conv_id) {
+            // First, so that the peer isn't told that we stopped typing.
+            self.active_conversation = None;
+            self.scroll.offset = 0;
+            self.scroll.focused_index = None;
+            self.scroll.jump_stack.clear();
+            self.sync.pin = None;
+            self.pending_attachment = None;
+            self.reply_target = None;
+            self.editing_message = None;
+            self.reset_typing_with_stop();
+        }
+        if self.is_overlay(OverlayKind::SidebarFilter) {
+            self.refresh_sidebar_filter();
         }
     }
 

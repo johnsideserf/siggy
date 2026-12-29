@@ -344,6 +344,26 @@ pub enum SignalEvent {
         target_author: String,
         target_timestamp: i64,
     },
+    /// A chat deleted, or its history cleared, on another of our devices
+    /// (deleteForMe.conversationDeletes, #860). The messages in the lists
+    /// are the newest ones it had, as `(author, timestamp)` with the same
+    /// keys as [`Self::DeleteForMeReceived`]: everything up to them goes,
+    /// anything newer stays. Native only.
+    ChatDeleteForMeReceived {
+        conv_id: String,
+        /// `mostRecentMessages`.
+        recent: Vec<(String, i64)>,
+        /// `mostRecentNonExpiringMessages`, for when those in `recent` have
+        /// all disappeared here.
+        recent_lasting: Vec<(String, i64)>,
+        /// `isFullDelete`: the chat itself was deleted, not only cleared.
+        is_full_delete: bool,
+    },
+    /// The same for a chat that had no messages there, only notices of that
+    /// device's own (deleteForMe.localOnlyConversationDeletes).
+    LocalChatDeleteForMeReceived {
+        conv_id: String,
+    },
     PinReceived {
         conv_id: String,
         sender: String,
@@ -533,6 +553,17 @@ impl SignalEvent {
                 mask_phone(conv_id),
                 mask_phone(target_author),
             ),
+            Self::ChatDeleteForMeReceived {
+                recent,
+                recent_lasting,
+                is_full_delete,
+                ..
+            } => format!(
+                "ChatDeleteForMeReceived(recent={}, lasting={}, full={is_full_delete})",
+                recent.len(),
+                recent_lasting.len(),
+            ),
+            Self::LocalChatDeleteForMeReceived { .. } => "LocalChatDeleteForMeReceived".to_string(),
             Self::PinReceived {
                 conv_id,
                 target_timestamp,
