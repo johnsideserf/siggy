@@ -197,9 +197,10 @@ press Enter to try again.
 
 Pin important messages to the top of a conversation. Press `p` in Normal mode
 on a focused message (or use the action menu) to pin it. Choose a duration:
-forever, 24 hours, 7 days, or 30 days. Pinned messages show as a banner at the
-top of the chat area. Press `p` on an already-pinned message to unpin it. Pin
-state syncs across all linked devices.
+forever, 24 hours, 7 days, or 30 days. When the time is up, the pin ends by
+itself. Pinned messages show as a banner at the top of the chat area. Press `p`
+on an already-pinned message to unpin it. Pin state syncs across all linked
+devices.
 
 ### Polls
 
@@ -302,7 +303,9 @@ a message.
 
 Certain Signal events display as system messages (dimmed, centered) in the chat:
 
-- **Missed calls** -- "Missed voice call" / "Missed video call"
+- **Calls** -- one line when a call to you ends: "Missed voice call" if nobody
+  took it, or "Incoming voice call, answered on another device" or "declined on
+  another device". The same goes for video calls
 - **Safety number changes** -- warning when a contact's safety number changes
 - **Group updates** -- "Group updated" when a member changes the group, such as
   its members or its disappearing message timer
@@ -474,7 +477,8 @@ Use `/group` (alias `/g`) to manage groups directly from the TUI:
 - **Remove member** -- type-to-filter member picker to remove members
 - **Rename** -- change the group name
 - **Create** -- create a new group (available from any conversation)
-- **Leave** -- leave the group with confirmation
+- **Leave** -- leave the group with confirmation. Its chat moves to the archive
+  with the messages you have
 
 ### Message requests
 

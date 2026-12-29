@@ -4,6 +4,97 @@
      collapsible section, newest open. Keep this above the first entry. -->
 <div class="siggy-accordion" data-open="1"></div>
 
+## v1.20.0
+
+Minor release: mostly fixes. Linking siggy again no longer brings back an old
+username, shared contacts and payments show up, timed pins end, and read and
+delivery receipts no longer get lost along the way.
+
+**If you link siggy again**, press `y` when it says that there is still data of an
+earlier link. See the first item under "Changed".
+
+### Added
+
+- **Shared contacts and payments show in the chat**, as
+  `[Contact: name, number, email]` and `[Payment: note]`. Before, siggy showed
+  nothing at all for them
+  ([#922](https://github.com/johnsideserf/siggy/issues/922)).
+- **Timed pins end when their time is up**, both yours and other people's
+  ([#932](https://github.com/johnsideserf/siggy/issues/932)).
+- **Captions added or removed on a phone show up in siggy**
+  ([#880](https://github.com/johnsideserf/siggy/issues/880)).
+
+### Changed
+
+- **siggy always asks before it links on top of old data.** signal-cli keeps its
+  data when a device is unlinked. Linking again on top of it could send a username
+  you no longer have back to your phone, which then warned that "something went
+  wrong with your username". `siggy --setup` already offered to clear that data,
+  but Enter kept it, and a normal start didn't ask. Now both ask, and you choose
+  with `y` or `n`. Your chats in siggy are kept. See
+  [Troubleshooting](https://siggy.chat/user-guide/troubleshooting.html#signal-warns-about-your-username-after-linking-again)
+  ([#991](https://github.com/johnsideserf/siggy/pull/991)).
+- **`--receive` and `--watch` exit with 1 when signal-cli stops with an error**,
+  and print its reason. They used to exit with 0, so check scripts that restart
+  them. `--watch` prints a reply once it is sent, and reports one that failed
+  ([#930](https://github.com/johnsideserf/siggy/issues/930)).
+- **Calls get one line when they end.** "Missed voice call" now only appears if
+  nobody took the call. If you answered or declined it on your phone, the line
+  says so
+  ([#923](https://github.com/johnsideserf/siggy/issues/923)).
+- **Groups you leave go to the archive** with their messages, and no longer come
+  back after a restart
+  ([#924](https://github.com/johnsideserf/siggy/issues/924)).
+
+### Fixed
+
+- **Receipts reach the right message.** Messages stayed on "sent" if they were
+  older than the newest 100 of a chat, or if you had sent them from your phone.
+  Read receipts are no longer lost while signal-cli is down or starting
+  ([#928](https://github.com/johnsideserf/siggy/issues/928),
+  [#946](https://github.com/johnsideserf/siggy/issues/946)).
+- **`--send` no longer swallows new messages** that arrive while it runs. It also
+  takes the ids that `--list` prints for people without a visible number
+  ([#930](https://github.com/johnsideserf/siggy/issues/930)).
+- **Contacts appear right after linking**, without a restart
+  ([#925](https://github.com/johnsideserf/siggy/issues/925)).
+- **Unread counts are the same after a restart.** A message with text and files
+  counts once
+  ([#931](https://github.com/johnsideserf/siggy/issues/931)).
+- **Quotes, reactions and stickers show without a restart**: the quote of a reply
+  that is only a file, a reaction that arrives before its message, and the first
+  sticker of a new pack
+  ([#931](https://github.com/johnsideserf/siggy/issues/931)).
+- **Your first message in a chat with a disappearing timer disappears here too**
+  ([#929](https://github.com/johnsideserf/siggy/issues/929)).
+- **Reactions go away with a deleted message** and stay away after a restart
+  ([#942](https://github.com/johnsideserf/siggy/issues/942)).
+- **A message to someone whose phone number siggy learns meanwhile** no longer
+  stays on "sending" or shows as failed
+  ([#972](https://github.com/johnsideserf/siggy/issues/972)).
+- **A resent disappearing message gets its full time again**
+  ([#972](https://github.com/johnsideserf/siggy/issues/972)).
+- **Triggers answer a contact whose message arrives before the contact list**
+  ([#972](https://github.com/johnsideserf/siggy/issues/972)).
+- **Pins, edits and deletes only touch their own author's message.** That now also
+  holds for messages from the same millisecond, and for rows from siggy v0.5.0 and
+  older, which have no sender id
+  ([#872](https://github.com/johnsideserf/siggy/issues/872),
+  [#906](https://github.com/johnsideserf/siggy/issues/906)).
+- **Smaller things:** a contact's story no longer causes an error, "Loading
+  identities…" no longer lingers after the start, voice notes keep a sensible file
+  name, and long messages no longer come with an extra text file
+  ([#933](https://github.com/johnsideserf/siggy/issues/933)).
+
+### Upgrading and downgrading
+
+The database moves to schema v24, which remembers when a pin ends. Going back to
+v1.19.0 works: it opens the upgraded database and shows your full history, but
+timed pins stay until someone unpins them.
+
+Messages that were already stuck on "sent" stay that way, and pins from before the
+upgrade have no end.
+
 ## v1.19.0
 
 Minor release: resend a failed message, write long messages on several lines and
