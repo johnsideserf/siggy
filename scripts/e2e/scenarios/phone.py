@@ -59,6 +59,29 @@ def call_answered_on_phone(t):
     t.sees("Missed voice call")
 
 
+def call_ends_while_closed(t):
+    """How a call ended counts also if siggy was closed while it rang (#994)."""
+    missed, answered = 7, 8
+    t.start()
+    t.open_chat(ALICE)
+    t.receive(call(ALICE, t.timestamp(), missed), call(ALICE, t.timestamp(), answered))
+    t.catch_up(ALICE)
+    t.stop()
+    t.receive(
+        call(ALICE, t.timestamp(), missed, hangup="NORMAL"),
+        call(ALICE, t.timestamp(), answered, hangup="ACCEPTED"),
+    )
+    t.start()
+    t.open_chat(ALICE)
+    t.sees("Missed voice call", "Incoming voice call, answered on another device")
+    assert t.pane().count("Missed voice call") == 1
+    lines = "SELECT COUNT(*) FROM messages WHERE body LIKE '%voice call%'"
+    t.stored([(2,)], lines)
+    t.restart()
+    t.stored([(2,)], lines)
+    t.stored([(0,)], "SELECT COUNT(*) FROM ringing_calls")
+
+
 def read_on_phone(t):
     """A 1:1 message read on the phone is read here too."""
     t.start()

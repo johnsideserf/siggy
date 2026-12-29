@@ -17,6 +17,7 @@ use rusqlite::{Connection, params};
 use crate::app::{Conversation, DisplayMessage};
 use crate::attachment_path::quote_text;
 use crate::conversation_store::{OUTGOING_SENDER, short_name};
+use crate::handlers::calls::RingingCall;
 use crate::mute::MuteState;
 use crate::person_name::shown_name;
 use crate::signal::types::{
@@ -423,6 +424,23 @@ const MIGRATIONS: &[Migration] = &[
             COMMIT;
         ",
     },
+    // Incoming calls that still ring (#994). signal-cli delivers how a call
+    // ended after a restart too, but only for a call siggy still knows does
+    // that say anything.
+    Migration {
+        version: 25,
+        sql: "
+            BEGIN;
+            CREATE TABLE ringing_calls (
+                call_id         TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                is_video        INTEGER NOT NULL,
+                timestamp_ms    INTEGER NOT NULL
+            );
+            UPDATE schema_version SET version = 25;
+            COMMIT;
+        ",
+    },
 ];
 
 /// Which rows at one `(conversation_id, timestamp_ms)` belong to the message
@@ -768,6 +786,10 @@ impl Database {
             )?;
             self.conn.execute(
                 "UPDATE OR IGNORE read_markers SET conversation_id = ?2 WHERE conversation_id = ?1",
+                params![from, to],
+            )?;
+            self.conn.execute(
+                "UPDATE ringing_calls SET conversation_id = ?2 WHERE conversation_id = ?1",
                 params![from, to],
             )?;
             self.conn.execute(
@@ -1431,6 +1453,45 @@ impl Database {
             params![conv_id, old_ts, new_ts, status, sent],
         )?;
         self.forget_outgoing_attachment(conv_id, new_ts)
+    }
+
+    // --- Ringing calls ---
+
+    pub fn save_ringing_call(&self, call: &RingingCall) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO ringing_calls (call_id, conversation_id, is_video, timestamp_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![call.call_id, call.conv_id, call.is_video, call.timestamp_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_ringing_call(&self, call_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM ringing_calls WHERE call_id = ?1",
+            params![call_id],
+        )?;
+        Ok(())
+    }
+
+    /// The calls that rang when siggy was closed, oldest first.
+    pub fn load_ringing_calls(&self) -> Result<Vec<RingingCall>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT call_id, conversation_id, is_video, timestamp_ms
+             FROM ringing_calls ORDER BY timestamp_ms",
+        )?;
+        let calls = stmt
+            .query_map([], |row| {
+                Ok(RingingCall {
+                    call_id: row.get(0)?,
+                    conv_id: row.get(1)?,
+                    is_video: row.get(2)?,
+                    timestamp_ms: row.get(3)?,
+                    since: std::time::Instant::now(),
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(calls)
     }
 
     // --- Read markers ---

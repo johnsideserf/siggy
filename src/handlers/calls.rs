@@ -3,15 +3,19 @@
 use std::time::{Duration, Instant};
 
 use crate::app::App;
+use crate::conversation_store::db_warn;
 use crate::signal::types::{CallStep, SignalEvent};
 
 /// An incoming call that nobody has answered yet, as far as siggy knows.
+/// Also kept in the database, so that a restart doesn't lose it (#994).
 pub struct RingingCall {
     pub conv_id: String,
-    call_id: String,
-    is_video: bool,
-    timestamp_ms: i64,
-    since: Instant,
+    pub call_id: String,
+    pub is_video: bool,
+    pub timestamp_ms: i64,
+    /// When siggy heard of it, or started with it still ringing: how it ended
+    /// may take a moment to arrive then.
+    pub since: Instant,
 }
 
 /// Signal stops ringing after a minute. The caller then hangs up, so this is
@@ -30,13 +34,15 @@ pub(super) fn handle(
     let end = match step {
         CallStep::Offer { is_video } => {
             if ringing.is_none() {
-                calls.push(RingingCall {
+                let call = RingingCall {
                     conv_id,
                     call_id,
                     is_video,
                     timestamp_ms,
                     since: Instant::now(),
-                });
+                };
+                db_warn(app.db.save_ringing_call(&call), "save_ringing_call");
+                calls.push(call);
             }
             return;
         }
@@ -44,7 +50,7 @@ pub(super) fn handle(
         CallStep::Answered => End::Elsewhere("answered"),
         CallStep::Declined => End::Elsewhere("declined"),
     };
-    // Unknown if siggy was started while it rang.
+    // Unknown if the call began while siggy was closed and its offer got lost.
     if let Some(index) = ringing {
         let call = calls.remove(index);
         record(app, call, end);
@@ -69,6 +75,10 @@ enum End {
 }
 
 fn record(app: &mut App, call: RingingCall, end: End) {
+    db_warn(
+        app.db.delete_ringing_call(&call.call_id),
+        "delete_ringing_call",
+    );
     let kind = if call.is_video { "video" } else { "voice" };
     let body = match end {
         End::Missed => format!("Missed {kind} call"),
@@ -142,5 +152,41 @@ mod tests {
         assert_eq!(expire(&mut app, start + 2 * MAX_RINGING), end.is_none());
         assert_eq!(shown(&app), [expected]);
         assert_eq!(app.store.conversations["+1"].messages[0].timestamp_ms, 1000);
+    }
+
+    /// #994: siggy is closed while it rings, and the chat gets another id.
+    #[test]
+    fn a_ringing_call_survives_a_restart() {
+        let dir = crate::test_support::test_tempdir();
+        let open = || {
+            let db = Database::open(&dir.join("siggy-test.db")).unwrap();
+            let mut app = App::new("+2".to_string(), db, &dir.join("config.toml"));
+            app.load_from_db().unwrap();
+            app
+        };
+        let mut app = open();
+        ring(&mut app, "7", CallStep::Offer { is_video: false }, 1000);
+        ring(&mut app, "8", CallStep::Offer { is_video: false }, 2000);
+        drop(app);
+
+        let mut app = open();
+        assert!(shown(&app).is_empty());
+        ring(&mut app, "7", CallStep::Answered, 3000);
+        drop(app);
+
+        let app = open();
+        assert_eq!(
+            shown(&app),
+            ["Incoming voice call, answered on another device"]
+        );
+        app.db.upsert_conversation("+3", "Alice", false).unwrap();
+        app.db.merge_conversation("+1", "+3").unwrap();
+        drop(app);
+
+        let mut app = open();
+        assert!(expire(&mut app, Instant::now() + MAX_RINGING));
+        assert_eq!(app.store.conversations["+3"].messages.len(), 2);
+        drop(app);
+        assert!(open().pending.calls.is_empty());
     }
 }

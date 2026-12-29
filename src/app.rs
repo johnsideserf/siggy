@@ -2665,6 +2665,7 @@ impl App {
         self.store.conversation_order = order;
         self.muted_conversations = self.db.load_mutes()?;
         self.blocked.conversations = self.db.load_blocked()?;
+        self.pending.calls = self.db.load_ringing_calls()?;
 
         // Fix 1:1 conversations still named as phone numbers: scan message senders
         // for a real display name (from source_name in previous sessions).
