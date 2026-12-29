@@ -293,6 +293,12 @@ def reaction(emoji, author, target, remove=False):
     return {"reaction": record}
 
 
+def pin(author, target, seconds=-1):
+    """JsonPinMessage: for good by default"""
+    record = {**_address("targetAuthor", author), "targetSentTimestamp": target, "pinDurationSeconds": seconds}
+    return {"pinMessage": record}
+
+
 def quote(author, target, text):
     """JsonQuote"""
     return {"quote": {"id": target, **_address("author", author), "text": text, "attachments": []}}

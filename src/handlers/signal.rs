@@ -18,7 +18,7 @@ use crate::conversation_store::{
     Conversation, DirectTimer, DisplayMessage, OUTGOING_SENDER, PRE_904_UNKNOWN_SENDER_ID, Quote,
     db_warn, short_name,
 };
-use crate::db::{Database, RowAuthor};
+use crate::db::{Database, PinChange, RowAuthor};
 use crate::domain::Undo;
 use crate::person_name::shown_name;
 use crate::signal::types::{
@@ -193,12 +193,15 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
             sender_name,
             target_author,
             target_timestamp,
+            duration_seconds,
         } => {
             app.store
                 .remember_envelope_name(&sender, sender_name.as_deref());
             let author = app.store.row_author(&target_author, &app.account);
             let target = revisions::original(app, Some(&conv_id), target_timestamp, Some(&author));
-            handle_pin_received(app, &conv_id, &sender, target, true);
+            let until_ms = pin_end(duration_seconds);
+            let change = PinChange::Pin { until_ms };
+            handle_pin_received(app, &conv_id, &sender, &target_author, target, change);
         }
         SignalEvent::UnpinReceived {
             conv_id,
@@ -211,7 +214,8 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
                 .remember_envelope_name(&sender, sender_name.as_deref());
             let author = app.store.row_author(&target_author, &app.account);
             let target = revisions::original(app, Some(&conv_id), target_timestamp, Some(&author));
-            handle_pin_received(app, &conv_id, &sender, target, false);
+            let change = PinChange::Unpin;
+            handle_pin_received(app, &conv_id, &sender, &target_author, target, change);
         }
         SignalEvent::PollCreated { message, poll_data } => {
             handle_message(app, message, Some(poll_data));
@@ -928,12 +932,12 @@ fn append_entries(app: &mut App, r: &ResolvedMessage) -> bool {
 /// poll, and the first link preview (decoded and attached to the body row,
 /// with the preview row itself written to the DB).
 fn persist_message_extras(app: &mut App, r: &ResolvedMessage) {
+    let author = if r.is_outgoing {
+        RowAuthor::Me
+    } else {
+        RowAuthor::Ids(vec![r.sender_id.clone()])
+    };
     if let Some(poll_data) = &r.poll_data {
-        let author = if r.is_outgoing {
-            RowAuthor::Me
-        } else {
-            RowAuthor::Ids(vec![r.sender_id.clone()])
-        };
         app.db_warn_visible(
             app.db
                 .upsert_poll_data(&r.conv_id, r.msg_ts_ms, &author, poll_data),
@@ -965,12 +969,9 @@ fn persist_message_extras(app: &mut App, r: &ResolvedMessage) {
         return;
     };
 
+    // The text row, whatever it says, and not another member's (#872).
     if let Some(conv) = app.store.conversations.get_mut(&r.conv_id)
-        && let Some(dm) = conv
-            .messages
-            .iter_mut()
-            .rev()
-            .find(|m| m.timestamp_ms == r.msg_ts_ms && !m.body.starts_with('['))
+        && let Some(dm) = conv.message_rows_mut(r.msg_ts_ms, &author, true).last()
     {
         // The preview image itself is rendered in the background by
         // `App::ensure_active_images` (#762); only record its path here.
@@ -986,7 +987,8 @@ fn persist_message_extras(app: &mut App, r: &ResolvedMessage) {
         dm.preview_image_path = img_path;
     }
     db_warn(
-        app.db.upsert_link_preview(&r.conv_id, r.msg_ts_ms, preview),
+        app.db
+            .upsert_link_preview(&r.conv_id, r.msg_ts_ms, &author, preview),
         "upsert_link_preview",
     );
 }
@@ -1767,28 +1769,55 @@ fn delete_for_me_matches_exactly(
     })
 }
 
-/// Pin or unpin the message at `timestamp`: every row of it (text and
+/// Pin or unpin `author`'s message at `timestamp`: every row of it (text and
 /// attachments), in memory as in the DB.
-pub(super) fn set_pinned(app: &mut App, conv_id: &str, timestamp: i64, pinned: bool) {
+pub(super) fn set_pinned(
+    app: &mut App,
+    conv_id: &str,
+    timestamp: i64,
+    author: &RowAuthor,
+    change: PinChange,
+) {
     if let Some(conv) = app.store.conversations.get_mut(conv_id) {
-        for m in &mut conv.messages {
-            if m.timestamp_ms == timestamp && !m.is_system {
-                m.is_pinned = pinned;
-            }
+        for m in conv.message_rows_mut(timestamp, author, false) {
+            m.is_pinned = change != PinChange::Unpin;
         }
     }
     app.db_warn_visible(
-        app.db.set_message_pinned(conv_id, timestamp, pinned),
+        app.db
+            .set_message_pinned(conv_id, timestamp, author, change),
         "set_message_pinned",
     );
+}
+
+/// When a pin made now for `seconds` ends. -1 means never, and signal-cli
+/// says 0 if the pin names neither an end nor that it has none.
+pub(super) fn pin_end(seconds: i64) -> Option<i64> {
+    let now_ms = Utc::now().timestamp_millis();
+    (seconds > 0).then(|| now_ms.saturating_add(seconds.saturating_mul(1000)))
+}
+
+/// Whose rows at `timestamp` a pin of `target_author`'s message changes: the
+/// author's. If siggy doesn't know them by that id yet, those of the only
+/// person with a message at that time.
+fn pinned_author(app: &App, conv_id: &str, target_author: &str, timestamp: i64) -> RowAuthor {
+    let author = app.store.row_author(target_author, &app.account);
+    let stored = app.db.message_authors(conv_id, timestamp);
+    match stored.unwrap_or_default().as_slice() {
+        [(_, sender_id, false)] if author != RowAuthor::Me => {
+            RowAuthor::Ids(vec![sender_id.clone()])
+        }
+        _ => author,
+    }
 }
 
 fn handle_pin_received(
     app: &mut App,
     conv_id: &str,
     sender: &str,
+    target_author: &str,
     target_timestamp: i64,
-    pinned: bool,
+    change: PinChange,
 ) {
     // A pin targets a message, so without a conversation there is nothing
     // to pin, and no conversation to create (#887; the system row below
@@ -1796,16 +1825,20 @@ fn handle_pin_received(
     if !app.store.conversations.contains_key(conv_id) {
         return;
     }
-    set_pinned(app, conv_id, target_timestamp, pinned);
-    super::undo::changed_elsewhere(app, |undo, _| {
+    let author = pinned_author(app, conv_id, target_author, target_timestamp);
+    set_pinned(app, conv_id, target_timestamp, &author, change);
+    let pinned = change != PinChange::Unpin;
+    super::undo::changed_elsewhere(app, |undo, store| {
         if let Undo::Pin {
             conv_id: conv,
+            target_author: author,
             target_timestamp: ts,
             previous,
             ..
         } = undo
             && conv == conv_id
             && *ts == target_timestamp
+            && store.same_account(author, target_author)
         {
             *previous = pinned;
         }

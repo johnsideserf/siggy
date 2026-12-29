@@ -1,5 +1,5 @@
 use super::*;
-use crate::db::Database;
+use crate::db::{Database, PinChange, RowAuthor};
 use crate::signal::types::{
     Attachment, Contact, Group, IdentityInfo, Mention, PollData, PollOption, ReceiptKind,
     SendToken, SignalEvent, SignalMessage, StyleType, TextStyle, TrustLevel, UserStatus,
@@ -8715,6 +8715,7 @@ fn pin_received_sets_pinned_and_inserts_system_message(mut app: App) {
         sender_name: Some("Alice".to_string()),
         target_author: "+1".to_string(),
         target_timestamp: ts,
+        duration_seconds: -1,
     });
 
     let conv = &app.store.conversations[&conv_id];
@@ -8724,6 +8725,158 @@ fn pin_received_sets_pinned_and_inserts_system_message(mut app: App) {
     let last = conv.messages.last().unwrap();
     assert!(last.is_system);
     assert!(last.body.contains("pinned"));
+}
+
+/// #932: a pin ends by siggy's own clock. Nobody sends an unpin.
+#[rstest]
+#[case::for_an_hour(3600, false)]
+#[case::for_good(-1, true)]
+#[case::without_an_end(0, true)]
+fn a_timed_pin_ends(#[case] duration_seconds: i64, #[case] stays: bool) {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_002_000;
+    seed_conv_with_msg(&mut app, "+1", "first", ts);
+    app.handle_signal_event(SignalEvent::PinReceived {
+        conv_id: "+1".to_string(),
+        sender: "+1".to_string(),
+        sender_name: None,
+        target_author: "+1".to_string(),
+        target_timestamp: ts,
+        duration_seconds,
+    });
+    let now_ms = Utc::now().timestamp_millis();
+    app.sweep_expired_pins(now_ms + 3_590_000);
+    assert!(msg_852(&app, "+1", ts).is_pinned);
+    app.sweep_expired_pins(now_ms + 3_610_000);
+    assert_eq!(msg_852(&app, "+1", ts).is_pinned, stays);
+    let stored = reload_messages(&db_path, "+1");
+    let stored = stored.iter().find(|m| m.timestamp_ms == ts).unwrap();
+    assert_eq!(stored.is_pinned, stays);
+}
+
+#[test]
+fn a_pin_that_ran_out_while_siggy_was_closed_is_gone() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_002_000;
+    seed_conv_with_msg(&mut app, "+1", "first", ts);
+    let alice = RowAuthor::Ids(vec!["+1".to_string()]);
+    let change = PinChange::Pin { until_ms: Some(1) };
+    app.db.set_message_pinned("+1", ts, &alice, change).unwrap();
+    assert!(!msg_852(&restart_852(&db_path), "+1", ts).is_pinned);
+}
+
+/// #872: two members' messages in one millisecond.
+#[test]
+fn a_pin_changes_only_its_authors_message() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    same_ms_pair_866(&mut app, ts);
+    let pinned = |app: &App| {
+        let rows = app.store.conversations[GROUP_866].messages.iter();
+        let live: Vec<_> = rows
+            .filter(|m| m.is_pinned)
+            .map(|m| m.body.clone())
+            .collect();
+        let rows = reload_messages(&db_path, GROUP_866).into_iter();
+        let stored: Vec<_> = rows.filter(|m| m.is_pinned).map(|m| m.body).collect();
+        assert_eq!(live, stored);
+        live
+    };
+    app.handle_signal_event(SignalEvent::PinReceived {
+        conv_id: GROUP_866.to_string(),
+        sender: BOB_866.to_string(),
+        sender_name: None,
+        target_author: ALICE_866.to_string(),
+        target_timestamp: ts,
+        duration_seconds: -1,
+    });
+    assert_eq!(pinned(&app), ["from alice"]);
+    for (author, left) in [(BOB_866, 1), (ALICE_866, 0)] {
+        app.handle_signal_event(SignalEvent::UnpinReceived {
+            conv_id: GROUP_866.to_string(),
+            sender: BOB_866.to_string(),
+            sender_name: None,
+            target_author: author.to_string(),
+            target_timestamp: ts,
+        });
+        assert_eq!(pinned(&app).len(), left);
+    }
+}
+
+/// A message stored under a uuid, pinned by a number siggy can't match to it.
+#[rstest]
+fn a_pin_finds_the_only_message_at_its_time(mut app: App) {
+    let ts = 1_700_000_000_000;
+    group_text_866(&mut app, CAROL_UUID_866, ts, "from carol");
+    app.handle_signal_event(SignalEvent::PinReceived {
+        conv_id: GROUP_866.to_string(),
+        sender: BOB_866.to_string(),
+        sender_name: None,
+        target_author: ALICE_866.to_string(),
+        target_timestamp: ts,
+        duration_seconds: -1,
+    });
+    assert!(msg_852(&app, GROUP_866, ts).is_pinned);
+}
+
+/// #872: also if the text starts like an attachment, and never on the
+/// attachment or on another member's message.
+#[test]
+fn a_link_preview_belongs_to_the_text_of_its_message() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    let text = "[news] https://example.com";
+    let mut message = make_msg_with_ts(ALICE_866, Some(text), Some(GROUP_866), false, ts);
+    message.attachments = vec![image_866("a.png")];
+    message.previews = vec![pending_preview("https://example.com")];
+    group_text_866(&mut app, BOB_866, ts, "from bob");
+    app.handle_signal_event(SignalEvent::MessageReceived(message));
+    let with_preview = |rows: &[DisplayMessage]| -> Vec<String> {
+        let rows = rows.iter().filter(|m| m.preview.is_some());
+        rows.map(|m| m.body.clone()).collect()
+    };
+    let live = &app.store.conversations[GROUP_866].messages;
+    assert_eq!(with_preview(live), [text]);
+    assert_eq!(with_preview(&reload_messages(&db_path, GROUP_866)), [text]);
+}
+
+/// An unpin that fails brings the pin back with its end.
+#[test]
+fn a_pin_that_comes_back_keeps_its_end() {
+    let db = Database::open_in_memory().unwrap();
+    let alice = RowAuthor::Ids(vec!["+1".to_string()]);
+    db.upsert_conversation("+1", "Alice", false).unwrap();
+    db.insert_message_full(
+        "+1",
+        "Alice",
+        "2025-01-01T00:00:00Z",
+        "hi",
+        false,
+        None,
+        1000,
+        "+1",
+        None,
+        None,
+        None,
+        0,
+        0,
+        0,
+        &[],
+        false,
+    )
+    .unwrap();
+    let until_ms = Some(5000);
+    for change in [
+        PinChange::Pin { until_ms },
+        PinChange::Unpin,
+        PinChange::PinAgain,
+    ] {
+        db.set_message_pinned("+1", 1000, &alice, change).unwrap();
+        assert!(db.end_expired_pins(4999).unwrap().is_empty());
+    }
+    let ended = db.end_expired_pins(5000).unwrap();
+    assert_eq!(ended, [("+1".to_string(), 1000, alice)]);
+    assert!(db.end_expired_pins(5000).unwrap().is_empty());
 }
 
 #[rstest]
@@ -8737,6 +8890,7 @@ fn unpin_received_clears_pinned(mut app: App) {
         sender_name: Some("Alice".to_string()),
         target_author: "+1".to_string(),
         target_timestamp: ts,
+        duration_seconds: -1,
     });
     assert!(
         app.store.conversations[&conv_id]
@@ -14956,6 +15110,7 @@ fn named_event_887(kind: &str) -> SignalEvent {
             sender_name: name,
             target_author: sender,
             target_timestamp: 1_000,
+            duration_seconds: -1,
         },
         "vote" => SignalEvent::PollVoteReceived {
             conv_id: sender.clone(),
@@ -15124,6 +15279,7 @@ fn a_non_contacts_pin_names_them(mut app: App) {
         sender_name: Some("Mallory".to_string()),
         target_author: STRANGER_887.to_string(),
         target_timestamp: 1_000,
+        duration_seconds: -1,
     });
     let last = app.store.conversations[GROUP_887].messages.last().unwrap();
     assert!(last.is_system);
@@ -18264,7 +18420,7 @@ mod attachment_rows {
                 0,
                 0,
                 &[],
-                true,
+                body.starts_with('['),
             )
             .unwrap();
     }
@@ -18325,7 +18481,14 @@ mod attachment_rows {
             image_path: Some(file.clone()),
             image_created_by_siggy: false,
         };
-        app.db.upsert_link_preview(CHAT, T0_913, &preview).unwrap();
+        let author = if ours {
+            RowAuthor::Me
+        } else {
+            RowAuthor::Ids(vec![CHAT.to_string()])
+        };
+        app.db
+            .upsert_link_preview(CHAT, T0_913, &author, &preview)
+            .unwrap();
         check_reloaded(app, &db_path, &downloads, Page::First, |_, rows| {
             let preview = rows[0].preview.as_ref().unwrap();
             assert_eq!(preview.title.as_deref(), Some("Example"));

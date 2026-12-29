@@ -345,15 +345,15 @@ pub enum SignalEvent {
         conv_id: String,
         sender: String,
         sender_name: Option<String>,
-        #[allow(dead_code)]
         target_author: String,
         target_timestamp: i64,
+        /// How long it lasts; -1 for good.
+        duration_seconds: i64,
     },
     UnpinReceived {
         conv_id: String,
         sender: String,
         sender_name: Option<String>,
-        #[allow(dead_code)]
         target_author: String,
         target_timestamp: i64,
     },

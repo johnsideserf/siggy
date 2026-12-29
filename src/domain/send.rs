@@ -33,6 +33,7 @@ pub enum Undo {
     },
     Pin {
         conv_id: String,
+        target_author: String,
         target_timestamp: i64,
         pinned: bool,
         previous: bool,
