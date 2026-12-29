@@ -511,10 +511,9 @@ impl SignalClient {
 
     /// Send a read receipt to a single recipient for one or more message timestamps.
     /// Fire-and-forget — no useful result is expected from signal-cli.
-    pub async fn send_read_receipt(&self, recipient: &str, timestamps: &[i64]) -> Result<()> {
+    pub async fn send_read_receipt(&self, recipient: &str, timestamps: &[i64]) -> Result<String> {
         let params = build_send_read_receipt_params(&self.account, recipient, timestamps);
-        self.send_rpc("sendReceipt", params).await?;
-        Ok(())
+        self.send_rpc("sendReceipt", params).await
     }
 
     /// Accept or delete a message request.
@@ -911,12 +910,13 @@ fn is_undoable(method: &str) -> bool {
 /// the ones dispatch_send registers) into a `SendFailed` event, and every
 /// undoable one into a failed `RequestFinished`. Called when the
 /// stdout reader exits so in-flight sends do not hang in the Sending state
-/// forever after the child dies (#497). Recovers from a poisoned lock (REL-002).
+/// forever after the child dies (#497). Read receipts stay, so that the
+/// adapter sees which ones to send again (#946). Recovers from a poisoned lock (REL-002).
 fn drain_pending_as_failures(
     pending: &Mutex<HashMap<String, (String, Instant)>>,
 ) -> Vec<SignalEvent> {
     let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
-    map.drain()
+    map.extract_if(|_, (method, _)| method != "sendReceipt")
         .filter_map(|(id, (method, _))| {
             let token = SendToken::new(id);
             if is_send(&method) {
@@ -994,9 +994,13 @@ fn handle_stdout_line(
         // Sweep stale entries (signal-cli never responded). An undoable one
         // stays: dropping it would leave a change here that failed. So does a
         // send, which can take minutes with a large file: without its entry, a
-        // message that arrived would look failed after a restart (#926).
+        // message that arrived would look failed after a restart (#926). A
+        // read receipt is sent again if signal-cli stops before it answers.
         map.retain(|_, (method, ts)| {
-            is_send(method) || is_undoable(method) || ts.elapsed() < PENDING_REQUEST_TTL
+            is_send(method)
+                || is_undoable(method)
+                || method == "sendReceipt"
+                || ts.elapsed() < PENDING_REQUEST_TTL
         });
         if method.as_deref() == Some("updateGroup") && resp.error.is_none() {
             for (waiting, _) in map.values_mut().filter(|(m, _)| m == "listGroups") {

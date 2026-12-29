@@ -14507,6 +14507,32 @@ fn reading_in_the_open_chat_queues_receipt_and_sync_with_receipts_on(mut app: Ap
     );
 }
 
+/// Read receipts wait for the engine, and go by the settings when it is back
+/// (#946).
+#[rstest]
+#[case::sent(true, false, 1)]
+#[case::switched_off_meanwhile(false, false, 0)]
+#[case::blocked_meanwhile(true, true, 0)]
+fn read_receipts_wait_for_the_engine(
+    mut app: App,
+    #[case] send: bool,
+    #[case] blocked: bool,
+    #[case] expected: usize,
+) {
+    app.connected = false;
+    app.queue_single_read_receipt(ALICE_861, 1_700_000_000_001);
+    assert!(app.take_read_receipts().is_empty());
+    assert_eq!(app.pending.read_receipts.len(), 1, "still waiting");
+
+    app.send_read_receipts = send;
+    if blocked {
+        app.blocked.conversations.insert(ALICE_861.to_string());
+    }
+    app.connected = true;
+    assert_eq!(app.take_read_receipts().len(), expected);
+    assert!(app.take_read_receipts().is_empty(), "only once");
+}
+
 #[rstest]
 fn opening_a_chat_syncs_its_unread_messages(mut app: App) {
     app.send_read_receipts = false;

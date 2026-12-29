@@ -2176,7 +2176,7 @@ async fn run_app<B: backend::Backend>(
         }
 
         // Dispatch queued read receipts
-        for (recipient, timestamps) in std::mem::take(&mut app.pending.read_receipts) {
+        for (recipient, timestamps) in app.take_read_receipts() {
             backend
                 .dispatch(
                     &mut app,
@@ -2189,8 +2189,10 @@ async fn run_app<B: backend::Backend>(
         }
 
         // Dispatch queued read syncs to our own devices (#861)
-        for req in app.pending.take_read_sync_batches() {
-            backend.dispatch(&mut app, req).await;
+        if app.connected {
+            for req in app.pending.take_read_sync_batches() {
+                backend.dispatch(&mut app, req).await;
+            }
         }
 
         // Dispatch auto-replies queued by message triggers (#615)

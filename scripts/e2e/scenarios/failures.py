@@ -352,6 +352,25 @@ def group_timer(t):
     t.stored([(300,)], "SELECT expiration_timer FROM conversations WHERE id = ?", CLUB.id)
 
 
+def read_receipts_while_down(t):
+    """What was read while signal-cli was down gets its receipt afterwards (#946)."""
+    t.start()
+    unanswered, unsent = t.timestamp(), t.timestamp()
+    t.receive(message(ALICE, unanswered, "read me"), message(BOB, unsent, "me too"))
+    t.stored([(2,)], "SELECT COUNT(*) FROM messages")
+    t.rules({"method": "sendReceipt", "silent": True})
+    t.open_chat(ALICE)
+    t.eventually(lambda: t.rpc("silent", "sendReceipt"), "a read receipt without an answer")
+    t.rules()
+    t.signal_cli_exits_on_start(after=1, stderr=ACCOUNT_CHECK, times=1)
+    t.kill_signal_cli(stderr="Connection closed unexpectedly")
+    t.sees("retrying in")
+    t.open_chat(BOB)
+    t.sees("● connected")
+    t.delivered("sendReceipt", type="read", targetTimestamp=[unanswered])
+    t.delivered("sendReceipt", type="read", targetTimestamp=[unsent])
+
+
 def reconnect(t):
     """siggy starts signal-cli again after a crash and carries on."""
     t.start()
