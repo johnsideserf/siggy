@@ -209,10 +209,17 @@ class Session:
 
     def run(self, *options):
         """Run siggy without its TUI until it ends. Returns the finished
-        process, with `returncode`, `stdout` and `stderr`."""
-        return subprocess.run(
+        process, with `returncode`, `stdout` and `stderr`.
+
+        siggy kills signal-cli when it is done, maybe before the fake has
+        logged its last reply. So check the requests in the log, and what
+        siggy says about the outcome."""
+        done = subprocess.run(
             self._command(*options), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=4 * TIMEOUT
         )
+        with open(os.path.join(self.fake_dir, "rpc.jsonl"), "a", encoding="utf-8") as file:
+            file.write(json.dumps({"at": time.time(), "event": "exit", "by": "siggy"}) + "\n")
+        return done
 
     def config_file(self, name, text):
         """Write a file next to siggy's config.toml."""
