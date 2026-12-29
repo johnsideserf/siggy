@@ -30,6 +30,7 @@ def send_to_ids_from_the_list(t):
     t.receive(message(CAROL, t.timestamp(), "hi"))
     t.start()
     t.eventually(lambda: t.query("SELECT 1 FROM messages"), "the message is stored")
+    t.eventually(lambda: t.query("SELECT 1 FROM conversations WHERE is_group"), "the group is stored")
     t.stop()
     ids = {line.split("\t")[-1] for line in t.run("--list").stdout.splitlines()}
     assert {CAROL.uuid, PLUS.id} <= ids, ids
