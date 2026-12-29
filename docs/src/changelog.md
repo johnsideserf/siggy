@@ -31,9 +31,12 @@ earlier link. See the first item under "Changed".
   you no longer have back to your phone, which then warned that "something went
   wrong with your username". `siggy --setup` already offered to clear that data,
   but Enter kept it, and a normal start didn't ask. Now both ask, and you choose
-  with `y` or `n`. Your chats in siggy are kept. See
+  with `y` or `n`. Your chats in siggy are kept. If signal-cli can't tell whether
+  the link still works, for example offline, siggy shows the reason and doesn't
+  offer to clear anything. See
   [Troubleshooting](https://siggy.chat/user-guide/troubleshooting.html#signal-warns-about-your-username-after-linking-again)
-  ([#991](https://github.com/johnsideserf/siggy/pull/991)).
+  ([#991](https://github.com/johnsideserf/siggy/pull/991),
+  [#995](https://github.com/johnsideserf/siggy/pull/995)).
 - **`--receive` and `--watch` exit with 1 when signal-cli stops with an error**,
   and print its reason. They used to exit with 0, so check scripts that restart
   them. `--watch` prints a reply once it is sent, and reports one that failed
@@ -85,6 +88,14 @@ earlier link. See the first item under "Changed".
   identities…" no longer lingers after the start, voice notes keep a sensible file
   name, and long messages no longer come with an extra text file
   ([#933](https://github.com/johnsideserf/siggy/issues/933)).
+
+### Known issues
+
+- A caption added to a file later can count as an extra unread message after a
+  restart. Opening the chat clears it
+  ([#993](https://github.com/johnsideserf/siggy/issues/993)).
+- A missed call leaves no line if you quit siggy while it is still ringing
+  ([#994](https://github.com/johnsideserf/siggy/issues/994)).
 
 ### Upgrading and downgrading
 
