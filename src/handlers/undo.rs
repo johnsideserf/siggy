@@ -20,7 +20,9 @@ use std::mem::{Discriminant, discriminant};
 use chrono::Utc;
 
 use crate::app::{App, OverlayKind, SendRequest};
-use crate::conversation_store::{Conversation, ConversationStore, OUTGOING_SENDER, db_warn};
+use crate::conversation_store::{
+    Conversation, ConversationStore, DirectTimer, OUTGOING_SENDER, db_warn,
+};
 use crate::db::RowAuthor;
 use crate::domain::{InFlight, Undo};
 use crate::input;
@@ -588,6 +590,13 @@ fn set_timer(app: &mut App, conv_id: &str, is_group: bool, seconds: i64, since: 
         return;
     };
     let old = std::mem::replace(&mut conv.expiration_timer, seconds);
+    if !is_group {
+        let timer = DirectTimer {
+            seconds,
+            is_live: true,
+        };
+        app.store.direct_timers.insert(conv_id.to_string(), timer);
+    }
     let mut changed = 0;
     if !is_group && old != seconds {
         for m in &mut conv.messages {

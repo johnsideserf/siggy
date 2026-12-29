@@ -753,6 +753,7 @@ fn golden_rpc_list_contacts() {
             assert_eq!(contacts[0].number.as_deref(), Some(ALICE_NUMBER));
             assert_eq!(contacts[0].uuid.as_deref(), Some(ALICE_UUID));
             assert_eq!(contacts[0].username.as_deref(), Some("alice.42"));
+            assert_eq!(contacts[0].expiration_timer, Some(0));
             // The contact name wins over the profile name (#887; priority
             // pinned in super::tests).
             assert_eq!(contacts[0].name.as_deref(), Some("Alice Cell"));

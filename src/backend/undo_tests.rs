@@ -957,6 +957,7 @@ async fn a_failed_accept_keeps_a_contact_accepted() {
         name: Some("Alice".to_string()),
         uuid: None,
         username: None,
+        expiration_timer: None,
     }]));
     rig.answer(&request, Some(FAILED));
     rig.both(|app, when| assert!(app.store.conversations[ALICE].accepted, "{when}"));

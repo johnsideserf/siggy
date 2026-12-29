@@ -15,8 +15,8 @@ use crate::app::{
     App, OverlayKind, PASTE_CLEANUP_DELAY_SECS, WireQuote, show_desktop_notification,
 };
 use crate::conversation_store::{
-    Conversation, DisplayMessage, OUTGOING_SENDER, PRE_904_UNKNOWN_SENDER_ID, Quote, db_warn,
-    short_name,
+    Conversation, DirectTimer, DisplayMessage, OUTGOING_SENDER, PRE_904_UNKNOWN_SENDER_ID, Quote,
+    db_warn, short_name,
 };
 use crate::db::{Database, RowAuthor};
 use crate::domain::Undo;
@@ -274,7 +274,7 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
                 // A request honours the peer's timer too, as Signal does,
                 // and as their messages' timer already does in
                 // `accept_or_create_conversation`.
-                set_expiration_timer(app, &conv_id, seconds);
+                set_direct_timer(app, &conv_id, seconds);
                 &body
             };
             // Insert system message
@@ -755,7 +755,7 @@ fn accept_or_create_conversation(app: &mut App, r: &ResolvedMessage) -> bool {
 
     if !r.is_group {
         if !r.entries.is_empty() {
-            set_expiration_timer(app, &r.conv_id, r.msg_expires_in);
+            set_direct_timer(app, &r.conv_id, r.msg_expires_in);
         }
     } else if !app.store.groups.contains_key(&r.conv_id)
         || app.store.conversations[&r.conv_id].expiration_timer != r.msg_expires_in
@@ -764,6 +764,18 @@ fn accept_or_create_conversation(app: &mut App, r: &ResolvedMessage) -> bool {
     }
 
     accepted
+}
+
+/// A message says that the timer of the 1:1 chat `conv_id` is `seconds`.
+fn set_direct_timer(app: &mut App, conv_id: &str, seconds: i64) {
+    app.store.direct_timers.insert(
+        conv_id.to_string(),
+        DirectTimer {
+            seconds,
+            is_live: true,
+        },
+    );
+    set_expiration_timer(app, conv_id, seconds);
 }
 
 /// Set the disappearing-message timer new messages in `conv_id` get.
@@ -2292,6 +2304,19 @@ fn handle_contact_list(app: &mut App, contacts: Vec<Contact>) {
                     .number_to_uuid
                     .insert(number.clone(), uuid.clone());
             }
+        }
+        // Also for a chat that is opened later. What messages say since
+        // siggy started is newer.
+        let is_live = |timer: &DirectTimer| timer.is_live;
+        if let Some(seconds) = contact.expiration_timer
+            && !app.store.direct_timers.get(&key).is_some_and(is_live)
+        {
+            let timer = DirectTimer {
+                seconds,
+                is_live: false,
+            };
+            app.store.direct_timers.insert(key.clone(), timer);
+            set_expiration_timer(app, &key, seconds);
         }
         // Update name on existing conversations only — don't create new ones
         if let Some(conv) = app.store.conversations.get_mut(&key)

@@ -2360,6 +2360,7 @@ mod tests {
                 uuid: (!id.starts_with('+')).then(|| id.to_string()),
                 name: None,
                 username: None,
+                expiration_timer: None,
             };
             SignalEvent::ContactList(ids.iter().map(contact).collect())
         };
@@ -2409,6 +2410,7 @@ mod tests {
                 uuid: None,
                 name: None,
                 username: None,
+                expiration_timer: None,
             }]),
         ]);
         watch(&mut client, &mut engine).await.unwrap();

@@ -712,6 +712,7 @@ pub(super) fn apply_profile_results(
                     name: Some(name),
                     uuid: Some(result.aci),
                     username: None,
+                    expiration_timer: None,
                 });
             }
         } else if before.is_none() {
@@ -859,6 +860,7 @@ fn ensure_self_entry(contacts_out: &mut Vec<Contact>, own_aci: &str, own_e164: &
             name: None,
             uuid: Some(own_aci.to_string()),
             username: None,
+            expiration_timer: None,
         }),
     }
 }
@@ -893,6 +895,7 @@ async fn emit_directory(
                 // resolution stays a U12 send-path concern (#612
                 // lookup_username).
                 username: None,
+                expiration_timer: None,
             });
         }
     }
@@ -986,6 +989,7 @@ mod tests {
             name: Some("John".to_string()),
             uuid: Some("self-aci".to_string()),
             username: None,
+            expiration_timer: None,
         }];
         ensure_self_entry(&mut contacts, "self-aci", "+15551234567");
         assert_eq!(contacts.len(), 1);
@@ -1960,6 +1964,7 @@ mod tests {
                 name: Some("Erin".to_string()),
                 uuid: Some(ERIN.to_string()),
                 username: None,
+                expiration_timer: None,
             }]
         );
         assert_eq!(resolver.name_for_aci(ERIN).as_deref(), Some("Erin"));

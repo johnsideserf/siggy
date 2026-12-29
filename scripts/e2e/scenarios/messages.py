@@ -550,6 +550,18 @@ def direct_timer(t):
     t.stored([(0,)], timer, ALICE.number)
 
 
+def timer_from_the_contact_list(t):
+    """A new chat has the timer that signal-cli knows, also for polls (#929)."""
+    t.account(timers={ALICE: 3600, CAROL: 600})
+    t.start()
+    for chat, seconds in ((ALICE, 3600), (CAROL, 600), (BOB, 0)):
+        t.open_chat(chat)
+        t.submit(f"for {chat.name}")
+        t.delivered("send", message=f"for {chat.name}")
+        t.stored([(seconds,)], "SELECT expires_in_seconds FROM messages WHERE body = ?", f"for {chat.name}")
+        t.stored([(seconds,)], "SELECT expiration_timer FROM conversations WHERE id = ?", chat.id)
+
+
 def _sent_with(t, text):
     """The params of the one send request with this text."""
     [params] = [r["params"] for r in t.rpc("request", "send") if r["params"].get("message") == text]
