@@ -3114,12 +3114,12 @@ impl App {
         }
     }
 
-    /// Clear terminal image placement state so images are retransmitted on the next frame.
-    /// The expensive caches (native_image_cache, iterm2_crop_cache,
-    /// sixel_cache) are preserved so switching back to a conversation doesn't
-    /// re-decode images from disk. Call on conversation switch.
+    /// Forget which images the terminal has, so that they are transmitted
+    /// again on the next frame. The expensive caches (native_image_cache,
+    /// iterm2_crop_cache, sixel_cache) stay. Not needed on a conversation
+    /// switch: the terminal keeps images that are off the screen (#768).
     pub fn clear_kitty_placements(&mut self) {
-        self.image.kitty_transmitted.clear();
+        self.image.kitty_sent.clear();
         self.image.kitty_pending_transmits.clear();
     }
 
@@ -3626,7 +3626,6 @@ impl App {
         self.reply_target = None;
         self.editing_message = None;
         self.reset_typing_with_stop();
-        self.clear_kitty_placements();
         if self.is_overlay(OverlayKind::SidebarFilter) {
             self.refresh_sidebar_filter();
         }
@@ -4297,7 +4296,6 @@ impl App {
         self.sync.pin = None;
         self.scroll.window_extra = 0;
         self.scroll.can_extend_in_memory = false;
-        self.clear_kitty_placements();
     }
 
     /// Focus an existing conversation: queue read receipts, clear unread,

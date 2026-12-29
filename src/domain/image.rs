@@ -127,6 +127,42 @@ pub struct LinkRegion {
     pub bg: Option<Color>,
 }
 
+/// The images a Kitty terminal holds, with their size in cells, least recently
+/// shown first. It keeps them while another chat is open, so that switching
+/// back needs no new transmission (#768).
+#[derive(Default)]
+pub struct KittySent(Vec<(u32, u16, u16)>);
+
+impl KittySent {
+    /// Kitty has room for 320 MB of pixels per window, and drops images on its
+    /// own beyond that. At the default size one takes 1 to 3 MB.
+    const CAP: usize = 64;
+
+    /// Whether the terminal has this image in this size. Marks it as shown.
+    pub fn show(&mut self, id: u32, cols: u16, rows: u16) -> bool {
+        let Some(index) = self.0.iter().position(|sent| *sent == (id, cols, rows)) else {
+            return false;
+        };
+        let sent = self.0.remove(index);
+        self.0.push(sent);
+        true
+    }
+
+    /// Remember a transmission. Returns the images the terminal should free.
+    pub fn insert(&mut self, id: u32, cols: u16, rows: u16) -> Vec<u32> {
+        // The same id again replaces what the terminal has.
+        self.0.retain(|sent| sent.0 != id);
+        self.0.push((id, cols, rows));
+        let excess = self.0.len().saturating_sub(Self::CAP);
+        self.0.drain(..excess).map(|sent| sent.0).collect()
+    }
+
+    /// Transmit everything again when it is shown next.
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 /// State for image rendering, caching, and link overlay tracking.
 pub struct ImageState {
     /// Image display mode
@@ -163,8 +199,8 @@ pub struct ImageState {
     pub next_kitty_image_id: u32,
     /// Map from image path to Kitty image ID
     pub kitty_image_ids: HashMap<String, u32>,
-    /// Set of image IDs already transmitted to the terminal
-    pub kitty_transmitted: HashSet<u32>,
+    /// Images the terminal has
+    pub kitty_sent: KittySent,
     /// Images to transmit this frame
     pub kitty_pending_transmits: Vec<(u32, String, u16, u16)>,
     /// Cache of cropped image base64 for iTerm2
@@ -220,7 +256,7 @@ impl ImageState {
             native_image_cache: HashMap::new(),
             next_kitty_image_id: 1,
             kitty_image_ids: HashMap::new(),
-            kitty_transmitted: HashSet::new(),
+            kitty_sent: KittySent::default(),
             kitty_pending_transmits: Vec::new(),
             iterm2_crop_cache: HashMap::new(),
             sixel_cache: HashMap::new(),
@@ -285,7 +321,7 @@ fn cap_map<K: Eq + std::hash::Hash + Clone, V>(map: &mut HashMap<K, V>, cap: usi
 
 #[cfg(test)]
 mod tests {
-    use super::cap_map;
+    use super::{KittySent, cap_map};
     use std::collections::HashMap;
 
     #[test]
@@ -307,5 +343,29 @@ mod tests {
         let mut m: HashMap<u32, u32> = (0..8).map(|i| (i, i)).collect();
         cap_map(&mut m, 8);
         assert_eq!(m.len(), 8);
+    }
+
+    #[test]
+    fn kitty_images_are_sent_once_per_size() {
+        let mut sent = KittySent::default();
+        assert!(!sent.show(1, 40, 20));
+        assert!(sent.insert(1, 40, 20).is_empty());
+        assert!(sent.show(1, 40, 20));
+        assert!(!sent.show(1, 30, 15), "the pane got narrower");
+        assert!(sent.insert(1, 30, 15).is_empty());
+        assert!(!sent.show(1, 40, 20));
+        sent.clear();
+        assert!(!sent.show(1, 30, 15));
+    }
+
+    #[test]
+    fn kitty_frees_the_image_not_shown_for_longest() {
+        let mut sent = KittySent::default();
+        for id in 1..=64 {
+            assert!(sent.insert(id, 40, 20).is_empty());
+        }
+        assert!(sent.show(1, 40, 20));
+        assert_eq!(sent.insert(65, 40, 20), [2]);
+        assert!(sent.show(1, 40, 20) && !sent.show(2, 40, 20));
     }
 }
