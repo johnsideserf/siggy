@@ -299,6 +299,17 @@ def pin(author, target, seconds=-1):
     return {"pinMessage": record}
 
 
+def story(sender, timestamp):
+    """JsonStoryMessage"""
+    return envelope(sender, timestamp, storyMessage={"allowsReplies": True, "groupId": None, "fileAttachment": None})
+
+
+def story_context(author, target):
+    """JsonStoryContext: the message replies to a story"""
+    record = {"authorNumber": author.number, "authorUuid": author.uuid, "sentTimestamp": target}
+    return {"storyContext": record}
+
+
 def quote(author, target, text):
     """JsonQuote"""
     return {"quote": {"id": target, **_address("author", author), "text": text, "attachments": []}}

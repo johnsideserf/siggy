@@ -19118,3 +19118,51 @@ fn a_group_we_left(
     let stored = app.db.load_conversations(1).unwrap();
     assert_eq!(stored.first().map(|conv| conv.archived), archived);
 }
+
+/// #933: nobody else has a message that was never sent.
+#[test]
+fn a_message_that_was_never_sent_is_only_deleted_here() {
+    use crate::handlers::keys;
+    let (mut app, _db_path) = app_with_file_db();
+    let ts = compose_852(&mut app, "lost");
+    let conv = app.store.conversations.get_mut("+1").unwrap();
+    conv.messages[0].status = Some(MessageStatus::Failed);
+    app.scroll.focused_index = Some(0);
+
+    keys::execute_react(&mut app);
+    assert_eq!(
+        app.status_message,
+        "can't react: this message was never sent"
+    );
+    keys::execute_pin_toggle(&mut app);
+    assert_eq!(app.status_message, "can't pin: this message was never sent");
+    assert!(app.prepare_reaction_send_emoji("👍").is_none());
+    let message = msg_852(&app, "+1", ts);
+    assert!(message.reactions.is_empty() && !message.is_pinned);
+    assert!(!app.has_overlay());
+
+    app.scroll.focused_index = Some(0);
+    keys::execute_delete_confirm(&mut app);
+    assert!(app.handle_delete_confirm_key(KeyCode::Char('y')).is_none());
+    assert!(msg_852(&app, "+1", ts).is_deleted);
+}
+
+/// #933: once for a chat opened during the startup sync, and still for what
+/// arrives in it after that.
+#[rstest]
+fn read_receipts_go_out_once_during_the_sync(mut app: App) {
+    app.send_read_receipts = true;
+    app.set_connected();
+    group_text_866(&mut app, ALICE_866, 1000, "hello");
+    app.sync.active = true;
+    app.join_conversation(GROUP_866);
+    group_text_866(&mut app, ALICE_866, 2000, "there");
+    app.end_sync();
+    let mut sent: Vec<i64> = std::mem::take(&mut app.pending.read_receipts)
+        .into_iter()
+        .flat_map(|(_, timestamps)| timestamps)
+        .collect();
+    sent.sort();
+    assert_eq!(sent, [1000, 2000]);
+    assert_eq!(app.pending.read_syncs.len(), 2);
+}

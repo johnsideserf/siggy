@@ -21,6 +21,8 @@ from records import (
     receipt,
     remote_delete,
     shared_contact,
+    story,
+    story_context,
 )
 
 SENT, DELIVERED, READ = 3, 4, 5  # siggy's MessageStatus
@@ -568,6 +570,31 @@ def _save_png(path, side=16):
         file.write(chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0)))
         file.write(chunk(b"IDAT", zlib.compress(pixels)))
         file.write(chunk(b"IEND", b""))
+
+
+def stories_and_long_texts(t):
+    """What siggy doesn't show stays quiet, and no text shows twice (#933)."""
+    t.start()
+    t.open_chat(ALICE)
+    t.receive(story(ALICE, t.timestamp()))
+    t.receive(message(ALICE, t.timestamp(), "nice one", **story_context(ME, t.timestamp())))
+    t.sees("Story", "nice one")
+    assert "unhandled" not in t.pane()
+    whole = attachment("fictional-long.txt", "text/x-signal-plain", None, 3000)
+    t.receive(message(ALICE, t.timestamp(), "a very long text", **whole))
+    voice = attachment("fictional-vn1.m4a", "audio/aac", None, 3000)
+    t.receive(message(ALICE, t.timestamp(), None, **voice))
+    t.sees("a very long text", "vn1.m4a")
+    assert "[attachment" not in t.pane() and "m4a.aac" not in t.pane()
+
+
+def quiet_start(t):
+    """siggy redraws less while it starts, but shows the last answer without
+    waiting for another event (#933)."""
+    t.rules({"method": "listContacts", "delay": 0.06})
+    t.start(wait=False)
+    t.eventually(lambda: "Loading" in t.pane(), "the start")
+    t.eventually(lambda: "Loading" not in t.pane(), "the end of it", timeout=4)
 
 
 def _picture_rows(t):

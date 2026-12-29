@@ -2402,6 +2402,8 @@ mod tests {
         let message = app.handle_input().expect("composer produced a send");
         backend.dispatch(&mut app, message).await;
         let _ = command_rx.try_recv().unwrap(); // the message itself
+        let conv = app.store.conversations.get_mut("+155****1111").unwrap();
+        conv.messages[0].status = Some(crate::signal::types::MessageStatus::Sent);
 
         let req = app
             .prepare_reaction_send_emoji("👍")

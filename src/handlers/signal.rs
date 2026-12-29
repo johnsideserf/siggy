@@ -2318,6 +2318,9 @@ fn catch_up_promoted_request(app: &mut App, conv_id: &str) {
 fn handle_contact_list(app: &mut App, contacts: Vec<Contact>) {
     app.loading = false;
     app.startup_status.clear();
+    if app.status_message == crate::backend::reconnect::SLOW_SYNC_HINT {
+        app.status_message.clear();
+    }
     for contact in contacts {
         // Conversation/map key: phone number, else uuid for username-only
         // contacts (#612). Entries with neither are dropped at parse time.

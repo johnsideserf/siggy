@@ -592,6 +592,9 @@ pub struct SyncState {
     pub started_at: Instant,
     /// Notifications suppressed per conversation during sync (conv_id → count).
     pub suppressed_notifications: HashMap<String, usize>,
+    /// The messages whose receipts went out during the sync, by chat, sender
+    /// and timestamp: its end goes through the open chat once more (#933).
+    pub receipted: std::collections::HashSet<(String, String, i64)>,
     /// True if the user manually scrolled the viewport during sync.
     pub user_scrolled: bool,
     /// Viewport pin anchor for the active conversation: (timestamp of the
@@ -611,6 +614,7 @@ impl SyncState {
             last_message_time: None,
             started_at: Instant::now(),
             suppressed_notifications: HashMap::new(),
+            receipted: Default::default(),
             user_scrolled: false,
             pin: None,
         }
@@ -1997,7 +2001,9 @@ impl App {
     pub(crate) fn prepare_reaction_send_emoji(&mut self, emoji: &str) -> Option<SendRequest> {
         // The send itself refuses, whichever way the emoji was picked: an
         // unknown sender has no id to target (#896 follow-up).
-        if crate::handlers::keys::refuse_unknown_sender(self, "react") {
+        if crate::handlers::keys::refuse_unknown_sender(self, "react")
+            || crate::handlers::keys::refuse_unsent(self, "react", false)
+        {
             return None;
         }
         let conv_id = self.active_conversation.clone()?;
@@ -2919,6 +2925,7 @@ impl App {
                 .unwrap_or(0);
             self.queue_read_receipts_for_conv(&conv_id, read_from);
         }
+        self.sync.receipted.clear();
         self.mark_read();
 
         // While the engine is down or being (re)started, the status bar
@@ -2948,7 +2955,12 @@ impl App {
         else {
             return;
         };
-        let read = self.incoming_read_targets(conv_id, start_index..len);
+        let mut read = self.incoming_read_targets(conv_id, start_index..len);
+        let id = |(sender, ts): &(String, i64)| (conv_id.to_string(), sender.clone(), *ts);
+        read.retain(|target| !self.sync.receipted.contains(&id(target)));
+        if self.sync.active {
+            self.sync.receipted.extend(read.iter().map(id));
+        }
         self.queue_receipts_for(conv_id, &read);
         self.pending.read_syncs.extend(read);
     }

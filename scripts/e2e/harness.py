@@ -24,7 +24,6 @@ SOCKET = os.environ.get("SIGGY_E2E_TMUX_SOCKET", "rel")
 # Seconds a check may take. Raise it on a slow machine.
 TIMEOUT = float(os.environ.get("SIGGY_E2E_TIMEOUT", "10"))
 POLL = 0.05
-NUDGE = 0.4
 WIDTH, HEIGHT = 130, 36
 
 # Params siggy sends that signal-cli does not read. Harmless; anything new here
@@ -119,7 +118,6 @@ class Session:
         self.allowed_errors = set()
         self.running = False
         self._last_timestamp = 0
-        self._height = HEIGHT
         self.account()
 
     def _mkdir(self, *parts):
@@ -183,7 +181,7 @@ class Session:
         self._replies_before = len(self.rpc("reply"))
         size = ("-x", str(WIDTH), "-y", str(HEIGHT))
         self.workspace.tmux("new-session", "-d", "-s", self.name, *size, shlex.join(command))
-        self.running, self._height = True, HEIGHT
+        self.running = True
         if wait:
             self._wait_until_loaded()
 
@@ -351,7 +349,6 @@ class Session:
         if timeout is None:
             timeout = TIMEOUT / 2 if self.known_bug else TIMEOUT
         deadline = time.monotonic() + timeout
-        nudge = time.monotonic() + NUDGE
         while True:
             value = condition()
             if value:
@@ -361,9 +358,6 @@ class Session:
                 raise RuntimeError(f"the fake crashed:\n{crash[0]['traceback']}")
             if now > deadline:
                 raise CheckFailed(f"expected: {expectation}")
-            if self.running and now > nudge:
-                self._force_redraw()
-                nudge = now + NUDGE
             time.sleep(POLL)
 
     def never(self, condition, unwanted, seconds):
@@ -373,12 +367,6 @@ class Session:
         except CheckFailed:
             return
         raise CheckFailed(f"did not expect: {unwanted}")
-
-    def _force_redraw(self):
-        """Resize by one row. During its first 10 s siggy can skip the redraw
-        after the last event (#933), which would only make checks slow."""
-        self._height = HEIGHT + 1 if self._height == HEIGHT else HEIGHT
-        self.workspace.tmux("resize-window", "-t", f"={self.name}:", "-y", str(self._height))
 
     def sees(self, *texts):
         """All texts are on screen at the same time."""

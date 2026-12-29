@@ -59,7 +59,8 @@ pub struct SignalClient {
 #[cfg_attr(feature = "native-backend", allow(dead_code))]
 impl SignalClient {
     pub async fn spawn(config: &Config) -> Result<Self> {
-        Self::spawn_with(config, &[]).await
+        // siggy doesn't show stories, so signal-cli needn't fetch them (#933).
+        Self::spawn_with(config, &["--ignore-stories"]).await
     }
 
     /// Start signal-cli without fetching messages, which would then be gone

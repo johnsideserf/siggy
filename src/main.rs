@@ -1847,6 +1847,7 @@ async fn run_app<B: backend::Backend>(
 
     let mut last_expiry_sweep = Instant::now();
     let mut last_sync_redraw = Instant::now();
+    let mut owes_redraw = false;
     // Initialise far enough in the past that the spinner ticks on the very
     // first loop iteration. Without this the spinner sits on frame 0 for the
     // first 80ms after entering run_app, which on slow hardware looks like a
@@ -2149,15 +2150,14 @@ async fn run_app<B: backend::Backend>(
         // Drain signal events (non-blocking), detect disconnect
         if backend.drain_events(&mut app) {
             diag_signal_event = diag_signal_event.wrapping_add(1);
-            if app.sync.active {
-                // During sync: throttle redraws to keep UI responsive
-                if last_sync_redraw.elapsed() >= SYNC_REDRAW_INTERVAL {
-                    needs_redraw = true;
-                    last_sync_redraw = Instant::now();
-                }
-            } else {
-                needs_redraw = true;
-            }
+            owes_redraw = true;
+        }
+        // During sync: throttle redraws to keep UI responsive. The last one
+        // still comes, or the screen would keep what it says until then (#933).
+        if owes_redraw && (!app.sync.active || last_sync_redraw.elapsed() >= SYNC_REDRAW_INTERVAL) {
+            needs_redraw = true;
+            owes_redraw = false;
+            last_sync_redraw = Instant::now();
         }
 
         // Supervised reconnect (#497, #918), one tick per loop iteration.
