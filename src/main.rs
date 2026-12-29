@@ -1252,6 +1252,9 @@ async fn run_with_engine(
     {
         signal_client.shutdown().await?;
 
+        if !setup::offer_account_reset(terminal, config).await? {
+            return Ok(());
+        }
         match link::run_linking_flow(terminal, config).await {
             Ok(link::LinkResult::Success) => {}
             Ok(link::LinkResult::Cancelled) => {

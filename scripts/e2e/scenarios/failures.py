@@ -1,5 +1,6 @@
 """When signal-cli says no, is slow, or dies."""
 
+import json
 import os
 
 from records import ALICE, BOB, CLUB, ME, message, reaction
@@ -409,6 +410,59 @@ def start_offline(t):
     t.open_chat(ALICE)
     t.receive(message(ALICE, t.timestamp(), "online again?"))
     t.sees_line("<Alice>", "online again?")
+
+
+def _unlinked_with_old_data(t):
+    """The phone has removed this device, but signal-cli still has its data."""
+    directory = os.path.join(t.root, "data", "signal-cli", "data")
+    os.makedirs(directory)
+    with open(os.path.join(directory, "accounts.json"), "w", encoding="utf-8") as file:
+        json.dump({"accounts": [{"path": "123456", "number": ME.number, "uuid": ME.uuid}], "version": 2}, file)
+    with open(os.path.join(directory, "123456"), "w", encoding="utf-8") as file:
+        file.write("{}")
+    t.signal_cli_exits_on_start(stderr=f"Error while checking account {ME.number}: Authorization failed!")
+    t.start(wait=False)
+    return directory
+
+
+def relink_resets_old_data(t):
+    """Linking again offers to clear the data of the earlier link first, so that
+    signal-cli can't send old account details back to the phone."""
+    _unlinked_with_old_data(t)
+    t.sees("data of an earlier link", ME.number, "y reset")
+    t.press("Enter")
+    t.never(lambda: t.rpc("link") or t.rpc("reset"), "Enter decides something", seconds=1)
+    t.press("y")
+    t.sees("● connected")
+    assert [entry["reused"] for entry in t.rpc("link")] == [False]
+    t.open_chat(ALICE)
+
+
+def relink_keeps_old_data(t):
+    """Whoever wants to keep the old data can."""
+    _unlinked_with_old_data(t)
+    t.sees("data of an earlier link")
+    t.press("n")
+    t.sees("● connected")
+    assert not t.rpc("reset")
+    assert [entry["reused"] for entry in t.rpc("link")] == [True]
+
+
+def relink_reset_fails(t):
+    """If the old data can't be cleared, siggy says why and doesn't link on top
+    of it by itself."""
+    directory = _unlinked_with_old_data(t)
+    t.sees("data of an earlier link")
+    os.chmod(directory, 0o555)
+    try:
+        t.press("y")
+        t.sees("Could not reset it: Deletion error: Permission denied", "y reset")
+        t.never(lambda: t.rpc("link"), "siggy links anyway", seconds=1)
+    finally:
+        os.chmod(directory, 0o755)
+    t.press("y")
+    t.sees("● connected")
+    assert [entry["reused"] for entry in t.rpc("link")] == [False]
 
 
 def signal_cli_keeps_exiting(t):
