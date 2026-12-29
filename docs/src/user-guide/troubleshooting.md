@@ -89,6 +89,26 @@ Messages that signal-cli did not take are marked as failed. Votes, reactions,
 pins and other changes are undone, and the status bar says so. siggy does not
 send any of them later by itself.
 
+## Signal warns about your username after linking again
+
+**Symptom:** some time after you link siggy again, your phone says "Something
+went wrong with your username, it's no longer assigned to your account".
+
+**Why:** signal-cli keeps its data when a device is unlinked. If you link again on
+top of that data, it can send a username you no longer have back to your phone.
+signal-cli 0.14.11 and older do this.
+
+**Fix:**
+
+1. On your phone, open the warning and choose a username, or delete it in your
+   Signal profile.
+2. Next time you link, press `y` when siggy says that there is still data of an
+   earlier link. That clears signal-cli's data for this account. Your chats in
+   siggy are kept.
+
+To clear the data without linking right away, quit siggy and run
+`siggy --reset-account`.
+
 ## Messages from other devices aren't syncing
 
 **Symptom:** messages you send or receive on your phone (or another linked

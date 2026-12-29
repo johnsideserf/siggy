@@ -16,7 +16,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Flex, Layout},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Padding, Paragraph, Wrap},
 };
 use tokio::process::Command;
 
@@ -80,8 +80,7 @@ pub async fn run_setup(
     let mut custom_path_mode = false;
     let mut custom_path_input = String::new();
     let mut custom_path_cursor: usize = 0;
-    // Relink pre-flight (#603): only prompt about pre-existing local account
-    // data once, not on every link retry.
+    // Whether the user was asked about data of an earlier link (#603).
     let mut reset_checked = false;
 
     loop {
@@ -190,6 +189,7 @@ pub async fn run_setup(
                             // Linking persists the account to the secrets
                             // file on save (#719).
                             working_config.set_linked_account(account);
+                            reset_checked = false;
                             step = Step::Linking;
                         }
                     }
@@ -213,54 +213,14 @@ pub async fn run_setup(
                     continue;
                 }
 
-                // Pre-flight (#603): if signal-cli already has local data for
-                // this number, a relink can fail with a server conflict. Offer
-                // to clear it first. Runs once (not on link retries), and only
-                // when local data actually exists.
+                // Offer to clear data of an earlier link first. Runs once per
+                // account, not on link retries.
                 if !reset_checked {
-                    reset_checked = true;
-                    if account_exists_locally(&working_config.account) {
-                        terminal.draw(|frame| {
-                            draw_relink_confirm(frame, &working_config.account);
-                        })?;
-                        let mut go_back = false;
-                        loop {
-                            if event::poll(Duration::from_millis(50))?
-                                && let Event::Key(key) = event::read()?
-                            {
-                                if key.kind != KeyEventKind::Press {
-                                    continue;
-                                }
-                                match key.code {
-                                    KeyCode::Char('y') | KeyCode::Char('Y') => {
-                                        terminal.draw(|frame| {
-                                            draw_status_message(
-                                                frame,
-                                                "Clearing existing account data...",
-                                            );
-                                        })?;
-                                        // Best-effort: if the reset fails, fall
-                                        // through to linking anyway and let the
-                                        // normal error path report it.
-                                        let _ = delete_local_account_data(&working_config).await;
-                                        break;
-                                    }
-                                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Enter => {
-                                        break;
-                                    }
-                                    KeyCode::Esc => {
-                                        go_back = true;
-                                        break;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        if go_back {
-                            step = Step::Account;
-                            continue;
-                        }
+                    if !offer_account_reset(terminal, &working_config).await? {
+                        step = Step::Account;
+                        continue;
                     }
+                    reset_checked = true;
                 }
 
                 // Run linking flow
@@ -861,22 +821,25 @@ pub(crate) fn account_exists_locally(account: &str) -> bool {
 pub(crate) async fn delete_local_account_data(config: &Config) -> Result<()> {
     #[cfg(feature = "signal-cli-backend")]
     {
-        let status = Command::new(&config.signal_cli_path)
+        let output = Command::new(&config.signal_cli_path)
             .arg("-a")
             .arg(&config.account)
             .arg("deleteLocalAccountData")
             .arg("--ignore-registered")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
+            .stdin(std::process::Stdio::null())
+            .output()
             .await?;
-        if status.success() {
-            Ok(())
-        } else {
-            anyhow::bail!(
+        if output.status.success() {
+            return Ok(());
+        }
+        // The last line of stderr is the reason; warnings can come before it.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        match stderr.lines().rev().find(|line| !line.trim().is_empty()) {
+            Some(reason) => anyhow::bail!("{}", reason.trim()),
+            None => anyhow::bail!(
                 "signal-cli deleteLocalAccountData exited with {:?}",
-                status.code()
-            )
+                output.status.code()
+            ),
         }
     }
     #[cfg(feature = "native-backend")]
@@ -949,70 +912,134 @@ fn draw_status_message(frame: &mut ratatui::Frame, message: &str) {
     frame.render_widget(msg, line);
 }
 
-/// Confirm screen shown before linking when local signal-cli data already
-/// exists for this number (#603). Offers to clear it first, since a stale local
-/// registration is a common cause of a relink conflict.
-fn draw_relink_confirm(frame: &mut ratatui::Frame, account: &str) {
-    let area = frame.area();
+/// What the user chose on the [`draw_relink_confirm`] screen.
+#[derive(Debug, PartialEq)]
+enum RelinkChoice {
+    Reset,
+    Keep,
+    Back,
+}
 
-    let [_, content_area, _] = Layout::vertical([
-        Constraint::Min(1),
-        Constraint::Length(12),
-        Constraint::Min(1),
-    ])
-    .flex(Flex::Center)
-    .areas(area);
+/// No default on Enter: one choice deletes data, the other can bring old
+/// account details back.
+fn relink_choice(modifiers: KeyModifiers, code: KeyCode) -> Option<RelinkChoice> {
+    match (modifiers, code) {
+        (KeyModifiers::CONTROL, KeyCode::Char('c')) | (_, KeyCode::Esc) => Some(RelinkChoice::Back),
+        (KeyModifiers::CONTROL, _) => None,
+        (_, KeyCode::Char('y' | 'Y')) => Some(RelinkChoice::Reset),
+        (_, KeyCode::Char('n' | 'N')) => Some(RelinkChoice::Keep),
+        _ => None,
+    }
+}
 
-    let [content] = Layout::horizontal([Constraint::Percentage(65)])
-        .flex(Flex::Center)
-        .areas(content_area);
+/// Before linking: if the engine still has data of an earlier link for this
+/// account, offer to clear it. Every way into the linking flow asks this.
+///
+/// signal-cli reuses such data. That can fail with a server conflict (#603),
+/// and it sends old account details, like a username that no longer exists,
+/// to the phone. Returns `false` if the user went back.
+pub(crate) async fn offer_account_reset(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    config: &Config,
+) -> Result<bool> {
+    if !account_exists_locally(&config.account) {
+        return Ok(true);
+    }
+    let mut error: Option<String> = None;
+    loop {
+        terminal.draw(|frame| draw_relink_confirm(frame, &config.account, error.as_deref()))?;
+        if !event::poll(Duration::from_millis(50))? {
+            continue;
+        }
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        match relink_choice(key.modifiers, key.code) {
+            Some(RelinkChoice::Reset) => {
+                terminal.draw(|frame| {
+                    draw_status_message(frame, "Clearing existing account data...");
+                })?;
+                match delete_local_account_data(config).await {
+                    Ok(()) => return Ok(true),
+                    Err(e) => error = Some(e.to_string()),
+                }
+            }
+            Some(RelinkChoice::Keep) => return Ok(true),
+            Some(RelinkChoice::Back) => return Ok(false),
+            None => {}
+        }
+    }
+}
+
+/// Confirm screen shown before linking when data of an earlier link exists for
+/// this number (#603). `error` says why a reset just failed.
+fn draw_relink_confirm(frame: &mut ratatui::Frame, account: &str, error: Option<&str>) {
+    let warning = Style::default().fg(Color::Yellow);
+    let mut lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("There is still data of an earlier link for {account}."),
+            warning,
+        )),
+        Line::from(Span::styled(
+            "Linking on top of it can fail, or send old details such as a \
+             former username back to your phone.",
+            warning,
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Reset that data before linking? Your chats in siggy are kept.",
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
+    if let Some(error) = error {
+        lines.push(Line::from(Span::styled(
+            format!("Could not reset it: {error}"),
+            Style::default().fg(Color::Red),
+        )));
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(Span::styled(
+        "y reset (recommended) | n keep | Esc go back",
+        Style::default().fg(Color::Gray),
+    )));
 
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::Yellow))
+        .border_style(warning)
         .title(" Existing account data ")
-        .title_style(
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        );
-    let inner = block.inner(content);
-    frame.render_widget(block, content);
+        .title_style(warning.add_modifier(Modifier::BOLD))
+        .padding(Padding::horizontal(2));
 
-    let lines = vec![
-        Line::from(""),
-        Line::from(Span::styled(
-            format!("  signal-cli already has local data for {account}."),
-            Style::default().fg(Color::Yellow),
-        )),
-        Line::from(Span::styled(
-            "  Relinking on top of it can fail with a server conflict.",
-            Style::default().fg(Color::Yellow),
-        )),
-        Line::from(""),
-        Line::from(Span::styled(
-            "  Reset the local data and continue linking?",
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-        Line::from(Span::styled(
-            "  If linking still fails afterwards, remove old devices on your",
-            Style::default().fg(Color::Gray),
-        )),
-        Line::from(Span::styled(
-            "  phone: Signal > Settings > Linked Devices.",
-            Style::default().fg(Color::Gray),
-        )),
-        Line::from(""),
-        Line::from(Span::styled(
-            "  y reset and continue | n keep and continue | Esc go back",
-            Style::default().fg(Color::DarkGray),
-        )),
-    ];
-
-    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
-    frame.render_widget(paragraph, inner);
+    let area = frame.area();
+    let width = area.width.min(74);
+    let inner_width = usize::from(width.saturating_sub(6)).max(1);
+    // Word wrap can need a row more than the plain division.
+    let rows: usize = lines
+        .iter()
+        .map(|line| match line.width().div_ceil(inner_width) {
+            0 | 1 => 1,
+            wrapped => wrapped + 1,
+        })
+        .sum();
+    let height = u16::try_from(rows + 2).unwrap_or(u16::MAX).min(area.height);
+    let [content] = Layout::vertical([Constraint::Length(height)])
+        .flex(Flex::Center)
+        .areas(area);
+    let [content] = Layout::horizontal([Constraint::Length(width)])
+        .flex(Flex::Center)
+        .areas(content);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block),
+        content,
+    );
 }
 
 /// Plain-English recovery guidance for known `signal-cli link` failures, shown
@@ -1337,6 +1364,44 @@ mod tests {
     }
 
     // --- link_error_hint ---
+
+    #[test]
+    fn relink_choice_has_no_default() {
+        let key = |code| relink_choice(KeyModifiers::NONE, code);
+        assert_eq!(key(KeyCode::Char('y')), Some(RelinkChoice::Reset));
+        assert_eq!(key(KeyCode::Char('n')), Some(RelinkChoice::Keep));
+        assert_eq!(key(KeyCode::Esc), Some(RelinkChoice::Back));
+        assert_eq!(key(KeyCode::Enter), None);
+        assert_eq!(key(KeyCode::Char(' ')), None);
+        let control = |code| relink_choice(KeyModifiers::CONTROL, code);
+        assert_eq!(control(KeyCode::Char('c')), Some(RelinkChoice::Back));
+        assert_eq!(control(KeyCode::Char('y')), None);
+    }
+
+    #[test]
+    fn relink_confirm_fits_with_an_error_in_a_small_terminal() {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(60, 24)).unwrap();
+        let error = "Deletion error: the account data could not be removed from the disk";
+        terminal
+            .draw(|frame| draw_relink_confirm(frame, "+15550001111", Some(error)))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        for text in [
+            "+15550001111",
+            "former username",
+            "Could not reset it",
+            "y reset",
+            "Esc go back",
+        ] {
+            assert!(screen.contains(text), "{text} is missing");
+        }
+    }
 
     #[test]
     fn link_error_hint_matches_409_conflict() {

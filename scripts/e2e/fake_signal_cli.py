@@ -193,8 +193,58 @@ class Fake:
             self.save()
         self.exit(**details)
 
+    # --- Linking: `deleteLocalAccountData` and `link` run as their own process ---
+
+    def _local_data(self):
+        return os.path.join(os.environ["XDG_DATA_HOME"], "signal-cli", "data")
+
+    def delete_local_account_data(self, number):
+        """DeleteLocalAccountDataCommand: the account's files and its entry in
+        accounts.json. Needs no network."""
+        directory = self._local_data()
+        index = os.path.join(directory, "accounts.json")
+        with open(index, encoding="utf-8") as file:
+            accounts = json.load(file)
+        try:
+            for entry in accounts["accounts"]:
+                if entry["number"] == number:
+                    os.remove(os.path.join(directory, entry["path"]))
+        except OSError:
+            self.record("reset", done=False)
+            self.exit(3, "WARN  App - something else first\nDeletion error: Permission denied\n")
+        accounts["accounts"] = [entry for entry in accounts["accounts"] if entry["number"] != number]
+        with open(index, "w", encoding="utf-8") as file:
+            json.dump(accounts, file)
+        self.record("reset", done=True)
+        self.exit()
+
+    def link(self, number):
+        """LinkCommand. Existing data of the account is reused
+        (ProvisioningManagerImpl.finishDeviceLink), not replaced."""
+        print("sgnl://linkdevice?uuid=fictional&pub_key=fictional", flush=True)
+        time.sleep(0.5)  # the phone scans it
+        reused = False
+        try:
+            with open(os.path.join(self._local_data(), "accounts.json"), encoding="utf-8") as file:
+                reused = any(entry["number"] == number for entry in json.load(file)["accounts"])
+        except FileNotFoundError:
+            pass
+        self.stored["exit_on_start"] = None
+        self.save()
+        self.record("link", reused=reused)
+        # siggy no longer reads by now. Java's System.out ignores that.
+        try:
+            print(f"Associated with: {number}", flush=True)
+        except BrokenPipeError:
+            os._exit(0)
+        self.exit()
+
     def run(self, arguments):
         me = self.stored["account"]["people"][self.stored["account"]["me"]]
+        if arguments == ["-a", me["number"], "deleteLocalAccountData", "--ignore-registered"]:
+            self.delete_local_account_data(me["number"])
+        if arguments == ["link", "-n", "siggy"]:
+            self.link(me["number"])
         self.record("start", arguments=arguments)
         if arguments == ["-a", me["number"], "jsonRpc", "--receive-mode", "manual"]:
             self.receives = False
