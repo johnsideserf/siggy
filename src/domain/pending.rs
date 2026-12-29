@@ -113,6 +113,8 @@ pub struct PendingState {
     /// Populated by `handle_receipt()` for timestamps with no matching
     /// message yet, loaded or stored. In memory only; bounded by size.
     pub receipts: Vec<BufferedReceipt>,
+    /// Incoming calls that ring, see `handlers::calls`.
+    pub calls: Vec<crate::handlers::calls::RingingCall>,
     /// Queued typing-stop request from conversation switches.
     ///
     /// Drained by the main loop.
@@ -333,6 +335,9 @@ impl PendingState {
         self.unmatched_poll_ends
             .iter_mut()
             .for_each(|(conv_id, _, _)| follow(conv_id));
+        self.calls
+            .iter_mut()
+            .for_each(|call| follow(&mut call.conv_id));
         for change in &mut self.early_changes {
             if let SignalEvent::EditReceived { conv_id, .. }
             | SignalEvent::RemoteDeleteReceived { conv_id, .. } = change

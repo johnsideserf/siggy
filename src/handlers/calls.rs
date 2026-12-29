@@ -1,0 +1,146 @@
+//! Incoming calls. siggy can't take one, it only says how it ended (#923).
+
+use std::time::{Duration, Instant};
+
+use crate::app::App;
+use crate::signal::types::{CallStep, SignalEvent};
+
+/// An incoming call that nobody has answered yet, as far as siggy knows.
+pub struct RingingCall {
+    pub conv_id: String,
+    call_id: String,
+    is_video: bool,
+    timestamp_ms: i64,
+    since: Instant,
+}
+
+/// Signal stops ringing after a minute. The caller then hangs up, so this is
+/// only for a caller whose hangup got lost.
+const MAX_RINGING: Duration = Duration::from_secs(90);
+
+pub(super) fn handle(
+    app: &mut App,
+    conv_id: String,
+    call_id: String,
+    step: CallStep,
+    timestamp_ms: i64,
+) {
+    let calls = &mut app.pending.calls;
+    let ringing = calls.iter().position(|call| call.call_id == call_id);
+    let end = match step {
+        CallStep::Offer { is_video } => {
+            if ringing.is_none() {
+                calls.push(RingingCall {
+                    conv_id,
+                    call_id,
+                    is_video,
+                    timestamp_ms,
+                    since: Instant::now(),
+                });
+            }
+            return;
+        }
+        CallStep::HungUp => End::Missed,
+        CallStep::Answered => End::Elsewhere("answered"),
+        CallStep::Declined => End::Elsewhere("declined"),
+    };
+    // Unknown if siggy was started while it rang.
+    if let Some(index) = ringing {
+        let call = calls.remove(index);
+        record(app, call, end);
+    }
+}
+
+/// Give up on calls that have been ringing for too long. Returns whether
+/// there were any.
+pub(crate) fn expire(app: &mut App, now: Instant) -> bool {
+    let is_over = |call: &mut RingingCall| now.saturating_duration_since(call.since) >= MAX_RINGING;
+    let over: Vec<_> = app.pending.calls.extract_if(.., is_over).collect();
+    let any = !over.is_empty();
+    for call in over {
+        record(app, call, End::Missed);
+    }
+    any
+}
+
+enum End {
+    Missed,
+    Elsewhere(&'static str),
+}
+
+fn record(app: &mut App, call: RingingCall, end: End) {
+    let kind = if call.is_video { "video" } else { "voice" };
+    let body = match end {
+        End::Missed => format!("Missed {kind} call"),
+        End::Elsewhere(what) => format!("Incoming {kind} call, {what} on another device"),
+    };
+    let timestamp = chrono::DateTime::from_timestamp_millis(call.timestamp_ms).unwrap_or_default();
+    super::signal::handle_signal_event(
+        app,
+        SignalEvent::SystemMessage {
+            conv_id: call.conv_id,
+            is_group: false,
+            body,
+            timestamp,
+            timestamp_ms: call.timestamp_ms,
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Database;
+    use rstest::rstest;
+
+    fn ring(app: &mut App, call_id: &str, step: CallStep, timestamp_ms: i64) {
+        app.handle_signal_event(SignalEvent::Call {
+            conv_id: "+1".to_string(),
+            call_id: call_id.to_string(),
+            step,
+            timestamp_ms,
+        });
+    }
+
+    fn shown(app: &App) -> Vec<&str> {
+        let conv = app.store.conversations.get("+1");
+        let messages = conv.map(|conv| conv.messages.iter());
+        messages
+            .into_iter()
+            .flatten()
+            .map(|m| m.body.as_str())
+            .collect()
+    }
+
+    #[rstest]
+    #[case::gave_up(Some(CallStep::HungUp), "Missed video call")]
+    #[case::hangup_lost(None, "Missed video call")]
+    #[case::answered(
+        Some(CallStep::Answered),
+        "Incoming video call, answered on another device"
+    )]
+    #[case::declined(
+        Some(CallStep::Declined),
+        "Incoming video call, declined on another device"
+    )]
+    fn a_call_shows_how_it_ended(#[case] end: Option<CallStep>, #[case] expected: &str) {
+        let config = crate::test_support::test_tempdir().join("config.toml");
+        let db = Database::open_in_memory().unwrap();
+        let mut app = App::new("+100****0000".to_string(), db, &config);
+        let start = Instant::now();
+        for _ in 0..2 {
+            ring(&mut app, "7", CallStep::Offer { is_video: true }, 1000);
+        }
+        // Another call's end.
+        ring(&mut app, "8", CallStep::HungUp, 1500);
+        assert!(!expire(&mut app, start + Duration::from_secs(60)));
+        assert!(shown(&app).is_empty(), "still ringing");
+
+        if let Some(step) = end {
+            ring(&mut app, "7", step, 2000);
+        }
+        assert_eq!(expire(&mut app, start + 2 * MAX_RINGING), end.is_none());
+        assert_eq!(shown(&app), [expected]);
+        assert_eq!(app.store.conversations["+1"].messages[0].timestamp_ms, 1000);
+    }
+}

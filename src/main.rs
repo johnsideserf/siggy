@@ -2219,6 +2219,10 @@ async fn run_app<B: backend::Backend>(
             backend.dispatch(&mut app, typing_stop).await;
         }
 
+        if handlers::calls::expire(&mut app, Instant::now()) {
+            needs_redraw = true;
+        }
+
         // Periodic sweep of expired disappearing messages and timed mutes (every 10s)
         if last_expiry_sweep.elapsed() >= Duration::from_secs(10) {
             app.sweep_expired_messages();

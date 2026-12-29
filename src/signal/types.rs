@@ -240,6 +240,20 @@ pub type ProfileFields = [String; 4];
 /// empty one clears it.
 pub type ProfileChanges = [Option<String>; 4];
 
+/// What happened to an incoming call. Only its caller says so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallStep {
+    /// It rings.
+    Offer {
+        is_video: bool,
+    },
+    /// The caller hung up.
+    HungUp,
+    /// Another of our devices answered it, or turned it down.
+    Answered,
+    Declined,
+}
+
 /// Events received from signal-cli
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
@@ -270,6 +284,13 @@ pub enum SignalEvent {
     RequestFinished {
         token: SendToken,
         error: Option<String>,
+    },
+    /// A step of an incoming 1:1 call (#923).
+    Call {
+        conv_id: String,
+        call_id: String,
+        step: CallStep,
+        timestamp_ms: i64,
     },
     TypingIndicator {
         sender: String,
@@ -450,6 +471,7 @@ impl SignalEvent {
                 undelivered.len()
             ),
             Self::SendFailed { token, .. } => format!("SendFailed(token={token})"),
+            Self::Call { step, .. } => format!("Call({step:?})"),
             Self::RequestFinished { token, error } => {
                 format!("RequestFinished(token={token}, ok={})", error.is_none())
             }

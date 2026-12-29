@@ -1,6 +1,6 @@
 """What the user does on their phone reaches siggy as sync messages."""
 
-from records import ALICE, BOB, CAROL, CLUB, ME, message, phone_edited, phone_read, phone_sent, reaction
+from records import ALICE, BOB, CAROL, CLUB, ME, call, message, phone_edited, phone_read, phone_sent, reaction
 
 # Messages a chat has beyond its read marker.
 UNREAD = """
@@ -42,6 +42,21 @@ def _change_on_phone(t, friend):
     t.sees_line("<you>", "(edited)", "bring snacks")
     t.sees_line("👍", "1")
     t.stored([(friend.id,)], "SELECT DISTINCT conversation_id FROM messages")
+
+
+def call_answered_on_phone(t):
+    """Only a call that nobody took is a missed one (#923)."""
+    answered, missed = 2**63 + 7, 8
+    t.start()
+    t.open_chat(ALICE)
+    t.receive(call(ALICE, t.timestamp(), answered))
+    t.catch_up(ALICE)
+    assert "call" not in t.pane(), "it still rings"
+    t.receive(call(ALICE, t.timestamp(), answered, hangup="ACCEPTED"))
+    t.sees("Incoming voice call, answered on another device")
+    assert "Missed" not in t.pane()
+    t.receive(call(ALICE, t.timestamp(), missed), call(ALICE, t.timestamp(), missed, hangup="NORMAL"))
+    t.sees("Missed voice call")
 
 
 def read_on_phone(t):
