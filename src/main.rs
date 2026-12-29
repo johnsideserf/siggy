@@ -173,9 +173,10 @@ fn account_instance_guard_or_exit(config: &Config) {
     }
 }
 
-/// Classify a `--send` recipient: phone numbers and usernames (`@name.123`
-/// or `u:name.123`, normalized to signal-cli's `u:` form) are 1:1 targets;
-/// anything else is treated as a group id (#257, #612).
+/// Classify a `--send` recipient, which can be any id that `--list` prints:
+/// phone numbers, uuids and usernames (`@name.123` or `u:name.123`,
+/// normalized to signal-cli's `u:` form) are 1:1 targets; anything else is
+/// treated as a group id (#257, #612, #930).
 fn oneshot_target(recipient: &str) -> (String, bool) {
     if let Some(handle) = recipient
         .strip_prefix('@')
@@ -184,10 +185,12 @@ fn oneshot_target(recipient: &str) -> (String, bool) {
         // Lowercase like the interactive /join path (usernames are
         // case-insensitive; nicknames are canonically lowercase)
         (format!("u:{}", handle.to_lowercase()), false)
-    } else if recipient.starts_with('+') {
-        (recipient.to_string(), false)
     } else {
-        (recipient.to_string(), true)
+        // Group ids are padded base64 and can start with a `+` too.
+        let is_number = recipient.starts_with('+') && !recipient.ends_with('=');
+        let service_id = recipient.strip_prefix("PNI:").unwrap_or(recipient);
+        let is_person = is_number || uuid::Uuid::try_parse(service_id).is_ok();
+        (recipient.to_string(), !is_person)
     }
 }
 
@@ -206,7 +209,16 @@ async fn run_send_oneshot<H: Headless>(
     body: &str,
 ) -> Result<bool> {
     let (target, is_group) = oneshot_target(recipient);
-    let token = engine.send_text(&target, body, is_group).await?;
+    let token = match engine.send_text(&target, body, is_group).await {
+        Ok(token) => token,
+        // It may have stopped already; then its own reason says more.
+        Err(e) => {
+            return Err(engine
+                .finish()
+                .await
+                .map_or(e, |hint| anyhow::anyhow!("{hint}")));
+        }
+    };
 
     let outcome = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -235,7 +247,11 @@ async fn run_send_oneshot<H: Headless>(
 
     let hint = engine.finish().await;
     match outcome {
-        Ok(Some(ok)) => Ok(ok),
+        // It also fails when the engine stops before it answers.
+        Ok(Some(ok)) => match hint {
+            Some(hint) if !ok => Err(anyhow::anyhow!("{hint}")),
+            _ => Ok(ok),
+        },
         Ok(None) => Err(match hint {
             Some(hint) => anyhow::anyhow!("{hint}"),
             None => anyhow::anyhow!(
@@ -343,6 +359,7 @@ async fn watch<H: Headless>(client: &mut H, engine: &mut trigger::TriggerEngine)
     let mut contacts = std::collections::HashSet::new();
     let mut waiting: Vec<signal::types::SignalMessage> = Vec::new();
     let mut deadline = tokio::time::Instant::now();
+    let mut replies = Replies::default();
     loop {
         let event = if waiting.is_empty() {
             client.next_event().await
@@ -365,7 +382,7 @@ async fn watch<H: Headless>(client: &mut H, engine: &mut trigger::TriggerEngine)
                     || !with_trigger_context(&msg, false, |ctx| engine.acceptance_matters(ctx));
                 if known {
                     // Unless acceptance doesn't matter, they are accepted.
-                    fire_triggers(client, engine, &msg, true).await;
+                    fire_triggers(client, engine, &mut replies, &msg, true).await;
                     continue;
                 }
                 if !waiting.is_empty() {
@@ -377,10 +394,10 @@ async fn watch<H: Headless>(client: &mut H, engine: &mut trigger::TriggerEngine)
                         deadline = tokio::time::Instant::now() + CONTACTS_TIMEOUT;
                         waiting.push(msg);
                     }
-                    Ok(false) => fire_triggers(client, engine, &msg, true).await,
+                    Ok(false) => fire_triggers(client, engine, &mut replies, &msg, true).await,
                     Err(e) => {
                         eprintln!("can't read the contacts: {e}");
-                        fire_triggers(client, engine, &msg, false).await;
+                        fire_triggers(client, engine, &mut replies, &msg, false).await;
                     }
                 }
             }
@@ -392,7 +409,7 @@ async fn watch<H: Headless>(client: &mut H, engine: &mut trigger::TriggerEngine)
                     .collect();
                 for msg in std::mem::take(&mut waiting) {
                     let accepted = contacts.contains(&msg.source);
-                    fire_triggers(client, engine, &msg, accepted).await;
+                    fire_triggers(client, engine, &mut replies, &msg, accepted).await;
                 }
             }
             Some(signal::types::SignalEvent::Error(e))
@@ -400,12 +417,15 @@ async fn watch<H: Headless>(client: &mut H, engine: &mut trigger::TriggerEngine)
             {
                 eprintln!("can't read the contacts, so new senders count as strangers: {e}");
                 for msg in std::mem::take(&mut waiting) {
-                    fire_triggers(client, engine, &msg, false).await;
+                    fire_triggers(client, engine, &mut replies, &msg, false).await;
                 }
             }
+            Some(event) => replies.confirm(&event),
             None => break,
-            Some(_) => {}
         }
+    }
+    for (conv_id, _) in replies.0.values() {
+        eprintln!("reply to {conv_id} was not confirmed");
     }
     match client.finish().await {
         Some(hint) => Err(anyhow::anyhow!("{hint}")),
@@ -437,10 +457,47 @@ fn with_trigger_context<T>(
     })
 }
 
+/// The replies of `--watch` on their way: to which chat, and the text. Only
+/// the engine's answer tells whether one was sent (#930).
+#[derive(Default)]
+struct Replies(std::collections::HashMap<signal::types::SendToken, (String, String)>);
+
+impl Replies {
+    fn confirm(&mut self, event: &signal::types::SignalEvent) {
+        use signal::types::SignalEvent::{SendFailed, SendTimestamp, SentPartly};
+        use std::io::Write;
+        let (SendTimestamp { token, .. } | SentPartly { token, .. } | SendFailed { token, .. }) =
+            event
+        else {
+            return;
+        };
+        let Some((conv_id, text)) = self.0.remove(token) else {
+            return;
+        };
+        if let SendFailed { why, .. } = event {
+            let why = why.error.as_deref().unwrap_or("rejected");
+            eprintln!("reply to {conv_id} failed: {why}");
+            return;
+        }
+        if let SentPartly {
+            undelivered, total, ..
+        } = event
+        {
+            let missed = undelivered.len();
+            eprintln!("reply to {conv_id} not delivered to {missed} of {total}");
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        println!("{now_ms}\treply\t{conv_id}\t{text}");
+        let _ = std::io::stdout().flush();
+    }
+}
+
 /// Run the rules on a message and do what they say, with one line per action.
+/// That of a reply follows once it is sent ([`Replies`]).
 async fn fire_triggers<H: Headless>(
     client: &mut H,
     engine: &mut trigger::TriggerEngine,
+    replies: &mut Replies,
     msg: &signal::types::SignalMessage,
     accepted: bool,
 ) {
@@ -454,7 +511,9 @@ async fn fire_triggers<H: Headless>(
                 is_group,
                 text,
             } => match client.send_text(&conv_id, &text, is_group).await {
-                Ok(_) => println!("{now_ms}\treply\t{conv_id}\t{text}"),
+                Ok(token) => {
+                    replies.0.insert(token, (conv_id, text));
+                }
                 Err(e) => eprintln!("reply to {conv_id} failed: {e}"),
             },
             trigger::TriggerAction::Run { argv, stdin_json } => {
@@ -917,7 +976,7 @@ async fn main() -> Result<()> {
     // confirmed send, 1 on rejection/timeout/error.
     if let Some((recipient, body)) = send_args {
         account_instance_guard_or_exit(&config);
-        let result = match backend::headless::start(&config).await {
+        let result = match backend::headless::start_send_only(&config).await {
             Ok(mut engine) => run_send_oneshot(&mut engine, &recipient, &body).await,
             Err(e) => Err(e),
         };
@@ -2521,8 +2580,16 @@ mod tests {
         assert_eq!(oneshot_target("@alice.42"), ("u:alice.42".into(), false));
         assert_eq!(oneshot_target("@Alice.42"), ("u:alice.42".into(), false));
         assert_eq!(oneshot_target("u:Alice.42"), ("u:alice.42".into(), false));
-        // Anything else: group id
-        assert_eq!(oneshot_target("grpid=="), ("grpid==".into(), true));
+        // Every id that --list prints: a uuid is a person, also a phone
+        // number's, and a group id can start with a plus (#930).
+        for (id, is_group) in [
+            ("0f0f0f0f-1111-2222-3333-444444444444", false),
+            ("PNI:0f0f0f0f-1111-2222-3333-444444444444", false),
+            ("grpid==", true),
+            ("+3Rk0w6Yb1mPz9sQeT5uVhXaCdEfGjKlMnOpQrStUv8=", true),
+        ] {
+            assert_eq!(oneshot_target(id), (id.to_string(), is_group));
+        }
     }
 
     #[test]
