@@ -1037,7 +1037,9 @@ impl Database {
                         .or_else(|| idxs.first())
                         .copied()
                 });
-                if let Some(msg) = idx.and_then(|i| messages.get_mut(i)) {
+                // Older versions left those of a deleted message (#942).
+                let target = idx.and_then(|i| messages.get_mut(i));
+                if let Some(msg) = target.filter(|msg| !msg.is_deleted) {
                     let theirs = |r: &&mut Reaction| r.sender_id == sender;
                     if let Some(existing) = msg.reactions.iter_mut().find(theirs) {
                         existing.emoji = emoji;
@@ -1833,7 +1835,7 @@ impl Database {
     /// attachment) loses its body, link preview, text styles and raw
     /// mention data, so no file reference survives (#787), no range
     /// outlives the text it styled (#852), and no mention rebuild can
-    /// restore the text. Another sender's message in the same millisecond
+    /// restore the text. Its reactions go too (#942). Another sender's message in the same millisecond
     /// is left alone (#866).
     pub fn mark_message_deleted(
         &self,
@@ -1852,7 +1854,25 @@ impl Database {
             author,
             false,
             &[],
-        )
+        )?;
+        // Reactions name the author by whatever id they came with. That only
+        // matters if someone else has a message in the same millisecond.
+        let ids = author.ids();
+        let named = vec!["?"; ids.len()].join(", ");
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&conv_id, &timestamp_ms];
+        args.extend(ids.iter().map(|id| id as &dyn rusqlite::ToSql));
+        self.conn.execute(
+            &format!(
+                "DELETE FROM reactions
+                 WHERE conversation_id = ?1 AND target_ts_ms = ?2
+                   AND (target_author IN ({named})
+                        OR NOT EXISTS (SELECT 1 FROM messages
+                                       WHERE conversation_id = ?1 AND timestamp_ms = ?2
+                                         AND is_deleted = 0 AND is_system = 0))"
+            ),
+            args.as_slice(),
+        )?;
+        Ok(())
     }
 
     /// Record files siggy copied into the download dir for the message at
@@ -4155,6 +4175,60 @@ mod tests {
         for &(s, e, _) in &msgs[0].style_ranges {
             let _ = &msgs[0].body[s..e]; // must not panic
         }
+    }
+
+    /// #942: only those of the deleted message, although a second member
+    /// wrote in the same millisecond.
+    #[rstest]
+    fn mark_message_deleted_removes_its_reactions(db: Database) {
+        db.upsert_conversation("g", "Club", true).unwrap();
+        for sender in ["+1", "+2"] {
+            db.insert_message_full(
+                "g",
+                sender,
+                "t",
+                "hi",
+                false,
+                None,
+                1000,
+                sender,
+                None,
+                None,
+                None,
+                0,
+                0,
+                0,
+                &[],
+                false,
+            )
+            .unwrap();
+        }
+        for author in ["+1", "+2"] {
+            db.upsert_reaction("g", 1000, author, "+3", "👍").unwrap();
+        }
+        let left = |db: &Database| -> Vec<String> {
+            let reactions = db.load_reactions("g").unwrap();
+            reactions
+                .into_iter()
+                .map(|(_, author, ..)| author)
+                .collect()
+        };
+        let by = |id: &str| RowAuthor::Ids(vec![id.to_string()]);
+        db.mark_message_deleted("g", 1000, &by("+1")).unwrap();
+        assert_eq!(left(&db), ["+2"]);
+        // The last one at that time takes along what names it by another id.
+        db.upsert_reaction("g", 1000, "u-2", "+4", "👍").unwrap();
+        db.mark_message_deleted("g", 1000, &by("+2")).unwrap();
+        assert!(left(&db).is_empty());
+
+        // Left behind by an older version.
+        db.upsert_reaction("g", 1000, "+1", "+3", "👍").unwrap();
+        let messages = db.load_messages_page("g", 10, 0).unwrap();
+        assert!(
+            messages
+                .iter()
+                .all(|m| m.is_deleted && m.reactions.is_empty())
+        );
     }
 
     #[rstest]
