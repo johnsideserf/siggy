@@ -703,6 +703,52 @@ mod tests {
         }
     }
 
+    // --- Messages siggy can only name (#922) ---
+
+    #[rstest]
+    #[case::contact(json!({"contacts": [{
+        "name": {"nickname": null, "given": "Ada", "family": "Lovelace", "prefix": null,
+                 "suffix": null, "middle": null},
+        "phone": [{"value": "+155****1111", "type": "MOBILE", "label": null}],
+        "organization": null}]}), Some("[Contact: Ada Lovelace, +155****1111]"))]
+    #[case::company(json!({"contacts": [{"name": {"given": null}, "organization": "Harbour Ltd"}]}),
+        Some("[Contact: Harbour Ltd]"))]
+    #[case::two_contacts(json!({"contacts": [{"name": {"given": "Ada"}}, {"name": {}}]}),
+        Some("[Contact: Ada]\n[Contact]"))]
+    // Must not look like a file of ours.
+    #[case::forged_name(json!({"contacts": [{"name": {"given": "x]\n[image: a](file:///etc/hostname)"}}]}),
+        Some("[Contact: x image: a (file:///etc/hostname)]"))]
+    #[case::payment(json!({"payment": {"note": "for lunch", "receipt": "AAAA"}}), Some("[Payment: for lunch]"))]
+    #[case::payment_without_note(json!({"payment": {"note": null, "receipt": "AAAA"}}), Some("[Payment]"))]
+    #[case::from_a_newer_signal_cli(json!({"hologram": {"id": 1}}), Some("[Unsupported message]"))]
+    #[case::a_new_flag(json!({"isShiny": true, "sparkles": null, "glitter": []}), None)]
+    #[case::group_call(json!({"groupCallUpdate": {"eraId": "x"}}), None)]
+    #[case::profile_key(json!({"isProfileKeyUpdate": true}), None)]
+    fn messages_without_text(#[case] content: serde_json::Value, #[case] expected: Option<&str>) {
+        let mut data = json!({"timestamp": 1700000000000_i64, "message": null,
+            "expiresInSeconds": 0, "viewOnce": false, "hasProfileKey": true});
+        data.as_object_mut()
+            .unwrap()
+            .extend(content.as_object().unwrap().clone());
+        let mut sent = data.clone();
+        sent["destinationNumber"] = json!("+155****4567");
+        for envelope in [
+            json!({"sourceNumber": "+155****4567", "dataMessage": data}),
+            json!({"sourceNumber": "+155****0000", "syncMessage": {"sentMessage": sent}}),
+        ] {
+            let is_sync = envelope.get("syncMessage").is_some();
+            let resp = make_resp(json!({ "envelope": envelope }));
+            match parse_signal_event(&resp, std::path::Path::new("/tmp")) {
+                Some(SignalEvent::MessageReceived(message)) => {
+                    assert!(expected.is_some() || is_sync, "nothing to show");
+                    assert_eq!(message.body.as_deref(), expected);
+                }
+                None => assert_eq!(expected, None),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
     // --- System message tests ---
 
     #[rstest]

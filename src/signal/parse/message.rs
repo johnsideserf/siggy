@@ -126,6 +126,12 @@ pub(super) fn parse_data_message(
         expires_in_seconds: common.expires_in_seconds,
         previews: common.previews,
     };
+    // It would only open an empty chat. In a group it still shows that siggy
+    // doesn't know the group yet.
+    if poll_data.is_none() && message.group_id.is_none() && is_empty_message(&message) {
+        crate::debug_log::log("data message with nothing to show: dropped");
+        return None;
+    }
     Some(message_event(message, poll_data))
 }
 
@@ -229,6 +235,125 @@ struct CommonMessageFields {
     timestamp: DateTime<chrono::Utc>,
 }
 
+/// What a message without text holds, if siggy can only name it (#922).
+fn described_content(data: &serde_json::Value) -> Option<String> {
+    // The sender chose it all, so it stays on one line and in its brackets.
+    let clean = |text: &str| {
+        let text = text.replace(['[', ']'], " ");
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    if let Some(contacts) = data.get("contacts").and_then(|v| v.as_array()) {
+        let described = contacts.iter().map(|contact| {
+            let mut parts = vec![shared_contact_name(contact)];
+            for kind in ["phone", "email"] {
+                let values = contact.get(kind).and_then(|v| v.as_array());
+                let values = values.into_iter().flatten();
+                parts.extend(values.filter_map(|v| first_str(v, &["value"]).map(str::to_string)));
+            }
+            let parts: Vec<String> = parts.iter().map(|p| clean(p)).collect();
+            let known: Vec<&str> = parts.iter().map(String::as_str).collect();
+            match known.iter().any(|part| !part.is_empty()) {
+                true => {
+                    let known: Vec<_> = known.into_iter().filter(|p| !p.is_empty()).collect();
+                    format!("[Contact: {}]", known.join(", "))
+                }
+                false => "[Contact]".to_string(),
+            }
+        });
+        let described: Vec<String> = described.collect();
+        if !described.is_empty() {
+            return Some(described.join("\n"));
+        }
+    }
+    if let Some(payment) = data.get("payment").filter(|v| !v.is_null()) {
+        let note = clean(first_str(payment, &["note"]).unwrap_or_default());
+        return Some(if note.is_empty() {
+            "[Payment]".to_string()
+        } else {
+            format!("[Payment: {note}]")
+        });
+    }
+    let unknown = unknown_content(data);
+    if unknown.is_empty() {
+        return None;
+    }
+    crate::debug_log::logf(format_args!("unsupported message: {}", unknown.join(", ")));
+    Some("[Unsupported message]".to_string())
+}
+
+fn shared_contact_name(contact: &serde_json::Value) -> String {
+    let name = |keys: &[&str]| {
+        let name = contact.get("name");
+        let parts = keys.iter().filter_map(|key| first_str(name?, &[key]));
+        parts.collect::<Vec<_>>().join(" ")
+    };
+    let full = name(&["prefix", "given", "middle", "family", "suffix"]);
+    [full, name(&["nickname"])]
+        .into_iter()
+        .find(|name| !name.is_empty())
+        .or_else(|| first_str(contact, &["organization"]).map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// The keys of a data message that a newer signal-cli has added and that say
+/// something. The known ones are those of `JsonDataMessage` 0.14.10, and of a
+/// `JsonSyncDataMessage`, which has a destination too.
+fn unknown_content(data: &serde_json::Value) -> Vec<&str> {
+    const KNOWN: &[&str] = &[
+        "timestamp",
+        "message",
+        "expiresInSeconds",
+        "isExpirationUpdate",
+        "viewOnce",
+        "groupCallUpdate",
+        "isEndSession",
+        "isProfileKeyUpdate",
+        "hasProfileKey",
+        "reaction",
+        "quote",
+        "payment",
+        "mentions",
+        "previews",
+        "attachments",
+        "sticker",
+        "remoteDelete",
+        "contacts",
+        "pollCreate",
+        "pollVote",
+        "pollTerminate",
+        "textStyles",
+        "groupInfo",
+        "storyContext",
+        "pinMessage",
+        "unpinMessage",
+        "adminDelete",
+        "destination",
+        "destinationNumber",
+        "destinationUuid",
+        "editMessage",
+    ];
+    // Only a structure can be content: a new flag or number describes a
+    // message that has none of its own, like `isProfileKeyUpdate`.
+    let says_something = |value: &serde_json::Value| match value {
+        serde_json::Value::Array(items) => !items.is_empty(),
+        serde_json::Value::Object(fields) => !fields.is_empty(),
+        _ => false,
+    };
+    let fields = data.as_object().into_iter().flatten();
+    fields
+        .filter(|(key, value)| !KNOWN.contains(&key.as_str()) && says_something(value))
+        .map(|(key, _)| key.as_str())
+        .collect()
+}
+
+/// Whether there is anything to show. A new profile key or an ended session
+/// also arrives as a data message (#922).
+fn is_empty_message(message: &SignalMessage) -> bool {
+    message.body.as_deref().unwrap_or_default().is_empty()
+        && message.attachments.is_empty()
+        && message.previews.is_empty()
+}
+
 fn parse_common_message_fields(
     data: &serde_json::Value,
     download_dir: &std::path::Path,
@@ -271,7 +396,8 @@ fn parse_common_message_fields(
         .get("message")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
-        .or(sticker_body);
+        .or(sticker_body)
+        .or_else(|| described_content(data));
 
     let group_id = data
         .get("groupInfo")
