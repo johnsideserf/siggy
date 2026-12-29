@@ -113,38 +113,8 @@ fn parse_receive_event(
     if envelope.get("receiptMessage").is_some() {
         return parse_receipt_message(envelope);
     }
-    // Call messages (missed calls)
-    if let Some(call_msg) = envelope.get("callMessage") {
-        if call_msg.get("offerMessage").is_some() {
-            let call_type = call_msg
-                .get("offerMessage")
-                .and_then(|o| o.get("type"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("AUDIO_CALL");
-            let kind = if call_type == "VIDEO_CALL" {
-                "video"
-            } else {
-                "voice"
-            };
-            // A call's conversation is the caller's: none without one (#896).
-            let Some(conv_id) = envelope_source(envelope) else {
-                return dropped_no_sender("missed call");
-            };
-            let timestamp_ms = envelope
-                .get("timestamp")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            let timestamp = DateTime::from_timestamp_millis(timestamp_ms).unwrap_or_default();
-            return Some(SignalEvent::SystemMessage {
-                conv_id,
-                is_group: false,
-                body: format!("Missed {kind} call"),
-                timestamp,
-                timestamp_ms,
-            });
-        }
-        // Ignore ICE candidates, hangup, busy (call signaling noise)
-        return None;
+    if let Some(call) = envelope.get("callMessage") {
+        return parse_call(envelope, call);
     }
     // Check for editMessage (top-level envelope field) before dataMessage
     if let Some(edit_msg) = envelope.get("editMessage") {
@@ -167,6 +137,37 @@ fn parse_receive_event(
     }
 
     parse_data_message(envelope, download_dir)
+}
+
+/// A step of an incoming call. Answers, ICE candidates and busy signals are
+/// about calls that this device makes.
+fn parse_call(envelope: &serde_json::Value, call: &serde_json::Value) -> Option<SignalEvent> {
+    let (message, step) = if let Some(offer) = call.get("offerMessage") {
+        let is_video = offer.get("type").and_then(|v| v.as_str()) == Some("VIDEO_CALL");
+        (offer, CallStep::Offer { is_video })
+    } else {
+        // `HangupMessage.Type`. The caller's NORMAL one ends the call; the
+        // others tell our remaining devices what one of them did.
+        let hangup = call.get("hangupMessage")?;
+        let step = match hangup.get("type").and_then(|v| v.as_str()) {
+            Some("ACCEPTED") => CallStep::Answered,
+            Some("DECLINED" | "BUSY") => CallStep::Declined,
+            _ => CallStep::HungUp,
+        };
+        (hangup, step)
+    };
+    // A call's conversation is the caller's: none without one (#896).
+    let Some(conv_id) = envelope_source(envelope) else {
+        return dropped_no_sender("call");
+    };
+    // An unsigned 64-bit number, negative for some in signal-cli 0.14.0.
+    let call_id = message.get("id")?.to_string();
+    Some(SignalEvent::Call {
+        conv_id,
+        call_id,
+        step,
+        timestamp_ms: envelope.get("timestamp").and_then(|v| v.as_i64())?,
+    })
 }
 
 fn parse_read_sync(sync: &serde_json::Value) -> Option<SignalEvent> {

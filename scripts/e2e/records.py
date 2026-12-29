@@ -253,6 +253,16 @@ def contacts_sync(timestamp):
     return envelope(ME, timestamp, syncMessage={"type": "CONTACTS_SYNC"})
 
 
+def call(sender, timestamp, call_id, hangup=None):
+    """JsonCallMessage: `sender` calls, or (`hangup`) the call ends. A type
+    other than NORMAL is what one of our other devices did."""
+    if hangup:
+        body = {"hangupMessage": {"id": call_id, "type": hangup, "deviceId": 1}}
+    else:
+        body = {"offerMessage": {"id": call_id, "type": "AUDIO_CALL", "opaque": "AAAA"}}
+    return envelope(sender, timestamp, callMessage=body)
+
+
 def receipt(sender, timestamp, kind, *targets):
     """JsonReceiptMessage; `kind` is delivery, read or viewed."""
     record = {

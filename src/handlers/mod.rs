@@ -5,6 +5,7 @@
 //! per-arm logic lives outside `app.rs` while still operating on the
 //! same global state.
 
+pub(crate) mod calls;
 pub(crate) mod input;
 pub(crate) mod keys;
 pub(crate) mod outcome;

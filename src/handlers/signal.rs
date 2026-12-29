@@ -242,6 +242,12 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
         } => {
             handle_poll_terminated(app, &conv_id, &sender, target_timestamp);
         }
+        SignalEvent::Call {
+            conv_id,
+            call_id,
+            step,
+            timestamp_ms,
+        } => super::calls::handle(app, conv_id, call_id, step, timestamp_ms),
         SignalEvent::SystemMessage {
             conv_id,
             is_group,

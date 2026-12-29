@@ -752,60 +752,35 @@ mod tests {
     // --- System message tests ---
 
     #[rstest]
-    #[case("AUDIO_CALL", "Missed voice call")]
-    #[case("VIDEO_CALL", "Missed video call")]
-    fn parse_call_message(#[case] call_type: &str, #[case] expected_body: &str) {
-        let resp = make_resp(json!({
-            "envelope": {
-                "sourceNumber": "+15551234567",
-                "sourceName": "Alice",
-                "timestamp": 1700000000000_i64,
-                "callMessage": {
-                    "offerMessage": {
-                        "type": call_type,
-                        "id": 12345
-                    }
-                }
-            }
-        }));
-        let event = parse_signal_event(&resp, std::path::Path::new("/tmp")).unwrap();
-        match event {
-            SignalEvent::SystemMessage {
+    #[case::voice(json!({"offerMessage": {"id": 7, "type": "AUDIO_CALL", "opaque": ""}}),
+        Some(CallStep::Offer { is_video: false }))]
+    #[case::video(json!({"offerMessage": {"id": 7, "type": "VIDEO_CALL", "opaque": ""}}),
+        Some(CallStep::Offer { is_video: true }))]
+    #[case::hung_up(json!({"hangupMessage": {"id": 7, "type": "NORMAL", "deviceId": 0}}),
+        Some(CallStep::HungUp))]
+    #[case::answered(json!({"hangupMessage": {"id": 7, "type": "ACCEPTED", "deviceId": 1}}),
+        Some(CallStep::Answered))]
+    #[case::declined(json!({"hangupMessage": {"id": 7, "type": "DECLINED", "deviceId": 1}}),
+        Some(CallStep::Declined))]
+    #[case::busy(json!({"hangupMessage": {"id": 7, "type": "BUSY", "deviceId": 1}}),
+        Some(CallStep::Declined))]
+    #[case::ice(json!({"iceUpdateMessages": [{"id": 7, "opaque": ""}]}), None)]
+    fn parse_call_message(#[case] call: serde_json::Value, #[case] expected: Option<CallStep>) {
+        let envelope = json!({"sourceNumber": "+155****4567", "sourceName": "Alice",
+            "timestamp": 1700000000000_i64, "callMessage": call});
+        let resp = make_resp(json!({ "envelope": envelope }));
+        match parse_signal_event(&resp, std::path::Path::new("/tmp")) {
+            Some(SignalEvent::Call {
                 conv_id,
-                is_group,
-                body,
-                ..
-            } => {
-                assert_eq!(conv_id, "+15551234567");
-                assert!(!is_group, "a call offer is 1:1 (#892)");
-                assert_eq!(body, expected_body);
+                call_id,
+                step,
+                timestamp_ms,
+            }) => {
+                assert_eq!((conv_id.as_str(), call_id.as_str()), ("+155****4567", "7"));
+                assert_eq!((Some(step), timestamp_ms), (expected, 1700000000000));
             }
-            _ => panic!("Expected SystemMessage, got {:?}", event),
+            other => assert!(other.is_none() && expected.is_none(), "{other:?}"),
         }
-    }
-
-    #[test]
-    fn parse_call_message_ignores_hangup() {
-        let resp = JsonRpcResponse {
-            jsonrpc: "2.0".to_string(),
-            id: None,
-            result: None,
-            error: None,
-            method: Some("receive".to_string()),
-            params: Some(json!({
-                "envelope": {
-                    "sourceNumber": "+15551234567",
-                    "timestamp": 1700000000000_i64,
-                    "callMessage": {
-                        "hangupMessage": {
-                            "id": 12345,
-                            "type": "NORMAL"
-                        }
-                    }
-                }
-            })),
-        };
-        assert!(parse_signal_event(&resp, std::path::Path::new("/tmp")).is_none());
     }
 
     #[test]
