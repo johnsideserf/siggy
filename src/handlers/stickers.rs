@@ -14,6 +14,8 @@ pub struct WaitingSticker {
     sticker: Sticker,
     since: Instant,
     checked: Instant,
+    /// The file's size at the last look: signal-cli may still be writing it.
+    size: Option<u64>,
 }
 
 /// A pack that isn't there by then has probably failed to download.
@@ -29,12 +31,13 @@ pub(super) fn wait_for(app: &mut App, sticker: Option<&Sticker>, conv_id: &str, 
             sticker: sticker.clone(),
             since: now,
             checked: now,
+            size: None,
         });
     }
 }
 
-/// Look for the pictures with `find`, once a second. Returns whether there is
-/// a new one to show.
+/// Look for the pictures with `find`, which returns path and size, once a
+/// second. Returns whether there is a new one to show.
 pub(crate) fn look(app: &mut App, now: Instant, find: impl Fn(&Sticker) -> Option<String>) -> bool {
     let mut found = Vec::new();
     app.pending.stickers.retain_mut(|waiting| {
