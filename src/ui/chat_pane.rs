@@ -1041,7 +1041,7 @@ pub(super) fn patch_kitty_placeholders(frame: &mut Frame, app: &mut App) {
             }
         }
 
-        if !app.image.kitty_transmitted.contains(&id) {
+        if !app.image.kitty_sent.show(id, img.width, img.full_height) {
             app.image.kitty_pending_transmits.push((
                 id,
                 img.path.clone(),

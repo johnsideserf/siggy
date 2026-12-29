@@ -1624,7 +1624,10 @@ fn emit_native_images(backend: &mut CrosstermBackend<io::Stdout>, app: &mut App)
             let placement = format!("\x1b_Ga=p,U=1,i={id},c={cols},r={rows},q=2\x1b\\");
             emit_passthrough_seq(backend, &placement, tmux)?;
 
-            app.image.kitty_transmitted.insert(*id);
+            for old in app.image.kitty_sent.insert(*id, *cols, *rows) {
+                let free = format!("\x1b_Ga=d,d=I,i={old},q=2\x1b\\");
+                emit_passthrough_seq(backend, &free, tmux)?;
+            }
         }
 
         backend.flush()?;
