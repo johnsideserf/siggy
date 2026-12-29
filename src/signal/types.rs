@@ -622,6 +622,36 @@ pub struct SignalMessage {
     pub expires_in_seconds: i64,
     /// Link previews attached to this message
     pub previews: Vec<LinkPreview>,
+    /// The sticker, if signal-cli has yet to download its pack: that starts
+    /// with the first sticker from it (#931).
+    #[serde(skip)]
+    pub missing_sticker: Option<Sticker>,
+}
+
+/// A sticker of a pack that signal-cli keeps on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sticker {
+    pub pack_id: String,
+    pub id: i64,
+    pub emoji: Option<String>,
+}
+
+impl Sticker {
+    /// Shown while its picture isn't there.
+    pub fn placeholder(&self) -> String {
+        match &self.emoji {
+            Some(emoji) => format!("[Sticker: {emoji}]"),
+            None => "[Sticker]".to_string(),
+        }
+    }
+
+    /// The name of its picture.
+    pub fn name(&self) -> String {
+        match &self.emoji {
+            Some(emoji) => format!("sticker {emoji}"),
+            None => "sticker".to_string(),
+        }
+    }
 }
 
 impl Default for SignalMessage {
@@ -645,6 +675,7 @@ impl Default for SignalMessage {
             quote: None,
             expires_in_seconds: 0,
             previews: Vec::new(),
+            missing_sticker: None,
         }
     }
 }
