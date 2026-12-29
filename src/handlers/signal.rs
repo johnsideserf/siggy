@@ -1495,10 +1495,10 @@ fn sender_may_mutate(app: &App, conv_id: &str, target_timestamp: i64, sender: &s
             return app.store.same_account(msg_sender_id, sender);
         }
         // Rows from before the sender_id column (schema v6), and demo data,
-        // carry only the display name: keep the old name match for those.
-        // (Looser than `message_author_id`, which names a legacy group
-        // row's author only when one person has that name.)
-        msg_sender == sender || app.store.person_name(sender) == Some(msg_sender)
+        // carry only the display name. In a group it must be one person's
+        // only, or anyone could take that name and change the row (#906).
+        let author = app.store.legacy_author_id(conv_id, msg_sender);
+        msg_sender == sender || author.is_some_and(|id| app.store.same_account(&id, sender))
     };
     let in_memory = app.store.conversations.get(conv_id).is_some_and(|conv| {
         conv.messages.iter().any(|m| {

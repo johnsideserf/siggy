@@ -969,10 +969,15 @@ impl ConversationStore {
         if !msg.sender_id.is_empty() {
             return Some(msg.sender_id.clone());
         }
+        self.legacy_author_id(conv_id, &msg.sender)
+    }
+
+    /// Who wrote an incoming row that has no `sender_id`, only the display
+    /// name `name` (see [`Self::message_author_id`]).
+    pub fn legacy_author_id(&self, conv_id: &str, name: &str) -> Option<String> {
         match self.conversations.get(conv_id) {
             Some(conv) if !conv.is_group => Some(conv_id.to_string()),
-            Some(_) => self.person_id_by_name(&msg.sender),
-            None => None,
+            _ => self.person_id_by_name(name),
         }
     }
 

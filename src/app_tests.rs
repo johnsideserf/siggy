@@ -8680,6 +8680,29 @@ fn db_only_legacy_row_keeps_display_name_match(mut app: App) {
     assert_eq!(db_body_862(&app, GROUP_862, ts), "fixed");
 }
 
+/// #906: a legacy row changes only for the one person who has its name.
+#[rstest]
+#[case::another_contact(true)]
+#[case::a_profile_name(false)]
+fn legacy_group_row_rejects_a_second_person_with_its_name(mut app: App, #[case] is_contact: bool) {
+    let ts = 1_700_000_000_000;
+    let names = &mut app.store.contact_names;
+    names.insert(AUTHOR_862.to_string(), "Alice".to_string());
+    insert_db_only_862(&app, ts, "");
+    app.store
+        .get_or_create_conversation(GROUP_862, "Group", true, &app.db);
+    let names = if is_contact {
+        &mut app.store.contact_names
+    } else {
+        &mut app.store.profile_names
+    };
+    names.insert(IMPOSTOR_862.to_string(), "Alice".to_string());
+
+    edit_862(&mut app, GROUP_862, IMPOSTOR_862, ts, "forged");
+    delete_862(&mut app, GROUP_862, IMPOSTOR_862, ts);
+    assert_eq!(db_body_862(&app, GROUP_862, ts), "original");
+}
+
 #[rstest]
 fn pin_received_sets_pinned_and_inserts_system_message(mut app: App) {
     let ts = 1_700_000_002_000;
