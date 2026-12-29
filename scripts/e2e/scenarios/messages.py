@@ -15,6 +15,7 @@ from records import (
     message,
     payment,
     phone_sent,
+    pin,
     quote,
     reaction,
     receipt,
@@ -205,6 +206,19 @@ def caption_changes(t):
     t.no_longer_sees("wrong list")
     texts = "SELECT body, is_edited FROM messages WHERE NOT is_attachment ORDER BY timestamp_ms"
     t.stored([("for tonight", 1), ("", 1)], texts)
+
+
+def pin_runs_out(t):
+    """A pin with an end goes without a word from anyone (#932)."""
+    pins = "SELECT body, pinned FROM messages WHERE NOT is_system ORDER BY timestamp_ms"
+    t.start()
+    t.open_chat(ALICE)
+    short, good = t.timestamp(), t.timestamp()
+    t.receive(message(ALICE, short, "until tea"), message(ALICE, good, "for good"))
+    t.receive(message(ALICE, t.timestamp(), **pin(ALICE, short, 3)))
+    t.receive(message(ALICE, t.timestamp(), **pin(ALICE, good)))
+    t.stored([("until tea", 1), ("for good", 1)], pins)
+    t.eventually(lambda: t.query(pins) == [("until tea", 0), ("for good", 1)], "the end of the first pin", timeout=20)
 
 
 def edit_own_message(t):

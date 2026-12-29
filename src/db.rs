@@ -409,6 +409,20 @@ const MIGRATIONS: &[Migration] = &[
             COMMIT;
         ",
     },
+    // When a pin ends (#932); 0 if it doesn't, or if the message was pinned
+    // by an older version. Every device ends a pin by its own clock, nothing
+    // is sent. The time stays when the pin goes, for an unpin that fails.
+    Migration {
+        version: 24,
+        sql: "
+            BEGIN;
+            ALTER TABLE messages ADD COLUMN pinned_until_ms INTEGER NOT NULL DEFAULT 0;
+            CREATE INDEX idx_messages_pinned_until ON messages(pinned_until_ms)
+                WHERE pinned = 1 AND pinned_until_ms > 0;
+            UPDATE schema_version SET version = 24;
+            COMMIT;
+        ",
+    },
 ];
 
 /// Which rows at one `(conversation_id, timestamp_ms)` belong to the message
@@ -438,6 +452,18 @@ pub struct EditedRow {
     pub is_attachment: bool,
     /// Whether its message has an attachment row, this one or another.
     pub has_attachment: bool,
+}
+
+/// What happens to a message's pin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinChange {
+    /// `None` for a pin without an end.
+    Pin {
+        until_ms: Option<i64>,
+    },
+    /// Undo an unpin: the pin ends when it would have.
+    PinAgain,
+    Unpin,
 }
 
 /// SQL form of `DisplayMessage::is_outgoing` over a messages row. A stored
@@ -1843,9 +1869,10 @@ impl Database {
         self.conn.execute(
             "INSERT INTO messages (conversation_id, sender, timestamp, body, is_system, status,
                  timestamp_ms, sender_id, expires_in_seconds, expiration_start_ms, pinned,
-                 is_attachment, entry_seq)
+                 pinned_until_ms, is_attachment, entry_seq)
              SELECT conversation_id, sender, timestamp, '', 0, status,
-                 timestamp_ms, sender_id, expires_in_seconds, expiration_start_ms, pinned, 0,
+                 timestamp_ms, sender_id, expires_in_seconds, expiration_start_ms, pinned,
+                 pinned_until_ms, 0,
                  (SELECT MAX(entry_seq) + 1 FROM messages a
                   WHERE a.conversation_id = m.conversation_id AND a.timestamp_ms = m.timestamp_ms
                     AND a.sender_id = m.sender_id)
@@ -2153,14 +2180,45 @@ impl Database {
         Ok(total)
     }
 
-    /// Set the pinned state of a message.
-    pub fn set_message_pinned(&self, conv_id: &str, timestamp_ms: i64, pinned: bool) -> Result<()> {
-        self.conn.execute(
-            "UPDATE messages SET pinned = ?3
-             WHERE conversation_id = ?1 AND timestamp_ms = ?2",
-            params![conv_id, timestamp_ms, pinned as i32],
-        )?;
-        Ok(())
+    /// Pin or unpin `author`'s message, all its rows.
+    pub fn set_message_pinned(
+        &self,
+        conv_id: &str,
+        timestamp_ms: i64,
+        author: &RowAuthor,
+        change: PinChange,
+    ) -> Result<()> {
+        let (set, until) = match change {
+            PinChange::Pin { until_ms } => ("pinned = 1, pinned_until_ms = ?3", until_ms),
+            PinChange::PinAgain => ("pinned = 1", None),
+            PinChange::Unpin => ("pinned = 0", None),
+        };
+        let until = until.unwrap_or(0);
+        let values: &[&dyn rusqlite::ToSql] = match change {
+            PinChange::Pin { .. } => &[&until],
+            _ => &[],
+        };
+        self.update_message_rows(set, conv_id, timestamp_ms, author, false, values)
+    }
+
+    /// End the pins whose time is up. Returns the messages, by conversation
+    /// id, timestamp and author.
+    pub fn end_expired_pins(&self, now_ms: i64) -> Result<Vec<(String, i64, RowAuthor)>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "UPDATE messages SET pinned = 0
+             WHERE pinned = 1 AND pinned_until_ms > 0 AND pinned_until_ms <= ?1
+             RETURNING conversation_id, timestamp_ms, sender_id, {OUTGOING_ROW_SQL}"
+        ))?;
+        let ended = stmt
+            .query_map(params![now_ms], |row| {
+                let author = match row.get(3)? {
+                    true => RowAuthor::Me,
+                    false => RowAuthor::Ids(vec![row.get(2)?]),
+                };
+                Ok((row.get(0)?, row.get(1)?, author))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(ended)
     }
 
     // --- Search ---
@@ -2414,19 +2472,23 @@ impl Database {
         )
     }
 
+    /// Store the link preview on the text row of `author`'s message.
     pub fn upsert_link_preview(
         &self,
         conv_id: &str,
         timestamp_ms: i64,
+        author: &RowAuthor,
         preview: &LinkPreview,
     ) -> Result<()> {
         let json = serde_json::to_string(preview)?;
-        self.conn.execute(
-            "UPDATE messages SET link_preview = ?3
-             WHERE conversation_id = ?1 AND timestamp_ms = ?2",
-            params![conv_id, timestamp_ms, json],
-        )?;
-        Ok(())
+        self.update_message_rows(
+            "link_preview = ?3",
+            conv_id,
+            timestamp_ms,
+            author,
+            true,
+            &[&json],
+        )
     }
 
     /// Store the raw body (with U+FFFC placeholders) and raw mentions on the

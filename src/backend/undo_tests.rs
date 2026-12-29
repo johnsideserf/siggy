@@ -175,6 +175,7 @@ fn pinned_by(sender: &str, conv_id: &str, pinned: bool) -> SignalEvent {
             sender_name,
             target_author,
             target_timestamp: RICH,
+            duration_seconds: -1,
         }
     } else {
         SignalEvent::UnpinReceived {

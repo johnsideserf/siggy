@@ -534,6 +534,10 @@ fn parse_data_payload_event(
             sender_name,
             target_author,
             target_timestamp,
+            duration_seconds: pin
+                .get("pinDurationSeconds")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(-1),
         }));
     }
 

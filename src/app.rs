@@ -2599,7 +2599,9 @@ impl App {
         // loaded page) lose their rows and attachment files before anything
         // loads (#787). The in-memory sweep only runs when a loaded message
         // has a timer, so it would never reach these.
-        self.purge_expired_rows(Utc::now().timestamp_millis());
+        let now_ms = Utc::now().timestamp_millis();
+        self.purge_expired_rows(now_ms);
+        self.sweep_expired_pins(now_ms);
         let conv_data = self.db.load_conversations(Self::PAGE_SIZE)?;
         let order = self.db.load_conversation_order()?;
         let received_dirs = ReceivedDirs::new(&self.media.download_dir);
@@ -3493,6 +3495,24 @@ impl App {
             }
         }
         db_warn(self.db.set_mute(conv_id, state), "set_mute");
+    }
+
+    /// End the pins whose time is up (#932).
+    pub fn sweep_expired_pins(&mut self, now_ms: i64) {
+        let ended = match self.db.end_expired_pins(now_ms) {
+            Ok(ended) => ended,
+            Err(e) => {
+                crate::debug_log::logf(format_args!("end_expired_pins: {e}"));
+                return;
+            }
+        };
+        for (conv_id, timestamp, author) in ended {
+            if let Some(conv) = self.store.conversations.get_mut(&conv_id) {
+                for m in conv.message_rows_mut(timestamp, &author, false) {
+                    m.is_pinned = false;
+                }
+            }
+        }
     }
 
     /// Remove expired timed mutes from in-memory state and DB.

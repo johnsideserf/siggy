@@ -23,7 +23,7 @@ use crate::app::{App, OverlayKind, SendRequest};
 use crate::conversation_store::{
     Conversation, ConversationStore, DirectTimer, OUTGOING_SENDER, db_warn,
 };
-use crate::db::RowAuthor;
+use crate::db::{PinChange, RowAuthor};
 use crate::domain::{InFlight, Undo};
 use crate::input;
 use crate::signal::types::{Reaction, SendToken};
@@ -81,6 +81,7 @@ pub(crate) fn of(app: &App, request: &SendRequest) -> Option<Undo> {
             let pinned = matches!(request, SendRequest::Pin { .. });
             Undo::Pin {
                 conv_id: recipient.clone(),
+                target_author: target_author.clone(),
                 target_timestamp: own_timestamp(recipient, target_author, *target_timestamp),
                 pinned,
                 previous: !pinned,
@@ -385,10 +386,18 @@ pub(crate) fn revert(app: &mut App, undo: Undo) {
         } => set_own_reaction(app, &conv_id, &target_author, target_timestamp, previous),
         Undo::Pin {
             conv_id,
+            target_author,
             target_timestamp,
             previous,
             ..
-        } => set_pinned(app, &conv_id, target_timestamp, previous),
+        } => {
+            let author = app.store.row_author(&target_author, &app.account);
+            let change = match previous {
+                true => PinChange::PinAgain,
+                false => PinChange::Unpin,
+            };
+            set_pinned(app, &conv_id, target_timestamp, &author, change);
+        }
         Undo::PollEnd {
             conv_id,
             poll_timestamp,
@@ -446,13 +455,14 @@ fn target(undo: &Undo) -> Option<(Discriminant<Undo>, &str, &str, i64)> {
             target_author,
             target_timestamp,
             ..
-        } => (conv_id, target_author.as_str(), *target_timestamp),
-        Undo::Pin {
+        }
+        | Undo::Pin {
             conv_id,
+            target_author,
             target_timestamp,
             ..
-        }
-        | Undo::Delete {
+        } => (conv_id, target_author.as_str(), *target_timestamp),
+        Undo::Delete {
             conv_id,
             target_timestamp,
         } => (conv_id, "", *target_timestamp),
