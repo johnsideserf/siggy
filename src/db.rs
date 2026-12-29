@@ -477,6 +477,16 @@ const OUTGOING_ROW_SQL: &str = "(status <> 0 OR sender_id = 'you'
 const UNREAD_ROW_SQL: &str = "(is_system = 0 AND status = 0 AND sender_id <> 'you'
      AND NOT (sender_id = '' AND sender = 'you'))";
 
+/// A caption that was added to a file later ([`Database::insert_caption_row`]).
+/// Its row is newer than messages that arrived in between, so it must not be
+/// compared with the read marker (#993). The file's row stands for both.
+const LATE_CAPTION_SQL: &str = "(messages.is_attachment = 0 AND messages.timestamp_ms <> 0
+     AND EXISTS (SELECT 1 FROM messages file
+                 WHERE file.conversation_id = messages.conversation_id
+                   AND file.timestamp_ms = messages.timestamp_ms
+                   AND file.sender_id = messages.sender_id
+                   AND file.is_attachment = 1 AND file.rowid < messages.rowid))";
+
 /// The name to show for the sender of a stored row, by the same rule as for
 /// a new message ([`shown_name`]), whichever version stored it. System rows
 /// and rows without a sender id are left alone: there is nobody to name.
@@ -1452,7 +1462,7 @@ impl Database {
             &format!(
                 "SELECT MIN(rowid) FROM messages
                  WHERE conversation_id = ?1 AND timestamp_ms > ?2 AND rowid > ?3
-                   AND {UNREAD_ROW_SQL}"
+                   AND {UNREAD_ROW_SQL} AND NOT {LATE_CAPTION_SQL}"
             ),
             params![conv_id, timestamp_ms, current],
             |row| row.get(0),
@@ -1522,7 +1532,8 @@ impl Database {
                     SELECT DISTINCT timestamp_ms, sender_id, sender,
                            CASE timestamp_ms WHEN 0 THEN rowid END
                     FROM messages
-                    WHERE conversation_id = ?1 AND rowid > ?2 AND {UNREAD_ROW_SQL})"
+                    WHERE conversation_id = ?1 AND rowid > ?2 AND {UNREAD_ROW_SQL}
+                      AND NOT {LATE_CAPTION_SQL})"
             ),
             params![conv_id, last_read],
             |row| row.get(0),
@@ -1873,9 +1884,8 @@ impl Database {
 
     /// Give the message with the attachment row `message_rowid` a text row,
     /// still empty, and return it (#880). It is part of a message that is
-    /// there already: if the chat was read to its end, it still is.
-    pub fn insert_caption_row(&self, conv_id: &str, message_rowid: i64) -> Result<i64> {
-        let end = self.last_message_rowid(conv_id)?;
+    /// there already, so it is never unread by itself ([`LATE_CAPTION_SQL`]).
+    pub fn insert_caption_row(&self, message_rowid: i64) -> Result<i64> {
         self.conn.execute(
             "INSERT INTO messages (conversation_id, sender, timestamp, body, is_system, status,
                  timestamp_ms, sender_id, expires_in_seconds, expiration_start_ms, pinned,
@@ -1889,13 +1899,7 @@ impl Database {
              FROM messages m WHERE rowid = ?1",
             params![message_rowid],
         )?;
-        let row = self.conn.last_insert_rowid();
-        self.conn.execute(
-            "UPDATE read_markers SET last_read_rowid = ?1
-             WHERE conversation_id = ?2 AND last_read_rowid >= ?3",
-            params![row, conv_id, end],
-        )?;
-        Ok(row)
+        Ok(self.conn.last_insert_rowid())
     }
 
     /// Whether an edit sent at `timestamp_ms` is newer than every edit the
@@ -2374,7 +2378,7 @@ impl Database {
         let last_incoming: Option<i64> = self.conn.query_row(
             &format!(
                 "SELECT MAX(rowid) FROM messages
-                 WHERE conversation_id = ?1 AND {UNREAD_ROW_SQL}"
+                 WHERE conversation_id = ?1 AND {UNREAD_ROW_SQL} AND NOT {LATE_CAPTION_SQL}"
             ),
             params![conv_id],
             |row| row.get(0),
@@ -2385,7 +2389,8 @@ impl Database {
         let prev: Option<i64> = self.conn.query_row(
             &format!(
                 "SELECT MAX(rowid) FROM messages
-                 WHERE conversation_id = ?1 AND {UNREAD_ROW_SQL} AND rowid < ?2"
+                 WHERE conversation_id = ?1 AND {UNREAD_ROW_SQL} AND rowid < ?2
+                   AND NOT {LATE_CAPTION_SQL}"
             ),
             params![conv_id, last],
             |row| row.get(0),
@@ -3396,6 +3401,53 @@ mod tests {
         assert_eq!(db.unread_count("+1").unwrap(), 0);
         assert!(db.mark_unread("+1").unwrap());
         assert_eq!(db.unread_count("+1").unwrap(), 1);
+    }
+
+    /// #993: a caption added later has a newer row than the messages since.
+    #[rstest]
+    fn a_late_caption_does_not_move_the_unread_messages(db: Database) {
+        db.upsert_conversation("+1", "Alice", false).unwrap();
+        let insert = |body: &str, ts, is_attachment: i64| {
+            db.conn
+                .execute(
+                    "INSERT INTO messages (conversation_id, sender, sender_id, timestamp, body,
+                         timestamp_ms, is_attachment, status)
+                     VALUES ('+1', 'Alice', '+1', '', ?1, ?2, ?3, 0)",
+                    params![body, ts, is_attachment],
+                )
+                .unwrap();
+            db.conn.last_insert_rowid()
+        };
+        let unread = || db.unread_count("+1").unwrap();
+        let file = insert("[attachment: a.txt]", 1000, 1);
+        db.save_read_marker("+1", file).unwrap();
+        insert("one", 2000, 0);
+        insert("two", 3000, 0);
+        db.insert_caption_row(file).unwrap();
+        assert_eq!(unread(), 2);
+
+        assert!(db.advance_read_marker("+1", 2000).unwrap());
+        assert_eq!(unread(), 1);
+        assert!(db.advance_read_marker("+1", 3000).unwrap());
+        assert_eq!(unread(), 0);
+        // The newest message is "two", not the caption.
+        assert!(db.mark_unread("+1").unwrap());
+        assert_eq!(unread(), 1);
+        assert!(!db.advance_read_marker("+1", 2000).unwrap());
+        assert_eq!(unread(), 1);
+        // Its file unread, the message counts once.
+        db.save_read_marker("+1", 0).unwrap();
+        assert_eq!(unread(), 3);
+
+        // An older message that arrives after the caption can be read.
+        db.conn
+            .execute("DELETE FROM messages WHERE timestamp_ms > 1000", [])
+            .unwrap();
+        db.save_read_marker("+1", file).unwrap();
+        insert("sent before the file", 500, 0);
+        assert_eq!(unread(), 1);
+        assert!(db.advance_read_marker("+1", 500).unwrap());
+        assert_eq!(unread(), 0);
     }
 
     #[rstest]

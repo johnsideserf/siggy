@@ -164,7 +164,7 @@ impl App {
         author: &RowAuthor,
     ) -> Option<i64> {
         let attachment = self.db.revised_row(conv_id, timestamp_ms, author).ok()??;
-        let added = self.db.insert_caption_row(conv_id, attachment);
+        let added = self.db.insert_caption_row(attachment);
         let row = added.as_ref().ok().copied();
         self.db_warn_visible(added, "insert_caption_row");
         row?;
