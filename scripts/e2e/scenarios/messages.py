@@ -13,11 +13,13 @@ from records import (
     attachment,
     edit,
     message,
+    payment,
     phone_sent,
     quote,
     reaction,
     receipt,
     remote_delete,
+    shared_contact,
 )
 
 SENT, DELIVERED, READ = 3, 4, 5  # siggy's MessageStatus
@@ -137,6 +139,23 @@ def receipts_for_older_and_phone_messages(t):
     t.receive(receipt(ALICE, t.timestamp(), "read", early))
     t.receive(phone_sent(ALICE, early, "from the phone"))
     t.stored([(READ,)], status, "from the phone")
+
+
+def messages_siggy_can_only_name(t):
+    """A shared contact or a payment shows up, and nothing at all doesn't open
+    a chat (#922)."""
+    t.account(strangers=[STRANGER])
+    t.start()
+    t.receive(message(STRANGER, t.timestamp(), isProfileKeyUpdate=True))
+    t.receive(message(ALICE, t.timestamp(), **shared_contact("Ada", "+120****0177")))
+    t.receive(message(ALICE, t.timestamp(), **payment("for lunch")))
+    t.receive(phone_sent(ALICE, t.timestamp(), **shared_contact("Bea", "+120****0178")))
+    bodies = ["[Contact: Ada, +120****0177]", "[Payment: for lunch]", "[Contact: Bea, +120****0178]"]
+    t.stored([(body,) for body in bodies], "SELECT body FROM messages ORDER BY timestamp_ms")
+    t.stored([(ALICE.number,)], "SELECT id FROM conversations WHERE NOT is_group")
+    t.open_chat(ALICE)
+    t.sees_line("<Alice>", bodies[0])
+    t.sees_line("<you>", bodies[2])
 
 
 def answer_to_a_clock_ahead(t):

@@ -80,7 +80,10 @@ impl Rig {
     fn receive(&mut self, line: &str) {
         let response = serde_json::from_str(line).unwrap();
         let event = parse_signal_event(&response, &self.dir.join("downloads"));
-        self.app.handle_signal_event(event.expect("an event"));
+        // None for a message without content.
+        if let Some(event) = event {
+            self.app.handle_signal_event(event);
+        }
     }
 
     fn says(&mut self, who: (&str, &str), name: &str, ts: i64, text: &str) {

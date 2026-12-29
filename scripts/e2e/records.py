@@ -288,6 +288,18 @@ def quote(author, target, text):
     return {"quote": {"id": target, **_address("author", author), "text": text, "attachments": []}}
 
 
+def shared_contact(given, phone):
+    """JsonSharedContact"""
+    name = {"nickname": None, "given": given, "family": None, "prefix": None, "suffix": None, "middle": None}
+    numbers = [{"value": phone, "type": "MOBILE", "label": None}]
+    return {"contacts": [{"name": name, "phone": numbers, "organization": None}]}
+
+
+def payment(note):
+    """JsonPayment"""
+    return {"payment": {"note": note, "receipt": "AAAA"}}
+
+
 def remote_delete(target):
     """JsonRemoteDelete"""
     return {"remoteDelete": {"targetTimestamp": target, "timestamp": target}}
