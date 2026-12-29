@@ -16,18 +16,15 @@ use crate::signal::types::{
     Mention, ReceiptKind, SendToken, SignalEvent, SignalMessage, StyleType,
 };
 
-/// A receipt that arrived before the message it targets was matchable
-/// (typically before the `SendTimestamp` that rewrites the local timestamp
-/// to the server one). Replayed after each subsequent `SendTimestamp`;
-/// `attempts` counts failed replays so an entry that can never match is
-/// eventually resolved against the DB and dropped instead of re-buffering
-/// forever (#484).
+/// A receipt that arrived before the message it targets: before the
+/// `SendTimestamp` that rewrites the local timestamp to the server one, or
+/// before the transcript of a message sent on the phone. Applied once a
+/// message or edit of ours has that timestamp (#928).
 pub struct BufferedReceipt {
     pub sender: String,
     pub receipt_type: ReceiptKind,
     /// Only the timestamps that have not matched yet.
     pub timestamps: Vec<i64>,
-    pub attempts: u8,
 }
 
 /// An engine process that was started but hasn't answered yet (#918). Until it
@@ -111,11 +108,10 @@ pub struct PendingState {
     /// backend confirmations with local messages; the token is opaque to
     /// app state (KTD-4, #640).
     pub sends: HashMap<SendToken, (String, i64)>,
-    /// Receipts that arrived before their matching `SendTimestamp`.
+    /// Receipts that arrived before their message, oldest first.
     ///
     /// Populated by `handle_receipt()` for timestamps with no matching
-    /// message yet. Replayed after each `SendTimestamp`; bounded by attempt
-    /// count and buffer size with a direct-DB fallback (#484).
+    /// message yet, loaded or stored. In memory only; bounded by size.
     pub receipts: Vec<BufferedReceipt>,
     /// Queued typing-stop request from conversation switches.
     ///

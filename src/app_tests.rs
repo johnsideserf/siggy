@@ -2466,56 +2466,54 @@ fn partial_receipt_match_buffers_only_unmatched_timestamps(mut app: App) {
     assert_eq!(app.pending.receipts[0].timestamps, vec![2000]);
 }
 
+/// The page in memory ends before this message, so only the database has it
+/// (#484). It is updated at once, not after more messages were sent (#928).
 #[rstest]
-fn buffered_receipt_resolves_against_db_after_max_replays(mut app: App) {
-    // The target message exists only in the DB (outside the loaded
-    // page), so the in-memory replay can never match. The old code
-    // re-buffered such receipts forever and the DB status update was
-    // lost.
-    let conv_id = "+page";
-    let ts = 5000_i64;
-    app.db.upsert_conversation(conv_id, "Pg", false).unwrap();
-    app.db
-        .insert_message(
-            conv_id,
-            "you",
-            "2025-01-01T00:00:00Z",
-            "old outgoing",
-            false,
-            Some(MessageStatus::Sent),
-            ts,
-        )
-        .unwrap();
+fn a_receipt_updates_a_message_that_is_not_loaded(mut app: App) {
+    app.db.upsert_conversation("+page", "Pg", false).unwrap();
+    for (ts, sender, status) in [(5000, "you", Some(MessageStatus::Sent)), (6000, "Pg", None)] {
+        let time = "2025-01-01T00:00:00Z";
+        app.db
+            .insert_message("+page", sender, time, "old", false, status, ts)
+            .unwrap();
+    }
+    // The second read receipt changes nothing, but its message is known.
+    for (kind, ts, kept) in [
+        (ReceiptKind::Read, 5000, 0),
+        (ReceiptKind::Read, 5000, 0),
+        (ReceiptKind::Delivery, 5000, 0),
+        (ReceiptKind::Read, 6000, 1),
+    ] {
+        app.handle_signal_event(SignalEvent::ReceiptReceived {
+            sender: "+page".to_string(),
+            receipt_type: kind,
+            timestamps: vec![ts],
+        });
+        assert_eq!(app.pending.receipts.len(), kept);
+    }
+    let rows = app.db.load_messages_page("+page", 10, 0).unwrap();
+    let status: Vec<_> = rows.iter().map(|m| m.status).collect();
+    assert_eq!(status, [Some(MessageStatus::Read), None]);
+}
 
-    app.handle_signal_event(SignalEvent::ReceiptReceived {
-        sender: conv_id.to_string(),
-        receipt_type: ReceiptKind::Read,
-        timestamps: vec![ts],
-    });
-    assert_eq!(app.pending.receipts.len(), 1);
-
-    // Each confirmed send triggers one replay.
-    for i in 0..10 {
-        app.pending.sends.insert(
-            SendToken::new(format!("rpc-{i}")),
-            ("+other".to_string(), 1_000_000 + i),
-        );
+/// Receipts for a message sent on the phone can come before the message. They
+/// wait for it, also while other messages are sent from here.
+#[test]
+fn a_receipt_waits_for_a_message_sent_on_the_phone() {
+    let (mut app, db_path) = app_914();
+    receipt_915(&mut app, ReceiptKind::Read, T0_913);
+    for i in 0..20 {
+        let token = SendToken::new(format!("rpc-{i}"));
+        let sent = ("+other".to_string(), 1_000_000 + i);
+        app.pending.sends.insert(token.clone(), sent);
         app.handle_signal_event(SignalEvent::SendTimestamp {
-            token: SendToken::new(format!("rpc-{i}")),
+            token,
             server_ts: 2_000_000 + i,
         });
     }
-
-    assert!(
-        app.pending.receipts.is_empty(),
-        "buffer must drain after the replay cap"
-    );
-    let rows = app.db.load_messages_page(conv_id, 10, 0).unwrap();
-    assert_eq!(
-        rows[0].status,
-        Some(MessageStatus::Read),
-        "the receipt must reach the DB row even though it never matched in memory"
-    );
+    OURS_915.message(&mut app);
+    assert_status_915(&app, &db_path, OURS_915, MessageStatus::Read);
+    assert!(app.pending.receipts.is_empty());
 }
 
 #[rstest]

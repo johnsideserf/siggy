@@ -1126,6 +1126,9 @@ fn handle_message(app: &mut App, msg: SignalMessage, poll_data: Option<PollData>
             apply_notification_policy(app, &resolved, is_active, conv_accepted);
         }
         revisions::apply_early_changes(app, &resolved.conv_id, resolved.msg_ts_ms);
+        if resolved.is_outgoing {
+            apply_kept_receipts(app, resolved.msg_ts_ms);
+        }
         evaluate_triggers(app, &msg, &resolved, conv_accepted);
     }
 }
@@ -2630,26 +2633,8 @@ fn handle_send_timestamp(app: &mut App, token: &crate::signal::types::SendToken,
             revisions::apply_early_changes(app, &conv_id, effective_ts);
         }
 
-        // Replay any buffered receipts that may have arrived before this
-        // SendTimestamp. Entries that still don't match re-buffer with a
-        // bumped attempt count; at the cap they are resolved against the DB
-        // and dropped, so a receipt whose target is outside the loaded page
-        // cannot re-buffer forever with its status update lost (#484).
-        if !app.pending.receipts.is_empty() {
-            let buffered = std::mem::take(&mut app.pending.receipts);
-            for b in buffered {
-                let status = b.receipt_type.status();
-                let unmatched = apply_receipt(app, &b.sender, status, &b.timestamps);
-                if unmatched.is_empty() {
-                    continue;
-                }
-                if b.attempts + 1 >= MAX_RECEIPT_REPLAYS {
-                    resolve_receipt_against_db(app, status, &unmatched);
-                } else {
-                    buffer_receipt(app, &b.sender, b.receipt_type, unmatched, b.attempts + 1);
-                }
-            }
-        }
+        // A receipt can arrive before this SendTimestamp.
+        apply_kept_receipts(app, effective_ts);
     }
 }
 
@@ -2711,18 +2696,14 @@ fn try_upgrade_receipt(
     false
 }
 
-/// Failed replays before a buffered receipt is resolved against the DB and
-/// dropped. Each in-flight send triggers one replay, so this bounds how many
-/// other sends can confirm while a receipt's own target is still pending.
-const MAX_RECEIPT_REPLAYS: u8 = 8;
-/// Hard cap on the receipt buffer; the oldest entry is DB-resolved and
-/// evicted when full.
-const MAX_BUFFERED_RECEIPTS: usize = 64;
+/// Hard cap on the receipt buffer; the oldest entry is dropped when full.
+const MAX_BUFFERED_RECEIPTS: usize = 500;
 
-/// Apply a receipt to in-memory messages, per timestamp: try the 1:1
-/// conversation keyed by the receipt sender first, then scan all
-/// conversations (group receipts come from a member but the conv is keyed
-/// by group ID). Returns the timestamps that matched nothing.
+/// Apply a receipt, per timestamp: try the 1:1 conversation keyed by the
+/// receipt sender first, then scan all conversations (group receipts come
+/// from a member but the conv is keyed by group ID), then the messages that
+/// are only stored, because they are older than the loaded page (#928).
+/// Returns the timestamps that matched nothing.
 fn apply_receipt(
     app: &mut App,
     sender: &str,
@@ -2746,14 +2727,23 @@ fn apply_receipt(
             }
         }
         if !matched {
+            matched = app
+                .db
+                .update_outgoing_status_any_conv(ts, new_status.to_i32())
+                .unwrap_or_else(|e| {
+                    db_warn::<()>(Err(e), "update_outgoing_status_any_conv");
+                    false
+                });
+        }
+        if !matched {
             unmatched.push(named);
         }
     }
     unmatched
 }
 
-/// Apply the buffered receipts for our edit sent at `timestamp`, now that
-/// the message it belongs to is known (#915).
+/// Apply the buffered receipts for our message or edit sent at `timestamp`,
+/// now that it is known: we sent it here, or on the phone (#915, #928).
 pub(super) fn apply_kept_receipts(app: &mut App, timestamp: i64) {
     let mut kept = std::mem::take(&mut app.pending.receipts);
     for receipt in &mut kept {
@@ -2769,38 +2759,16 @@ pub(super) fn apply_kept_receipts(app: &mut App, timestamp: i64) {
     app.pending.receipts = kept;
 }
 
-/// Resolve a receipt that will never match in memory directly against the
-/// DB: the target may simply be outside the loaded message page (#484).
-/// The monotonic guard in the UPDATE keeps this upgrade-only.
-fn resolve_receipt_against_db(app: &App, new_status: MessageStatus, timestamps: &[i64]) {
-    for &named in timestamps {
-        let ts = revisions::original(app, None, named, Some(&RowAuthor::Me));
-        db_warn(
-            app.db
-                .update_outgoing_status_any_conv(ts, new_status.to_i32()),
-            "update_outgoing_status_any_conv",
-        );
-    }
-}
-
-/// Buffer the unmatched timestamps of a receipt for replay after the next
-/// SendTimestamp, evicting (with DB resolution) the oldest entry when full.
-fn buffer_receipt(
-    app: &mut App,
-    sender: &str,
-    receipt_type: ReceiptKind,
-    timestamps: Vec<i64>,
-    attempts: u8,
-) {
+/// Keep the unmatched timestamps of a receipt until their message is known.
+fn buffer_receipt(app: &mut App, sender: &str, receipt_type: ReceiptKind, timestamps: Vec<i64>) {
     if app.pending.receipts.len() >= MAX_BUFFERED_RECEIPTS {
-        let evicted = app.pending.receipts.remove(0);
-        resolve_receipt_against_db(app, evicted.receipt_type.status(), &evicted.timestamps);
+        app.pending.receipts.remove(0);
+        crate::debug_log::log("receipt: too many without a message, oldest dropped");
     }
     app.pending.receipts.push(crate::domain::BufferedReceipt {
         sender: sender.to_string(),
         receipt_type,
         timestamps,
-        attempts,
     });
 }
 
@@ -2817,7 +2785,8 @@ fn handle_receipt(app: &mut App, sender: &str, receipt_type: ReceiptKind, timest
         ));
     } else {
         // The receipt may predate the SendTimestamp that assigns the server
-        // timestamp; buffer ONLY the unmatched timestamps for replay. (The
+        // timestamp, or the transcript of a message sent on the phone;
+        // buffer ONLY the unmatched timestamps for replay. (The
         // old per-event flag dropped unmatched timestamps whenever any
         // sibling timestamp in the same event matched, #484.)
         crate::debug_log::logf(format_args!(
@@ -2826,7 +2795,7 @@ fn handle_receipt(app: &mut App, sender: &str, receipt_type: ReceiptKind, timest
             receipt_type.as_str(),
             crate::debug_log::mask_phone(sender)
         ));
-        buffer_receipt(app, sender, receipt_type, unmatched, 0);
+        buffer_receipt(app, sender, receipt_type, unmatched);
     }
 }
 

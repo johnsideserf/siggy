@@ -1290,18 +1290,29 @@ impl Database {
     }
 
     /// Upgrade an outgoing message's status by timestamp alone, across all
-    /// conversations. Fallback for buffered receipts whose target is not in
-    /// the loaded message page (#484): receipts carry no conversation id,
-    /// and outgoing timestamps are server-assigned and unique in practice.
-    /// `status > 0` restricts to outgoing rows; `status < ?2` keeps the
-    /// write upgrade-only, so a stray collision cannot downgrade anything.
-    pub fn update_outgoing_status_any_conv(&self, timestamp_ms: i64, status: i32) -> Result<()> {
-        self.conn.execute(
-            "UPDATE messages SET status = ?2
-             WHERE timestamp_ms = ?1 AND status > 0 AND status < ?2",
+    /// conversations, for a receipt whose target is not in the loaded message
+    /// page (#484, #928): receipts carry no conversation id, and outgoing
+    /// timestamps are server-assigned and unique in practice. `status > 0`
+    /// restricts to outgoing rows; `status < ?2` keeps the write
+    /// upgrade-only, so a stray collision cannot downgrade anything. Returns
+    /// whether there is such a message.
+    pub fn update_outgoing_status_any_conv(&self, timestamp_ms: i64, status: i32) -> Result<bool> {
+        // Naming the conversations lets SQLite use the index on both columns.
+        const TARGET: &str = "conversation_id IN (SELECT id FROM conversations)
+             AND timestamp_ms = ?1 AND status > 0";
+        let upgraded = self.conn.execute(
+            &format!("UPDATE messages SET status = ?2 WHERE {TARGET} AND status < ?2"),
             params![timestamp_ms, status],
         )?;
-        Ok(())
+        if upgraded > 0 {
+            return Ok(true);
+        }
+        let exists = self.conn.query_row(
+            &format!("SELECT EXISTS (SELECT 1 FROM messages WHERE {TARGET})"),
+            params![timestamp_ms],
+            |row| row.get(0),
+        )?;
+        Ok(exists)
     }
 
     /// Mark an outgoing message Failed. Needs its own method because
