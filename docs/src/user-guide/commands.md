@@ -119,6 +119,8 @@ input buffer.
 ```
 /block
 ```
+Chats that you blocked on your phone show as blocked too. See
+[Block and unblock](features.md#block-and-unblock).
 
 **Set disappearing messages to 1 day:**
 ```

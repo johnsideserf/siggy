@@ -19,6 +19,8 @@
 //! engine naming goes through [`Backend::display_name`] or, instance-free,
 //! [`ACTIVE_ENGINE_NAME`] (flow gap G7).
 
+#[cfg(all(test, feature = "signal-cli-backend"))]
+mod block_tests;
 pub mod demo;
 pub mod headless;
 #[cfg(test)]

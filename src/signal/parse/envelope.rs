@@ -133,6 +133,15 @@ fn parse_receive_event(
         if let Some(event) = parse_read_sync(sync) {
             return Some(event);
         }
+        // The phone's block list (#895), which signal-cli has stored by now.
+        // It only adds blocks from it (IncomingMessageHandler), so its own
+        // lists are what counts.
+        if ["blockedNumbers", "blockedGroupIds"]
+            .iter()
+            .any(|key| sync.get(key).is_some_and(|v| v.is_array()))
+        {
+            return Some(SignalEvent::BlocksSynced);
+        }
         return match sync.get("type").and_then(|v| v.as_str()) {
             Some("CONTACTS_SYNC") => Some(SignalEvent::ContactsSynced),
             Some("GROUPS_SYNC") => Some(SignalEvent::GroupsSynced),

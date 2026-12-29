@@ -72,6 +72,11 @@ impl NativeBackend {
     /// changes that bypass those requests (deleting a blocked conversation
     /// clears its block) reach the engine within a tick too. Equal sets
     /// publish nothing, so the engine is not woken every frame.
+    ///
+    /// Only siggy's own blocks. presage drops the chats that the phone
+    /// blocks itself, and its flags are newer than siggy's copy of them
+    /// ([`crate::domain::BlockState::remote`]): with that in the filter
+    /// too, a message right after an unblock on the phone could be lost.
     fn mirror_blocked(&self, app: &App) {
         let Some(engine) = &self.engine else { return };
         engine.blocked.send_if_modified(|mirror| {
@@ -200,8 +205,8 @@ impl Backend for NativeBackend {
     /// stay on this device; the engine drops blocked traffic itself (see
     /// [`supervisor`]). Since #777 presage also keeps the phone's blocked
     /// flags from the storage service and silently drops traffic from
-    /// those contacts and groups before siggy sees it; siggy's own block
-    /// list is not written there (follow-up, not handled yet).
+    /// those contacts and groups before siggy sees it. The app shows them
+    /// as blocked (#895); siggy's own block list is not written there.
     fn supports_block_sync(&self) -> bool {
         false
     }
@@ -1986,6 +1991,36 @@ mod tests {
             mirrored(&backend),
             ["+15550001111".to_string()].into_iter().collect()
         );
+    }
+
+    /// The phone's blocks stay out of the engine's filter (#895): presage
+    /// drops those chats itself, by flags that are fresher than siggy's copy.
+    #[tokio::test]
+    async fn the_phones_blocks_are_not_mirrored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
+        let phone = crate::signal::types::ListedChat {
+            ids: vec!["+12025550101".to_string()],
+            blocked: Some(true),
+        };
+        let report = crate::signal::types::BlockReport {
+            people: Some(vec![phone]),
+            groups: Some(vec![]),
+            asked_at: None,
+        };
+        let sent = event_tx.send(supervisor::EngineEvent {
+            journal_id: None,
+            event: SignalEvent::BlockList(report),
+        });
+        assert!(sent.is_ok());
+        backend.drain_events(&mut app);
+        assert!(app.is_blocked("+12025550101"));
+        app.blocked.conversations.insert("+12025550102".to_string());
+        backend.drain_events(&mut app);
+        assert_eq!(mirrored(&backend), app.blocked.conversations);
+        assert_eq!(app.blocked.conversations.len(), 1);
+        assert!(command_rx.try_recv().is_err(), "nothing is sent");
     }
 
     // --- U15 PR 2: reactions ---

@@ -505,7 +505,17 @@ haven't added.
 
 Use `/block` to block the current conversation's contact or group, and
 `/unblock` to unblock. Blocked conversations do not trigger notifications,
-read receipts, or typing indicators.
+read receipts, or typing indicators. They have a red `x` in the sidebar.
+
+A contact or group that you blocked on your phone shows as blocked in siggy too:
+
+- With signal-cli, blocks go both ways. `/block` and `/unblock` count for all
+  your devices, also for a chat that you blocked on the phone. A block made on
+  the phone shows in siggy right away. An unblock shows once siggy reads the
+  contact list again, at the latest when you restart siggy.
+- The native backend preview can't change blocks on your phone yet. `/block` and
+  `/unblock` only count in siggy on this device. siggy tells you if a chat is
+  blocked on your phone, and you have to unblock it there.
 
 ### Profile editor
 

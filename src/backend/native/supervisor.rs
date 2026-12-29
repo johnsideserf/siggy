@@ -25,7 +25,8 @@
 //!   at every session start, before receive (#895). presage drops and
 //!   acks content from threads its store marks blocked, so a stale flag
 //!   after a phone-side unblock loses messages server-side: see
-//!   [`session_start_sync`].
+//!   [`session_start_sync`]. Each directory reload tells the app who is
+//!   blocked there ([`emit_blocked`]).
 //!
 //! Reconnect policy (plan flow question Q4 default): network-class errors
 //! retry indefinitely with capped exponential backoff - a laptop that
@@ -46,12 +47,14 @@ use futures::StreamExt;
 use presage::manager::{Manager, Registered};
 use presage::model::identity::OnNewIdentity;
 use presage::model::messages::Received;
-use presage::store::ContentsStore;
+use presage::store::{ContentsStore, Thread};
 use presage_store_sqlite::SqliteStore;
 use tokio::sync::{mpsc, watch};
 
 use crate::debug_log;
-use crate::signal::types::{Contact, Group, ProfileNameEntry, SignalEvent};
+use crate::signal::types::{
+    BlockReport, Contact, Group, ListedChat, ProfileNameEntry, SignalEvent,
+};
 
 use super::attachments;
 use super::journal::{JournalEvent, JournalWriter};
@@ -513,8 +516,50 @@ async fn reload_directory(
     event_tx: &mpsc::UnboundedSender<EngineEvent>,
 ) -> StoreResolver {
     let resolver = load_resolver(store, own_aci, own_e164).await;
+    emit_blocked(store, &resolver, event_tx).await;
     emit_directory(store, &resolver, own_aci, own_e164, event_tx).await;
     resolver
+}
+
+/// Tell the app whom presage has as blocked (#895): the blocks made on the
+/// phone, from the storage service. Before the contacts, so that nobody is
+/// announced who is blocked. siggy never writes to this list, and its own
+/// blocks are not on it. If it can't be read, the app keeps the last one.
+async fn emit_blocked(
+    store: &SqliteStore,
+    resolver: &StoreResolver,
+    event_tx: &mpsc::UnboundedSender<EngineEvent>,
+) {
+    let threads = match store.blocked().await {
+        Ok(threads) => threads,
+        Err(e) => {
+            debug_log::logf(format_args!("store block list read failed: {e}"));
+            return;
+        }
+    };
+    let blocked = |id: String| ListedChat {
+        ids: vec![id],
+        blocked: Some(true),
+    };
+    let (mut people, mut groups) = (Vec::new(), Vec::new());
+    for thread in threads {
+        match thread {
+            Thread::Contact(service_id) => {
+                people.push(blocked(resolver.peer_key(&service_id.service_id_string())));
+            }
+            Thread::Group(master_key) => {
+                groups.extend(receive::derive_group_id(&master_key).map(blocked));
+            }
+        }
+    }
+    let _ = event_tx.send(EngineEvent {
+        journal_id: None,
+        event: SignalEvent::BlockList(BlockReport {
+            people: Some(people),
+            groups: Some(groups),
+            asked_at: None,
+        }),
+    });
 }
 
 /// Before an item for a group is mapped, read from the store who is in that
@@ -2089,6 +2134,79 @@ mod tests {
         let conv = &app.store.conversations[BOB_NUMBER];
         assert!(conv.accepted, "a contact now");
         assert_eq!(conv.name, "Bob Builder");
+    }
+
+    /// Whom presage has as blocked after a storage sync (#895) shows in the
+    /// app: contacts by number if known, strangers and nameless people by
+    /// uuid, groups by their id. siggy's own block is neither in the report
+    /// nor ended by it, and presage's store is only read.
+    #[tokio::test]
+    async fn a_reload_reports_whom_the_phone_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = profile_store(dir.path()).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut app = app_on(dir.path());
+        app.store
+            .get_or_create_conversation(ERIN_NUMBER, "Erin", false, &app.db);
+        app.blocked.conversations.insert(ERIN_NUMBER.to_string());
+        app.db.set_blocked(ERIN_NUMBER, true).unwrap();
+        let contact = |aci: &str| {
+            Thread::Contact(presage::libsignal_service::protocol::Aci::from(uuid(aci)).into())
+        };
+        let threads = [contact(ALICE), contact(BOB), Thread::Group(MASTER_KEY)];
+        let group = group_id();
+        let phones = [ALICE_NUMBER, BOB, &group];
+        for blocked in [true, false] {
+            for thread in &threads {
+                store.set_blocked(thread, blocked).await.unwrap();
+            }
+            reload_directory(&store, OWN, OWN_NUMBER, &tx).await;
+            let events = drain(&mut rx);
+            let Some(SignalEvent::BlockList(report)) = events.first() else {
+                panic!("the block list comes first: {events:?}");
+            };
+            // By the same ids as their conversations.
+            let listed = report.people.iter().chain(&report.groups).flatten();
+            let mut ids: Vec<&str> = listed.flat_map(|c| &c.ids).map(String::as_str).collect();
+            ids.sort();
+            let mut expected = if blocked { phones.to_vec() } else { vec![] };
+            expected.sort();
+            assert_eq!(ids, expected);
+            deliver(&mut app, events);
+            for id in phones {
+                assert_eq!(app.is_blocked(id), blocked, "{id}");
+            }
+            assert!(app.is_blocked(ERIN_NUMBER), "ours stays");
+            assert_eq!(
+                app.db.load_blocked().unwrap().len(),
+                1,
+                "only ours is stored"
+            );
+        }
+        assert!(store.blocked().await.unwrap().is_empty(), "never written");
+    }
+
+    /// A store that can't be read says nothing, which ends no block.
+    #[tokio::test]
+    async fn an_unreadable_block_list_is_not_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = profile_store(dir.path()).await;
+        let path = dir.path().to_path_buf();
+        let files = std::fs::read_dir(&path).unwrap().flatten();
+        let file = files.map(|f| f.path()).find(|p| {
+            rusqlite::Connection::open(p)
+                .is_ok_and(|c| c.execute_batch("DROP TABLE blocked_contacts").is_ok())
+        });
+        assert!(file.is_some(), "found presage's store");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        reload_directory(&store, OWN, OWN_NUMBER, &tx).await;
+        let events = drain(&mut rx);
+        assert!(!events.is_empty(), "the rest of the directory");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, SignalEvent::BlockList(_)))
+        );
     }
 
     /// Storage-service names fall back nickname → system name → profile

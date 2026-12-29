@@ -10,6 +10,8 @@ DIR is how the test talks to it:
                  {"group": {...}}          a member changed the group "id" on
                                            the server; the other keys replace
                                            those of its state (account.py)
+                 {"contact": {...}}        the phone changed the contact "uuid";
+                                           the other keys as for a group
                  {"rules": [...]}          replace the scripted behaviour
                  {"exit_on_start": {...}}  fail the account check like this at
                                            every start, or at the next N with
@@ -20,6 +22,8 @@ DIR is how the test talks to it:
 A rule is {"method": M} plus any of:
   when    only for requests whose params contain this text
   delay   seconds before the request runs
+  hold    seconds between running it and answering, so that the answer is
+          older than what happens in between; the log says "held"
   fail    how it fails: "internal" and "captcha" work for every method,
           "network" for those that need the server, "untrusted" and
           "rate-limit" for those that send to people (see account.py)
@@ -39,7 +43,7 @@ import threading
 import time
 import traceback
 
-from account import Account
+from account import Account, new_contact
 from commands import COMMANDS, METHOD_NOT_FOUND, RpcError
 
 # A request that needs the server takes longer than a local read. This is what
@@ -123,6 +127,9 @@ class Fake:
             self.record("crash", method=method, traceback=traceback.format_exc())
             return
         reply["id"] = request["id"]
+        if "hold" in rule:
+            self.record("held", id=request["id"], method=method)
+            time.sleep(rule["hold"])
         self.write(reply)
         self.record("reply", method=method, reply=reply, ignored=ignored, scripted=scripted)
 
@@ -158,6 +165,10 @@ class Fake:
                 self.stored.update({k: v for k, v in order.items() if k in ("rules", "exit_on_start")})
                 if "group" in order:
                     self.stored["account"]["groups"][order["group"]["id"]].update(order["group"])
+                if "contact" in order:
+                    contact = dict(order["contact"])
+                    contacts = self.stored["account"]["contacts"]
+                    contacts.setdefault(contact.pop("uuid"), new_contact()).update(contact)
             self.save()
         for order in orders:
             if "frame" in order:

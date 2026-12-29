@@ -46,7 +46,9 @@ pub enum Undo {
     },
     Block {
         conv_id: String,
+        is_group: bool,
         blocked: bool,
+        /// Whether it was on siggy's own list before (#895).
         previous: bool,
     },
     /// A message request.

@@ -34,6 +34,12 @@ _RESULT_TYPES = {
 }
 
 
+def new_contact(named=False):
+    """What RecipientStore keeps about a contact. The user has given `named`
+    ones a name; a stranger has none, even once they are blocked."""
+    return {"blocked": False, "expiration": 0, "named": named, "sharing": named}
+
+
 def new_state(me, contacts, groups, strangers=(), unsynced=()):
     """Initial state. `unsynced` people become contacts at the next sync request."""
 
@@ -51,7 +57,7 @@ def new_state(me, contacts, groups, strangers=(), unsynced=()):
         "version": "0.14.10",
         "me": me.uuid,
         "people": {p.uuid: person(p) for p in everyone},
-        "contacts": {p.uuid: {"blocked": False, "expiration": 0} for p in contacts},
+        "contacts": {p.uuid: new_contact(named=True) for p in contacts},
         "unsynced": [p.uuid for p in unsynced],
         "groups": {
             g.id: {
@@ -244,7 +250,7 @@ class Account:
         # RecipientStore.getRecipients: only contacts unless told otherwise, and
         # our own account need not be one.
         people, contacts = self.state["people"], self.state["contacts"]
-        listed = people if p["all-recipients"] else contacts
+        listed = people if p["all-recipients"] else [uuid for uuid in contacts if self._is_contact(uuid)]
         if p["recipient"]:
             wanted = {self.resolve(recipient)["uuid"] for recipient in p["recipient"]}
             listed = [uuid for uuid in listed if uuid in wanted]
@@ -257,6 +263,11 @@ class Account:
             )
             for uuid in listed
         ]
+
+    def _is_contact(self, uuid):
+        """RecipientStore.SQL_IS_CONTACT, as far as the fake has the fields."""
+        contact = self.state["contacts"][uuid]
+        return contact["named"] or contact["sharing"] or contact["blocked"] or contact["expiration"] > 0
 
     def _listGroups(self, p):
         wanted = p["group-id"] or self.state["groups"]
@@ -289,14 +300,14 @@ class Account:
         # The phone answers with its contact list; signal-cli stores it, then
         # announces it (IncomingMessageHandler, JsonSyncMessage).
         for uuid in self.state["unsynced"]:
-            self.state["contacts"][uuid] = {"blocked": False, "expiration": 0}
+            self.state["contacts"][uuid] = new_contact(named=True)
         self.state["unsynced"] = []
         self.notify(records.contacts_sync(self.next_timestamp()))
         return {}
 
     def _updateContact(self, p):
         for uuid in self._registered([p["recipient"]]):
-            stored = self.state["contacts"].setdefault(uuid, {"blocked": False, "expiration": 0})
+            stored = self.state["contacts"].setdefault(uuid, new_contact())
             if p["expiration"] is not None:
                 stored["expiration"] = p["expiration"]
         return {}
@@ -315,8 +326,9 @@ class Account:
 
     def _block(self, p, blocked=True):
         for uuid in self._registered(p["recipient"]):
-            stored = self.state["contacts"].setdefault(uuid, {"blocked": False, "expiration": 0})
-            stored["blocked"] = blocked
+            # ContactHelper.setContactBlocked ends profile sharing with a
+            # block. Unblocking also accepts (SyncHelper), which starts it.
+            self.state["contacts"].setdefault(uuid, new_contact()).update(blocked=blocked, sharing=not blocked)
         for group_id in p["group-id"] or []:
             self._group(group_id, must_be_member=False)["blocked"] = blocked
         return {}

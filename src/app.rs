@@ -3024,7 +3024,7 @@ impl App {
             .conversations
             .get(conv_id)
             .is_some_and(|c| c.accepted);
-        if !(self.send_read_receipts && accepted && !self.blocked.conversations.contains(conv_id)) {
+        if !(self.send_read_receipts && accepted && !self.is_blocked(conv_id)) {
             return;
         }
         // Collect timestamps grouped by sender phone number
@@ -3082,9 +3082,7 @@ impl App {
             return Vec::new();
         }
         let mut receipts = std::mem::take(&mut self.pending.read_receipts);
-        receipts.retain(|(recipient, _)| {
-            self.send_read_receipts && !self.blocked.conversations.contains(recipient)
-        });
+        receipts.retain(|(recipient, _)| self.send_read_receipts && !self.is_blocked(recipient));
         receipts
     }
 
@@ -3488,6 +3486,11 @@ impl App {
         self.muted_conversations
             .get(conv_id)
             .filter(|s| s.is_active(now))
+    }
+
+    /// Whether a chat is blocked, by siggy or by the engine (#895).
+    pub fn is_blocked(&self, conv_id: &str) -> bool {
+        self.blocked.is_blocked(self.store.is_account(conv_id))
     }
 
     /// Check whether a conversation is currently muted at the given instant.
@@ -4096,7 +4099,7 @@ impl App {
             && self
                 .active_conversation
                 .as_ref()
-                .is_some_and(|id| !self.blocked.conversations.contains(id))
+                .is_some_and(|id| !self.is_blocked(id))
         {
             self.typing.sent = true;
             return self.build_typing_request(false);

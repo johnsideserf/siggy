@@ -113,6 +113,39 @@ pub const OWN_PROFILE: &str = "own profile";
 /// a new one.
 pub const OLDER_GROUPS: &str = "listGroups before a change";
 
+/// What a contact or group list says about who is blocked (#895), including
+/// the strangers that [`parse_rpc_result`] leaves out of the contacts.
+///
+/// signal-cli lists everyone it blocks, except hidden and unregistered people
+/// (RecipientStore.getRecipients). So a missing one is not an unblocked one.
+pub fn parse_block_report(
+    method: &str,
+    result: &serde_json::Value,
+    asked_at: Option<std::time::Instant>,
+) -> Option<BlockReport> {
+    let id_keys: &[&str] = match method {
+        "listContacts" => &["number", "uuid"],
+        "listGroups" => &["id"],
+        _ => return None,
+    };
+    let entries = result.as_array()?.iter().filter_map(|obj| {
+        let ids = id_keys.iter().filter_map(|key| first_str(obj, &[key]));
+        let ids: Vec<String> = ids.map(str::to_string).collect();
+        let blocked = obj.get("isBlocked").and_then(|v| v.as_bool());
+        (!ids.is_empty()).then_some(ListedChat { ids, blocked })
+    });
+    let entries = Some(entries.collect());
+    let (people, groups) = match method {
+        "listGroups" => (None, entries),
+        _ => (entries, None),
+    };
+    Some(BlockReport {
+        people,
+        groups,
+        asked_at,
+    })
+}
+
 pub fn parse_rpc_result(
     method: &str,
     result: &serde_json::Value,

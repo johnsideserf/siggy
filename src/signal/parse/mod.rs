@@ -28,7 +28,7 @@ pub(super) mod poll;
 pub(super) mod rpc;
 
 pub use envelope::parse_signal_event;
-pub use rpc::{OLDER_GROUPS, OWN_PROFILE, parse_rpc_result, send_failure};
+pub use rpc::{OLDER_GROUPS, OWN_PROFILE, parse_block_report, parse_rpc_result, send_failure};
 
 #[cfg(test)]
 mod tests {
