@@ -773,7 +773,12 @@ pub(super) fn parse_edit_message(
         .get("targetSentTimestamp")
         .and_then(|v| v.as_i64())?;
     let data = edit_msg.get("dataMessage")?;
-    let new_body = data.get("message").and_then(|v| v.as_str())?.to_string();
+    // Null when the edit takes a caption away (#880).
+    let new_body = data
+        .get("message")?
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
     let new_timestamp = data.get("timestamp").and_then(|v| v.as_i64()).unwrap_or(0);
 
     // The handler lets an edit touch only its sender's own rows (#866),

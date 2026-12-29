@@ -193,6 +193,21 @@ def reactions_go_with_their_message(t):
     assert "👍" not in t.pane() and "🎉" not in t.pane()
 
 
+def caption_changes(t):
+    """A caption added to a file later, and one taken away (#880)."""
+    t.start()
+    t.open_chat(ALICE)
+    bare, captioned = t.timestamp(), t.timestamp()
+    part = attachment("fictional-id.txt", "text/plain", "shopping.txt", 10)
+    t.receive(message(ALICE, bare, **part), message(ALICE, captioned, "wrong list", **part))
+    t.sees("wrong list")
+    t.receive(edit(ALICE, t.timestamp(), bare, "for tonight"), edit(ALICE, t.timestamp(), captioned, None))
+    t.sees_line("(edited)", "for tonight")
+    t.no_longer_sees("wrong list")
+    texts = "SELECT body, is_edited FROM messages WHERE NOT is_attachment ORDER BY timestamp_ms"
+    t.stored([("for tonight", 1), ("", 1)], texts)
+
+
 def pin_runs_out(t):
     """A pin with an end goes without a word from anyone (#932)."""
     pins = "SELECT body, pinned FROM messages WHERE NOT is_system ORDER BY timestamp_ms"

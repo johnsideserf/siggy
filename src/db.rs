@@ -446,6 +446,14 @@ pub enum RowAuthor {
     Ids(Vec<String>),
 }
 
+/// See [`Database::edited_row`].
+pub struct EditedRow {
+    pub body: String,
+    pub is_attachment: bool,
+    /// Whether its message has an attachment row, this one or another.
+    pub has_attachment: bool,
+}
+
 /// What happens to a message's pin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PinChange {
@@ -1049,18 +1057,20 @@ impl Database {
         {
             for (target_ts, target_author, emoji, sender) in reactions {
                 let idx = ts_to_idx.get(&target_ts).and_then(|idxs| {
+                    // The message's last row, as for a new reaction.
                     idxs.iter()
+                        .rev()
                         // The author's wire id first (#854); the display
                         // name covers rows without one.
                         .find(|&&i| messages[i].sender_id == target_author)
                         .or_else(|| {
-                            idxs.iter().find(|&&i| {
+                            idxs.iter().rev().find(|&&i| {
                                 let m = &messages[i];
                                 (m.sender_id.is_empty() && m.sender == target_author)
                                     || m.is_outgoing()
                             })
                         })
-                        .or_else(|| idxs.first())
+                        .or_else(|| idxs.last())
                         .copied()
                 });
                 // Older versions left those of a deleted message (#942).
@@ -1829,6 +1839,52 @@ impl Database {
                 |row| row.get(0),
             )
             .optional()?;
+        Ok(row)
+    }
+
+    /// The row an edit is about to change, from [`Self::revised_row`].
+    pub fn edited_row(&self, message_rowid: i64) -> Result<EditedRow> {
+        Ok(self.conn.query_row(
+            "SELECT m.body, m.is_attachment, EXISTS (
+                SELECT 1 FROM messages a
+                WHERE a.conversation_id = m.conversation_id AND a.timestamp_ms = m.timestamp_ms
+                  AND a.sender_id = m.sender_id AND a.is_attachment = 1)
+             FROM messages m WHERE m.rowid = ?1",
+            params![message_rowid],
+            |row| {
+                Ok(EditedRow {
+                    body: row.get(0)?,
+                    is_attachment: row.get(1)?,
+                    has_attachment: row.get(2)?,
+                })
+            },
+        )?)
+    }
+
+    /// Give the message with the attachment row `message_rowid` a text row,
+    /// still empty, and return it (#880). It is part of a message that is
+    /// there already: if the chat was read to its end, it still is.
+    pub fn insert_caption_row(&self, conv_id: &str, message_rowid: i64) -> Result<i64> {
+        let end = self.last_message_rowid(conv_id)?;
+        self.conn.execute(
+            "INSERT INTO messages (conversation_id, sender, timestamp, body, is_system, status,
+                 timestamp_ms, sender_id, expires_in_seconds, expiration_start_ms, pinned,
+                 pinned_until_ms, is_attachment, entry_seq)
+             SELECT conversation_id, sender, timestamp, '', 0, status,
+                 timestamp_ms, sender_id, expires_in_seconds, expiration_start_ms, pinned,
+                 pinned_until_ms, 0,
+                 (SELECT MAX(entry_seq) + 1 FROM messages a
+                  WHERE a.conversation_id = m.conversation_id AND a.timestamp_ms = m.timestamp_ms
+                    AND a.sender_id = m.sender_id)
+             FROM messages m WHERE rowid = ?1",
+            params![message_rowid],
+        )?;
+        let row = self.conn.last_insert_rowid();
+        self.conn.execute(
+            "UPDATE read_markers SET last_read_rowid = ?1
+             WHERE conversation_id = ?2 AND last_read_rowid >= ?3",
+            params![row, conv_id, end],
+        )?;
         Ok(row)
     }
 
