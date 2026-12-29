@@ -174,6 +174,24 @@ def answer_to_a_clock_ahead(t):
     t.no_longer_sees("○")
 
 
+def reactions_go_with_their_message(t):
+    """A deleted message has no reactions, also after a restart (#942)."""
+    t.start()
+    t.open_chat(ALICE)
+    sent = t.timestamp()
+    t.receive(message(ALICE, sent, "oops"), message(ALICE, t.timestamp(), **reaction("👍", ALICE, sent)))
+    t.sees_line("👍", "1")
+    t.receive(message(ALICE, t.timestamp(), **remote_delete(sent)))
+    t.sees_line("<Alice>", "[deleted]")
+    t.receive(message(ALICE, t.timestamp(), **reaction("🎉", ALICE, sent)))
+    t.catch_up(ALICE)
+    t.stored([], "SELECT emoji FROM reactions")
+    t.restart()
+    t.open_chat(ALICE)
+    t.sees_line("<Alice>", "[deleted]")
+    assert "👍" not in t.pane() and "🎉" not in t.pane()
+
+
 def edit_own_message(t):
     """Editing a sent message replaces it here and for the recipient."""
     t.start()

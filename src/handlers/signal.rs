@@ -1403,6 +1403,9 @@ fn handle_reaction(
             if matches { Some(idx) } else { None }
         });
         if let Some(msg) = found.map(|idx| &mut conv.messages[idx]) {
+            if msg.is_deleted {
+                return;
+            }
             // One reaction per person, whatever they are called.
             if is_remove {
                 msg.reactions.retain(|r| !sender_ids.contains(&r.sender_id));
