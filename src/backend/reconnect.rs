@@ -176,7 +176,7 @@ impl Supervisor {
 fn mark_connected(app: &mut App) {
     let notice = std::mem::take(&mut app.status_message);
     app.set_connected();
-    if !notice.is_empty() {
+    if !notice.is_empty() && notice != SLOW_SYNC_HINT {
         app.status_message = notice;
     }
 }

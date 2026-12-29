@@ -472,9 +472,16 @@ pub(crate) fn sanitize_attachment_name(
 ) -> String {
     // Generate a filename if signal-cli didn't provide one
     let mut effective_name = filename.map(str::to_string).unwrap_or_else(|| {
-        let ext = mime_to_ext(content_type);
+        // signal-cli's ids can end in an extension already, as `vn1.m4a` does.
+        let is_ext = |ext: &str| {
+            (1..=5).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        };
+        let (stem, ext) = match id.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() && is_ext(ext) => (stem, ext),
+            _ => (id, mime_to_ext(content_type)),
+        };
         // Use last 8 chars of attachment ID for uniqueness
-        format!("{}.{ext}", short_id(id))
+        format!("{}.{ext}", short_id(stem))
     });
 
     // Strip doubled extension (e.g. "photo.jpg.jpg" → "photo.jpg")
@@ -918,6 +925,10 @@ mod tests {
         // match the existing helper, never the helper to match the test.
         let name = sanitize_attachment_name(None, "someattachmentid", "image/jpeg");
         assert_eq!(name, "chmentid.jpg");
+        let name = sanitize_attachment_name(None, "someattachmentid.m4a", "audio/aac");
+        assert_eq!(name, "chmentid.m4a");
+        let name = sanitize_attachment_name(None, "some.attachment-id", "audio/aac");
+        assert_eq!(name, "hment-id.aac");
     }
 
     #[test]

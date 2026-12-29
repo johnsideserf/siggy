@@ -198,7 +198,7 @@ class Fake:
         self.record("start", arguments=arguments)
         if arguments == ["-a", me["number"], "jsonRpc", "--receive-mode", "manual"]:
             self.receives = False
-        elif arguments != ["-a", me["number"], "jsonRpc"]:
+        elif arguments not in (["-a", me["number"], "jsonRpc"], ["-a", me["number"], "jsonRpc", "--ignore-stories"]):
             self.exit(1, f"unexpected arguments: {arguments}")
         if self.receives:
             self.deliver(self.stored.pop("undelivered", []))

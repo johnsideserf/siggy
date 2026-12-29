@@ -100,6 +100,20 @@ pub(crate) fn refuse_unknown_sender(app: &mut App, action: &str) -> bool {
     false
 }
 
+/// Refuse `action` on a message of ours that nobody else has: they would know
+/// it by the timestamp it gets when it is sent (#933). `opening` a menu for
+/// it, or acting on it. True when refused.
+pub(crate) fn refuse_unsent(app: &mut App, action: &str, opening: bool) -> bool {
+    let why = match app.selected_message().and_then(|m| m.status) {
+        // It may be sent by the time something is picked.
+        Some(MessageStatus::Sending) if !opening => "is still being sent",
+        Some(MessageStatus::Failed) => "was never sent",
+        _ => return false,
+    };
+    app.status_message = format!("can't {action}: this message {why}");
+    true
+}
+
 /// Start a quoted reply to the focused message and enter the composer.
 pub(crate) fn execute_reply(app: &mut App) -> Option<SendRequest> {
     if refuse_unknown_sender(app, "reply") {
@@ -219,7 +233,7 @@ pub(crate) fn execute_edit(app: &mut App) -> Option<SendRequest> {
 
 /// Open the reaction picker for the focused message.
 pub(crate) fn execute_react(app: &mut App) -> Option<SendRequest> {
-    if refuse_unknown_sender(app, "react") {
+    if refuse_unknown_sender(app, "react") || refuse_unsent(app, "react", true) {
         return None;
     }
     if app.selected_message().is_some_and(|m| !m.is_system) {
@@ -314,7 +328,7 @@ pub(crate) fn execute_open_action_menu(app: &mut App) -> Option<SendRequest> {
 /// this runs the local update immediately. For pinning, it opens the duration
 /// picker overlay and defers the actual pin until the user selects a duration.
 pub(crate) fn execute_pin_toggle(app: &mut App) -> Option<SendRequest> {
-    if refuse_unknown_sender(app, "pin") {
+    if refuse_unknown_sender(app, "pin") || refuse_unsent(app, "pin", true) {
         return None;
     }
     let msg = app.selected_message()?;
@@ -332,6 +346,9 @@ pub(crate) fn execute_pin_toggle(app: &mut App) -> Option<SendRequest> {
 
 /// Pin the selected message for `duration`, or unpin it (`None`).
 fn pin_selected(app: &mut App, duration: Option<i64>) -> Option<SendRequest> {
+    if refuse_unsent(app, "pin", false) {
+        return None;
+    }
     let target_timestamp = app.selected_message()?.timestamp_ms;
     let target_author = focused_author(app)?;
     let recipient = app.active_conversation.clone()?;
@@ -2351,7 +2368,9 @@ fn delete_selected(app: &mut App, for_everyone: bool) -> Option<SendRequest> {
     let msg = app.selected_message()?;
     let target_timestamp = msg.timestamp_ms;
     let author = RowAuthor::of_row(msg);
-    if !for_everyone || !msg.is_outgoing() {
+    // Nobody else has one that was never sent.
+    let never_sent = msg.status == Some(MessageStatus::Failed);
+    if !for_everyone || !msg.is_outgoing() || never_sent {
         delete_message_locally(app, &conv_id, target_timestamp, &author);
         return None;
     }

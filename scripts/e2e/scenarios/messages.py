@@ -23,6 +23,8 @@ from records import (
     remote_delete,
     shared_contact,
     sticker,
+    story,
+    story_context,
 )
 
 SENT, DELIVERED, READ = 3, 4, 5  # siggy's MessageStatus
@@ -150,10 +152,10 @@ def messages_siggy_can_only_name(t):
     t.account(strangers=[STRANGER])
     t.start()
     t.receive(message(STRANGER, t.timestamp(), isProfileKeyUpdate=True))
-    t.receive(message(ALICE, t.timestamp(), **shared_contact("Ada", "+120****0177")))
+    t.receive(message(ALICE, t.timestamp(), **shared_contact("Ada", "+12025550177")))
     t.receive(message(ALICE, t.timestamp(), **payment("for lunch")))
-    t.receive(phone_sent(ALICE, t.timestamp(), **shared_contact("Bea", "+120****0178")))
-    bodies = ["[Contact: Ada, +120****0177]", "[Payment: for lunch]", "[Contact: Bea, +120****0178]"]
+    t.receive(phone_sent(ALICE, t.timestamp(), **shared_contact("Bea", "+12025550178")))
+    bodies = ["[Contact: Ada, +12025550177]", "[Payment: for lunch]", "[Contact: Bea, +12025550178]"]
     t.stored([(body,) for body in bodies], "SELECT body FROM messages ORDER BY timestamp_ms")
     t.stored([(ALICE.number,)], "SELECT id FROM conversations WHERE NOT is_group")
     t.open_chat(ALICE)
@@ -570,6 +572,31 @@ def _save_png(path, side=16):
         file.write(chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0)))
         file.write(chunk(b"IDAT", zlib.compress(pixels)))
         file.write(chunk(b"IEND", b""))
+
+
+def stories_and_long_texts(t):
+    """What siggy doesn't show stays quiet, and no text shows twice (#933)."""
+    t.start()
+    t.open_chat(ALICE)
+    t.receive(story(ALICE, t.timestamp()))
+    t.receive(message(ALICE, t.timestamp(), "nice one", **story_context(ME, t.timestamp())))
+    t.sees("Story", "nice one")
+    assert "unhandled" not in t.pane()
+    whole = attachment("fictional-long.txt", "text/x-signal-plain", None, 3000)
+    t.receive(message(ALICE, t.timestamp(), "a very long text", **whole))
+    voice = attachment("fictional-vn1.m4a", "audio/aac", None, 3000)
+    t.receive(message(ALICE, t.timestamp(), None, **voice))
+    t.sees("a very long text", "vn1.m4a")
+    assert "[attachment" not in t.pane() and "m4a.aac" not in t.pane()
+
+
+def quiet_start(t):
+    """siggy redraws less while it starts, but shows the last answer without
+    waiting for another event (#933)."""
+    t.rules({"method": "listContacts", "delay": 0.06})
+    t.start(wait=False)
+    t.eventually(lambda: "Loading" in t.pane(), "the start")
+    t.eventually(lambda: "Loading" not in t.pane(), "the end of it", timeout=4)
 
 
 def sticker_of_a_new_pack(t):

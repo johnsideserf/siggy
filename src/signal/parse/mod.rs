@@ -709,8 +709,8 @@ mod tests {
     #[case::contact(json!({"contacts": [{
         "name": {"nickname": null, "given": "Ada", "family": "Lovelace", "prefix": null,
                  "suffix": null, "middle": null},
-        "phone": [{"value": "+155****1111", "type": "MOBILE", "label": null}],
-        "organization": null}]}), Some("[Contact: Ada Lovelace, +155****1111]"))]
+        "phone": [{"value": "+15550001111", "type": "MOBILE", "label": null}],
+        "organization": null}]}), Some("[Contact: Ada Lovelace, +15550001111]"))]
     #[case::company(json!({"contacts": [{"name": {"given": null}, "organization": "Harbour Ltd"}]}),
         Some("[Contact: Harbour Ltd]"))]
     #[case::two_contacts(json!({"contacts": [{"name": {"given": "Ada"}}, {"name": {}}]}),
@@ -731,10 +731,10 @@ mod tests {
             .unwrap()
             .extend(content.as_object().unwrap().clone());
         let mut sent = data.clone();
-        sent["destinationNumber"] = json!("+155****4567");
+        sent["destinationNumber"] = json!("+15551234567");
         for envelope in [
-            json!({"sourceNumber": "+155****4567", "dataMessage": data}),
-            json!({"sourceNumber": "+155****0000", "syncMessage": {"sentMessage": sent}}),
+            json!({"sourceNumber": "+15551234567", "dataMessage": data}),
+            json!({"sourceNumber": "+15550000000", "syncMessage": {"sentMessage": sent}}),
         ] {
             let is_sync = envelope.get("syncMessage").is_some();
             let resp = make_resp(json!({ "envelope": envelope }));
@@ -766,7 +766,7 @@ mod tests {
         Some(CallStep::Declined))]
     #[case::ice(json!({"iceUpdateMessages": [{"id": 7, "opaque": ""}]}), None)]
     fn parse_call_message(#[case] call: serde_json::Value, #[case] expected: Option<CallStep>) {
-        let envelope = json!({"sourceNumber": "+155****4567", "sourceName": "Alice",
+        let envelope = json!({"sourceNumber": "+15551234567", "sourceName": "Alice",
             "timestamp": 1700000000000_i64, "callMessage": call});
         let resp = make_resp(json!({ "envelope": envelope }));
         match parse_signal_event(&resp, std::path::Path::new("/tmp")) {
@@ -776,7 +776,7 @@ mod tests {
                 step,
                 timestamp_ms,
             }) => {
-                assert_eq!((conv_id.as_str(), call_id.as_str()), ("+155****4567", "7"));
+                assert_eq!((conv_id.as_str(), call_id.as_str()), ("+15551234567", "7"));
                 assert_eq!((Some(step), timestamp_ms), (expected, 1700000000000));
             }
             other => assert!(other.is_none() && expected.is_none(), "{other:?}"),

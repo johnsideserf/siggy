@@ -1049,9 +1049,9 @@ mod tests {
     #[tokio::test]
     async fn unanswered_read_receipts_go_back_to_the_queue() {
         let mut app = test_app();
-        let (mut client, mut wire) = SignalClient::for_test("+100****0000");
+        let (mut client, mut wire) = SignalClient::for_test("+10000000000");
         let receipt = |ts| SendRequest::ReadReceipt {
-            recipient: "+155****1111".into(),
+            recipient: "+15550001111".into(),
             timestamps: vec![ts],
         };
         let mut ids = Vec::new();
@@ -1267,7 +1267,7 @@ mod tests {
     #[tokio::test]
     async fn synced_contacts_are_listed_at_once() {
         let mut app = test_app();
-        let (mut client, mut wire) = SignalClient::for_test("+100****0000");
+        let (mut client, mut wire) = SignalClient::for_test("+10000000000");
         let mut backend = SignalCliBackend::new(&mut client);
         let t0 = Instant::now();
         backend.list_contacts_at(t0).await;

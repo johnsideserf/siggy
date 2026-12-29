@@ -42,6 +42,8 @@ pub(super) fn parse_data_message(
                             | "serverReceivedTimestamp"
                             | "serverDeliveredTimestamp"
                             | "relay"
+                            // siggy doesn't show stories.
+                            | "storyMessage"
                     )
                 })
                 .collect();
@@ -415,6 +417,11 @@ fn parse_common_message_fields(
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
+                // The whole of a long text, which `message` has already.
+                .filter(|a| {
+                    let kind = a.get("contentType").and_then(|v| v.as_str());
+                    kind != Some("text/x-signal-plain") || body.is_none()
+                })
                 .filter_map(|a| parse_attachment(a, download_dir))
                 .collect()
         })
@@ -452,6 +459,13 @@ fn parse_common_message_fields(
             .replace('\u{FFFC}', "")
             .to_string();
         Some((q_ts, q_author, q_body))
+    });
+    // A reply to a story, which siggy doesn't have, looks like any other reply.
+    let quote = quote.or_else(|| {
+        let story = data.get("storyContext")?;
+        let author = first_str(story, &["authorNumber", "authorUuid"])?;
+        let sent = story.get("sentTimestamp").and_then(|v| v.as_i64())?;
+        Some((sent, author.to_string(), "Story".to_string()))
     });
 
     let expires_in_seconds = data

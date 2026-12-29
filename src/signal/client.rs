@@ -59,7 +59,8 @@ pub struct SignalClient {
 #[cfg_attr(feature = "native-backend", allow(dead_code))]
 impl SignalClient {
     pub async fn spawn(config: &Config) -> Result<Self> {
-        Self::spawn_with(config, &[]).await
+        // siggy doesn't show stories, so signal-cli needn't fetch them (#933).
+        Self::spawn_with(config, &["--ignore-stories"]).await
     }
 
     /// Start signal-cli without fetching messages, which would then be gone
@@ -1636,7 +1637,7 @@ mod wire_tests {
     /// `trust` and `sendReceipt` take one person, so not a list (#920).
     #[test]
     fn trust_wire_shape() {
-        let params = build_trust_params("+155****0000", "u-1", "12345");
+        let params = build_trust_params("+15550000000", "u-1", "12345");
         assert_eq!(params["recipient"], json!("u-1"));
         assert_eq!(params["verifiedSafetyNumber"], json!("12345"));
     }
