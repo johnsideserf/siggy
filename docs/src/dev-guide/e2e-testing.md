@@ -76,6 +76,9 @@ def edit_received(t):
   its next starts fail before it answers anything.
 - `t.group_changes(group, by=ALICE, expiration=3600)` changes a group on the
   server as one of its members and sends the update signal-cli would.
+- `t.run("--send", ALICE.number, "hi")` runs siggy without its TUI until it
+  ends, and returns its exit code and output. `t.config_file(...)` writes a
+  file next to `config.toml`, like `triggers.toml`.
 - `CAROL` has no phone number, only a uuid, like many real contacts. Cover her
   as well as `ALICE`.
 - Use only the people in `records.py`, or other numbers from the fictional

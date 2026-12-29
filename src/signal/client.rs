@@ -32,6 +32,10 @@ const PENDING_REQUEST_TTL: Duration = Duration::from_secs(60);
 /// the process, unless a child of signal-cli keeps stderr open.
 const STDERR_GRACE: Duration = Duration::from_millis(500);
 
+/// Longest wait for signal-cli to exit after its stdout has ended.
+#[cfg_attr(feature = "native-backend", allow(dead_code))]
+const EXIT_GRACE: Duration = Duration::from_secs(2);
+
 // Compiled but unused under the native feature: see the impl note below.
 #[cfg_attr(feature = "native-backend", allow(dead_code))]
 pub struct SignalClient {
@@ -55,11 +59,21 @@ pub struct SignalClient {
 #[cfg_attr(feature = "native-backend", allow(dead_code))]
 impl SignalClient {
     pub async fn spawn(config: &Config) -> Result<Self> {
+        Self::spawn_with(config, &[]).await
+    }
+
+    /// Start signal-cli without fetching messages, which would then be gone
+    /// for everyone else: Signal delivers each one once (#930).
+    pub async fn spawn_send_only(config: &Config) -> Result<Self> {
+        Self::spawn_with(config, &["--receive-mode", "manual"]).await
+    }
+
+    async fn spawn_with(config: &Config, options: &[&str]) -> Result<Self> {
         let mut cmd = Command::new(&config.signal_cli_path);
         if !config.account.is_empty() {
             cmd.arg("-a").arg(&config.account);
         }
-        cmd.arg("jsonRpc");
+        cmd.arg("jsonRpc").args(options);
         cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -730,6 +744,19 @@ impl SignalClient {
             Ok(Some(status)) => Some(status.code()),
             _ => None,
         }
+    }
+
+    /// The exit status, once signal-cli has ended by itself.
+    pub async fn exit_status(&mut self) -> Option<std::process::ExitStatus> {
+        if !self.ended.load(Ordering::SeqCst) {
+            return None;
+        }
+        let exited = async {
+            // The reader ends the channel once stderr has been read.
+            while self.event_rx.recv().await.is_some() {}
+            self.child.wait().await
+        };
+        tokio::time::timeout(EXIT_GRACE, exited).await.ok()?.ok()
     }
 
     /// Wait up to `timeout` for signal-cli to either stay alive (ready) or exit early

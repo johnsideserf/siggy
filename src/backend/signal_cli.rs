@@ -129,7 +129,7 @@ fn is_exit_reason(line: &str) -> bool {
 /// User-facing reason for a signal-cli disconnect: the last stderr line that
 /// gives one, else its exit status, else a generic message. Without control
 /// characters, and with phone numbers masked: signal-cli names the account.
-fn disconnect_message(stderr: &str, exit_info: Option<Option<i32>>) -> String {
+pub(super) fn disconnect_message(stderr: &str, exit_info: Option<Option<i32>>) -> String {
     let reason = stderr
         .lines()
         .rev()

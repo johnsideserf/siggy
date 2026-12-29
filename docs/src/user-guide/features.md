@@ -788,6 +788,15 @@ siggy --receive | while IFS= read -r line; do
 done
 ```
 
+`--receive` and `--watch` don't store messages. Signal delivers each message to
+siggy once, so what they handle doesn't show up in the TUI later. It is still on
+your phone. A native build keeps these messages for the TUI, once you have used
+it. `--send` leaves incoming messages alone: they arrive the next time you open
+siggy.
+
+If signal-cli stops with an error, all three exit with code 1 and print the
+reason to stderr.
+
 To reply automatically, use [message triggers](#message-triggers) with
 `siggy --watch` rather than calling `siggy --send` from a `--receive` loop:
 the `--send` would need the account that `--receive` is already using, so it
@@ -854,7 +863,8 @@ A received poll counts as a message with the text `📊 <question>`, so an
 
 In the TUI, `/triggers` reloads the file and reports the rule count;
 warnings go to the debug log. In `--watch` mode, each firing logs a
-tab-separated line to stdout.
+tab-separated line to stdout: a command when it starts, a reply once it is
+sent. A failed reply is reported on stderr.
 
 #### Scheduled messages
 
@@ -875,7 +885,8 @@ keeps siggy dependency-free and reuses the scheduler you already trust.
 `siggy.exe --send +15551234567 "standup in 5"`.
 
 `--send` exits 0 only once the message is confirmed sent, so a wrapping script
-can detect and retry failures. The account must already be linked (check with
+can detect and retry failures. The recipient is a phone number, a username
+(`@name.123`) or any id that `--list` prints. The account must already be linked (check with
 `siggy --check`). A scheduled `--send` also fails, with exit code 1, if the
 TUI or `--watch` is running on the same account at that moment, so retry
 later or schedule it for when siggy is closed.

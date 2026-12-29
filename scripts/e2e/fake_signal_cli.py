@@ -54,6 +54,7 @@ class Fake:
         with open(self._path("state.json"), encoding="utf-8") as file:
             self.stored = json.load(file)
         self.account = Account(self.stored["account"], self.write)
+        self.receives = True
         self.state_lock = threading.RLock()
         self.output_lock = threading.Lock()
 
@@ -160,9 +161,20 @@ class Fake:
             self.save()
         for order in orders:
             if "frame" in order:
-                self.write(order["frame"])
+                self.deliver([order["frame"]])
             if "exit" in order:
                 self.exit(**order["exit"])
+
+    def deliver(self, frames):
+        """The server hands out each message once. Without a receiver it keeps
+        them for the next one."""
+        if self.receives:
+            for frame in frames:
+                self.write(frame)
+        else:
+            with self.state_lock:
+                self.stored.setdefault("undelivered", []).extend(frames)
+                self.save()
 
     def watch_inbox(self):
         while True:
@@ -184,8 +196,13 @@ class Fake:
     def run(self, arguments):
         me = self.stored["account"]["people"][self.stored["account"]["me"]]
         self.record("start", arguments=arguments)
-        if arguments != ["-a", me["number"], "jsonRpc"]:
+        if arguments == ["-a", me["number"], "jsonRpc", "--receive-mode", "manual"]:
+            self.receives = False
+        elif arguments != ["-a", me["number"], "jsonRpc"]:
             self.exit(1, f"unexpected arguments: {arguments}")
+        if self.receives:
+            self.deliver(self.stored.pop("undelivered", []))
+            self.save()
         self.read_inbox()  # what the server queued while nobody was connected
         self.check_account()
         threading.Thread(target=self.watch_inbox, daemon=True).start()

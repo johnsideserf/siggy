@@ -12,6 +12,8 @@
 use anyhow::Result;
 
 #[cfg(feature = "signal-cli-backend")]
+use super::signal_cli::disconnect_message;
+#[cfg(feature = "signal-cli-backend")]
 use crate::config::Config;
 use crate::signal::types::{SendToken, SignalEvent};
 
@@ -32,9 +34,10 @@ pub trait Headless {
     /// whether this engine can tell.
     async fn request_contacts(&mut self) -> Result<bool>;
 
-    /// Stop the engine. Returns a user-facing reason when it stopped for a
-    /// recognised fatal cause (account lock held, not registered, relink
-    /// needed), so the caller can report it instead of exiting cleanly.
+    /// Stop the engine. Returns a user-facing reason when it had already
+    /// stopped with an error, or for a recognised fatal cause (account lock
+    /// held, not registered, relink needed), so the caller can report it
+    /// instead of exiting cleanly.
     async fn finish(&mut self) -> Option<String>;
 }
 
@@ -42,6 +45,13 @@ pub trait Headless {
 #[cfg(feature = "signal-cli-backend")]
 pub async fn start(config: &Config) -> Result<crate::signal::client::SignalClient> {
     crate::signal::client::SignalClient::spawn(config).await
+}
+
+/// Like [`start`], only to send. Nothing shows or stores a message that
+/// comes in meanwhile, so signal-cli leaves them on the server (#930).
+#[cfg(feature = "signal-cli-backend")]
+pub async fn start_send_only(config: &Config) -> Result<crate::signal::client::SignalClient> {
+    crate::signal::client::SignalClient::spawn_send_only(config).await
 }
 
 #[cfg(feature = "signal-cli-backend")]
@@ -68,13 +78,17 @@ impl Headless for crate::signal::client::SignalClient {
     }
 
     async fn finish(&mut self) -> Option<String> {
+        let failed = self.exit_status().await.filter(|status| !status.success());
         let _ = self.shutdown().await;
-        crate::cli_stderr_hint(&self.stderr_output()).map(str::to_string)
+        let stderr = self.stderr_output();
+        crate::cli_stderr_hint(&stderr)
+            .map(str::to_string)
+            .or_else(|| failed.map(|s| disconnect_message(&stderr, Some(s.code()))))
     }
 }
 
 #[cfg(feature = "native-backend")]
-pub use native_impl::start;
+pub use native_impl::{start, start_send_only};
 
 #[cfg(feature = "native-backend")]
 mod native_impl {
@@ -133,6 +147,12 @@ mod native_impl {
             blocked,
         )?;
         Ok(NativeHeadless::new(engine))
+    }
+
+    /// The native engine always receives, and [`start`] journals what comes
+    /// in for the TUI.
+    pub async fn start_send_only(config: &Config) -> Result<NativeHeadless> {
+        start(config).await
     }
 
     /// The TUI's blocked conversations (U16 PR C), so a oneshot drops the

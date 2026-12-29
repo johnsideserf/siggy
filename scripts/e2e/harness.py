@@ -144,7 +144,8 @@ class Session:
 
     # --- Running siggy ---
 
-    def start(self, wait=True):
+    def _command(self, *options):
+        """The command line of this session's siggy."""
         config_dir = self._mkdir("config", "siggy")
         signal_cli = os.path.join(self.root, "signal-cli")
         # -B: no __pycache__ in the repo.
@@ -171,7 +172,10 @@ class Session:
             "RUST_BACKTRACE": "1",
         }
         command = ["env", "-i", *(f"{key}={value}" for key, value in environment.items())]
-        command += [self.workspace.siggy, "--config", config]
+        return [*command, self.workspace.siggy, "--config", config, *options]
+
+    def start(self, wait=True):
+        command = self._command()
         self._replies_before = len(self.rpc("reply"))
         size = ("-x", str(WIDTH), "-y", str(HEIGHT))
         self.workspace.tmux("new-session", "-d", "-s", self.name, *size, shlex.join(command))
@@ -199,6 +203,17 @@ class Session:
                 if time.monotonic() > deadline:
                     raise RuntimeError("siggy or its signal-cli did not stop")
                 time.sleep(POLL)
+
+    def run(self, *options):
+        """Run siggy without its TUI until it ends. Returns the finished
+        process, with `returncode`, `stdout` and `stderr`."""
+        return subprocess.run(
+            self._command(*options), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=4 * TIMEOUT
+        )
+
+    def config_file(self, name, text):
+        """Write a file next to siggy's config.toml."""
+        self._write(os.path.join(self._mkdir("config", "siggy"), name), text)
 
     def restart(self):
         self.stop()

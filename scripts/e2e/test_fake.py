@@ -78,14 +78,14 @@ class ReadParams(unittest.TestCase):
 class Process:
     """The fake as siggy runs it."""
 
-    def __init__(self, directory, **state):
+    def __init__(self, directory, *options, **state):
         self.directory = directory
         path = os.path.join(directory, "state.json")
         if not os.path.exists(path):
             stored = {"rules": [], "exit_on_start": None, "inbox_read": 0, **state}
             with open(path, "w", encoding="utf-8") as file:
                 json.dump(stored, file)
-        command = [sys.executable, "-B", FAKE, "--dir", directory, "-a", ME.number, "jsonRpc"]
+        command = [sys.executable, "-B", FAKE, "--dir", directory, "-a", ME.number, "jsonRpc", *options]
         self.process = subprocess.Popen(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
         )
@@ -279,6 +279,24 @@ class Fake(unittest.TestCase):
         self.assertEqual(fake.process.wait(WAIT), 3)
         self.assertEqual(fake.process.stderr.read(), "Connection closed!\n")
         fake.close()
+
+    def test_keeps_messages_until_someone_receives(self):
+        fake = self.start()
+        fake.close()
+        order = json.dumps({"frame": records.message(ALICE, 1, "hi")}) + "\n"
+        with open(os.path.join(fake.directory, "inbox.jsonl"), "w", encoding="utf-8") as file:
+            file.write(order)
+        sender = Process(fake.directory, "--receive-mode", "manual")
+        self.assertIn("result", sender.call("listGroups"))
+        sender.close()
+        self.assertTrue(sender.lines.empty())
+        for expected in (["receive"], []):  # delivered once
+            receiver = Process(fake.directory)
+            seen = [receiver.next()["method"] for _ in expected]
+            self.assertIn("result", receiver.call("listGroups"))
+            receiver.close()
+            self.assertEqual(seen, expected)
+            self.assertTrue(receiver.lines.empty())
 
     def test_fails_its_account_check_a_number_of_times(self):
         failure = {"code": 3, "stderr": "Connection closed!", "after": 0.1, "times": 2}
