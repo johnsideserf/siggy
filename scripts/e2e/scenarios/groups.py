@@ -220,6 +220,30 @@ def leave_group(t):
     assert "#Climbing Club" not in t.pane(), "also after a restart (#924)"
 
 
+def rejoin_a_group(t):
+    """A group left in siggy is back for good once we are in it again."""
+    archived = "SELECT archived FROM conversations WHERE id = ?"
+    t.start()
+    t.receive(message(ALICE, t.timestamp(), "see you up there", CLUB))
+    t.open_chat(CLUB)
+    t.submit("/group")
+    t.sees("Leave")
+    t.press("l")
+    t.sees("Leave #Climbing Club?")
+    t.press("y")
+    t.delivered("quitGroup", groupId=CLUB.id)
+    t.no_longer_sees("#Climbing Club")
+    t.stored([(1,)], archived, CLUB.id)
+    t.group_changes(CLUB, by=ALICE, is_member=True)
+    t.receive(message(ALICE, t.timestamp(), "welcome back", CLUB))
+    t.sees("#Climbing Club")
+    t.stored([(0,)], archived, CLUB.id)
+    t.restart()
+    t.sees("#Climbing Club")
+    t.open_chat(CLUB)
+    t.sees("see you up there", "welcome back")
+
+
 def leave_group_on_the_phone(t):
     """A group left elsewhere goes to the archive, with its messages (#924)."""
     archived = "SELECT archived FROM conversations WHERE id = ?"

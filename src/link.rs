@@ -91,6 +91,71 @@ pub async fn check_account_registered(config: &Config) -> Result<bool> {
     }
 }
 
+/// What is known about the link that existing local data belongs to.
+#[derive(Debug, PartialEq)]
+pub(crate) enum OldLink {
+    /// It still works.
+    Works,
+    /// The engine says that it is gone, so the data is of no more use.
+    Gone,
+    /// The engine couldn't tell, for this reason.
+    #[cfg_attr(feature = "native-backend", allow(dead_code))]
+    Unknown(String),
+}
+
+/// Ask signal-cli about the link. Unlike [`check_account_registered`] this
+/// keeps "unlinked" apart from "couldn't check", because the data of a link
+/// that still works must not be offered for deletion.
+#[cfg(feature = "signal-cli-backend")]
+pub(crate) async fn check_old_link(config: &Config) -> OldLink {
+    const PATIENCE: Duration = Duration::from_secs(20);
+    let probe = Command::new(&config.signal_cli_path)
+        .arg("-a")
+        .arg(&config.account)
+        .arg("listContacts")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(PATIENCE, probe).await {
+        Ok(Ok(output)) => old_link(
+            output.status.success(),
+            &String::from_utf8_lossy(&output.stderr),
+        ),
+        Ok(Err(e)) => OldLink::Unknown(format!("Failed to run '{}': {e}", config.signal_cli_path)),
+        Err(_) => OldLink::Unknown("signal-cli did not answer".to_string()),
+    }
+}
+
+#[cfg(feature = "signal-cli-backend")]
+fn old_link(succeeded: bool, stderr: &str) -> OldLink {
+    if succeeded {
+        OldLink::Works
+    } else if crate::backend::signal_cli::says_link_is_gone(stderr) {
+        OldLink::Gone
+    } else {
+        let reason = last_line(stderr).unwrap_or("signal-cli stopped without a reason");
+        OldLink::Unknown(reason.to_string())
+    }
+}
+
+/// The native engine reads this from its own store, without the network.
+#[cfg(feature = "native-backend")]
+pub(crate) async fn check_old_link(config: &Config) -> OldLink {
+    use crate::signal::types::LinkState;
+    match crate::backend::probe_link_state(config).await {
+        LinkState::Linked => OldLink::Works,
+        LinkState::Unlinked | LinkState::Corrupt => OldLink::Gone,
+    }
+}
+
+/// signal-cli's reason is the last line of stderr; warnings can come first.
+#[cfg(feature = "signal-cli-backend")]
+pub(crate) fn last_line(stderr: &str) -> Option<&str> {
+    stderr.lines().map(str::trim).rfind(|line| !line.is_empty())
+}
+
 /// An in-flight signal-cli provisioning session (plan U5, #640): owns the
 /// `signal-cli link` child between "URI obtained" and "handshake complete".
 /// Engine-specific step 2 of the linking seam; the native twin is
@@ -470,6 +535,31 @@ mod tests {
             first.iter().all(|c| *c == " "),
             "top quiet row must be blank"
         );
+    }
+
+    #[cfg(feature = "signal-cli-backend")]
+    #[test]
+    fn only_a_link_that_is_gone_counts_as_gone() {
+        let unknown = |reason: &str| OldLink::Unknown(reason.to_string());
+        for (stderr, expected) in [
+            (
+                "Error while checking account X: [401] Authorization failed!",
+                OldLink::Gone,
+            ),
+            ("User X is not registered.\n", OldLink::Gone),
+            (
+                "WARN  something\nError while checking account X: chat.signal.org\n\n",
+                unknown("Error while checking account X: chat.signal.org"),
+            ),
+            (
+                "Config file was created by a more recent version",
+                unknown("Config file was created by a more recent version"),
+            ),
+            ("", unknown("signal-cli stopped without a reason")),
+        ] {
+            assert_eq!(old_link(false, stderr), expected, "{stderr}");
+        }
+        assert_eq!(old_link(true, "WARN  something"), OldLink::Works);
     }
 
     #[test]

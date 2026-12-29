@@ -346,17 +346,24 @@ impl<'a> SignalCliBackend<'a> {
 /// again: the app starts, and the reconnect supervisor takes over (#918).
 /// The check also fails when the phone has unlinked this device.
 fn early_exit_link_state(stderr: &str) -> LinkState {
-    const NEEDS_LINKING: [&str; 3] = [
-        "Authorization failed",
-        "relinking required",
-        "Account without ACI",
-    ];
     let check_failed = stderr.contains("Error while checking account");
-    if check_failed && !NEEDS_LINKING.iter().any(|text| stderr.contains(text)) {
+    if check_failed && !says_link_is_gone(stderr) {
         LinkState::Linked
     } else {
         LinkState::Unlinked
     }
+}
+
+/// Whether signal-cli says that this device is not linked (any more). Every
+/// other failure, like no network or no Java, says nothing about the link.
+pub(crate) fn says_link_is_gone(stderr: &str) -> bool {
+    const TEXTS: [&str; 4] = [
+        "Authorization failed",
+        "relinking required",
+        "Account without ACI",
+        "is not registered",
+    ];
+    TEXTS.iter().any(|text| stderr.contains(text))
 }
 
 /// Map the registration probe's outcome to a [`LinkState`]. Free function so
