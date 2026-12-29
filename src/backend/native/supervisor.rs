@@ -390,32 +390,32 @@ async fn run_session(
             )
             .await;
         };
-        read_group_admins(&store_handle, &mut resolver, &item).await;
-        match process_item(&item, &own_aci, &resolver, blocked, sinks, hydrate).await {
+        read_group_roles(&store_handle, &mut resolver, &item, &own_aci).await;
+        let used = match process_item(&item, &own_aci, &resolver, blocked, sinks, hydrate).await {
+            Ok(used) => used,
             Err(end) => return end,
-            // Dropped (blocked): no profile fetch for them either.
-            Ok(false) => {}
-            Ok(true) => {
-                if is_storage_manifest_fetch(&item, &own_aci) || is_group_change(&item) {
-                    // presage synced from the storage service, or fetched the
-                    // changed group, before it yielded this item: re-read
-                    // what it wrote. Whether that sync worked, presage only
-                    // logs, so a pending #878 repair stays pending.
-                    resolver = reload_directory(&store_handle, &own_aci, &own_e164, event_tx).await;
-                    queue_profile_backfill(&mut planner, &mut resolver, &own_aci, &profile_jobs);
-                }
-                if let Some((aci, wire_key)) = profiles::profile_hint(&item, &own_aci) {
-                    let has_contact_name = resolver.has_contact_name(&aci);
-                    if let Some(job) = planner.plan(
-                        &aci,
-                        wire_key,
-                        &own_aci,
-                        has_contact_name,
-                        &mut resolver.profiles,
-                    ) {
-                        let _ = profile_jobs.send(job);
-                    }
-                }
+        };
+        // Also after an ignored item: whoever leaves a group says so when
+        // they are no member any more.
+        if is_storage_manifest_fetch(&item, &own_aci) || is_group_change(&item) {
+            // presage synced from the storage service, or fetched the
+            // changed group, before it yielded this item: re-read
+            // what it wrote. Whether that sync worked, presage only
+            // logs, so a pending #878 repair stays pending.
+            resolver = reload_directory(&store_handle, &own_aci, &own_e164, event_tx).await;
+            queue_profile_backfill(&mut planner, &mut resolver, &own_aci, &profile_jobs);
+        }
+        // Nor a profile fetch for a sender who is ignored.
+        if used && let Some((aci, wire_key)) = profiles::profile_hint(&item, &own_aci) {
+            let has_contact_name = resolver.has_contact_name(&aci);
+            if let Some(job) = planner.plan(
+                &aci,
+                wire_key,
+                &own_aci,
+                has_contact_name,
+                &mut resolver.profiles,
+            ) {
+                let _ = profile_jobs.send(job);
             }
         }
     }
@@ -517,31 +517,38 @@ async fn reload_directory(
     resolver
 }
 
-/// Before an admin delete is mapped, read from the store who the admins of
-/// its group are. Before presage yields the item it fetches the group if the
-/// message names a newer revision than the stored one, which is also when
-/// signal-cli does. The resolver's own snapshot can be older than that. If
-/// the group can't be read it has no admins, and the delete is dropped.
-async fn read_group_admins(store: &SqliteStore, resolver: &mut StoreResolver, item: &Received) {
+/// Before an item for a group is mapped, read from the store who is in that
+/// group and who its admins are. Before presage yields the item it fetches
+/// the group if the message names a newer revision than the stored one,
+/// which is also when signal-cli does. The resolver's own snapshot can be
+/// older than that.
+async fn read_group_roles(
+    store: &SqliteStore,
+    resolver: &mut StoreResolver,
+    item: &Received,
+    own_aci: &str,
+) {
     use presage::libsignal_service::groups_v2::Role;
-    let Some(master_key) = receive::admin_delete_group(item) else {
+    resolver.group_roles = None;
+    let Some(master_key) = receive::sender_group(item, own_aci) else {
         return;
     };
-    resolver.group_admins = None;
     let Some(group_id) = receive::derive_group_id(&master_key) else {
         return;
     };
     match store.group(master_key).await {
         Ok(Some(group)) => {
-            let admins = group
-                .members
-                .iter()
-                .filter(|m| m.role == Role::Administrator);
-            let admins = admins.map(|m| m.aci.service_id_string()).collect();
-            resolver.group_admins = Some((group_id, admins));
+            let members = group.members.iter();
+            let is_admin = |role: &Role| *role == Role::Administrator;
+            resolver.group_roles = Some(GroupRoles {
+                group_id,
+                is_admin: members
+                    .map(|m| (m.aci.service_id_string(), is_admin(&m.role)))
+                    .collect(),
+            });
         }
-        Ok(None) => debug_log::log("admin delete: its group isn't in the store"),
-        Err(e) => debug_log::logf(format_args!("admin delete: store group read failed: {e}")),
+        Ok(None) => debug_log::log("group message: its group isn't in the store"),
+        Err(e) => debug_log::logf(format_args!("group message: store group read failed: {e}")),
     }
 }
 
@@ -600,6 +607,10 @@ async fn process_item(
         debug_log::logf(format_args!(
             "native receive: ignoring an item from a blocked contact or group"
         ));
+        return Ok(false);
+    }
+    if receive::is_outsider(item, own_aci, resolver) {
+        debug_log::log("native receive: ignoring a group item, its sender is no member");
         return Ok(false);
     }
     let mut events = receive::map_received(item, own_aci, resolver);
@@ -676,9 +687,14 @@ pub(super) struct StoreResolver {
     /// (they name in `by_aci`, so the app accepts them), but their name
     /// ranks like a profile name: the latest fetched profile name wins.
     fallback_named: HashSet<String>,
-    /// A group's id and its admins' ACIs, for the admin delete at hand
-    /// ([`read_group_admins`]).
-    group_admins: Option<(String, HashSet<String>)>,
+    /// The group that the item at hand is for ([`read_group_roles`]).
+    group_roles: Option<GroupRoles>,
+}
+
+/// The members of a group (ACIs), and whether each is an admin.
+struct GroupRoles {
+    group_id: String,
+    is_admin: HashMap<String, bool>,
 }
 
 impl StoreResolver {
@@ -777,9 +793,13 @@ impl IdentityResolver for StoreResolver {
     }
 
     fn is_group_admin(&self, group_id: &str, aci: &str) -> bool {
-        self.group_admins
-            .as_ref()
-            .is_some_and(|(group, admins)| group == group_id && admins.contains(aci))
+        let group = self.group_roles.as_ref();
+        group.is_some_and(|g| g.group_id == group_id && g.is_admin.get(aci) == Some(&true))
+    }
+
+    fn is_group_member(&self, group_id: &str, aci: &str) -> Option<bool> {
+        let group = self.group_roles.as_ref()?;
+        (group.group_id == group_id).then(|| group.is_admin.contains_key(aci))
     }
 }
 
@@ -861,7 +881,7 @@ async fn load_resolver(store: &SqliteStore, own_aci: &str, own_e164: &str) -> St
         by_aci,
         profiles,
         fallback_named,
-        group_admins: None,
+        group_roles: None,
     }
 }
 
@@ -1734,7 +1754,7 @@ mod tests {
                 OWN => item(OWN, 2, own_transcript(ALICE, delete)),
                 _ => item(sender, 2, delete),
             };
-            read_group_admins(&store, &mut resolver, &item).await;
+            read_group_roles(&store, &mut resolver, &item, OWN).await;
             let events = receive::map_received(&item, OWN, &resolver);
             let case = format!("{sender} with {admins:?}");
             match &events[..] {
@@ -1762,7 +1782,7 @@ mod tests {
         let members = [(ALICE, K1), (OWN, K3)];
         fx::save_group_with_admins(&store, MASTER_KEY, "Crew", &members, &[ALICE]).await;
         let known = item(ALICE, 2, in_group(admin_delete(2)));
-        read_group_admins(&store, &mut resolver, &known).await;
+        read_group_roles(&store, &mut resolver, &known, OWN).await;
         assert!(resolver.is_group_admin(&group_id(), ALICE));
         assert!(!resolver.is_group_admin("another group", ALICE));
 
@@ -1770,10 +1790,70 @@ mod tests {
             let mut delete = in_group(admin_delete(2));
             delete.group_v2.as_mut().unwrap().master_key = Some(key);
             let item = item(ALICE, 2, delete);
-            read_group_admins(&store, &mut resolver, &item).await;
+            read_group_roles(&store, &mut resolver, &item, OWN).await;
             assert!(receive::map_received(&item, OWN, &resolver).is_empty());
             assert!(!resolver.is_group_admin(&group_id(), ALICE), "forgotten");
         }
+    }
+
+    /// Only members write to a group, as with signal-cli. Who is one is read
+    /// with each item, and a group that isn't stored yet hides nothing.
+    #[tokio::test]
+    async fn only_members_write_to_a_group() {
+        let mut rig = Rig::new(&[]);
+        let dir = tempfile::tempdir().unwrap();
+        let store = profile_store(dir.path()).await;
+        let edit = |ts| proto::EditMessage {
+            target_sent_timestamp: Some(1),
+            data_message: Some(in_group(text(ts))),
+        };
+        let mut left = in_group(proto::DataMessage {
+            timestamp: Some(9),
+            ..Default::default()
+        });
+        left.group_v2.as_mut().unwrap().group_change = Some(vec![1]);
+        assert!(is_group_change(&item(ALICE, 9, left)), "still seen as one");
+
+        let all = [(ALICE, K1), (CAROL, K2), (OWN, K3)];
+        // Members (`None`: the group isn't stored), and who gets through.
+        for (members, expected) in [
+            (None, [true, true]),
+            (Some(&all[..]), [true, true]),
+            (Some(&all[1..]), [false, true]),
+            (Some(&all[..1]), [true, false]),
+        ] {
+            if let Some(members) = members {
+                fx::save_group_with_admins(&store, MASTER_KEY, "Crew", members, &[]).await;
+            }
+            for (sender, expected) in [ALICE, CAROL].into_iter().zip(expected) {
+                let items = [
+                    item(sender, 2, in_group(text(2))),
+                    item(sender, 3, in_group(reaction(3))),
+                    item(sender, 4, edit(4)),
+                ];
+                for item in items {
+                    read_group_roles(&store, &mut rig.resolver, &item, OWN).await;
+                    rig.feed(item).await;
+                }
+                assert_eq!(
+                    rig.events().len(),
+                    if expected { 3 } else { 0 },
+                    "{members:?}"
+                );
+                // Their own chat has nothing to do with the group.
+                let direct = item(sender, 5, text(5));
+                read_group_roles(&store, &mut rig.resolver, &direct, OWN).await;
+                rig.feed(direct).await;
+                assert_eq!(rig.events().len(), 1);
+            }
+        }
+        // What we sent from the phone before we left is still ours.
+        fx::save_group_with_admins(&store, MASTER_KEY, "Crew", &all[..1], &[]).await;
+        let ours = item(OWN, 6, own_transcript(ALICE, in_group(text(6))));
+        read_group_roles(&store, &mut rig.resolver, &ours, OWN).await;
+        rig.feed(ours).await;
+        assert_eq!(rig.events().len(), 1);
+        assert_eq!(rig.journal_rows(), 27, "what is ignored isn't journaled");
     }
 
     /// Calls and the kinds of #999 are dropped with everything else from a

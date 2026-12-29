@@ -54,6 +54,11 @@ pub trait IdentityResolver {
     fn is_group_admin(&self, _group_id: &str, _aci: &str) -> bool {
         false
     }
+    /// Whether this person is in the group; `None` if the store doesn't
+    /// have the group.
+    fn is_group_member(&self, _group_id: &str, _aci: &str) -> Option<bool> {
+        None
+    }
 }
 
 /// KTD-6 peer key: E.164 when the store knows the number, else the ACI
@@ -87,18 +92,39 @@ pub fn derive_group_id(master_key: &[u8]) -> Option<String> {
     Some(BASE64.encode(params.get_group_identifier()))
 }
 
-/// The master key of the group in which `item` deletes a member's message as
-/// an admin: whoever sent it, [`IdentityResolver::is_group_admin`] has to
-/// know the group's admins before the item is mapped.
-pub(super) fn admin_delete_group(item: &Received) -> Option<[u8; 32]> {
+/// The master key of the group that someone else's `item` is for, if any:
+/// who is in it has to be known before the item counts ([`is_outsider`]).
+pub(super) fn sender_group(item: &Received, own_aci: &str) -> Option<[u8; 32]> {
     let Received::Content(content) = item else {
         return None;
     };
-    let ContentBody::DataMessage(dm) = &content.body else {
+    if content.metadata.sender.service_id_string() == own_aci {
         return None;
+    }
+    let dm = match &content.body {
+        ContentBody::DataMessage(dm) => dm,
+        ContentBody::EditMessage(edit) => edit.data_message.as_ref()?,
+        _ => return None,
     };
-    dm.admin_delete.as_ref()?;
     dm.group_v2.as_ref()?.master_key.as_deref()?.try_into().ok()
+}
+
+/// Whether `item` is for a group that its sender is not a member of. Such
+/// items are ignored, as signal-cli does. A group that the store doesn't
+/// have says nothing about its members, so its messages still count.
+pub(super) fn is_outsider(
+    item: &Received,
+    own_aci: &str,
+    resolver: &impl IdentityResolver,
+) -> bool {
+    let (Received::Content(content), Some(group_id)) = (
+        item,
+        sender_group(item, own_aci).and_then(|key| derive_group_id(&key)),
+    ) else {
+        return false;
+    };
+    let sender = content.metadata.sender.service_id_string();
+    resolver.is_group_member(&group_id, &sender) == Some(false)
 }
 
 /// Map one stream item to zero or more boundary events.
