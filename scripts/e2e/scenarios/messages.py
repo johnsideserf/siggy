@@ -121,6 +121,24 @@ def receipts_update_status(t):
     t.stored([(READ,)], status)
 
 
+def receipts_for_older_and_phone_messages(t):
+    """A receipt counts for a message that isn't loaded, and may come early (#928)."""
+    status = "SELECT status FROM messages WHERE body = ?"
+    t.start()
+    old = t.timestamp()
+    t.receive(phone_sent(ALICE, old, "long ago"))
+    for number in range(120):
+        t.receive(message(ALICE, t.timestamp(), f"note {number}"))
+    t.stored([(121,)], "SELECT COUNT(*) FROM messages")
+    t.restart()  # loads the newest 100
+    t.receive(receipt(ALICE, t.timestamp(), "read", old))
+    t.stored([(READ,)], status, "long ago")
+    early = t.timestamp()
+    t.receive(receipt(ALICE, t.timestamp(), "read", early))
+    t.receive(phone_sent(ALICE, early, "from the phone"))
+    t.stored([(READ,)], status, "from the phone")
+
+
 def answer_to_a_clock_ahead(t):
     """An answer to someone whose clock is ahead is still marked sent and read."""
     status = "SELECT status FROM messages WHERE body = 'at noon'"
