@@ -346,6 +346,8 @@ pub(crate) fn apply(app: &mut App, undo: Undo) {
             app.store.conversation_order.retain(|id| id != &group_id);
             app.store.groups.remove(&group_id);
             app.store.closed_groups.insert(group_id.clone());
+            // Its messages stay. After a restart they are in the archive.
+            db_warn(app.db.set_archived(&group_id, true), "set_archived");
             if app.active_conversation.as_ref() == Some(&group_id) {
                 app.active_conversation = None;
             }

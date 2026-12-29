@@ -129,10 +129,11 @@ class Session:
 
     # --- Setup, before start() ---
 
-    def account(self, contacts=(ALICE, BOB, CAROL), groups=(CLUB,), strangers=(), profile=None, version=None, timers=None):
+    def account(self, contacts=(ALICE, BOB, CAROL), groups=(CLUB,), strangers=(), profile=None, version=None, timers=None, unsynced=()):
         """Replace the default account state behind the fake. `timers` are the
-        contacts' disappearing-message timers, {person: seconds}."""
-        state = new_state(ME, contacts, groups, strangers)
+        contacts' disappearing-message timers, {person: seconds}. `unsynced`
+        people are contacts once the phone has sent its list."""
+        state = new_state(ME, contacts, groups, strangers, unsynced)
         state["profile"].update(profile or {})
         for person, seconds in (timers or {}).items():
             state["contacts"][person.uuid]["expiration"] = seconds

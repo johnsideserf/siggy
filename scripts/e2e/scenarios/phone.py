@@ -44,6 +44,17 @@ def _change_on_phone(t, friend):
     t.stored([(friend.id,)], "SELECT DISTINCT conversation_id FROM messages")
 
 
+def contacts_arrive_after_linking(t):
+    """The phone sends its contacts after siggy has asked signal-cli for them
+    (#925)."""
+    t.account(contacts=(ALICE,), groups=(), unsynced=(BOB,))
+    t.rules({"method": "sendSyncRequest", "delay": 1})
+    t.start()
+    t.eventually(lambda: len(t.rpc("reply", "listContacts")) >= 2, "a second contact list")
+    t.submit("/contacts")
+    t.sees("Alice", "Bob")
+
+
 def read_on_phone(t):
     """A 1:1 message read on the phone is read here too."""
     t.start()

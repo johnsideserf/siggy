@@ -940,6 +940,7 @@ async fn emit_directory(
                             .as_ref()
                             .map_or(0, |timer| i64::from(timer.duration)),
                     ),
+                    is_member: true,
                 });
             }
         }

@@ -55,6 +55,7 @@ fn group_list_creates_conversations(mut app: App) {
             members: vec![],
             member_uuids: vec![],
             expiration_timer: None,
+            is_member: true,
         },
         Group {
             id: "g2".to_string(),
@@ -62,6 +63,7 @@ fn group_list_creates_conversations(mut app: App) {
             members: vec![],
             member_uuids: vec![],
             expiration_timer: None,
+            is_member: true,
         },
     ]));
 
@@ -80,6 +82,7 @@ fn listed_group(id: &str, name: &str) -> Group {
         members: vec![],
         member_uuids: vec![],
         expiration_timer: None,
+        is_member: true,
     }
 }
 
@@ -271,6 +274,7 @@ fn message_in_known_group_uses_name_lookup(mut app: App) {
         members: vec![],
         member_uuids: vec![],
         expiration_timer: None,
+        is_member: true,
     }]));
     assert_eq!(app.store.conversations.len(), 1);
 
@@ -403,6 +407,7 @@ fn join_autocomplete_shows_groups(mut app: App) {
             members: vec![],
             member_uuids: vec![],
             expiration_timer: None,
+            is_member: true,
         },
     );
     app.input.buffer = "/join ".to_string();
@@ -489,6 +494,7 @@ fn apply_join_autocomplete_group(mut app: App) {
             members: vec![],
             member_uuids: vec![],
             expiration_timer: None,
+            is_member: true,
         },
     );
     app.input.buffer = "/join fam".to_string();
@@ -3108,6 +3114,7 @@ fn legacy_row_in_group_with_unique_name_targets_that_contact(
         members: vec![],
         member_uuids: vec![],
         expiration_timer: None,
+        is_member: true,
     }]));
     focus_legacy_row(&mut app, GROUP_854, true, "Alice");
 
@@ -3747,6 +3754,7 @@ fn mention_autocomplete_in_group(mut app: App) {
             members: vec!["+1".to_string(), "+2".to_string()],
             member_uuids: vec![],
             expiration_timer: None,
+            is_member: true,
         },
     );
     app.store
@@ -3780,6 +3788,7 @@ fn apply_mention_autocomplete(mut app: App) {
             members: vec!["+1".to_string()],
             member_uuids: vec![],
             expiration_timer: None,
+            is_member: true,
         },
     );
     app.store
@@ -4044,6 +4053,7 @@ fn group_list_stores_groups(mut app: App) {
         members: vec!["+1".to_string(), "+2".to_string()],
         member_uuids: vec![],
         expiration_timer: None,
+        is_member: true,
     }]));
 
     assert!(app.store.groups.contains_key("g1"));
@@ -4214,6 +4224,7 @@ fn join_group_id_in_contact_names_does_not_create_1to1(mut app: App) {
         members: vec![],
         member_uuids: vec![],
         expiration_timer: None,
+        is_member: true,
     }]));
     app.store.conversations.remove("g1");
     app.store.conversation_order.retain(|c| c != "g1");
@@ -5333,6 +5344,7 @@ fn group_add_filter_excludes_existing_members(mut app: App) {
             members: vec!["+1".to_string(), "+2".to_string()],
             member_uuids: vec![],
             expiration_timer: None,
+            is_member: true,
         },
     );
     app.store
@@ -5369,6 +5381,7 @@ fn group_remove_filter_excludes_self(mut app: App) {
             ],
             member_uuids: vec![],
             expiration_timer: None,
+            is_member: true,
         },
     );
     app.store
@@ -5406,6 +5419,7 @@ fn group_menu_state_transitions(mut app: App) {
             members: vec!["+1".to_string()],
             member_uuids: vec![],
             expiration_timer: None,
+            is_member: true,
         },
     );
 
@@ -5449,6 +5463,7 @@ fn group_leave_produces_send_request(mut app: App) {
             members: vec![],
             member_uuids: vec![],
             expiration_timer: None,
+            is_member: true,
         },
     );
 
@@ -7126,6 +7141,7 @@ fn bell_for_group_respects_setting(mut app: App) {
         members: vec![],
         member_uuids: vec![],
         expiration_timer: None,
+        is_member: true,
     }]));
     app.store
         .get_or_create_conversation("+other", "Other", false, &app.db);
@@ -18714,4 +18730,44 @@ fn a_username_finds_the_number_not_the_uuid(mut app: App) {
         }]));
         assert_eq!(app.store.username_to_id["ada.42"], RACE_NUMBER);
     }
+}
+
+/// signal-cli also lists groups that we have left (#924).
+#[rstest]
+#[case::never_known(false, false, false, None)]
+#[case::an_empty_chat_from_an_older_version(false, true, false, None)]
+#[case::left_before_siggy_started(false, true, true, Some(false))]
+#[case::left_just_now(true, true, true, Some(true))]
+fn a_group_we_left(
+    mut app: App,
+    #[case] was_member: bool,
+    #[case] has_chat: bool,
+    #[case] has_messages: bool,
+    #[case] archived: Option<bool>,
+) {
+    let club = |is_member| {
+        SignalEvent::GroupList(vec![Group {
+            id: "g1".to_string(),
+            name: "Club".to_string(),
+            members: vec![],
+            member_uuids: vec![],
+            expiration_timer: None,
+            is_member,
+        }])
+    };
+    if was_member {
+        app.handle_signal_event(club(true));
+    } else if has_chat {
+        app.store
+            .get_or_create_conversation("g1", "Club", true, &app.db);
+    }
+    if has_messages {
+        push_outgoing(&mut app, "g1", "bye", MessageStatus::Sent, 1000);
+    }
+    app.handle_signal_event(club(false));
+    let conv = app.store.conversations.get("g1");
+    assert_eq!(conv.map(|conv| conv.archived), archived);
+    assert!(!app.store.groups.contains_key("g1"));
+    let stored = app.db.load_conversations(1).unwrap();
+    assert_eq!(stored.first().map(|conv| conv.archived), archived);
 }

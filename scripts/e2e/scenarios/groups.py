@@ -215,6 +215,23 @@ def leave_group(t):
     t.sees("#Book Club")
     t.catch_up(ALICE)
     assert "#Climbing Club" not in t.pane(), "the chat we left stays closed"
+    t.restart()
+    t.sees("Alice")
+    assert "#Climbing Club" not in t.pane(), "also after a restart (#924)"
+
+
+def leave_group_on_the_phone(t):
+    """A group left elsewhere goes to the archive, with its messages (#924)."""
+    archived = "SELECT archived FROM conversations WHERE id = ?"
+    t.start()
+    t.receive(message(ALICE, t.timestamp(), "see you up there", CLUB))
+    t.stored([("see you up there",)], "SELECT body FROM messages")
+    t.sees("#Climbing Club")
+    t.group_changes(CLUB, by=ALICE, is_member=False)
+    t.stored([(1,)], archived, CLUB.id)
+    t.stored([(1,)], "SELECT COUNT(*) FROM messages WHERE body = 'see you up there'")
+    t.restart()
+    t.stored([(1,)], archived, CLUB.id)
 
 
 def member_without_number(t):

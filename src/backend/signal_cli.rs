@@ -272,6 +272,11 @@ impl<'a> SignalCliBackend<'a> {
 
     /// [`Backend::refresh_contacts_if_wanted`] at a given time (testable).
     async fn refresh_contacts_at(&mut self, app: &mut App, now: Instant) {
+        if std::mem::take(&mut app.pending.contacts_refresh_now) {
+            self.list_contacts_at(now).await;
+            app.pending.contacts_refresh = false;
+            return;
+        }
         if !app.pending.contacts_refresh {
             return;
         }
@@ -1255,6 +1260,21 @@ mod tests {
             .refresh_contacts_at(&mut app, t0 + Duration::from_secs(600))
             .await;
         assert!(methods(&mut wire).is_empty());
+    }
+
+    /// #925: the phone's list has arrived. The one asked for at the start may
+    /// be from before it, answered or not.
+    #[tokio::test]
+    async fn synced_contacts_are_listed_at_once() {
+        let mut app = test_app();
+        let (mut client, mut wire) = SignalClient::for_test("+100****0000");
+        let mut backend = SignalCliBackend::new(&mut client);
+        let t0 = Instant::now();
+        backend.list_contacts_at(t0).await;
+        app.handle_signal_event(SignalEvent::ContactsSynced);
+        backend.refresh_contacts_at(&mut app, t0).await;
+        backend.refresh_contacts_at(&mut app, t0).await;
+        assert_eq!(methods(&mut wire), ["listContacts", "listContacts"]);
     }
 
     #[tokio::test]

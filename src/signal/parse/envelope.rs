@@ -163,7 +163,11 @@ fn parse_receive_event(
         if let Some(event) = parse_read_sync(sync) {
             return Some(event);
         }
-        return None;
+        return match sync.get("type").and_then(|v| v.as_str()) {
+            Some("CONTACTS_SYNC") => Some(SignalEvent::ContactsSynced),
+            Some("GROUPS_SYNC") => Some(SignalEvent::GroupsSynced),
+            _ => None,
+        };
     }
 
     parse_data_message(envelope, download_dir)
