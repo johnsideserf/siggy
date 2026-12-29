@@ -139,6 +139,22 @@ def receipts_for_older_and_phone_messages(t):
     t.stored([(READ,)], status, "from the phone")
 
 
+def answer_to_a_clock_ahead(t):
+    """An answer to someone whose clock is ahead is still marked sent and read."""
+    status = "SELECT status FROM messages WHERE body = 'at noon'"
+    t.start()
+    t.open_chat(ALICE)
+    t.receive(message(ALICE, t.timestamp() + 30_000, "lunch?"))
+    t.receive(message(ALICE, t.timestamp() + 30_000, "or dinner?"))
+    t.sees("lunch?", "or dinner?")
+    t.submit("at noon")
+    sent = t.delivered("send", message="at noon")["timestamp"]
+    t.sees_line("○", "<you>", "at noon")
+    t.receive(receipt(ALICE, t.timestamp(), "read", sent))
+    t.stored([(READ,)], status)
+    t.no_longer_sees("○")
+
+
 def reactions_go_with_their_message(t):
     """A deleted message has no reactions, also after a restart (#942)."""
     t.start()
@@ -155,22 +171,6 @@ def reactions_go_with_their_message(t):
     t.open_chat(ALICE)
     t.sees_line("<Alice>", "[deleted]")
     assert "👍" not in t.pane() and "🎉" not in t.pane()
-
-
-def answer_to_a_clock_ahead(t):
-    """An answer to someone whose clock is ahead is still marked sent and read."""
-    status = "SELECT status FROM messages WHERE body = 'at noon'"
-    t.start()
-    t.open_chat(ALICE)
-    t.receive(message(ALICE, t.timestamp() + 30_000, "lunch?"))
-    t.receive(message(ALICE, t.timestamp() + 30_000, "or dinner?"))
-    t.sees("lunch?", "or dinner?")
-    t.submit("at noon")
-    sent = t.delivered("send", message="at noon")["timestamp"]
-    t.sees_line("○", "<you>", "at noon")
-    t.receive(receipt(ALICE, t.timestamp(), "read", sent))
-    t.stored([(READ,)], status)
-    t.no_longer_sees("○")
 
 
 def edit_own_message(t):
