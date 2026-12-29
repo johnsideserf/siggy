@@ -137,6 +137,67 @@ impl App {
         }
     }
 
+    /// A row was inserted at `insert_idx`: keep the positions in this chat on
+    /// the messages they are on.
+    fn follow_insertion(&mut self, conv_id: &str, insert_idx: usize, counts_as_unread: bool) {
+        // Bump the read marker when the message lands before it. At the
+        // marker, a message from someone else is the first unread one: when
+        // everything is read, that is where the next one lands.
+        if let Some(read_idx) = self.store.last_read_index.get_mut(conv_id)
+            && (insert_idx < *read_idx || (insert_idx == *read_idx && !counts_as_unread))
+        {
+            *read_idx += 1;
+        }
+        let active = self.active_conversation.as_deref() == Some(conv_id);
+        self.scroll.follow(conv_id, active, |i| {
+            Some(if i >= insert_idx { i + 1 } else { i })
+        });
+    }
+
+    /// Give `author`'s message, so far only attachments, a text row for the
+    /// caption of an edit (#880). Returns its row in the DB. After the
+    /// attachments, as that is where a restart shows it.
+    pub(crate) fn add_caption_row(
+        &mut self,
+        conv_id: &str,
+        timestamp_ms: i64,
+        author: &RowAuthor,
+    ) -> Option<i64> {
+        let attachment = self.db.revised_row(conv_id, timestamp_ms, author).ok()??;
+        let added = self.db.insert_caption_row(conv_id, attachment);
+        let row = added.as_ref().ok().copied();
+        self.db_warn_visible(added, "insert_caption_row");
+        row?;
+        // Not there if the message isn't loaded.
+        let Some(conv) = self.store.conversations.get_mut(conv_id) else {
+            return row;
+        };
+        let is_theirs =
+            |m: &DisplayMessage| m.timestamp_ms == timestamp_ms && author.owns(m, false);
+        let Some(last) = conv.messages.iter().rposition(is_theirs) else {
+            return row;
+        };
+        // Reactions are shown on a message's last row.
+        let reactions = std::mem::take(&mut conv.messages[last].reactions);
+        let mut caption = conv.messages[last].clone();
+        caption.body = String::new();
+        caption.is_attachment = false;
+        caption.quote = None;
+        caption.reactions = reactions;
+        caption.image_lines = None;
+        caption.image_path = None;
+        caption.image_dims = None;
+        // The same place as in the DB: behind every row of this time.
+        let at = conv
+            .messages
+            .partition_point(|m| m.timestamp_ms <= timestamp_ms);
+        let expires = caption.expires_in_seconds > 0;
+        conv.messages.insert(at, caption);
+        self.follow_insertion(conv_id, at, false);
+        self.expiring_msg_count += usize::from(expires);
+        row
+    }
+
     /// Common hook for all message insertions. Handles the side effects shared
     /// by the incoming, local-send, poll, and system-message paths:
     /// - Inserts into the conversation store (ordered by timestamp)
@@ -261,18 +322,7 @@ impl App {
             db_warn(self.db.set_archived(conv_id, false), "set_archived");
         }
 
-        // Bump the read marker when the message lands before it. At the
-        // marker, a message from someone else is the first unread one: when
-        // everything is read, that is where the next one lands.
-        if let Some(read_idx) = self.store.last_read_index.get_mut(conv_id)
-            && (insert_idx < *read_idx || (insert_idx == *read_idx && !counts_as_unread))
-        {
-            *read_idx += 1;
-        }
-        let active = self.active_conversation.as_deref() == Some(conv_id);
-        self.scroll.follow(conv_id, active, |i| {
-            Some(if i >= insert_idx { i + 1 } else { i })
-        });
+        self.follow_insertion(conv_id, insert_idx, counts_as_unread);
 
         if expires_in_seconds > 0 {
             self.expiring_msg_count += 1;

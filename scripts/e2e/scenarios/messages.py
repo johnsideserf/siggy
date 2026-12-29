@@ -192,6 +192,21 @@ def reactions_go_with_their_message(t):
     assert "👍" not in t.pane() and "🎉" not in t.pane()
 
 
+def caption_changes(t):
+    """A caption added to a file later, and one taken away (#880)."""
+    t.start()
+    t.open_chat(ALICE)
+    bare, captioned = t.timestamp(), t.timestamp()
+    part = attachment("fictional-id.txt", "text/plain", "shopping.txt", 10)
+    t.receive(message(ALICE, bare, **part), message(ALICE, captioned, "wrong list", **part))
+    t.sees("wrong list")
+    t.receive(edit(ALICE, t.timestamp(), bare, "for tonight"), edit(ALICE, t.timestamp(), captioned, None))
+    t.sees_line("(edited)", "for tonight")
+    t.no_longer_sees("wrong list")
+    texts = "SELECT body, is_edited FROM messages WHERE NOT is_attachment ORDER BY timestamp_ms"
+    t.stored([("for tonight", 1), ("", 1)], texts)
+
+
 def edit_own_message(t):
     """Editing a sent message replaces it here and for the recipient."""
     t.start()

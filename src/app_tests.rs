@@ -10100,6 +10100,115 @@ fn edit_of_text_and_attachment_message_changes_only_the_text_row() {
     assert_eq!(reloaded_rows_866(&db_path, ALICE_866, ts), expected);
 }
 
+/// #880: phones can add a caption to a file later, and take it away.
+#[rstest]
+#[case::theirs(false)]
+#[case::ours_from_the_phone(true)]
+fn a_caption_comes_and_goes_with_edits(#[case] ours: bool, #[values(false, true)] off_page: bool) {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    let mut message = make_msg_with_ts(ALICE_866, None, None, false, ts);
+    message.attachments = vec![image_866("a.png"), image_866("b.png")];
+    if ours {
+        message.source = app.account.clone();
+        message.is_outgoing = true;
+        message.destination = Some(ALICE_866.to_string());
+    }
+    app.handle_signal_event(SignalEvent::MessageReceived(message));
+    receive_866(
+        &mut app,
+        ALICE_866,
+        None,
+        ts + 5,
+        Some("next"),
+        None,
+        vec![],
+    );
+    app.handle_signal_event(SignalEvent::ReactionReceived {
+        conv_id: ALICE_866.to_string(),
+        emoji: "👍".to_string(),
+        sender: ALICE_866.to_string(),
+        sender_name: None,
+        target_author: if ours {
+            app.account.clone()
+        } else {
+            ALICE_866.to_string()
+        },
+        target_timestamp: ts,
+        is_remove: false,
+    });
+    app.active_conversation = Some(ALICE_866.to_string());
+    app.mark_read();
+    if off_page {
+        app.store
+            .conversations
+            .get_mut(ALICE_866)
+            .unwrap()
+            .messages
+            .retain(|m| m.timestamp_ms != ts);
+        app.store.last_read_index.insert(ALICE_866.to_string(), 1);
+    }
+    let sender = if ours {
+        app.account.clone()
+    } else {
+        ALICE_866.to_string()
+    };
+    let edit = |app: &mut App, text: &str, at: i64| {
+        app.handle_signal_event(SignalEvent::EditReceived {
+            conv_id: ALICE_866.to_string(),
+            sender: sender.clone(),
+            sender_name: None,
+            target_timestamp: ts,
+            new_body: text.to_string(),
+            mentions: vec![],
+            text_styles: vec![],
+            new_timestamp: at,
+            is_outgoing: ours,
+        });
+    };
+    let shown = |app: &App| -> Vec<(String, bool, usize)> {
+        let rows = app.store.conversations[ALICE_866].messages.iter();
+        rows.map(|m| (m.body.clone(), m.is_edited, m.reactions.len()))
+            .collect()
+    };
+    let row = |body: &str, edited, reactions| (body.to_string(), edited, reactions);
+
+    // Nothing to take away yet.
+    edit(&mut app, "", ts + 10);
+    assert_eq!(db_rows_880(&app, ts), 2);
+    for (at, text) in [(20, "late"), (30, "later"), (40, "")] {
+        edit(&mut app, text, ts + at);
+        let expected = [
+            row("[image: a.png]", false, 0),
+            row("[image: b.png]", false, 0),
+            row(text, true, 1),
+            row("next", false, 0),
+        ];
+        if !off_page {
+            assert_eq!(shown(&app), expected);
+            assert_eq!(app.store.last_read_index[ALICE_866], 4, "all still read");
+        }
+        let fresh = restart_852(&db_path);
+        assert_eq!(shown(&fresh), expected);
+        assert_eq!(fresh.store.conversations[ALICE_866].unread, 0);
+    }
+}
+
+fn db_rows_880(app: &App, ts: i64) -> usize {
+    let rows = app.db.load_messages_page(ALICE_866, 50, 0).unwrap();
+    rows.iter().filter(|m| m.timestamp_ms == ts).count()
+}
+
+/// Text without a file can't be edited away.
+#[rstest]
+fn an_empty_edit_of_a_text_is_ignored(mut app: App) {
+    let ts = 1_700_000_000_000;
+    receive_866(&mut app, ALICE_866, None, ts, Some("hello"), None, vec![]);
+    edit_862(&mut app, ALICE_866, ALICE_866, ts, "");
+    let expected = [row_866(ALICE_866, "hello", false, false)];
+    assert_eq!(live_rows_866(&app, ALICE_866, ts), expected);
+}
+
 #[test]
 fn composer_edit_of_synced_text_and_attachment_message_changes_only_the_text_row() {
     // Our own message sent from another device: the sync transcript stores
@@ -13106,6 +13215,42 @@ fn edit_adds_a_caption_to_a_captionless_attachment_message() {
         msg_852(&fresh, "+1", ts).body,
         "[image: photo.jpg] late caption"
     );
+}
+
+/// The phone knows nothing of the label that siggy puts before a caption.
+#[test]
+fn a_phone_edit_keeps_the_label_of_a_file_sent_from_here() {
+    let (mut app, db_path) = app_with_file_db();
+    app.pending_attachment = Some(std::path::PathBuf::from("/tmp/photo.jpg"));
+    let ts = compose_852(&mut app, "hi there");
+    let account = app.account.clone();
+    for (at, text, expected) in [
+        (1, "see 🎉 bold", "[image: photo.jpg] see 🎉 bold"),
+        (2, "", "[image: photo.jpg]"),
+    ] {
+        app.handle_signal_event(SignalEvent::EditReceived {
+            conv_id: "+1".to_string(),
+            sender: account.clone(),
+            sender_name: None,
+            target_timestamp: ts,
+            new_body: text.to_string(),
+            mentions: vec![],
+            text_styles: match text {
+                "" => vec![],
+                _ => vec![style(7, 4, StyleType::Bold)],
+            },
+            new_timestamp: ts + at,
+            is_outgoing: true,
+        });
+        for app in [&app, &restart_852(&db_path)] {
+            let message = msg_852(app, "+1", ts);
+            assert_eq!(message.body, expected);
+            for (start, end, _) in &message.style_ranges {
+                assert_eq!(&message.body[*start..*end], "bold");
+            }
+            assert_eq!(message.style_ranges.is_empty(), text.is_empty());
+        }
+    }
 }
 
 #[test]

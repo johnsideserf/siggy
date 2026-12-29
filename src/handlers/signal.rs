@@ -1587,7 +1587,7 @@ fn handle_edit_received(app: &mut App, edit: SignalEvent) {
     };
     let author = app.store.row_author(sender, &app.account);
     let row = app.db.revised_row(conv_id, target_timestamp, &author);
-    let row = row.unwrap_or_else(|e| {
+    let mut row = row.unwrap_or_else(|e| {
         crate::debug_log::logf(format_args!("revised_row: {e}"));
         None
     });
@@ -1599,14 +1599,36 @@ fn handle_edit_received(app: &mut App, edit: SignalEvent) {
             && app.pending.newest_edit_of(row) < Some(*new_timestamp)
     });
     if is_newest {
+        let stored = row.and_then(|row| app.db.edited_row(row).ok());
+        let label = match &stored {
+            // The caption of a file sent from here is on the file's row, and
+            // stays behind the file's name (#875).
+            Some(old) if author == RowAuthor::Me && !old.is_attachment => {
+                super::input::outgoing_attachment_prefix(&old.body, None)
+            }
+            _ => None,
+        };
+        match &stored {
+            Some(old) if new_body.is_empty() && !old.has_attachment && label.is_none() => {
+                crate::debug_log::logf(format_args!(
+                    "edit ignored: it would leave nothing: ts={target_timestamp}"
+                ));
+                return;
+            }
+            // A file sent without text gets its caption later (#880).
+            Some(old) if old.is_attachment && !new_body.is_empty() => {
+                row = app
+                    .add_caption_row(conv_id, target_timestamp, &author)
+                    .or(row);
+            }
+            _ => {}
+        }
         show_edit(
             app,
             conv_id,
             target_timestamp,
             &author,
-            new_body,
-            mentions,
-            text_styles,
+            &behind_label(label, new_body, mentions, text_styles),
         );
     } else {
         crate::debug_log::logf(format_args!(
@@ -1620,15 +1642,35 @@ fn handle_edit_received(app: &mut App, edit: SignalEvent) {
     }
 }
 
+/// The text of an edit with its mentions and styles, behind a file's `label`
+/// if there is one.
+fn behind_label(
+    label: Option<&str>,
+    text: &str,
+    mentions: &[Mention],
+    styles: &[TextStyle],
+) -> (String, Vec<Mention>, Vec<TextStyle>) {
+    let (mut mentions, mut styles) = (mentions.to_vec(), styles.to_vec());
+    let Some(label) = label else {
+        return (text.to_string(), mentions, styles);
+    };
+    if text.is_empty() {
+        return (label.to_string(), mentions, styles);
+    }
+    // They count UTF-16 units.
+    let shift = label.encode_utf16().count() + 1;
+    mentions.iter_mut().for_each(|m| m.start += shift);
+    styles.iter_mut().for_each(|s| s.start += shift);
+    (format!("{label} {text}"), mentions, styles)
+}
+
 /// Replace the text of `author`'s message with an edit's.
 fn show_edit(
     app: &mut App,
     conv_id: &str,
     target_timestamp: i64,
     author: &RowAuthor,
-    new_body: &str,
-    mentions: &[Mention],
-    text_styles: &[TextStyle],
+    (new_body, mentions, text_styles): &(String, Vec<Mention>, Vec<TextStyle>),
 ) {
     // The new body's mentions and styles resolve exactly as a new
     // message's do (#868). Its styles replace the old ones, which must not
@@ -1637,7 +1679,7 @@ fn show_edit(
     // replaced, and an edit without mentions clears them (#867).
     let (body, mention_ranges) = app.store.resolve_mentions(new_body, mentions);
     let style_ranges = app.store.resolve_text_styles(&body, text_styles, mentions);
-    let raw = (!mentions.is_empty()).then_some((new_body, mentions));
+    let raw = (!mentions.is_empty()).then_some((new_body.as_str(), mentions.as_slice()));
     // Only the text row of the sender's message changes: not its attachment
     // rows, nor another member's message in the same millisecond (#866).
     if let Some(conv) = app.store.conversations.get_mut(conv_id) {
