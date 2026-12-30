@@ -6720,9 +6720,7 @@ fn a_phone_block_counts_wherever_a_block_does(mut app: App) {
         cells.iter().map(|c| c.symbol()).collect::<String>()
     };
     assert!(!sidebar(&mut app).contains("Alice x"));
-    app.pending
-        .read_receipts
-        .push((BLOCKED_895.to_string(), vec![1]));
+    app.queue_single_read_receipt(BLOCKED_895, BLOCKED_895, 1);
     app.handle_signal_event(blocked_on_phone_895(&[BLOCKED_895], &[]));
     assert!(sidebar(&mut app).contains("Alice x"));
     assert!(app.take_read_receipts().is_empty(), "a queued receipt");
@@ -7511,6 +7509,14 @@ fn unread_no_increment_for_active(mut app: App) {
 
 // --- Read receipt tests ---
 
+/// Who gets a read receipt for what, in queue order.
+fn queued_receipts(app: &App) -> Vec<(String, Vec<i64>)> {
+    let queued = app.pending.read_receipts.iter();
+    queued
+        .map(|r| (r.recipient.clone(), r.timestamps.clone()))
+        .collect()
+}
+
 #[rstest]
 fn active_conv_queues_read_receipt(mut app: App) {
     app.sync.active = false;
@@ -7525,8 +7531,7 @@ fn active_conv_queues_read_receipt(mut app: App) {
         !app.pending.read_receipts.is_empty(),
         "expected read receipt to be queued"
     );
-    let (recipient, _) = &app.pending.read_receipts[0];
-    assert_eq!(recipient, "+1");
+    assert_eq!(app.pending.read_receipts[0].recipient, "+1");
 }
 
 // --- Expiration timer sync ---
@@ -11153,7 +11158,11 @@ fn statuses_1020(app: &App) -> Vec<(&str, i64, Option<MessageStatus>)> {
     let mut rows: Vec<_> = rows
         .map(|m| (m.body.as_str(), m.timestamp_ms, m.status))
         .collect();
+<<<<<<< HEAD
     rows.sort_by_key(|row| (row.0, row.1, row.2.map(|s| s.to_i32())));
+=======
+    rows.sort_by_key(|row| row.0);
+>>>>>>> origin/master
     rows
 }
 
@@ -11181,15 +11190,27 @@ fn a_send_gets_its_outcome_beside_a_message_of_its_millisecond(
 }
 
 /// Two auto-replies, say. Which of them an answer is for isn't known, so they
+<<<<<<< HEAD
 /// get the answers in the order they were sent.
+=======
+/// get the answers in the order they were sent. In the DB an answer still
+/// changes both.
+>>>>>>> origin/master
 #[rstest]
 #[case::both_arrive([Some(1), Some(2)])]
 #[case::both_fail([None, None])]
 #[case::first_fails([None, Some(2)])]
 #[case::second_fails([Some(1), None])]
+<<<<<<< HEAD
 #[case::first_keeps_its_time([Some(0), None])]
 fn two_sends_of_one_millisecond_both_get_an_outcome(#[case] answers: [Option<i64>; 2]) {
     let (mut app, db_path) = app_with_file_db();
+=======
+fn two_sends_of_one_millisecond_both_get_an_outcome(
+    mut app: App,
+    #[case] answers: [Option<i64>; 2],
+) {
+>>>>>>> origin/master
     let ts = 1_700_000_000_000;
     let tokens = ["a", "b"].map(|body| on_its_way_1020(&mut app, body, ts));
     for (token, later) in tokens.into_iter().zip(answers) {
@@ -11200,9 +11221,13 @@ fn two_sends_of_one_millisecond_both_get_an_outcome(#[case] answers: [Option<i64
         None => (body, ts, Some(MessageStatus::Failed)),
     };
     let expected = [expected("a", answers[0]), expected("b", answers[1])];
+<<<<<<< HEAD
     assert_eq!(statuses_1020(&app), expected, "live");
     let restarted = restart_852(&db_path);
     assert_eq!(statuses_1020(&restarted), expected, "after restart");
+=======
+    assert_eq!(statuses_1020(&app), expected);
+>>>>>>> origin/master
 }
 
 /// The other one was sent on the phone. Ours is still on its way, or has been
@@ -11367,6 +11392,7 @@ fn a_quote_leads_to_its_message_among_those_of_its_millisecond() {
     }
 }
 
+<<<<<<< HEAD
 /// Our message `body`, sent on the phone at `ts` to `GROUP_866`.
 fn from_the_phone(app: &App, body: &str, ts: i64) -> SignalMessage {
     make_msg_with_ts(&app.account, Some(body), Some(GROUP_866), true, ts)
@@ -11586,6 +11612,8 @@ fn search_leads_to_the_author_of_the_hit(#[values(ALICE_866, BOB_866)] author: &
     assert_eq!(found, (author.to_string(), "yes!".to_string()));
 }
 
+=======
+>>>>>>> origin/master
 #[test]
 fn local_delete_tombstones_only_the_focused_message() {
     let (mut app, db_path) = app_with_file_db();
@@ -12177,6 +12205,32 @@ fn rekey_into_a_request_accepts_it_for_good() {
     app.handle_signal_event(SignalEvent::ContactList(vec![contact]));
     for app in [&app, &restart_852(&db_path)] {
         assert!(app.store.conversations[RACE_NUMBER].accepted);
+    }
+}
+
+/// #1020: an archived chat stays archived, unless the other one was in the list.
+#[rstest]
+#[case::only_uuid(None, true, true)]
+#[case::both(Some(true), true, true)]
+#[case::number_in_list(Some(false), true, false)]
+#[case::uuid_in_list(Some(true), false, false)]
+#[case::none(None, false, false)]
+fn rekey_keeps_the_archive(
+    #[case] number: Option<bool>,
+    #[case] uuid: bool,
+    #[case] archived: bool,
+) {
+    let (mut app, db_path) = app_with_file_db();
+    for (id, state) in [(RACE_NUMBER, number), (RACE_UUID, Some(uuid))] {
+        let Some(state) = state else { continue };
+        app.store
+            .get_or_create_conversation(id, "Ada", false, &app.db);
+        app.store.conversations.get_mut(id).unwrap().archived = state;
+        app.db.set_archived(id, state).unwrap();
+    }
+    app.handle_signal_event(SignalEvent::ContactList(vec![race_contact()]));
+    for app in [&app, &restart_852(&db_path)] {
+        assert_eq!(app.store.conversations[RACE_NUMBER].archived, archived);
     }
 }
 
@@ -16153,7 +16207,7 @@ fn reading_in_the_open_chat_queues_receipt_and_sync_with_receipts_on(mut app: Ap
     app.handle_signal_event(SignalEvent::MessageReceived(msg));
 
     assert_eq!(
-        app.pending.read_receipts,
+        queued_receipts(&app),
         vec![(ALICE_861.to_string(), vec![1_700_000_000_002])]
     );
     assert_eq!(
@@ -16174,8 +16228,9 @@ fn read_receipts_wait_for_the_engine(
     #[case] blocked: bool,
     #[case] expected: usize,
 ) {
+    app.handle_signal_event(blocked_on_phone_895(&[], &[]));
     app.connected = false;
-    app.queue_single_read_receipt(ALICE_861, 1_700_000_000_001);
+    app.queue_single_read_receipt(ALICE_861, ALICE_861, 1_700_000_000_001);
     assert!(app.take_read_receipts().is_empty());
     assert_eq!(app.pending.read_receipts.len(), 1, "still waiting");
 
@@ -16956,7 +17011,7 @@ fn promoting_the_open_request_notifies_nothing_and_sends_withheld_receipts() {
     assert!(!app.notifications.pending_bell, "the open chat was seen");
     assert!(shown_887().is_empty());
     assert_eq!(
-        app.pending.read_receipts,
+        queued_receipts(&app),
         vec![(ALICE_887.to_string(), vec![1_000, 2_000])]
     );
     assert_eq!(app.pending.read_syncs.len(), syncs, "no second read sync");
@@ -17037,7 +17092,7 @@ fn an_open_request_promoted_during_the_sync_burst_gets_receipts_at_sync_end() {
 
     app.end_sync();
     assert_eq!(
-        app.pending.read_receipts,
+        queued_receipts(&app),
         vec![(ALICE_887.to_string(), vec![1_000, 2_000])],
         "once, at sync end"
     );
@@ -19002,7 +19057,7 @@ fn a_read_receipt_names_the_latest_revision() {
     app.join_conversation(THEIRS_915.conv());
     let alice = THEIRS_915.conv().to_string();
     assert_eq!(
-        app.pending.read_receipts,
+        queued_receipts(&app),
         [(alice.clone(), vec![T1_915])],
         "to the sender"
     );
@@ -20461,7 +20516,7 @@ fn read_receipts_go_out_once_during_the_sync(mut app: App) {
     app.end_sync();
     let mut sent: Vec<i64> = std::mem::take(&mut app.pending.read_receipts)
         .into_iter()
-        .flat_map(|(_, timestamps)| timestamps)
+        .flat_map(|receipt| receipt.timestamps)
         .collect();
     sent.sort();
     assert_eq!(sent, [1000, 2000]);

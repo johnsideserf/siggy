@@ -4,7 +4,9 @@
 //! keys that `JsonContact` and `ListGroupsCommand.JsonGroup` write.
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
+use crossterm::event::{KeyCode, KeyModifiers};
 use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -13,6 +15,7 @@ use super::Backend;
 use super::signal_cli::SignalCliBackend;
 use crate::app::App;
 use crate::db::Database;
+use crate::domain::{BlockState, SendRequest};
 use crate::signal::client::SignalClient;
 use crate::signal::types::{SignalEvent, SignalMessage};
 
@@ -175,6 +178,45 @@ impl Rig {
                 group_id: (conv_id == GROUP).then(|| GROUP.to_string()),
                 ..Default::default()
             }));
+    }
+
+    /// Who gets a read receipt now.
+    fn receipts(&mut self) -> Vec<String> {
+        let receipts = self.app.take_read_receipts().into_iter();
+        receipts.map(|r| r.recipient).collect()
+    }
+
+    /// Whether the open chat is told that the user types, however they do.
+    fn shows_typing(&mut self) -> bool {
+        type Act = fn(&mut App) -> Option<SendRequest>;
+        let ways: [(&str, Act); 4] = [
+            ("", |app| app.handle_paste("hi".to_string())),
+            ("", |app| {
+                app.handle_insert_key(KeyModifiers::NONE, KeyCode::Char('a'))
+            }),
+            ("a", |app| {
+                app.handle_insert_key(KeyModifiers::ALT, KeyCode::Enter)
+            }),
+            ("two words", |app| {
+                app.handle_insert_key(KeyModifiers::CONTROL, KeyCode::Char('w'))
+            }),
+        ];
+        let shown = ways.map(|(text, act)| {
+            self.app.input.buffer = text.to_string();
+            self.app.input.cursor = text.len();
+            let request = act(&mut self.app);
+            let started = matches!(request, Some(SendRequest::Typing { stop: false, .. }));
+            assert_eq!(started, request.is_some(), "{request:?}");
+            assert_eq!(self.app.typing.reset(), started, "a stop follows a start");
+            started
+        });
+        assert!(shown.iter().all(|s| *s == shown[0]), "{shown:?}");
+        shown[0]
+    }
+
+    /// The engine connected so long ago that no report is waited for.
+    fn waited_long_enough(&mut self) {
+        self.app.blocked.connected_at = Some(Instant::now() - BlockState::REPORT_WAIT);
     }
 
     /// Whether siggy shows `conv_id` as blocked, and whether it has stored
@@ -560,6 +602,115 @@ async fn a_block_list_from_the_phone_asks_for_both_lists(#[case] sync: Value) {
         methods.push(line["method"].as_str().unwrap().to_string());
     }
     assert_eq!(methods, ["listContacts", "listGroups"]);
+}
+
+// --- Before signal-cli has said whom it blocks (#1020) ---
+
+/// Read receipts are held until both lists are there, and then go to everyone
+/// who isn't blocked. Our own devices hear of the read at once.
+#[rstest]
+#[tokio::test]
+async fn receipts_and_typing_wait_for_the_lists(
+    #[values(ALICE, CAROL, GROUP)] conv_id: &str,
+    #[values(false, true)] blocked: bool,
+    #[values(false, true)] people_first: bool,
+) {
+    let mut rig = Rig::new(conv_id);
+    // In a group the receipt goes to the sender, who isn't blocked.
+    let sender = if conv_id == GROUP { ALICE } else { conv_id };
+    rig.message_from(sender, conv_id);
+    let lists = if people_first {
+        [sender, GROUP]
+    } else {
+        [GROUP, sender]
+    };
+    for list in lists {
+        assert!(rig.receipts().is_empty(), "before {list}");
+        assert_eq!(rig.app.pending.read_receipts.len(), 1, "held");
+        assert_eq!(rig.app.pending.read_syncs.len(), 1);
+        assert!(!rig.shows_typing(), "before {list}");
+        let is_blocked = blocked && list == conv_id;
+        rig.list(list, vec![listed(list, Some(is_blocked))]).await;
+    }
+    assert_eq!(rig.receipts(), if blocked { vec![] } else { vec![sender] });
+    assert!(rig.app.pending.read_receipts.is_empty(), "nothing is left");
+    assert_eq!(rig.shows_typing(), !blocked);
+}
+
+/// A blocked member of a group that isn't blocked.
+#[tokio::test]
+async fn a_blocked_member_gets_no_held_receipt() {
+    let mut rig = Rig::new(GROUP);
+    rig.message_from(SAM, GROUP);
+    rig.message_from(ALICE, GROUP);
+    rig.list(GROUP, vec![listed(GROUP, Some(false))]).await;
+    assert!(rig.receipts().is_empty());
+    let people = vec![listed(SAM, Some(true)), listed(ALICE, Some(false))];
+    rig.list(ALICE, people).await;
+    assert_eq!(rig.receipts(), [ALICE]);
+}
+
+/// The chat moves from its uuid to its number while its receipt is held.
+#[rstest]
+#[tokio::test]
+async fn a_held_receipt_follows_its_chat_to_the_number(#[values(false, true)] blocked: bool) {
+    let mut rig = Rig::new(ALICE_UUID);
+    rig.message_from(ALICE_UUID, ALICE_UUID);
+    rig.list(GROUP, vec![]).await;
+    assert!(rig.receipts().is_empty());
+    rig.list(ALICE, vec![listed(ALICE, Some(blocked))]).await;
+    assert_eq!(rig.app.active_conversation.as_deref(), Some(ALICE));
+    assert_eq!(rig.receipts().len(), usize::from(!blocked));
+    assert_eq!(rig.shows_typing(), !blocked);
+}
+
+/// A list that fails or never comes doesn't hold them for ever. What the
+/// other list said counts.
+#[rstest]
+#[tokio::test]
+async fn a_missing_list_is_not_waited_for_for_ever(
+    #[values(ALICE, GROUP)] missing: &str,
+    #[values(false, true)] fails: bool,
+) {
+    let (there, sender) = if missing == GROUP {
+        (ALICE, ALICE)
+    } else {
+        (GROUP, CAROL)
+    };
+    let mut rig = Rig::new(missing);
+    rig.app.queue_single_read_receipt(missing, CAROL, 1);
+    rig.app.queue_single_read_receipt(there, sender, 2);
+    rig.list(there, vec![listed(there, Some(true))]).await;
+    let request = rig.ask(missing).await;
+    if fails {
+        rig.answer(&request, Some(FAILED));
+    }
+    assert!(rig.receipts().is_empty());
+    assert!(!rig.shows_typing());
+
+    rig.waited_long_enough();
+    assert_eq!(rig.receipts(), [CAROL], "not for the blocked chat");
+    assert!(rig.shows_typing());
+}
+
+/// What is known stays known when signal-cli is started again. If nothing is
+/// known yet, the new one is asked again and gets its time to answer.
+#[rstest]
+#[tokio::test]
+async fn a_reconnect_keeps_what_is_known(#[values(false, true)] known: bool) {
+    let mut rig = Rig::new(ALICE);
+    if known {
+        rig.list(GROUP, vec![]).await;
+        rig.list(ALICE, vec![listed(ALICE, Some(false))]).await;
+    }
+    rig.app.connected = false;
+    rig.message_from(ALICE, ALICE);
+    rig.waited_long_enough();
+    assert!(rig.receipts().is_empty(), "not connected");
+    assert!(!rig.shows_typing(), "not connected");
+    rig.app.set_connected();
+    assert_eq!(rig.receipts().len(), usize::from(known));
+    assert_eq!(rig.shows_typing(), known);
 }
 
 /// The debug log says how many, never who.

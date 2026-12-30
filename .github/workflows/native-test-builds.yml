@@ -1,0 +1,91 @@
+name: Native test builds
+
+# Builds the native engine for the targets it would ship on, to prove that it
+# can be built and started there (#644, U17). The binaries are thrown away: the
+# engine has not been checked against real Signal servers yet
+# (docs/src/dev-guide/parity-checklist.md), and anyone signed in to GitHub
+# could download an artifact.
+#
+# Kept out of release.yml on purpose, so that it can neither fail nor delay a
+# release. It only runs by hand, and its token can't write anything.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Native (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      TARGET: ${{ matrix.target }}
+      # The same C baseline as in release.yml (#783).
+      CFLAGS_x86_64_unknown_linux_gnu: -march=x86-64 -mtune=generic
+      CXXFLAGS_x86_64_unknown_linux_gnu: -march=x86-64 -mtune=generic
+    strategy:
+      fail-fast: false
+      # The runners of release.yml. x86_64-apple-darwin is cross-compiled on
+      # an arm64 runner there too.
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+          - target: x86_64-apple-darwin
+            runner: macos-latest
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # The action ignores `targets:` when rust-toolchain.toml is present.
+      - name: Install the target
+        run: rustup target add "$TARGET"
+
+      # No rust-cache: these runs are rare, and the repository's caches are
+      # already at GitHub's 10 GB limit, so one more would push out CI's.
+
+      - name: Install protoc (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - name: Install protoc (macOS)
+        if: runner.os == 'macOS'
+        run: brew install protobuf
+
+      - name: Check C compiler baseline
+        if: runner.os == 'Linux'
+        run: bash scripts/check-x86-64-baseline.sh cc
+
+      - name: Build
+        run: cargo build --release --locked --target "$TARGET" --no-default-features --features native-backend
+
+      - name: Check binary baseline
+        if: runner.os == 'Linux'
+        run: bash scripts/check-x86-64-baseline.sh binary "target/$TARGET/release/siggy"
+
+      # Neither command opens a connection. --check exits with 1, because the
+      # empty profile has no account. On the arm64 runner the x86_64 binary
+      # runs through Rosetta.
+      - name: Start it
+        run: |
+          bin="target/$TARGET/release/siggy"
+          file "$bin"
+          if [ "$RUNNER_OS" = macOS ]; then otool -L "$bin"; else ldd "$bin"; fi
+          version=$("$bin" --version)
+          echo "$version"
+          [[ "$version" == "siggy "*" (native)" ]]
+          HOME=$(mktemp -d)
+          export HOME XDG_CONFIG_HOME="$HOME/config" XDG_DATA_HOME="$HOME/data"
+          check=$("$bin" --check || true)
+          echo "$check"
+          grep -qE '^status: +not ready$' <<<"$check"

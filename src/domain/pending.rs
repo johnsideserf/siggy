@@ -10,7 +10,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use super::send::{InFlight, SendRequest};
+use super::send::{InFlight, ReadReceipt, SendRequest};
 use crate::conversation_store::DisplayMessage;
 use crate::signal::types::{
     Mention, ReceiptKind, SendToken, SignalEvent, SignalMessage, StyleType,
@@ -121,9 +121,9 @@ pub struct PendingState {
     ///
     /// Drained by the main loop.
     pub typing_stop: Option<SendRequest>,
-    /// Queued read receipts to dispatch: `(recipient_phone, timestamps)`.
-    /// They wait here while the engine is down, see `App::take_read_receipts`.
-    pub read_receipts: Vec<(String, Vec<i64>)>,
+    /// Queued read receipts to dispatch. They wait here while the engine is
+    /// down or hasn't said whom it blocks, see `App::take_read_receipts`.
+    pub read_receipts: Vec<ReadReceipt>,
     /// Messages read here, to sync to our own devices (#861):
     /// `(author, timestamp)`. Not gated by `send_read_receipts`. Drained by
     /// the main loop through [`PendingState::take_read_sync_batches`].

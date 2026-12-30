@@ -24,8 +24,8 @@ use crate::domain::{
     ActionMenuState, BlockState, ContactsOverlayState, EmojiPickerState, FilePickerState,
     ForwardOverlayState, GroupMenuOverlayState, ImageState, InputState, KeybindingsOverlayState,
     LockState, MediaState, MouseState, NotificationState, PaletteItem, PaletteState, PendingState,
-    PinDurationOverlayState, PollVoteOverlayState, ProfileOverlayState, ReactionState, ScrollState,
-    SearchAction, SearchState, SettingsOverlayState, SettingsProfileOverlayState,
+    PinDurationOverlayState, PollVoteOverlayState, ProfileOverlayState, ReactionState, ReadReceipt,
+    ScrollState, SearchAction, SearchState, SettingsOverlayState, SettingsProfileOverlayState,
     SidebarFilterState, ThemePickerState, TypingState, VerifyOverlayState,
 };
 // These value types were relocated into `domain` so the domain layer is a leaf
@@ -2358,6 +2358,7 @@ impl App {
     /// Search results come from the whole DB, but only the newest page of a
     /// conversation is in memory, so older history is paged in until the
     /// target is loaded (#821). Returns false (and sets a status message)
+<<<<<<< HEAD
     /// when the message can't be found. `author`'s message comes before others
     /// of the same millisecond, and its row with the text `body` before its
     /// other rows.
@@ -2367,6 +2368,11 @@ impl App {
         author: &RowAuthor,
         body: Option<&str>,
     ) -> bool {
+=======
+    /// when the message can't be found. If `author` is given, their message
+    /// comes before others of the same millisecond.
+    fn jump_to_message_timestamp(&mut self, target_ts: i64, author: Option<&RowAuthor>) -> bool {
+>>>>>>> origin/master
         let Some(conv_id) = self.active_conversation.clone() else {
             return false;
         };
@@ -2376,8 +2382,14 @@ impl App {
             let Some(conv) = self.store.conversations.get(&conv_id) else {
                 return false;
             };
+<<<<<<< HEAD
             let mut rows = conv.rows_at(target_ts).rev();
             if let Some(i) = rows.find(|&i| is_it(&conv.messages[i])) {
+=======
+            let is_theirs = |&i: &usize| author.is_some_and(|a| a.owns(&conv.messages[i], false));
+            let theirs = conv.rows_at(target_ts).rev().find(is_theirs);
+            if let Some(i) = theirs.or_else(|| conv.find_msg_idx(target_ts)) {
+>>>>>>> origin/master
                 break Some(i);
             }
             // Messages are sorted oldest first: once the oldest loaded one is
@@ -2450,7 +2462,11 @@ impl App {
 
         // Pages older history in when the quote is outside the loaded page,
         // like a search hit (#821). Paging shifts the saved index along.
+<<<<<<< HEAD
         if !self.jump_to_message_timestamp(quote_ts, &author, None) {
+=======
+        if !self.jump_to_message_timestamp(quote_ts, Some(&author)) {
+>>>>>>> origin/master
             // Pop the saved position since we didn't actually jump
             self.scroll.jump_stack.pop();
             self.status_message = "Quoted message not found in history".to_string();
@@ -2477,9 +2493,14 @@ impl App {
         match action {
             SearchAction::Select { hit, status } => {
                 self.close_overlay();
+<<<<<<< HEAD
                 self.join_conversation(&hit.conv_id);
                 let body = Some(hit.body.as_str());
                 if self.jump_to_message_timestamp(hit.timestamp_ms, &hit.author, body)
+=======
+                self.join_conversation(&conv_id);
+                if self.jump_to_message_timestamp(timestamp_ms, None)
+>>>>>>> origin/master
                     && let Some(msg) = status
                 {
                     self.status_message = msg;
@@ -3048,7 +3069,11 @@ impl App {
         }
         for (recipient, timestamps) in by_sender {
             if !timestamps.is_empty() {
-                self.pending.read_receipts.push((recipient, timestamps));
+                self.pending.read_receipts.push(ReadReceipt {
+                    recipient,
+                    timestamps,
+                    conv_id: conv_id.to_string(),
+                });
             }
         }
     }
@@ -3067,7 +3092,7 @@ impl App {
             .push((sender_id.to_string(), timestamp_ms));
     }
 
-    /// Queue a read receipt for a single incoming message.
+    /// Queue a read receipt for a single incoming message in `conv_id`.
     ///
     /// Intended for use when a message arrives while its conversation is active and
     /// the user is therefore "reading" it immediately.
@@ -3077,27 +3102,47 @@ impl App {
     /// self-sent receipts as a safety net, but callers should not rely on those
     /// guards as a way to send "ambiguous" receipts — pre-resolve identity instead.
     /// The fn is also a no-op when `send_read_receipts` is disabled in settings.
-    pub(crate) fn queue_single_read_receipt(&mut self, sender_id: &str, timestamp_ms: i64) {
+    pub(crate) fn queue_single_read_receipt(
+        &mut self,
+        conv_id: &str,
+        sender_id: &str,
+        timestamp_ms: i64,
+    ) {
         if !self.send_read_receipts {
             return;
         }
         if sender_id.is_empty() || sender_id == self.account {
             return;
         }
-        self.pending
-            .read_receipts
-            .push((sender_id.to_string(), vec![timestamp_ms]));
+        let receipt = ReadReceipt {
+            recipient: sender_id.to_string(),
+            timestamps: vec![timestamp_ms],
+            conv_id: conv_id.to_string(),
+        };
+        self.pending.read_receipts.push(receipt);
     }
 
-    /// The queued read receipts, once the engine can send them (#946). They
-    /// may have waited, so they go by the settings as they are now.
-    pub(crate) fn take_read_receipts(&mut self) -> Vec<(String, Vec<i64>)> {
-        if !self.connected {
+    /// The queued read receipts, once the engine can send them (#946) and
+    /// has said whom it blocks (#1020). They may have waited, so they go by
+    /// the settings and blocks as they are now.
+    pub(crate) fn take_read_receipts(&mut self) -> Vec<ReadReceipt> {
+        if !self.connected || !self.blocked.is_known() {
             return Vec::new();
         }
         let mut receipts = std::mem::take(&mut self.pending.read_receipts);
-        receipts.retain(|(recipient, _)| self.send_read_receipts && !self.is_blocked(recipient));
+        let is_blocked = |r: &ReadReceipt| {
+            // Not only the sender: the group may be blocked.
+            self.is_blocked(&r.recipient) || self.is_blocked(&r.conv_id)
+        };
+        receipts.retain(|r| self.send_read_receipts && !is_blocked(r));
         receipts
+    }
+
+    /// Whether the open chat may hear that the user types: not if it is
+    /// blocked, or may be (#1020). Like a receipt, only while connected.
+    pub(crate) fn may_show_typing(&self) -> bool {
+        let open = self.active_conversation.as_ref();
+        self.connected && self.blocked.is_known() && open.is_some_and(|id| !self.is_blocked(id))
     }
 
     /// Build a Typing SendRequest for the active conversation, or None if no conversation is active.
@@ -4207,10 +4252,7 @@ impl App {
         if !self.typing.sent
             && !self.input.buffer.is_empty()
             && !self.input.buffer.starts_with('/')
-            && self
-                .active_conversation
-                .as_ref()
-                .is_some_and(|id| !self.is_blocked(id))
+            && self.may_show_typing()
         {
             self.typing.sent = true;
             return self.build_typing_request(false);
@@ -4702,6 +4744,7 @@ impl App {
 
     pub fn set_connected(&mut self) {
         self.connected = true;
+        self.blocked.connected_at = Some(Instant::now());
         self.status_message = format!("{AMBIENT_STATUS_PREFIX}no conversation selected");
     }
 

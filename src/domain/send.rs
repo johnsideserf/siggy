@@ -10,6 +10,18 @@ use std::path::PathBuf;
 
 use crate::signal::types::{LinkPreview, PollVote, ProfileChanges, SendToken, StyleType};
 
+/// A read receipt for messages of one person.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadReceipt {
+    pub recipient: String,
+    pub timestamps: Vec<i64>,
+    /// The chat they were read in. In a group the recipient is only the
+    /// sender, so this is what tells that the group is blocked (#1020). If
+    /// the chat has moved to a number since, this is its old id, which
+    /// `App::is_blocked` takes as well.
+    pub conv_id: String,
+}
+
 /// What a request means for this device, for when its outcome is known
 /// (#912, #916). `handlers::undo` makes it from the request and settles it.
 ///
@@ -168,10 +180,7 @@ pub enum SendRequest {
         is_group: bool,
         stop: bool,
     },
-    ReadReceipt {
-        recipient: String,
-        timestamps: Vec<i64>,
-    },
+    ReadReceipt(ReadReceipt),
     /// Tell our own other devices which messages were read here (#861):
     /// `(author, timestamp)` per message, the author as a conversation key
     /// (E.164 or ACI uuid). Queued whenever messages are read, regardless
@@ -285,7 +294,7 @@ impl SendRequest {
             SendRequest::Edit { .. } => "edits",
             SendRequest::RemoteDelete { .. } => "deletes",
             SendRequest::Typing { .. } => "typing indicators",
-            SendRequest::ReadReceipt { .. } => "read receipts",
+            SendRequest::ReadReceipt(_) => "read receipts",
             SendRequest::ReadSync { .. } => "read syncs",
             SendRequest::UpdateExpiration { .. } => "disappearing-message timers",
             SendRequest::CreateGroup { .. }

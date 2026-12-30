@@ -1056,7 +1056,7 @@ fn update_active_read_state(app: &mut App, r: &ResolvedMessage, conv_accepted: b
             // when the receipt gates allow it.
             app.queue_single_read_sync(&r.sender_id, r.msg_ts_ms);
             if conv_accepted && !app.is_blocked(&r.conv_id) {
-                app.queue_single_read_receipt(&r.sender_id, r.msg_ts_ms);
+                app.queue_single_read_receipt(&r.conv_id, &r.sender_id, r.msg_ts_ms);
             }
         }
         if let Some(conv) = app.store.conversations.get(&r.conv_id) {

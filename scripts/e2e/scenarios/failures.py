@@ -3,7 +3,11 @@
 import json
 import os
 
+<<<<<<< HEAD
 from records import ALICE, BOB, CAROL, CLUB, ME, message, phone_sent, reaction, receipt
+=======
+from records import ALICE, BOB, CAROL, CLUB, ME, message, reaction, receipt
+>>>>>>> origin/master
 
 from .messages import _edit_twice
 
@@ -73,6 +77,7 @@ def send_beside_a_message_of_its_millisecond(t):
         t.sees_line("✗", "<you>", "lost")
 
 
+<<<<<<< HEAD
 def sent_on_the_phone_while_sending(t):
     """A message from the phone isn't lost if ours of the same millisecond is
     on its way or has failed. Delivered again, it is still one message."""
@@ -107,6 +112,8 @@ def sent_on_the_phone_while_sending(t):
         all_there()
 
 
+=======
+>>>>>>> origin/master
 def _send_and_focus(t, chat, text):
     """Send a message and select it. Returns its timestamp."""
     t.start()
