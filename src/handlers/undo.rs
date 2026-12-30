@@ -180,9 +180,6 @@ pub(crate) fn of(app: &App, request: &SendRequest) -> Option<Undo> {
 
 /// File `undo` until the request it belongs to is answered. A request that
 /// could not be `sent` has failed. Returns whether it is on its way.
-// The native engine reports no outcomes: it applies a change once the
-// request is queued.
-#[cfg_attr(feature = "native-backend", allow(dead_code))]
 pub(crate) fn settle(app: &mut App, sent: anyhow::Result<SendToken>, undo: Option<Undo>) -> bool {
     let on_its_way = sent.is_ok();
     let Some(undo) = undo else {

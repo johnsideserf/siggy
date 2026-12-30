@@ -32,11 +32,11 @@ use crate::db::Database;
 use crate::signal::parse::parse_signal_event;
 use crate::signal::types::{CallStep, Contact, Group, SignalEvent};
 
-const T: u64 = 1_700_000_000_000;
-const MASTER_KEY: [u8; 32] = [7; 32];
+pub(super) const T: u64 = 1_700_000_000_000;
+pub(super) const MASTER_KEY: [u8; 32] = [7; 32];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Who {
+pub(super) enum Who {
     /// This account.
     Me,
     /// A contact whose number is known.
@@ -47,7 +47,7 @@ enum Who {
 use Who::{Alice, Carol, Me};
 
 impl Who {
-    fn aci(self) -> &'static str {
+    pub(super) fn aci(self) -> &'static str {
         match self {
             Me => "99999999-8888-7777-6666-555555555555",
             Alice => "abcdef12-3456-7890-abcd-ef1234567890",
@@ -55,7 +55,7 @@ impl Who {
         }
     }
 
-    fn number(self) -> Option<&'static str> {
+    pub(super) fn number(self) -> Option<&'static str> {
         match self {
             Me => Some("+15550000000"),
             Alice => Some("+15551234567"),
@@ -63,7 +63,7 @@ impl Who {
         }
     }
 
-    fn key(self) -> &'static str {
+    pub(super) fn key(self) -> &'static str {
         self.number().unwrap_or(self.aci())
     }
 
@@ -71,7 +71,7 @@ impl Who {
         (self == Alice).then_some("Alice")
     }
 
-    fn bytes(self) -> Vec<u8> {
+    pub(super) fn bytes(self) -> Vec<u8> {
         self.aci().parse::<Uuid>().unwrap().as_bytes().to_vec()
     }
 
@@ -85,14 +85,14 @@ impl Who {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Chat {
+pub(super) enum Chat {
     With(Who),
     Group,
 }
 use Chat::With;
 
 impl Chat {
-    fn id(self) -> String {
+    pub(super) fn id(self) -> String {
         match self {
             With(who) => who.key().to_string(),
             Chat::Group => group_id(),
@@ -122,13 +122,13 @@ fn other(who: Who, chat: Chat) -> Who {
     }
 }
 
-fn group_id() -> String {
+pub(super) fn group_id() -> String {
     derive_group_id(&MASTER_KEY).unwrap()
 }
 
 /// The store as the supervisor's resolver shows it.
 #[derive(Default)]
-struct Store {
+pub(super) struct Store {
     admins: HashSet<(String, &'static str)>,
 }
 
@@ -157,7 +157,7 @@ impl IdentityResolver for Store {
 
 // --- one message, as both engines get it ---
 
-fn received(from: Who, ts: u64, body: impl Into<ContentBody>) -> Received {
+pub(super) fn received(from: Who, ts: u64, body: impl Into<ContentBody>) -> Received {
     let id = |who: Who| ServiceId::from(Aci::from(who.aci().parse::<Uuid>().unwrap()));
     let time = DateTime::from_timestamp_millis(ts as i64).unwrap();
     let metadata = Metadata {
@@ -175,7 +175,7 @@ fn received(from: Who, ts: u64, body: impl Into<ContentBody>) -> Received {
     Received::Content(Box::new(Content::from_body(body, metadata)))
 }
 
-fn sent_transcript(to: Option<Who>, message: proto::DataMessage) -> proto::SyncMessage {
+pub(super) fn sent_transcript(to: Option<Who>, message: proto::DataMessage) -> proto::SyncMessage {
     proto::SyncMessage::from(proto::sync_message::Sent {
         destination_service_id_binary: to.map(Who::bytes),
         timestamp: message.timestamp,
@@ -185,7 +185,7 @@ fn sent_transcript(to: Option<Who>, message: proto::DataMessage) -> proto::SyncM
 }
 
 /// `message` as `from`'s device sends it to `chat`: ours as a transcript.
-fn item(from: Who, chat: Chat, ts: u64, mut message: proto::DataMessage) -> Received {
+pub(super) fn item(from: Who, chat: Chat, ts: u64, mut message: proto::DataMessage) -> Received {
     message.timestamp = Some(ts);
     if chat == Chat::Group {
         message.group_v2 = Some(proto::GroupContextV2 {
@@ -249,9 +249,9 @@ fn parse(envelope: Value) -> Option<SignalEvent> {
 }
 
 /// The protobuf and signal-cli's fields for the same content.
-type Payload = (proto::DataMessage, Value);
+pub(super) type Payload = (proto::DataMessage, Value);
 
-fn text(body: &str) -> Payload {
+pub(super) fn text(body: &str) -> Payload {
     let message = proto::DataMessage {
         body: Some(body.to_string()),
         ..Default::default()
@@ -259,7 +259,7 @@ fn text(body: &str) -> Payload {
     (message, json!({ "message": body }))
 }
 
-fn poll(question: &str, options: &[&str], allow_multiple: bool) -> Payload {
+pub(super) fn poll(question: &str, options: &[&str], allow_multiple: bool) -> Payload {
     let message = proto::DataMessage {
         poll_create: Some(dm::PollCreate {
             question: Some(question.to_string()),
@@ -292,7 +292,7 @@ fn vote(author: Who, target: u64, options: &[u32], count: u32) -> Payload {
     (message, payload)
 }
 
-fn poll_end(target: u64) -> Payload {
+pub(super) fn poll_end(target: u64) -> Payload {
     let message = proto::DataMessage {
         poll_terminate: Some(dm::PollTerminate {
             target_sent_timestamp: Some(target),
@@ -304,7 +304,7 @@ fn poll_end(target: u64) -> Payload {
 }
 
 /// signal-cli writes -1 for a pin that stays for good.
-fn pin(author: Who, target: u64, seconds: Option<u32>) -> Payload {
+pub(super) fn pin(author: Who, target: u64, seconds: Option<u32>) -> Payload {
     use dm::pin_message::PinDuration::{PinDurationForever, PinDurationSeconds};
     let message = proto::DataMessage {
         pin_message: Some(dm::PinMessage {
@@ -461,7 +461,7 @@ fn open(dir: &Path) -> App {
 }
 
 /// What an app shows and stores, without what depends on the clock.
-fn shown(app: &App) -> Vec<String> {
+pub(super) fn shown(app: &App) -> Vec<String> {
     let mut lines = Vec::new();
     let conversations: std::collections::BTreeMap<_, _> = app.store.conversations.iter().collect();
     for (id, conv) in conversations {
@@ -500,7 +500,7 @@ fn shown(app: &App) -> Vec<String> {
 }
 
 /// Hours until each pin in the database ends, by message.
-fn pin_hours(dir: &Path) -> Vec<(i64, i64)> {
+pub(super) fn pin_hours(dir: &Path) -> Vec<(i64, i64)> {
     let conn = rusqlite::Connection::open(dir.join("siggy.db")).unwrap();
     let mut rows = conn
         .prepare(
@@ -524,7 +524,7 @@ fn pin_hours(dir: &Path) -> Vec<(i64, i64)> {
 }
 
 /// The contacts and the group, as either engine lists them when it starts.
-fn send_directory(app: &mut App) {
+pub(super) fn send_directory(app: &mut App) {
     let contact = |who: Who| Contact {
         number: who.number().map(str::to_string),
         name: who.name().map(str::to_string),

@@ -114,9 +114,8 @@ pub struct InFlight {
 }
 
 /// A request from the UI to the main loop to send something.
-// Under the native feature the adapter routes messages, username lookup,
-// reactions, edits and remote deletes (U12-U15), but the U16+ tail is still
-// capability-gated, so field-read analysis flags those variants' payloads.
+// The native adapter can't route identities, the profile and group
+// administration yet, so field-read analysis flags those variants' payloads.
 // Drop the allow when the vocabulary is fully routed.
 #[cfg_attr(feature = "native-backend", allow(dead_code))]
 #[cfg_attr(test, derive(Debug))]
