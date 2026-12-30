@@ -201,7 +201,8 @@ pub(super) async fn person(
     }
     let result = deliver(manager, to, &message).await;
     if let Some(ours) = ours {
-        deliver(manager, own, &ours).await?;
+        // A failure is only logged.
+        let _ = deliver(manager, own, &ours).await;
     }
     Ok(result?)
 }
