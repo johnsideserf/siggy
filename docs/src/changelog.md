@@ -4,6 +4,81 @@
      collapsible section, newest open. Keep this above the first entry. -->
 <div class="siggy-accordion" data-open="1"></div>
 
+## v1.21.0
+
+Minor release: chats you blocked on your phone show as blocked, switching between
+chats with images is faster in Kitty and Ghostty, and a chat keeps its settings
+when siggy learns the person's phone number.
+
+### Added
+
+- **Chats blocked on your phone show as blocked in siggy**, with a red `x` in the
+  sidebar. Before, they only looked quiet. `/block` and `/unblock` count for all
+  your devices, so you can also unblock such a chat here. See
+  [Block and unblock](https://siggy.chat/user-guide/features.html#block-and-unblock)
+  ([#895](https://github.com/johnsideserf/siggy/issues/895)).
+
+### Changed
+
+- **Images stay in Kitty and Ghostty when you switch chats.** siggy used to send
+  every visible image again. Going back to a chat with three photos now sends
+  about 21 KB instead of 506 KB, which helps most over SSH
+  ([#768](https://github.com/johnsideserf/siggy/issues/768)).
+- **`siggy --version` names the engine**, e.g. `siggy 1.21.0 (signal-cli)`. The
+  version is still the second word. Check scripts that compare the whole line
+  ([#1014](https://github.com/johnsideserf/siggy/pull/1014)).
+
+### Fixed
+
+- **A chat keeps its settings when siggy learns the person's phone number.** The
+  chat lost its mute or its block and dropped to the bottom of the list. The unread
+  divider was gone, and some older messages couldn't be reached until a restart
+  ([#1016](https://github.com/johnsideserf/siggy/pull/1016),
+  [#895](https://github.com/johnsideserf/siggy/issues/895)).
+- **A call that ends while siggy is closed gets its line.** If you quit while it was
+  still ringing, siggy never mentioned it
+  ([#994](https://github.com/johnsideserf/siggy/issues/994)).
+- **A caption added to a file later no longer counts as an unread message.** Counts
+  that were already wrong are right after the update
+  ([#993](https://github.com/johnsideserf/siggy/issues/993)).
+
+### Security
+
+- **`zbus` is updated for
+  [RUSTSEC-2026-0740](https://rustsec.org/advisories/RUSTSEC-2026-0740).** siggy uses
+  it for desktop notifications on Linux. Another program of the same user could have
+  crashed siggy or filled its memory. Messages were not at risk
+  ([#1011](https://github.com/johnsideserf/siggy/pull/1011)).
+
+### Known issues
+
+- If you unblock a chat on your phone while siggy is open, it stays marked until
+  siggy reads the contact list again, at the latest when you restart siggy.
+
+### Upgrading and downgrading
+
+The database moves to schema v25, which remembers calls that are still ringing.
+Going back to v1.20.0 works: it opens the upgraded database with your full history.
+
+### Native backend (preview, not in release builds yet)
+
+- It receives polls, pins, stickers, shared contacts, payments, calls and messages
+  deleted by a group admin, and can send pins, votes and polls
+  ([#999](https://github.com/johnsideserf/siggy/issues/999)).
+- `/verify` shows safety numbers, and `/profile` shows your profile. When a safety
+  number changes, the chat says so. Messages to people you had verified are held
+  until you confirm
+  ([#999](https://github.com/johnsideserf/siggy/issues/999),
+  [#1012](https://github.com/johnsideserf/siggy/issues/1012)).
+- Messages and chats that you delete for yourself on your phone go here too
+  ([#860](https://github.com/johnsideserf/siggy/issues/860)).
+- Only members can write to a group
+  ([#1002](https://github.com/johnsideserf/siggy/pull/1002)).
+- A message that goes out late, or misses somebody in a group, no longer shows as
+  failed
+  ([#1006](https://github.com/johnsideserf/siggy/issues/1006),
+  [#1008](https://github.com/johnsideserf/siggy/issues/1008)).
+
 ## v1.20.0
 
 Minor release: mostly fixes. Linking siggy again no longer brings back an old
