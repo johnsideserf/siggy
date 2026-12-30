@@ -154,6 +154,31 @@ mod tests {
         assert_eq!(app.store.conversations["+1"].messages[0].timestamp_ms, 1000);
     }
 
+    /// A call that rang when its chat was deleted doesn't bring it back.
+    #[rstest]
+    #[case::same_session(false)]
+    #[case::after_a_restart(true)]
+    fn a_deleted_chat_stays_away(#[case] restart: bool) {
+        let dir = crate::test_support::test_tempdir();
+        let open = || {
+            let db = Database::open(&dir.join("siggy-test.db")).unwrap();
+            let mut app = App::new("+2".to_string(), db, &dir.join("config.toml"));
+            app.load_from_db().unwrap();
+            app
+        };
+        let mut app = open();
+        app.store
+            .get_or_create_conversation("+1", "Alice", false, &app.db);
+        ring(&mut app, "7", CallStep::Offer { is_video: false }, 1000);
+        app.remove_conversation("+1");
+        if restart {
+            drop(app);
+            app = open();
+        }
+        assert!(!expire(&mut app, Instant::now() + MAX_RINGING));
+        assert!(app.store.conversations.is_empty());
+    }
+
     /// #994: siggy is closed while it rings, and the chat gets another id.
     #[test]
     fn a_ringing_call_survives_a_restart() {
