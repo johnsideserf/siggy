@@ -1,0 +1,31 @@
+# For cargo-about, which writes THIRD-PARTY-LICENSES.txt for the release
+# archives. It fails on a crate that offers none of these licences, so a new
+# one is looked at before it ships. The order is the preference when a crate
+# offers a choice.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    "MPL-2.0",
+]
+
+# What release.yml builds.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
+
+# Not part of the program.
+ignore-dev-dependencies = true
+ignore-build-dependencies = true
+
+# Only siggy itself. A library under the AGPL has to be added on purpose.
+[siggy]
+accepted = ["AGPL-3.0-only"]
