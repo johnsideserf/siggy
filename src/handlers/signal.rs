@@ -2402,6 +2402,7 @@ fn handle_contact_list(app: &mut App, contacts: Vec<Contact>) {
             let prev_active = was_active(&app.prev_active_conversation);
             let on_screen = active || app.active_conversation.as_ref() == Some(&key);
             let focused = app.focused_target();
+            let grows = on_screen && app.store.conversations.contains_key(&key);
             app.store.rekey_conversation(&app.db, uuid, &key, &display);
             app.pending.rekey(uuid, &key);
             let first_unread = App::first_unread(&app.store.conversations[&key]);
@@ -2428,6 +2429,16 @@ fn handle_contact_list(app: &mut App, contacts: Vec<Contact>) {
             }
             if prev_active {
                 app.prev_active_conversation = Some(key.clone());
+            }
+            // These asked about a chat with less in it.
+            let asks = [
+                OverlayKind::DeleteConversationConfirm,
+                OverlayKind::MessageRequest,
+            ];
+            if grows && asks.into_iter().any(|kind| app.is_overlay(kind)) {
+                app.close_overlay();
+                app.status_message =
+                    format!("Another chat with {display} was merged into this one");
             }
         }
         // Store name in lookup for future message resolution. A username-only

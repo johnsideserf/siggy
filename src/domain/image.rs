@@ -175,6 +175,8 @@ pub struct ImageState {
     pub link_url_map: HashMap<String, String>,
     /// Detected terminal image protocol (Kitty, iTerm2, Sixel, or Halfblock)
     pub image_protocol: ImageProtocol,
+    /// Whether siggy runs inside tmux
+    pub in_tmux: bool,
     /// Cell pixel dimensions (width, height) for Sixel encoding
     pub cell_px: (u16, u16),
     /// Maximum attachment preview width in terminal cells
@@ -244,6 +246,7 @@ impl ImageState {
             link_regions: Vec::new(),
             link_url_map: HashMap::new(),
             image_protocol: image_render::detect_protocol(),
+            in_tmux: image_render::in_tmux(),
             cell_px: image_render::detect_cell_pixel_size(),
             image_max_width: 40,
             preview_image_max_width: 30,
