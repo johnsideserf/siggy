@@ -164,6 +164,20 @@ pub trait Backend {
         true
     }
 
+    /// Capability flag (#999): whether the user's other devices learn who was
+    /// verified here. The native engine answers false: it only keeps that on
+    /// this device, and the verify overlay says so.
+    fn supports_verified_sync(&self) -> bool {
+        true
+    }
+
+    /// Capability flag (#999): whether the own profile can be changed. The
+    /// native engine answers false: the pinned libsignal-service can't write
+    /// a profile without clearing the fields that it doesn't know.
+    fn supports_profile_update(&self) -> bool {
+        true
+    }
+
     /// Route one [`SendRequest`] to the engine. Owns the request's follow-up
     /// app-state effects (pending-send registration, status messages, local
     /// failure marking) exactly as the old `dispatch_send` in `main.rs` did.
@@ -777,6 +791,15 @@ mod tests {
     fn block_sync_capability_defaults_to_supported() {
         assert!(DemoBackend.supports_block_sync());
         assert!(MockBackend::default().supports_block_sync());
+    }
+
+    /// #999: only the native engine opts out of these two.
+    #[test]
+    fn verified_sync_and_profile_updates_default_to_supported() {
+        assert!(DemoBackend.supports_verified_sync());
+        assert!(MockBackend::default().supports_verified_sync());
+        assert!(DemoBackend.supports_profile_update());
+        assert!(MockBackend::default().supports_profile_update());
     }
 
     // --- Reconnect policy (plan U5, flow gap G2) ---

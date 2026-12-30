@@ -114,8 +114,8 @@ pub struct InFlight {
 }
 
 /// A request from the UI to the main loop to send something.
-// The native adapter can't route identities, the profile and group
-// administration yet, so field-read analysis flags those variants' payloads.
+// The native adapter can't route profile changes and group administration
+// yet, so field-read analysis flags those variants' payloads.
 // Drop the allow when the vocabulary is fully routed.
 #[cfg_attr(feature = "native-backend", allow(dead_code))]
 #[cfg_attr(test, derive(Debug))]

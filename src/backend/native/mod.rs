@@ -10,14 +10,22 @@
 //! pure [`outgoing`] layer. U16 adds typing, receipts, timers, message
 //! requests, and engine-side dropping of blocked traffic (blocks
 //! themselves stay on this device: [`Backend::supports_block_sync`]). Pins
-//! and polls (#999) are sent as well as received.
+//! and polls (#999) are sent as well as received. Who is verified is kept on
+//! this device ([`identities`]), and the own profile is read-only
+//! ([`own_profile`]).
 
+#[cfg(test)]
+mod account_tests;
 #[cfg(test)]
 mod action_tests;
 pub mod attachments;
+mod identities;
+#[cfg(test)]
+mod identity_tests;
 pub mod journal;
 pub mod linking;
 pub mod outgoing;
+mod own_profile;
 pub mod profiles;
 pub mod receive;
 #[cfg(test)]
@@ -34,7 +42,7 @@ use crate::config::Config;
 use crate::debug_log;
 use crate::domain::Undo;
 use crate::handlers::{self, undo};
-use crate::signal::types::{LinkState, SendFailure, SendToken, SignalEvent};
+use crate::signal::types::{IdentityInfo, LinkState, SendFailure, SendToken, SignalEvent};
 
 use super::Backend;
 use outgoing::Action;
@@ -53,6 +61,8 @@ pub struct NativeBackend {
     /// both for `pending.sends` correlation and for Signal's own
     /// (sender, timestamp) message identity.
     last_wire_ts: i64,
+    /// `/verify` has asked for the identities, and no answer came yet.
+    listing: bool,
 }
 
 impl NativeBackend {
@@ -60,6 +70,7 @@ impl NativeBackend {
         Self {
             engine: None,
             last_wire_ts: 0,
+            listing: false,
         }
     }
 
@@ -237,11 +248,35 @@ fn apply_status(app: &mut App, status: &EngineStatus) {
     }
 }
 
+/// Show who is trusted now (#999). A list can come at any time, because keys
+/// change at any time, also while the user compares a number. What they then
+/// confirm must be what they compared: the same person stays selected, and
+/// with another number they are asked to compare again.
+fn show_identities(app: &mut App, list: Vec<IdentityInfo>) {
+    fn selected(app: &App) -> Option<(String, String)> {
+        let identity = app.verify.identities.get(app.verify.index)?;
+        Some((identity.person()?.into(), identity.safety_number.clone()))
+    }
+    let before = selected(app);
+    app.handle_signal_event(SignalEvent::IdentityList(list));
+    if let Some((person, _)) = &before {
+        let mut shown = app.verify.identities.iter();
+        if let Some(at) = shown.position(|i| i.person() == Some(person)) {
+            app.verify.index = at;
+        }
+    }
+    if app.verify.confirming && selected(app) != before {
+        app.verify.confirming = false;
+        app.status_message = "The safety number has changed: compare it again".to_string();
+    }
+}
+
+const STOPPED: &str = "the native engine stopped";
+
 /// The engine is gone, so nothing that is on its way gets an answer any more:
 /// no message may stay in Sending, and no change that perhaps never went out
 /// may stay on screen.
 fn fail_unanswered(app: &mut App) {
-    const STOPPED: &str = "the native engine stopped";
     let tokens: Vec<SendToken> = app.pending.sends.keys().cloned().collect();
     for token in tokens {
         let why = SendFailure {
@@ -251,6 +286,9 @@ fn fail_unanswered(app: &mut App) {
         app.handle_signal_event(SignalEvent::SendFailed { token, why });
     }
     undo::fail_all(app, STOPPED);
+    if app.profile.load.take().is_some() {
+        app.status_message = own_profile::not_loaded(STOPPED);
+    }
 }
 
 /// A request can't go out: undo what it changed here, and say why.
@@ -284,6 +322,16 @@ impl Backend for NativeBackend {
         false
     }
 
+    /// What was verified here stays on this device ([`identities`]).
+    fn supports_verified_sync(&self) -> bool {
+        false
+    }
+
+    /// Every update would lose fields ([`own_profile`]).
+    fn supports_profile_update(&self) -> bool {
+        false
+    }
+
     /// U12: 1:1 messages and username resolution route over the engine
     /// thread's command channel; U13: groups now route as well; U14:
     /// attachments ride the same commands; U15: rich bodies (mentions,
@@ -298,8 +346,9 @@ impl Backend for NativeBackend {
     /// update the engine's receive filter. #999: a new poll is a tracked
     /// send, and pins, unpins, votes and poll ends are undone if the engine
     /// says that they failed ([`NativeBackend::dispatch_action`]).
-    /// Everything else (identities, profile, group admin) says that it isn't
-    /// implemented instead of silently dropping the request (KTD-10 spirit).
+    /// `/verify` needs only the store, and `/profile` can only be shown.
+    /// Everything else (group admin) says that it isn't implemented instead
+    /// of silently dropping the request (KTD-10 spirit).
     async fn dispatch(&mut self, app: &mut App, req: SendRequest) {
         // For the kinds before #999 the engine reports no outcome that could
         // be waited for: a change is applied once it is queued, and undone if
@@ -797,6 +846,47 @@ impl Backend for NativeBackend {
                     }
                 }
             }
+            SendRequest::ListIdentities => {
+                // Whose numbers will be on the screen: the open chat's.
+                let chat = app.active_conversation.as_ref();
+                let group = chat.and_then(|id| app.store.groups.get(id));
+                let people = match group {
+                    Some(group) => group.members.clone(),
+                    None => chat.cloned().into_iter().collect(),
+                };
+                match self.queue(|_, _| send::SendCommand::ListIdentities { people }) {
+                    Ok(_) => self.listing = true,
+                    Err(e) => app.status_message = send::not_listed(&e.to_string()),
+                }
+            }
+            SendRequest::TrustIdentity {
+                recipient,
+                safety_number,
+            } => {
+                let name = app.store.person_name(&recipient).unwrap_or(&recipient);
+                let undo = Undo::Report {
+                    waiting: Some(format!("Verifying {name}...")),
+                    done: format!("Verified {name} on this device only (your phone isn't told)"),
+                    failed: format!("{name} not verified"),
+                    changes_group: false,
+                };
+                let sent = self.queue(|token, _| send::SendCommand::TrustIdentity {
+                    token,
+                    recipient,
+                    safety_number,
+                });
+                undo::settle(app, sent, Some(undo));
+            }
+            SendRequest::LoadProfile => {
+                match self.queue(|token, _| send::SendCommand::LoadProfile { token }) {
+                    Ok(token) => app.profile.load = Some(token),
+                    Err(e) => app.status_message = own_profile::not_loaded(&e.to_string()),
+                }
+            }
+            // The editor is read-only here, so this shouldn't come.
+            SendRequest::UpdateProfile { .. } => {
+                handlers::profile::save_failed(app, handlers::profile::READ_ONLY);
+            }
             other => {
                 let reason = format!(
                     "native engine: {} not implemented yet (#642)",
@@ -880,9 +970,24 @@ impl Backend for NativeBackend {
         loop {
             match engine.events.try_recv() {
                 Ok(engine_event) => {
-                    match engine_event.journal_id {
-                        Some(id) => apply_journaled(app, id, engine_event.event),
-                        None => app.handle_signal_event(engine_event.event),
+                    match (engine_event.journal_id, engine_event.event) {
+                        (Some(id), event) => apply_journaled(app, id, event),
+                        (None, SignalEvent::IdentityList(list)) => {
+                            self.listing = false;
+                            show_identities(app, list);
+                        }
+                        (None, event) => {
+                            if matches!(&event, SignalEvent::Error(e) if e.starts_with(&send::not_listed("")))
+                            {
+                                self.listing = false;
+                            }
+                            if matches!(&event, SignalEvent::RequestFinished { token, .. }
+                                if app.profile.load.as_ref() == Some(token))
+                            {
+                                app.profile.load = None;
+                            }
+                            app.handle_signal_event(event);
+                        }
                     }
                     changed = true;
                 }
@@ -896,6 +1001,9 @@ impl Backend for NativeBackend {
                             Some("native engine stopped unexpectedly".to_string());
                     }
                     fail_unanswered(app);
+                    if std::mem::take(&mut self.listing) {
+                        app.status_message = send::not_listed(STOPPED);
+                    }
                     break;
                 }
                 Err(_) => break,
@@ -1224,12 +1332,13 @@ mod tests {
         );
     }
 
-    /// This engine can't read or change the profile yet. It says so when the
-    /// editor opens, and Save doesn't throw the text away (#917).
+    /// This engine can't change the profile yet. Without the read-only editor
+    /// that `main` asks for (#999), Save says so and doesn't throw the text
+    /// away (#917).
     #[tokio::test]
     async fn the_profile_editor_says_that_this_engine_cannot_save() {
         use crossterm::event::KeyCode;
-        const REFUSAL: &str = "native engine: profile updates not implemented yet (#642)";
+        let refusal = format!("Profile update failed: {}", handlers::profile::READ_ONLY);
         let dir = tempfile::tempdir().unwrap();
         let mut app = file_backed_app(dir.path());
         let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
@@ -1237,7 +1346,8 @@ mod tests {
         app.input.buffer = "/profile".to_string();
         let load = app.handle_input().expect("a request for the profile");
         backend.dispatch(&mut app, load).await;
-        assert_eq!(app.status_message, REFUSAL);
+        let asked = command_rx.try_recv();
+        assert!(matches!(asked, Ok(send::SendCommand::LoadProfile { .. })));
 
         app.status_message.clear();
         let keys = [KeyCode::Enter, KeyCode::Char('A'), KeyCode::Enter];
@@ -1247,7 +1357,7 @@ mod tests {
         for _ in 0..2 {
             let save = app.handle_profile_key(KeyCode::Enter).expect("a save");
             backend.dispatch(&mut app, save).await;
-            assert_eq!(app.status_message, REFUSAL);
+            assert_eq!(app.status_message, refusal);
             assert!(app.is_overlay(crate::app::OverlayKind::Profile));
         }
         assert!(command_rx.try_recv().is_err());
@@ -1555,10 +1665,10 @@ mod tests {
         let mut app = file_backed_app(dir.path());
         let (_event_tx, _status_tx, _command_rx, mut backend) = engine_backend();
         backend
-            .dispatch(&mut app, SendRequest::ListIdentities)
+            .dispatch(&mut app, SendRequest::CreateGroup { name: "x".into() })
             .await;
         assert!(
-            app.status_message.contains("identity listing"),
+            app.status_message.contains("group management"),
             "capability copy names the operation: {}",
             app.status_message
         );

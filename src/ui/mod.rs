@@ -1113,6 +1113,64 @@ mod snapshot_tests {
         );
     }
 
+    /// #999: with a backend that tells the phone nothing, `/verify` says that
+    /// it counts on this device only. With signal-cli nothing changes.
+    #[test]
+    fn the_verify_overlay_says_where_it_counts() {
+        use crate::signal::types::{IdentityInfo, TrustLevel};
+        const NOTE: &str = "v counts on this device only, not on the phone";
+        for group in [false, true] {
+            let mut app = demo_app();
+            let mut chats = app.store.conversations.iter();
+            let chat = chats.find(|(_, conv)| conv.is_group == group);
+            app.active_conversation = Some(chat.expect("a demo chat").0.clone());
+            app.open_overlay(OverlayKind::Verify);
+            app.verify.identities = vec![IdentityInfo {
+                number: Some("+15550001111".to_string()),
+                uuid: None,
+                fingerprint: "05 01".to_string(),
+                safety_number: "12345".repeat(12),
+                trust_level: TrustLevel::TrustedUnverified,
+                added_timestamp: 0,
+            }];
+            for confirming in [false, true] {
+                app.verify.confirming = confirming;
+                app.verify.this_device_only = false;
+                assert!(!render_to_string(&mut app, 100, 30).contains(NOTE));
+                app.verify.this_device_only = true;
+                let shown = render_to_string(&mut app, 100, 30);
+                assert!(shown.contains(NOTE), "{shown}");
+                let footer = if confirming {
+                    "press v to confirm"
+                } else {
+                    "Esc: close"
+                };
+                assert!(shown.contains(footer), "{shown}");
+            }
+        }
+    }
+
+    /// #999: a profile that can only be looked at offers no editing.
+    #[test]
+    fn a_read_only_profile_offers_no_editing() {
+        let mut app = demo_app();
+        app.open_overlay(OverlayKind::Profile);
+        let editor = render_to_string(&mut app, 100, 30);
+        assert!(editor.contains("[ Save ]") && editor.contains("Enter edit"));
+        app.profile.read_only = true;
+        app.profile.current = Some(["Ann", "", "", ""].map(str::to_string));
+        let shown = render_to_string(&mut app, 100, 30);
+        assert!(
+            shown.contains("Ann") && shown.contains("(empty)"),
+            "{shown}"
+        );
+        assert!(shown.contains("Your Profile"), "{shown}");
+        assert!(shown.contains("Change it on your phone"), "{shown}");
+        for gone in ["Save", "Enter edit", "x clear", "Edit Profile"] {
+            assert!(!shown.contains(gone), "{gone}: {shown}");
+        }
+    }
+
     /// #700: snapshots must depend on the code, not on the machine. `App::new()`
     /// fills these three lists from `dirs::config_dir()` (and, for themes, from
     /// Omarchy's state dir), so `demo_app` pins them to the built-in sets. If

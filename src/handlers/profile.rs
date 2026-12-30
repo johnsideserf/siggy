@@ -16,6 +16,9 @@ const GIVEN_NAME: usize = 0;
 /// The Save button comes after the fields.
 pub(crate) const SAVE_INDEX: usize = 4;
 
+/// Capability copy for a backend that can only show the profile (#999).
+pub(crate) const READ_ONLY: &str = "changing your profile is not supported by the native engine yet (#999). Change it on your phone.";
+
 /// Open the editor and ask for the current profile. Edits are left over only
 /// from a save that failed or is still on its way.
 pub(super) fn open(app: &mut App) -> SendRequest {
@@ -99,8 +102,14 @@ pub fn handle_key(app: &mut App, code: KeyCode) -> Option<SendRequest> {
         return None;
     }
 
+    let read_only = app.profile.read_only;
+    let rows = if read_only {
+        SAVE_INDEX
+    } else {
+        SAVE_INDEX + 1
+    };
     let action = classify_list_key(code, false);
-    if apply_nav(&action, &mut app.profile.index, SAVE_INDEX + 1) {
+    if apply_nav(&action, &mut app.profile.index, rows) {
         return None;
     }
     let field = app.profile.index;
@@ -116,6 +125,9 @@ pub fn handle_key(app: &mut App, code: KeyCode) -> Option<SendRequest> {
             }
         }
         _ if saving => {}
+        KeyCode::Enter | KeyCode::Char('x') if read_only => {
+            app.status_message = READ_ONLY.to_string();
+        }
         KeyCode::Enter if field == SAVE_INDEX => return save(app),
         KeyCode::Enter => {
             let value = app.profile.edits[field].as_deref();

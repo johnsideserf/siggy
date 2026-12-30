@@ -28,6 +28,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use presage::libsignal_service::content::{ContentBody, DataMessage};
@@ -45,12 +46,19 @@ use tokio::sync::mpsc;
 use crate::debug_log;
 use crate::signal::types::{SendFailure, SendToken, SignalEvent, UserStatus};
 
+use super::identities::Identities;
 use super::outgoing::{self, Action, Poll, RichBody, WireRich};
+use super::own_profile;
 use super::supervisor::EngineEvent;
 
 /// KTD-4: native has no eventually-answering RPC peer; a hung websocket
 /// must not leave messages in Sending forever.
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What a `/verify` that failed says.
+pub(super) fn not_listed(why: &str) -> String {
+    format!("Identities not loaded: {why}")
+}
 
 /// The adapter → engine send vocabulary (U12: 1:1 messages and username
 /// resolution; U13 adds group sends; U14 attachments; U15 rich bodies).
@@ -125,6 +133,25 @@ pub enum SendCommand {
     /// Accept or delete a message request (U16 PR C): a sync message to our
     /// own devices so the phone mirrors the choice.
     MessageRequestResponse(OutgoingRequestResponse),
+    /// Everyone's identity key and trust (#999), with the safety numbers of
+    /// `people` (conversation keys), who are on the screen. Answered by one
+    /// `IdentityList` or `Error`.
+    ListIdentities {
+        people: Vec<String>,
+    },
+    /// The user compared `safety_number` with `recipient` (conversation key):
+    /// their key is verified, on this device (#999). Sends nothing. Answered
+    /// by one `RequestFinished`.
+    TrustIdentity {
+        token: SendToken,
+        recipient: String,
+        safety_number: String,
+    },
+    /// Our own profile (#999). Answered by one `OwnProfile`, or by a
+    /// `RequestFinished` with the error.
+    LoadProfile {
+        token: SendToken,
+    },
 }
 
 /// The responses siggy offers to a message request: the two signal-cli's
@@ -305,6 +332,7 @@ pub(super) async fn run_send_loop(
     store_file: PathBuf,
     mut commands: mpsc::UnboundedReceiver<SendCommand>,
     event_tx: mpsc::UnboundedSender<EngineEvent>,
+    identities: Rc<Identities>,
 ) {
     let mut manager: Option<Manager<SqliteStore, Registered>> = None;
     // Started with the first typing command (it needs the Manager).
@@ -358,7 +386,13 @@ pub(super) async fn run_send_loop(
                 ));
             }
             SendCommand::ResolveUsername { username } => {
-                resolve_username(manager, &username, &event_tx).await;
+                // Its own task: a lookup that hangs must not keep the
+                // requests behind it from being answered.
+                let mut manager = manager.clone();
+                let event_tx = event_tx.clone();
+                tokio::task::spawn_local(async move {
+                    resolve_username(&mut manager, &username, &event_tx).await;
+                });
             }
             SendCommand::Reaction(reaction) => {
                 // Same per-send isolation as messages.
@@ -428,6 +462,50 @@ pub(super) async fn run_send_loop(
                 let manager = manager.clone();
                 let event_tx = event_tx.clone();
                 tokio::task::spawn_local(send_request_response(manager, response, event_tx));
+            }
+            SendCommand::ListIdentities { people } => {
+                let (manager, identities) = (manager.clone(), identities.clone());
+                let event_tx = event_tx.clone();
+                tokio::task::spawn_local(async move {
+                    identities.look_at(people);
+                    let own_aci = manager.registration_data().service_ids.aci;
+                    let list = identities.list(manager.store(), own_aci);
+                    let answer = match answered_within(list, SEND_TIMEOUT).await {
+                        Ok(list) => SignalEvent::IdentityList(list),
+                        Err(why) => SignalEvent::Error(not_listed(&why)),
+                    };
+                    emit(&event_tx, answer);
+                });
+            }
+            SendCommand::TrustIdentity {
+                token,
+                recipient,
+                safety_number,
+            } => {
+                let (manager, identities) = (manager.clone(), identities.clone());
+                let event_tx = event_tx.clone();
+                tokio::task::spawn_local(async move {
+                    let (store, own_aci) =
+                        (manager.store(), manager.registration_data().service_ids.aci);
+                    let trust = identities.trust(store, own_aci, &recipient, &safety_number);
+                    let answer = answered_within(trust, SEND_TIMEOUT).await;
+                    debug_log::logf(format_args!("native verification: ok={}", answer.is_ok()));
+                    // Also if it failed: maybe the number has changed.
+                    let list = identities.send_list(store, own_aci, &event_tx);
+                    let _ = tokio::time::timeout(SEND_TIMEOUT, list).await;
+                    finish_action(&event_tx, &token, answer.err());
+                });
+            }
+            SendCommand::LoadProfile { token } => {
+                let manager = manager.clone();
+                let event_tx = event_tx.clone();
+                tokio::task::spawn_local(async move {
+                    let data = manager.registration_data();
+                    let whose = (data.service_ids.aci, data.profile_key());
+                    let store = manager.store().clone();
+                    let fetch = move || own_profile::retrieve(manager);
+                    own_profile::answer(store, whose, fetch, token, &event_tx, SEND_TIMEOUT).await;
+                });
             }
         }
     }
@@ -652,6 +730,17 @@ async fn ensure_manager<'a>(
                     SendCommand::Typing(_)
                     | SendCommand::ReadReceipt { .. }
                     | SendCommand::ReadSync { .. } => {}
+                    SendCommand::ListIdentities { .. } => {
+                        let text = not_listed(&e.to_string());
+                        emit(event_tx, SignalEvent::Error(text));
+                    }
+                    SendCommand::TrustIdentity { token, .. } => {
+                        finish_action(event_tx, token, Some(e.to_string()));
+                    }
+                    SendCommand::LoadProfile { token } => {
+                        let why = own_profile::not_loaded(&e.to_string());
+                        finish_action(event_tx, token, Some(why));
+                    }
                 }
                 return None;
             }
@@ -1327,8 +1416,18 @@ async fn send_poll(
     }
 }
 
+/// The outcome of `work`, which changes nothing anywhere else: after `timeout`
+/// it is given up.
+pub(super) async fn answered_within<T>(
+    work: impl std::future::Future<Output = Result<T, String>>,
+    timeout: Duration,
+) -> Result<T, String> {
+    let answer = tokio::time::timeout(timeout, work).await;
+    answer.unwrap_or_else(|_| Err(format!("no answer after {}s", timeout.as_secs())))
+}
+
 /// Answer the request `token`, which settles its undo.
-fn finish_action(
+pub(super) fn finish_action(
     event_tx: &mpsc::UnboundedSender<EngineEvent>,
     token: &SendToken,
     error: Option<String>,
@@ -1384,7 +1483,7 @@ async fn drive_action<F, T, E>(
 }
 
 /// `text` without the people in it: presage's errors name them by uuid.
-fn without_ids(text: &str) -> String {
+pub(super) fn without_ids(text: &str) -> String {
     let in_id = |c: char| c.is_ascii_hexdigit() || c == '-';
     let parts = text.split_inclusive(|c| !in_id(c)).map(|part| {
         let id = part.trim_end_matches(|c| !in_id(c));
@@ -1588,7 +1687,7 @@ async fn resolve_username(
     emit(event_tx, SignalEvent::UserStatusList(vec![status]));
 }
 
-fn emit(event_tx: &mpsc::UnboundedSender<EngineEvent>, event: SignalEvent) {
+pub(super) fn emit(event_tx: &mpsc::UnboundedSender<EngineEvent>, event: SignalEvent) {
     let _ = event_tx.send(EngineEvent {
         journal_id: None,
         event,
