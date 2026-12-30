@@ -3,11 +3,11 @@
 import json
 import os
 
-from records import ALICE, BOB, CLUB, ME, message, reaction
+from records import ALICE, BOB, CAROL, CLUB, ME, message, reaction, receipt
 
 from .messages import _edit_twice
 
-FAILED = 1  # siggy's MessageStatus
+FAILED, SENDING = 1, 2  # siggy's MessageStatus
 
 
 def failed_sends(t):
@@ -47,6 +47,30 @@ def slow_send(t):
         [("express mail", express["timestamp"]), ("snail mail", snail["timestamp"])],
         "SELECT body, timestamp_ms FROM messages ORDER BY body",
     )
+
+
+def send_beside_a_message_of_its_millisecond(t):
+    """A send gets its outcome, and its receipt, beside a message of the same millisecond."""
+    t.start()
+    t.rules({"method": "send", "when": "lost", "delay": 2, "fail": "network"}, {"method": "send", "delay": 2})
+    local = "SELECT timestamp_ms FROM messages WHERE conversation_id = ? AND body = ? AND status = ?"
+    for chat in (ALICE, CAROL):
+        t.open_chat(chat)
+        for text in ("sent", "lost"):
+            t.submit(text)
+            [(sending,)] = t.eventually(lambda: t.query(local, chat.id, text, SENDING), f"{text!r} on its way")
+            t.receive(message(chat, sending, f"while {text}"))
+            t.sees_line(f"<{chat.name}>", f"while {text}")
+        t.sees_line("○", "<you>", "sent")
+        t.sees_line("✗", "<you>", "lost")
+        sent = t.delivered("send", recipient=[chat.id], message="sent")["timestamp"]
+        t.receive(message(chat, sent, "at once"), receipt(chat, t.timestamp(), "read", sent))
+        t.sees_line("●", "<you>", "sent")
+    t.restart()
+    for chat in (ALICE, CAROL):
+        t.open_chat(chat)
+        t.sees_line("●", "<you>", "sent")
+        t.sees_line("✗", "<you>", "lost")
 
 
 def _send_and_focus(t, chat, text):
