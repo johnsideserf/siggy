@@ -1438,17 +1438,17 @@ fn handle_reaction(
             .unwrap_or_else(|| sender.to_string())
     };
     if let Some(conv) = app.store.conversations.get_mut(conv_id) {
-        let found = conv.find_msg_idx(target_timestamp).and_then(|idx| {
+        // The message's last row, as after a restart.
+        let found = conv.rows_at(target_timestamp).rev().find(|&idx| {
             let m = &conv.messages[idx];
-            let matches = if m.is_outgoing() {
+            if m.is_outgoing() {
                 target_author == account.as_str()
             } else if m.sender_id.is_empty() {
                 // An old row has only the name.
                 m.sender == target_author || target_display.as_deref() == Some(m.sender.as_str())
             } else {
                 target_ids.contains(&m.sender_id)
-            };
-            if matches { Some(idx) } else { None }
+            }
         });
         if let Some(msg) = found.map(|idx| &mut conv.messages[idx]) {
             if msg.is_deleted {
@@ -2818,10 +2818,7 @@ fn handle_send_timestamp(app: &mut App, token: &crate::signal::types::SendToken,
             && let Some(conv) = app.store.conversations.get_mut(&conv_id)
         {
             // Find the outgoing message with matching local timestamp
-            if let Some(idx) = conv
-                .find_msg_idx(local_ts)
-                .filter(|&idx| conv.messages[idx].is_outgoing())
-            {
+            if let Some(idx) = conv.find_sent_idx(local_ts) {
                 // Rewrite AND re-position: the server timestamp is typically
                 // later than the local one, so mutating in place can leave
                 // the vec unsorted, and every later find_msg_idx binary
@@ -2904,9 +2901,7 @@ fn handle_send_failed(app: &mut App, token: &SendToken, why: &SendFailure) {
 pub(crate) fn mark_send_failed(app: &mut App, conv_id: &str, local_ts: i64) {
     let mut found = false;
     if let Some(conv) = app.store.conversations.get_mut(conv_id)
-        && let Some(idx) = conv
-            .find_msg_idx(local_ts)
-            .filter(|&idx| conv.messages[idx].is_outgoing())
+        && let Some(idx) = conv.find_sent_idx(local_ts)
     {
         conv.messages[idx].status = Some(MessageStatus::Failed);
         found = true;
@@ -2921,8 +2916,8 @@ pub(crate) fn mark_send_failed(app: &mut App, conv_id: &str, local_ts: i64) {
     }
 }
 
-/// Try to upgrade an outgoing message's status in a single conversation.
-/// Returns true if a match was found for `ts`.
+/// Try to upgrade an outgoing message's status in a single conversation: every
+/// row of ours at `ts`, as in the DB. Returns true if there is one.
 fn try_upgrade_receipt(
     db: &Database,
     conv_id: &str,
@@ -2930,22 +2925,22 @@ fn try_upgrade_receipt(
     ts: i64,
     new_status: MessageStatus,
 ) -> bool {
-    if let Some(idx) = conv
-        .find_msg_idx(ts)
-        .filter(|&idx| conv.messages[idx].is_outgoing())
-    {
-        if let Some(current) = conv.messages[idx].status
-            && new_status > current
-        {
-            conv.messages[idx].status = Some(new_status);
-            db_warn(
-                db.update_message_status(conv_id, ts, new_status.to_i32()),
-                "update_message_status",
-            );
+    let (mut found, mut upgraded) = (false, false);
+    let rows = conv.rows_at(ts);
+    for msg in conv.messages[rows].iter_mut().filter(|m| m.is_outgoing()) {
+        found = true;
+        if msg.status.is_some_and(|current| new_status > current) {
+            msg.status = Some(new_status);
+            upgraded = true;
         }
-        return true;
     }
-    false
+    if upgraded {
+        db_warn(
+            db.update_message_status(conv_id, ts, new_status.to_i32()),
+            "update_message_status",
+        );
+    }
+    found
 }
 
 /// Hard cap on the receipt buffer; the oldest entry is dropped when full.

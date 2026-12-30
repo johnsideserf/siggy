@@ -2357,8 +2357,9 @@ impl App {
     /// Search results come from the whole DB, but only the newest page of a
     /// conversation is in memory, so older history is paged in until the
     /// target is loaded (#821). Returns false (and sets a status message)
-    /// when the message can't be found.
-    fn jump_to_message_timestamp(&mut self, target_ts: i64) -> bool {
+    /// when the message can't be found. If `author` is given, their message
+    /// comes before others of the same millisecond.
+    fn jump_to_message_timestamp(&mut self, target_ts: i64, author: Option<&RowAuthor>) -> bool {
         let Some(conv_id) = self.active_conversation.clone() else {
             return false;
         };
@@ -2366,7 +2367,9 @@ impl App {
             let Some(conv) = self.store.conversations.get(&conv_id) else {
                 return false;
             };
-            if let Some(i) = conv.find_msg_idx(target_ts) {
+            let is_theirs = |&i: &usize| author.is_some_and(|a| a.owns(&conv.messages[i], false));
+            let theirs = conv.rows_at(target_ts).rev().find(is_theirs);
+            if let Some(i) = theirs.or_else(|| conv.find_msg_idx(target_ts)) {
                 break Some(i);
             }
             // Messages are sorted oldest first: once the oldest loaded one is
@@ -2416,11 +2419,12 @@ impl App {
             None => return,
         };
         // The quote may name any revision of the message (#915).
-        let quote_ts = match &msg.quote {
+        let (quote_ts, author) = match &msg.quote {
             Some(q) => {
                 let conv_id = self.active_conversation.as_deref();
                 let author = self.store.row_author(&q.author_id, &self.account);
-                revisions::original(self, conv_id, q.timestamp_ms, Some(&author))
+                let ts = revisions::original(self, conv_id, q.timestamp_ms, Some(&author));
+                (ts, author)
             }
             None => {
                 self.status_message = "No quote on this message".to_string();
@@ -2435,7 +2439,7 @@ impl App {
 
         // Pages older history in when the quote is outside the loaded page,
         // like a search hit (#821). Paging shifts the saved index along.
-        if !self.jump_to_message_timestamp(quote_ts) {
+        if !self.jump_to_message_timestamp(quote_ts, Some(&author)) {
             // Pop the saved position since we didn't actually jump
             self.scroll.jump_stack.pop();
             self.status_message = "Quoted message not found in history".to_string();
@@ -2467,7 +2471,7 @@ impl App {
             } => {
                 self.close_overlay();
                 self.join_conversation(&conv_id);
-                if self.jump_to_message_timestamp(timestamp_ms)
+                if self.jump_to_message_timestamp(timestamp_ms, None)
                     && let Some(msg) = status
                 {
                     self.status_message = msg;

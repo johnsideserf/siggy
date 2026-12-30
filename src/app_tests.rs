@@ -10959,6 +10959,265 @@ fn same_ms_group_mention_updates_stay_on_their_own_message() {
     );
 }
 
+// --- #1020: another message in the millisecond of ours ---
+
+/// Our message `body`, on its way in `GROUP_866`. Returns its token.
+fn on_its_way_1020(app: &mut App, body: &str, ts: i64) -> SendToken {
+    app.store
+        .get_or_create_conversation(GROUP_866, "Group", true, &app.db);
+    let message = outgoing_sending_msg(ts, body);
+    app.on_message_added(GROUP_866, message, WireQuote::default(), 0);
+    let token = SendToken::new(body);
+    let send = (GROUP_866.to_string(), ts);
+    app.pending.sends.insert(token.clone(), send);
+    token
+}
+
+/// Alice's message at `ts`, or a notice.
+fn twin_1020(app: &mut App, is_notice: bool, ts: i64) {
+    if is_notice {
+        let notice = DisplayMessage {
+            sender: String::new(),
+            is_system: true,
+            status: None,
+            ..outgoing_sending_msg(ts, "twin")
+        };
+        app.on_message_added(GROUP_866, notice, WireQuote::default(), 0);
+    } else {
+        group_text_866(app, ALICE_866, ts, "twin");
+    }
+}
+
+fn answer_1020(app: &mut App, token: SendToken, server_ts: Option<i64>) {
+    app.handle_signal_event(match server_ts {
+        Some(server_ts) => SignalEvent::SendTimestamp { token, server_ts },
+        None => SignalEvent::SendFailed {
+            token,
+            why: Default::default(),
+        },
+    });
+}
+
+/// Body, time and status of every message, by body.
+fn statuses_1020(app: &App) -> Vec<(&str, i64, Option<MessageStatus>)> {
+    let rows = app.store.conversations[GROUP_866].messages.iter();
+    let mut rows: Vec<_> = rows
+        .map(|m| (m.body.as_str(), m.timestamp_ms, m.status))
+        .collect();
+    rows.sort_by_key(|row| row.0);
+    rows
+}
+
+#[rstest]
+fn a_send_gets_its_outcome_beside_a_message_of_its_millisecond(
+    #[values(false, true)] is_notice: bool,
+    #[values(false, true)] arrives: bool,
+) {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    let token = on_its_way_1020(&mut app, "ours", ts);
+    twin_1020(&mut app, is_notice, ts);
+    answer_1020(&mut app, token, arrives.then_some(ts + 5));
+
+    let ours = if arrives {
+        ("ours", ts + 5, Some(MessageStatus::Sent))
+    } else {
+        ("ours", ts, Some(MessageStatus::Failed))
+    };
+    let expected = [ours, ("twin", ts, None)];
+    assert_eq!(statuses_1020(&app), expected, "live");
+    // A send without an outcome shows as failed there.
+    let restarted = restart_852(&db_path);
+    assert_eq!(statuses_1020(&restarted), expected, "after restart");
+}
+
+/// Two auto-replies, say. Which of them an answer is for isn't known, so they
+/// get the answers in the order they were sent. In the DB an answer still
+/// changes both.
+#[rstest]
+#[case::both_arrive([Some(1), Some(2)])]
+#[case::both_fail([None, None])]
+#[case::first_fails([None, Some(2)])]
+#[case::second_fails([Some(1), None])]
+fn two_sends_of_one_millisecond_both_get_an_outcome(
+    mut app: App,
+    #[case] answers: [Option<i64>; 2],
+) {
+    let ts = 1_700_000_000_000;
+    let tokens = ["a", "b"].map(|body| on_its_way_1020(&mut app, body, ts));
+    for (token, later) in tokens.into_iter().zip(answers) {
+        answer_1020(&mut app, token, later.map(|ms| ts + ms));
+    }
+    let expected = |body, later: Option<i64>| match later {
+        Some(ms) => (body, ts + ms, Some(MessageStatus::Sent)),
+        None => (body, ts, Some(MessageStatus::Failed)),
+    };
+    let expected = [expected("a", answers[0]), expected("b", answers[1])];
+    assert_eq!(statuses_1020(&app), expected);
+}
+
+/// The other one was sent on the phone. Ours is still on its way, or has been
+/// given up on (#1006).
+#[rstest]
+fn a_send_gets_its_outcome_beside_one_from_the_phone(
+    mut app: App,
+    #[values(false, true)] overdue: bool,
+) {
+    let ts = 1_700_000_000_000;
+    let account = app.account.clone();
+    let echo = make_msg_with_ts(&account, Some("phone"), Some(GROUP_866), true, ts);
+    app.handle_signal_event(SignalEvent::MessageReceived(echo));
+    let token = on_its_way_1020(&mut app, "ours", ts);
+    if overdue {
+        let token = token.clone();
+        app.handle_signal_event(SignalEvent::SendOverdue { token });
+    }
+    answer_1020(&mut app, token, Some(ts + 5));
+    let sent = Some(MessageStatus::Sent);
+    let expected = [("ours", ts + 5, sent), ("phone", ts, sent)];
+    assert_eq!(statuses_1020(&app), expected);
+}
+
+#[rstest]
+fn a_receipt_finds_ours_beside_a_message_of_its_millisecond(
+    #[values(false, true)] is_notice: bool,
+) {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    let token = on_its_way_1020(&mut app, "ours", ts - 5);
+    answer_1020(&mut app, token, Some(ts));
+    twin_1020(&mut app, is_notice, ts);
+    for (receipt_type, status) in [
+        (ReceiptKind::Delivery, MessageStatus::Delivered),
+        (ReceiptKind::Read, MessageStatus::Read),
+    ] {
+        app.handle_signal_event(SignalEvent::ReceiptReceived {
+            sender: ALICE_866.to_string(),
+            receipt_type,
+            timestamps: vec![ts],
+        });
+        let expected = [("ours", ts, Some(status)), ("twin", ts, None)];
+        assert_eq!(statuses_1020(&app), expected, "live");
+        let restarted = restart_852(&db_path);
+        assert_eq!(statuses_1020(&restarted), expected, "after restart");
+        assert!(app.pending.receipts.is_empty());
+    }
+}
+
+/// Ours has expired before its outcome comes, say.
+#[rstest]
+fn an_outcome_leaves_the_message_of_someone_else_alone(
+    #[values(false, true)] is_notice: bool,
+    #[values(false, true)] arrives: bool,
+) {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    let token = on_its_way_1020(&mut app, "ours", ts);
+    twin_1020(&mut app, is_notice, ts);
+    let messages = &mut app.store.conversations.get_mut(GROUP_866).unwrap().messages;
+    messages.retain(|m| !m.is_outgoing());
+    answer_1020(&mut app, token, arrives.then_some(ts + 5));
+    let twin = ("twin", ts, None);
+    assert_eq!(statuses_1020(&app), [twin], "live");
+    let restarted = restart_852(&db_path);
+    assert!(statuses_1020(&restarted).contains(&twin), "after restart");
+}
+
+/// The receipt comes before the answer that tells when ours was sent.
+#[rstest]
+fn a_receipt_waits_for_ours_beside_a_message_of_its_millisecond(
+    #[values(false, true)] is_notice: bool,
+) {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    let token = on_its_way_1020(&mut app, "ours", ts - 5);
+    twin_1020(&mut app, is_notice, ts);
+    app.handle_signal_event(SignalEvent::ReceiptReceived {
+        sender: ALICE_866.to_string(),
+        receipt_type: ReceiptKind::Read,
+        timestamps: vec![ts],
+    });
+    answer_1020(&mut app, token, Some(ts));
+    let expected = [("ours", ts, Some(MessageStatus::Read)), ("twin", ts, None)];
+    assert_eq!(statuses_1020(&app), expected, "live");
+    let restarted = restart_852(&db_path);
+    assert_eq!(statuses_1020(&restarted), expected, "after restart");
+}
+
+/// The text and the photo of a message have a row each.
+#[test]
+fn a_receipt_is_for_every_row_of_our_message() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    let account = app.account.clone();
+    let mut echo = make_msg_with_ts(&account, Some("look"), Some(GROUP_866), true, ts);
+    echo.attachments = vec![image_866("a.png")];
+    app.handle_signal_event(SignalEvent::MessageReceived(echo));
+    app.handle_signal_event(SignalEvent::ReceiptReceived {
+        sender: ALICE_866.to_string(),
+        receipt_type: ReceiptKind::Read,
+        timestamps: vec![ts],
+    });
+    let read = Some(MessageStatus::Read);
+    let expected = [("[image: a.png]", ts, read), ("look", ts, read)];
+    assert_eq!(statuses_1020(&app), expected, "live");
+    let restarted = restart_852(&db_path);
+    assert_eq!(statuses_1020(&restarted), expected, "after restart");
+}
+
+#[rstest]
+fn a_reaction_finds_its_message_among_those_of_its_millisecond(
+    #[values(false, true)] to_ours: bool,
+) {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    if to_ours {
+        let token = on_its_way_1020(&mut app, "target", ts - 5);
+        answer_1020(&mut app, token, Some(ts));
+    } else {
+        group_text_866(&mut app, ALICE_866, ts, "target");
+    }
+    group_text_866(&mut app, BOB_866, ts, "from bob");
+    let target_author = if to_ours { &app.account } else { ALICE_866 };
+    let target_author = target_author.to_string();
+    for (is_remove, expected) in [(false, vec!["target"]), (true, vec![])] {
+        app.handle_signal_event(SignalEvent::ReactionReceived {
+            conv_id: GROUP_866.to_string(),
+            emoji: "👍".to_string(),
+            sender: BOB_866.to_string(),
+            sender_name: None,
+            target_author: target_author.clone(),
+            target_timestamp: ts,
+            is_remove,
+        });
+        for (when, app) in [("live", &app), ("after restart", &restart_852(&db_path))] {
+            let rows = app.store.conversations[GROUP_866].messages.iter();
+            let reacted: Vec<_> = rows
+                .filter(|m| !m.reactions.is_empty())
+                .map(|m| m.body.as_str())
+                .collect();
+            assert_eq!(reacted, expected, "{when}");
+        }
+    }
+}
+
+#[test]
+fn a_quote_leads_to_its_message_among_those_of_its_millisecond() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    same_ms_pair_866(&mut app, ts);
+    let mut quoting = make_msg_with_ts(BOB_866, Some("yes"), Some(GROUP_866), false, ts + 1);
+    quoting.quote = Some((ts, ALICE_866.to_string(), "from alice".to_string()));
+    app.handle_signal_event(SignalEvent::MessageReceived(quoting));
+    let mut restarted = restart_852(&db_path);
+    for (when, app) in [("live", &mut app), ("after restart", &mut restarted)] {
+        app.active_conversation = Some(GROUP_866.to_string());
+        app.scroll.focused_index = Some(2);
+        app.jump_to_quote();
+        assert_eq!(app.scroll.focused_index, Some(0), "{when}");
+    }
+}
+
 #[test]
 fn local_delete_tombstones_only_the_focused_message() {
     let (mut app, db_path) = app_with_file_db();

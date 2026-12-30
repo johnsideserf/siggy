@@ -735,6 +735,28 @@ impl Conversation {
         }
     }
 
+    /// The rows at `ts`. A message can have several, and other messages can
+    /// share its millisecond.
+    pub fn rows_at(&self, ts: i64) -> std::ops::Range<usize> {
+        let start = self.messages.partition_point(|m| m.timestamp_ms < ts);
+        let end = self.messages.partition_point(|m| m.timestamp_ms <= ts);
+        start..end
+    }
+
+    /// The message we sent at `local_ts`, for the outcome of that send
+    /// (#1020). If several of ours share the millisecond, it is the first
+    /// that still waits for one, else the first that failed: it may have been
+    /// given up on too early (#1006).
+    pub fn find_sent_idx(&self, local_ts: i64) -> Option<usize> {
+        self.rows_at(local_ts)
+            .filter(|&i| self.messages[i].is_outgoing())
+            .min_by_key(|&i| match self.messages[i].status {
+                Some(MessageStatus::Sending) => 0,
+                Some(MessageStatus::Failed) => 1,
+                _ => 2,
+            })
+    }
+
     /// The poll sent at `ts`, if it is loaded. Another message may share
     /// its millisecond.
     pub fn poll_at_mut(&mut self, ts: i64) -> Option<&mut DisplayMessage> {
