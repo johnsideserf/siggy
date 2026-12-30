@@ -933,6 +933,9 @@ impl ConversationStore {
         }
         target.accepted = source.accepted || (target.accepted && !is_new);
         db_warn(db.update_accepted(to, target.accepted), "update_accepted");
+        // A chat that was in the list stays there.
+        target.archived = source.archived && (target.archived || is_new);
+        db_warn(db.set_archived(to, target.archived), "set_archived");
         if target.expiration_timer == 0 && source.expiration_timer != 0 {
             target.expiration_timer = source.expiration_timer;
             db_warn(

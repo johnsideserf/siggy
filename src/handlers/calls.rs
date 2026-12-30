@@ -58,8 +58,15 @@ pub(super) fn handle(
 }
 
 /// Give up on calls that have been ringing for too long. Returns whether
-/// there were any.
+/// there were any. Without a connection siggy can't hear how a call ended, so
+/// the time starts again once there is one (#1020).
 pub(crate) fn expire(app: &mut App, now: Instant) -> bool {
+    if !app.connected {
+        for call in &mut app.pending.calls {
+            call.since = now;
+        }
+        return false;
+    }
     let is_over = |call: &mut RingingCall| now.saturating_duration_since(call.since) >= MAX_RINGING;
     let over: Vec<_> = app.pending.calls.extract_if(.., is_over).collect();
     let any = !over.is_empty();
@@ -138,6 +145,7 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let mut app = App::new("+10000000000".to_string(), db, &config);
         let start = Instant::now();
+        app.connected = true;
         for _ in 0..2 {
             ring(&mut app, "7", CallStep::Offer { is_video: true }, 1000);
         }
@@ -154,6 +162,29 @@ mod tests {
         assert_eq!(app.store.conversations["+1"].messages[0].timestamp_ms, 1000);
     }
 
+    /// #1020: answered on the phone, which siggy hears only once it is online.
+    #[rstest]
+    #[case::answered(
+        Some(CallStep::Answered),
+        "Incoming voice call, answered on another device"
+    )]
+    #[case::nothing_came(None, "Missed voice call")]
+    fn a_call_waits_for_the_connection(#[case] step: Option<CallStep>, #[case] line: &str) {
+        let db = Database::open_in_memory().unwrap();
+        let mut app = App::new("+2".to_string(), db, std::path::Path::new("config.toml"));
+        ring(&mut app, "7", CallStep::Offer { is_video: false }, 1000);
+        let online = Instant::now() + 5 * MAX_RINGING;
+        assert!(!expire(&mut app, online));
+        app.connected = true;
+        assert!(!expire(&mut app, online + MAX_RINGING / 2));
+        assert!(shown(&app).is_empty());
+        if let Some(step) = step {
+            ring(&mut app, "7", step, 1000);
+        }
+        assert_eq!(expire(&mut app, online + MAX_RINGING), step.is_none());
+        assert_eq!(shown(&app), [line]);
+    }
+
     /// A call that rang when its chat was deleted doesn't bring it back.
     #[rstest]
     #[case::same_session(false)]
@@ -164,6 +195,7 @@ mod tests {
             let db = Database::open(&dir.join("siggy-test.db")).unwrap();
             let mut app = App::new("+2".to_string(), db, &dir.join("config.toml"));
             app.load_from_db().unwrap();
+            app.connected = true;
             app
         };
         let mut app = open();
@@ -187,6 +219,7 @@ mod tests {
             let db = Database::open(&dir.join("siggy-test.db")).unwrap();
             let mut app = App::new("+2".to_string(), db, &dir.join("config.toml"));
             app.load_from_db().unwrap();
+            app.connected = true;
             app
         };
         let mut app = open();
