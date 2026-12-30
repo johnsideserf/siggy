@@ -113,7 +113,12 @@ git push origin vX.Y.Z
    targets anything newer (before the build), or if the binary contains
    BLSR (after it).
 
-3. **Package**: creates archives (`tar.gz` on Unix, `zip` on Windows).
+3. **Package**: creates archives (`tar.gz` on Unix, `zip` on Windows) with the
+   program, `LICENSE` and `THIRD-PARTY-LICENSES.txt`. The last one is written
+   by [cargo-about](https://github.com/EmbarkStudios/cargo-about) in the first
+   step. It fails if a library has a licence that `about.toml` doesn't list.
+   The security audit workflow runs the same check when the dependencies
+   change.
 4. **Release**: creates a GitHub Release whose notes are the version's
    changelog entry followed by GitHub's generated PR list and "New
    Contributors" section, with the archives attached.

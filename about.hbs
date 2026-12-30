@@ -1,0 +1,14 @@
+siggy contains the libraries below. Each licence is followed by its text and
+the libraries that it covers. siggy's own licence is in the file LICENSE.
+{{#each licenses}}
+
+================================================================================
+{{{name}}}
+
+Used by:
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+
+{{{text}}}
+{{/each}}

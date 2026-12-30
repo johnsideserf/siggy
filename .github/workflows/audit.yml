@@ -21,6 +21,8 @@ on:
       - "fuzz/Cargo.toml"
       - "fuzz/Cargo.lock"
       - ".cargo/audit.toml"
+      - "about.toml"
+      - "about.hbs"
       - ".github/workflows/audit.yml"
   push:
     branches: [master]
@@ -30,6 +32,8 @@ on:
       - "fuzz/Cargo.toml"
       - "fuzz/Cargo.lock"
       - ".cargo/audit.toml"
+      - "about.toml"
+      - "about.hbs"
       - ".github/workflows/audit.yml"
   schedule:
     - cron: "17 6 * * 1" # Mondays 06:17 UTC
@@ -58,3 +62,21 @@ jobs:
       - name: Audit fuzz/Cargo.lock
         if: ${{ !cancelled() }}
         run: cargo audit --file fuzz/Cargo.lock
+
+  # The release writes this file into its archives and stops if a library has
+  # a licence that about.toml doesn't list. This shows it when the library is
+  # added.
+  licences:
+    name: Third-party licences
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+
+      - name: Generate
+        run: cargo about generate --locked --fail about.hbs -o THIRD-PARTY-LICENSES.txt

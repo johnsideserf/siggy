@@ -57,7 +57,8 @@ info "Downloading $ARCHIVE..."
 curl -fsSL -o "$TMPDIR/$ARCHIVE" "$DOWNLOAD_URL" || error "Download failed: $DOWNLOAD_URL"
 
 mkdir -p "$INSTALL_DIR"
-tar xzf "$TMPDIR/$ARCHIVE" -C "$INSTALL_DIR"
+# Only the program: the archive also has the licence files.
+tar xzf "$TMPDIR/$ARCHIVE" -C "$INSTALL_DIR" siggy
 chmod +x "$INSTALL_DIR/siggy"
 
 info "Installed siggy to $INSTALL_DIR/siggy"

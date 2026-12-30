@@ -51,6 +51,21 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      # The licences of the libraries in the binaries. Here and not in the
+      # builds, so that a problem shows before anything is built.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+
+      - name: Third-party licences
+        run: cargo about generate --locked --fail about.hbs -o THIRD-PARTY-LICENSES.txt
+
+      - name: Upload third-party licences
+        uses: actions/upload-artifact@v7
+        with:
+          name: third-party-licenses
+          path: THIRD-PARTY-LICENSES.txt
+
       - uses: Swatinem/rust-cache@v2
 
       - name: Clippy
@@ -114,18 +129,22 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: bash scripts/check-x86-64-baseline.sh binary target/${{ matrix.target }}/release/siggy
 
+      - uses: actions/download-artifact@v8
+        with:
+          name: third-party-licenses
+
+      # install.sh and the Homebrew formula expect the program at the top.
       - name: Package (Unix)
         if: matrix.archive == 'tar.gz'
         run: |
-          cd target/${{ matrix.target }}/release
-          tar czf ../../../siggy-${TAG}-${{ matrix.target }}.tar.gz siggy
-          cd ../../..
+          cp "target/${{ matrix.target }}/release/siggy" .
+          tar czf "siggy-${TAG}-${{ matrix.target }}.tar.gz" siggy LICENSE THIRD-PARTY-LICENSES.txt
 
       - name: Package (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
-          Compress-Archive -Path "target/${{ matrix.target }}/release/siggy.exe" -DestinationPath "siggy-${env:TAG}-${{ matrix.target }}.zip"
+          Compress-Archive -Path "target/${{ matrix.target }}/release/siggy.exe", LICENSE, THIRD-PARTY-LICENSES.txt -DestinationPath "siggy-${env:TAG}-${{ matrix.target }}.zip"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
