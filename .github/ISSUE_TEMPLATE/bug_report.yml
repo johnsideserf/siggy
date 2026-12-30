@@ -42,7 +42,7 @@ body:
     id: version
     attributes:
       label: siggy version
-      placeholder: e.g. v0.2.0 or commit hash
+      placeholder: the line from `siggy --version`, e.g. siggy 1.20.0 (signal-cli)
     validations:
       required: true
   - type: textarea
