@@ -260,6 +260,13 @@ pub enum SendRequest {
         recipient: String,
         safety_number: String,
     },
+    /// Messages may go to these people although nobody compared their new
+    /// number (#1012, native only): each by conversation id, with the
+    /// `IdentityInfo::fingerprint` that was on the screen.
+    #[cfg_attr(not(feature = "native-backend"), allow(dead_code))]
+    SendAnyway {
+        people: Vec<(String, String)>,
+    },
     /// Ask for our own profile, for the profile editor (#917).
     LoadProfile,
     UpdateProfile {
@@ -294,7 +301,7 @@ impl SendRequest {
             | SendRequest::PollTerminate { .. } => "polls",
             SendRequest::ListIdentities => "identity listing",
             SendRequest::ResolveUsername { .. } => "username lookup",
-            SendRequest::TrustIdentity { .. } => "identity trust",
+            SendRequest::TrustIdentity { .. } | SendRequest::SendAnyway { .. } => "identity trust",
             SendRequest::LoadProfile | SendRequest::UpdateProfile { .. } => "profile updates",
         }
     }

@@ -1733,6 +1733,7 @@ fn ident(number: &str, safety: &str) -> crate::signal::types::IdentityInfo {
         safety_number: safety.to_string(),
         trust_level: TrustLevel::Untrusted,
         added_timestamp: 0,
+        held: false,
     }
 }
 
@@ -9279,6 +9280,7 @@ fn identity_list_populates_trust_map(mut app: App) {
             safety_number: "sn1".to_string(),
             trust_level: TrustLevel::TrustedVerified,
             added_timestamp: 0,
+            held: false,
         },
         IdentityInfo {
             number: Some("+2".to_string()),
@@ -9287,6 +9289,7 @@ fn identity_list_populates_trust_map(mut app: App) {
             safety_number: "sn2".to_string(),
             trust_level: TrustLevel::Untrusted,
             added_timestamp: 0,
+            held: false,
         },
     ]));
 

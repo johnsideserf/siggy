@@ -20,6 +20,11 @@ mod account_tests;
 mod action_tests;
 pub mod attachments;
 mod delivery;
+#[cfg(test)]
+mod fake_wire;
+mod guarded_store;
+#[cfg(test)]
+mod hold_tests;
 mod identities;
 #[cfg(test)]
 mod identity_tests;
@@ -437,7 +442,7 @@ impl Backend for NativeBackend {
                 target_author,
                 target_timestamp,
                 remove,
-                previous: _,
+                previous,
             } => {
                 // The app already applied the reaction locally and in the
                 // DB (prepare_reaction_send_emoji). Fire-and-forget: no
@@ -458,6 +463,7 @@ impl Backend for NativeBackend {
                     debug_log::mask_phone(&conv_id)
                 ));
                 let command = send::SendCommand::Reaction(send::OutgoingReaction {
+                    previous,
                     conv_id,
                     is_group,
                     emoji,
@@ -876,6 +882,24 @@ impl Backend for NativeBackend {
                     recipient,
                     safety_number,
                 });
+                undo::settle(app, sent, Some(undo));
+            }
+            SendRequest::SendAnyway { people } => {
+                let names: Vec<&str> = people
+                    .iter()
+                    .map(|(id, _)| app.store.person_name(id).unwrap_or(id))
+                    .collect();
+                let names = names.join(", ");
+                let undo = Undo::Report {
+                    waiting: None,
+                    done: format!(
+                        "You can send to {names} until the number changes again. \
+                         Resend what failed from its action menu"
+                    ),
+                    failed: format!("Still held for {names}"),
+                    changes_group: false,
+                };
+                let sent = self.queue(|token, _| send::SendCommand::SendAnyway { token, people });
                 undo::settle(app, sent, Some(undo));
             }
             SendRequest::LoadProfile => {
@@ -2368,6 +2392,7 @@ mod tests {
         assert_eq!(
             first,
             send::OutgoingReaction {
+                previous: None,
                 conv_id: "+15550001111".into(),
                 is_group: false,
                 emoji: "👍".into(),

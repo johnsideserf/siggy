@@ -7,7 +7,7 @@
 //! test answers instead (`own_profile::retrieve` refuses in test builds).
 
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crossterm::event::KeyCode;
@@ -114,7 +114,7 @@ impl Rig {
         // presage's futures need the engine thread's stack.
         let engine = EngineThread::spawn("test-send", move || async move {
             let (tx, mut answers) = mpsc::unbounded_channel();
-            let identities = Rc::new(Identities::open(&store_file));
+            let identities = Arc::new(Identities::open(&store_file));
             send::run_send_loop(store_file, commands, tx, identities).await;
             while let Some(answer) = answers.recv().await {
                 events.send(answer).ok().unwrap();
@@ -154,6 +154,7 @@ fn info(who: Who, number: &str, trust_level: TrustLevel) -> IdentityInfo {
         safety_number: number.to_string(),
         trust_level,
         added_timestamp: 0,
+        held: false,
     }
 }
 

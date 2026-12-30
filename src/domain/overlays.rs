@@ -227,6 +227,8 @@ pub struct VerifyOverlayState {
     pub identities: Vec<IdentityInfo>,
     /// Confirmation pending for verify action
     pub confirming: bool,
+    /// Asked whether to send to those held without comparing (#1012).
+    pub sending_anyway: bool,
     /// Capability gate (#999): the active backend doesn't tell our other
     /// devices who was verified here, and the overlay says so.
     pub this_device_only: bool,

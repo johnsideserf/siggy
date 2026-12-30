@@ -163,6 +163,12 @@ pub enum JournalEvent {
         step: CallStep,
         timestamp_ms: i64,
     },
+    /// #1012
+    KeysChanged {
+        people: Vec<String>,
+        groups: Vec<(String, Vec<String>)>,
+        timestamp_ms: i64,
+    },
 }
 
 /// Millisecond timestamp → the `DateTime<Utc>` twin the event variants
@@ -357,6 +363,15 @@ impl JournalEvent {
                 step: *step,
                 timestamp_ms: *timestamp_ms,
             }),
+            SignalEvent::KeysChanged {
+                people,
+                groups,
+                timestamp_ms,
+            } => Some(Self::KeysChanged {
+                people: people.clone(),
+                groups: groups.clone(),
+                timestamp_ms: *timestamp_ms,
+            }),
             _ => None,
         }
     }
@@ -536,6 +551,15 @@ impl JournalEvent {
                 conv_id,
                 call_id,
                 step,
+                timestamp_ms,
+            },
+            Self::KeysChanged {
+                people,
+                groups,
+                timestamp_ms,
+            } => SignalEvent::KeysChanged {
+                people,
+                groups,
                 timestamp_ms,
             },
         }

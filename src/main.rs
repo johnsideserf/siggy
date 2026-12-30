@@ -220,6 +220,7 @@ async fn run_send_oneshot<H: Headless>(
         }
     };
 
+    let mut held = None;
     let outcome = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             match engine.next_event().await {
@@ -235,7 +236,8 @@ async fn run_send_oneshot<H: Headless>(
                     eprintln!("not delivered to {} of {total}", undelivered.len());
                     return Some(true);
                 }
-                Some(signal::types::SignalEvent::SendFailed { token: t, .. }) if t == token => {
+                Some(signal::types::SignalEvent::SendFailed { token: t, why }) if t == token => {
+                    held = handlers::outcome::held_text(&why);
                     return Some(false);
                 }
                 Some(_) => continue,
@@ -246,6 +248,10 @@ async fn run_send_oneshot<H: Headless>(
     .await;
 
     let hint = engine.finish().await;
+    // There is nobody to ask here (#1012).
+    if let Some(held) = held {
+        anyhow::bail!(held);
+    }
     match outcome {
         // It also fails when the engine stops before it answers.
         Ok(Some(ok)) => match hint {
@@ -2543,6 +2549,33 @@ mod tests {
         }]);
         assert!(!run_send_oneshot(&mut engine, "grp==", "hi").await.unwrap());
         assert_eq!(engine.sent, [("grp==".into(), "hi".into(), true)]);
+    }
+
+    /// #1012: nobody is there to confirm a changed safety number.
+    #[cfg(feature = "native-backend")]
+    #[tokio::test]
+    async fn send_oneshot_says_whom_a_message_is_held_for() {
+        use signal::types::{SendFailure, SendProblem, Undelivered};
+        for (problem, why) in [
+            (SendProblem::Identity, "has changed for Alice"),
+            (SendProblem::Unknown, "you verified Alice"),
+        ] {
+            let missed = Undelivered {
+                person: Some("Alice".to_string()),
+                problem,
+            };
+            let mut engine = ScriptedEngine::new(vec![SignalEvent::SendFailed {
+                token: SendToken::new("tok"),
+                why: SendFailure {
+                    error: None,
+                    undelivered: vec![missed],
+                },
+            }]);
+            let sent = run_send_oneshot(&mut engine, "grp==", "hi").await;
+            let error = sent.unwrap_err().to_string();
+            assert!(error.contains(why) && error.contains("/verify"), "{error}");
+            assert!(engine.finished);
+        }
     }
 
     #[tokio::test]

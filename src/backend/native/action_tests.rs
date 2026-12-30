@@ -7,7 +7,7 @@
 //! would be sent, the test answers instead.
 
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crossterm::event::KeyCode;
@@ -250,14 +250,11 @@ fn create_poll(app: &mut App) -> SendRequest {
 }
 
 /// `check` runs with a manager on a store that looks linked.
-async fn with_manager<T>(
-    check: impl AsyncFnOnce(
-        &presage::Manager<presage_store_sqlite::SqliteStore, presage::manager::Registered>,
-    ) -> T,
-) -> T {
+async fn with_manager<T>(check: impl AsyncFnOnce(&super::guarded_store::Engine) -> T) -> T {
     let dir = tempfile::tempdir().unwrap();
     let store_file = linked_store(dir.path()).await;
-    let manager = send::load_manager(&store_file).await.unwrap();
+    let identities = Arc::new(Identities::open(&store_file));
+    let manager = send::load_manager(&store_file, identities).await.unwrap();
     let result = check(&manager).await;
     drop(manager);
     crate::instance_lock::release_for_process(&super::store::lock_file_for(&store_file));
@@ -578,7 +575,7 @@ fn run(rig: &mut Rig, store_file: PathBuf) {
     // presage's futures need the engine thread's stack.
     let engine = EngineThread::spawn("test-send", move || async move {
         let (tx, mut answers) = mpsc::unbounded_channel();
-        let identities = Rc::new(Identities::open(&store_file));
+        let identities = Arc::new(Identities::open(&store_file));
         send::run_send_loop(store_file, commands, tx, identities).await;
         while let Some(answer) = answers.recv().await {
             events.send(answer).ok().unwrap();
@@ -598,7 +595,8 @@ async fn what_the_engine_cannot_address_is_undone() {
     std::fs::write(&broken, b"this is not a sqlite database").unwrap();
 
     // Checked first, so that a mistake can't get as far as the network.
-    let manager = send::load_manager(&store_file).await.unwrap();
+    let identities = Arc::new(Identities::open(&store_file));
+    let manager = send::load_manager(&store_file, identities).await.unwrap();
 
     const NO_AUTHOR: &str = "no Signal identity for the message's author";
     const NO_PERSON: &str = "no Signal identity for this conversation";
@@ -1000,7 +998,8 @@ async fn a_missed_member_is_not_blamed_on_signal_cli() {
             MessageSenderError::UntrustedIdentity {
                 address: delivery::id(Alice),
             },
-            "the safety number of Alice changed, check it in /verify",
+            "the safety number of Alice changed. \
+             Compare it in /verify, or choose there to send anyway",
         ),
         (
             MessageSenderError::ProofRequired { token, options },

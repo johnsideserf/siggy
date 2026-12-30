@@ -124,6 +124,9 @@ pub struct IdentityInfo {
     pub trust_level: TrustLevel,
     #[allow(dead_code)]
     pub added_timestamp: i64,
+    /// Messages to them wait until the user confirms this key (#1012). Never
+    /// so with signal-cli, which decides by itself.
+    pub held: bool,
 }
 
 impl IdentityInfo {
@@ -447,6 +450,16 @@ pub enum SignalEvent {
     ProfileNames(Vec<ProfileNameEntry>),
     GroupList(Vec<Group>),
     IdentityList(Vec<IdentityInfo>),
+    /// These people have another safety number than before (#1012, native
+    /// only). Says so in the chats that exist, and makes no new one.
+    #[cfg_attr(not(feature = "native-backend"), allow(dead_code))]
+    KeysChanged {
+        /// By conversation id, as `Undelivered::person`.
+        people: Vec<String>,
+        /// The groups they share with us, each with those of them in it.
+        groups: Vec<(String, Vec<String>)>,
+        timestamp_ms: i64,
+    },
     /// The version signal-cli says it is.
     EngineVersion(String),
     /// getUserStatus response: registration status per queried recipient,
@@ -632,6 +645,11 @@ impl SignalEvent {
             Self::ProfileNames(names) => format!("ProfileNames(count={})", names.len()),
             Self::GroupList(groups) => format!("GroupList(count={})", groups.len()),
             Self::IdentityList(ids) => format!("IdentityList(count={})", ids.len()),
+            Self::KeysChanged { people, groups, .. } => format!(
+                "KeysChanged(people={}, groups={})",
+                people.len(),
+                groups.len()
+            ),
             Self::EngineVersion(version) => format!("EngineVersion({version})"),
             Self::UserStatusList(statuses) => {
                 format!("UserStatusList(count={})", statuses.len())
@@ -822,6 +840,10 @@ pub struct JsonRpcError {
 pub enum SendProblem {
     /// Their safety number changed and has to be trusted first.
     Identity,
+    /// siggy can't tell whether they are verified, so it holds the message
+    /// (#1012).
+    #[cfg_attr(not(feature = "native-backend"), allow(dead_code))]
+    Unknown,
     RateLimit,
     /// Signal asks for a captcha.
     Captcha,

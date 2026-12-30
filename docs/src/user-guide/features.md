@@ -306,7 +306,9 @@ Certain Signal events display as system messages (dimmed, centered) in the chat:
 - **Calls** -- one line when a call to you ends: "Missed voice call" if nobody
   took it, or "Incoming voice call, answered on another device" or "declined on
   another device". The same goes for video calls
-- **Safety number changes** -- warning when a contact's safety number changes
+- **Safety number changes** -- warning when a contact's safety number changes.
+  The native backend preview also shows it in the groups you share with them, with
+  their names, and tells you at the next start what changed in between
 - **Group updates** -- "Group updated" when a member changes the group, such as
   its members or its disappearing message timer
 - **Disappearing message timer** -- in 1:1 chats, e.g. "Disappearing messages
@@ -616,8 +618,23 @@ The native backend preview shows the same safety numbers, with some limits:
   phone has a key as not verified, siggy can't verify it, so do that on the phone.
 - Someone is only verified with the key you compared. With a new key they show as
   `untrusted` until you compare the numbers again.
-- If someone you never verified gets a new key, siggy doesn't tell you, and your
-  messages go to the new key. Verify the people for whom that matters.
+- If the safety number of someone you verified changes, siggy holds what you send
+  to them, and to groups they are in: messages, edits, files, polls, votes,
+  reactions and pins fail, and the status bar names the person. Typing indicators
+  and read receipts aren't sent to them either. Deleting a message for everyone
+  still works, and you still get what they write.
+- To go on, open `/verify` in that chat. Compare the new number and press `v`
+  twice, or press `s` and then a capital `Y` to send without comparing. The
+  question names everybody it is for (up to eight at a time). Then resend the
+  message from its action menu. Nothing goes out by itself.
+- Sending without comparing doesn't verify anyone. It counts for this one key,
+  also after a restart, and the next change holds your messages again.
+- People you never verified are not held. Their chat shows that the number has
+  changed, and your messages go to the new key.
+- If the file with what you verified (`identity-trust.json`, beside the account
+  data) is damaged, siggy can't tell whom you had verified. It then holds messages
+  to everybody it knew until you confirm them.
+- `siggy --send` can't ask. It ends with an error if the message is held.
 
 ## Navigation and layout
 

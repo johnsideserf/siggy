@@ -310,6 +310,11 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
         SignalEvent::ProfileNames(entries) => handle_profile_names(app, entries),
         SignalEvent::GroupList(groups) => handle_group_list(app, groups),
         SignalEvent::IdentityList(identities) => handle_identity_list(app, identities),
+        SignalEvent::KeysChanged {
+            people,
+            groups,
+            timestamp_ms,
+        } => keys_changed(app, &people, &groups, timestamp_ms),
         SignalEvent::EngineVersion(version) => {
             crate::debug_log::logf(format_args!("signal-cli version {version}"));
             if let Some(warning) = crate::engine_version::warning(&version) {
@@ -2680,6 +2685,12 @@ fn handle_identity_list(app: &mut App, identities: Vec<IdentityInfo>) {
         }
     }
     // If verify overlay is open, refresh the displayed identities
+    let asked = |app: &App| -> Vec<_> {
+        let held = super::keys::held_in_overlay(app).into_iter();
+        held.map(|id| (id.person().map(str::to_string), id.fingerprint.clone()))
+            .collect()
+    };
+    let before = asked(app);
     if app.is_overlay(OverlayKind::Verify)
         && let Some(ref conv_id) = app.active_conversation
     {
@@ -2710,6 +2721,56 @@ fn handle_identity_list(app: &mut App, identities: Vec<IdentityInfo>) {
         if !app.verify.identities.is_empty() && app.verify.index >= app.verify.identities.len() {
             app.verify.index = app.verify.identities.len() - 1;
         }
+    }
+    if asked(app) != before {
+        // The question was about other keys.
+        app.verify.sending_anyway = false;
+    }
+}
+
+/// What the notice says, as from signal-cli.
+const NUMBER_CHANGED: &str = "\u{26A0} Safety number changed";
+/// Most people that the notice in a group names.
+const MAX_NAMED: usize = 5;
+
+/// Say so in the chats that exist: one line each, however many people it is
+/// (#1012).
+fn keys_changed(
+    app: &mut App,
+    people: &[String],
+    groups: &[(String, Vec<String>)],
+    timestamp_ms: i64,
+) {
+    let mut notices: Vec<(&String, String)> = people
+        .iter()
+        .map(|id| (id, NUMBER_CHANGED.to_string()))
+        .collect();
+    for (group, changed) in groups {
+        let names = changed.iter().take(MAX_NAMED);
+        let names: Vec<&str> = names
+            .map(|id| app.store.person_name(id).unwrap_or(id))
+            .collect();
+        let mut text = match changed.len() {
+            1 => format!("{NUMBER_CHANGED}: "),
+            _ => "\u{26A0} Safety numbers changed: ".to_string(),
+        };
+        text.push_str(&names.join(", "));
+        if changed.len() > MAX_NAMED {
+            text.push_str(&format!(" and {} more", changed.len() - MAX_NAMED));
+        }
+        notices.push((group, text));
+    }
+    let timestamp = DateTime::from_timestamp_millis(timestamp_ms).unwrap_or_else(Utc::now);
+    for (id, text) in notices {
+        let Some(chat) = app.store.conversations.get(id) else {
+            continue;
+        };
+        // The engine tells it again if siggy ended in the middle of it.
+        let mut messages = chat.messages.iter();
+        if messages.any(|m| m.is_system && m.timestamp_ms == timestamp_ms && m.body == text) {
+            continue;
+        }
+        handle_system_message(app, id, &text, timestamp, timestamp_ms);
     }
 }
 

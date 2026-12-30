@@ -40,14 +40,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use futures::StreamExt;
 use presage::libsignal_service::prelude::Uuid;
-use presage::manager::{Manager, Registered};
-use presage::model::identity::OnNewIdentity;
+use presage::manager::Manager;
 use presage::model::messages::Received;
 use presage::store::{ContentsStore, Thread};
 use presage_store_sqlite::SqliteStore;
@@ -59,6 +58,7 @@ use crate::signal::types::{
 };
 
 use super::attachments;
+use super::guarded_store::{Engine, GuardedStore, Use};
 use super::identities::Identities;
 use super::journal::{JournalEvent, JournalWriter};
 use super::profiles::{self, KeyBytes, ProfileBook, ProfileJob, ProfilePlanner, ProfileResult};
@@ -149,7 +149,7 @@ pub fn spawn(
         // The send loop shares the LocalSet with the receive supervisor
         // (one engine thread, one Manager model each - plan KTD-8); it
         // exits on its own once the adapter's command sender is gone.
-        let identities = Rc::new(Identities::open(&store_file));
+        let identities = Arc::new(Identities::open(&store_file));
         tokio::task::spawn_local(super::send::run_send_loop(
             store_file.clone(),
             command_rx,
@@ -186,7 +186,8 @@ fn backoff(attempt: u32) -> Duration {
 /// How often the keys of those shown as verified are looked at (#999).
 const KEY_CHECK: Duration = Duration::from_secs(2);
 
-enum SessionEnd {
+#[derive(Debug)]
+pub(super) enum SessionEnd {
     /// Retry after backoff (network-class, or the stream simply ended).
     Retry(String),
     /// Stop the engine and surface the message (auth/store class).
@@ -200,7 +201,7 @@ async fn run_supervisor(
     event_tx: mpsc::UnboundedSender<EngineEvent>,
     status_tx: watch::Sender<EngineStatus>,
     blocked: watch::Receiver<HashSet<String>>,
-    identities: Rc<Identities>,
+    identities: Arc<Identities>,
 ) {
     let journal = match &journal_db {
         Some(path) => match JournalWriter::open(path) {
@@ -265,7 +266,7 @@ async fn run_session(
     sinks: &ItemSinks<'_>,
     status_tx: &watch::Sender<EngineStatus>,
     blocked: &watch::Receiver<HashSet<String>>,
-    identities: &Identities,
+    identities: &Arc<Identities>,
     attempt: &mut u32,
 ) -> SessionEnd {
     let event_tx = sinks.events;
@@ -275,7 +276,7 @@ async fn run_session(
     // Store-open failures are terminal: the file is local, retrying cannot
     // fix corruption, and `--check` / `--reset-account` own the recovery
     // copy (same classification as linking.rs's Corrupt).
-    let store = match SqliteStore::open(path, OnNewIdentity::Trust).await {
+    let store = match GuardedStore::open(path, identities.clone(), Use::Receiving).await {
         Ok(store) => store,
         Err(e) => {
             return SessionEnd::Terminal(format!(
@@ -349,7 +350,12 @@ async fn run_session(
 
     let stream = match manager.receive_messages().await {
         Ok(stream) => stream,
-        Err(e) => return classify_manager_error(e),
+        Err(e) => {
+            if let Err(end) = announce(None, &store_handle, own_id, identities, sinks).await {
+                return end;
+            }
+            return classify_manager_error(e);
+        }
     };
     tokio::pin!(stream);
     *attempt = 0;
@@ -359,7 +365,11 @@ async fn run_session(
     // takes &self; the receive stream owns `manager` mutably) - a
     // receive-only session that never sees an attachment pointer never
     // pays for it.
-    let mut attachments_manager: Option<Manager<SqliteStore, Registered>> = None;
+    let mut attachments_manager: Option<Engine> = None;
+
+    // After a long absence many keys can have changed. Until everything that
+    // waited is here, they are collected for one notice per chat.
+    let mut caught_up = false;
 
     let mut key_check = tokio::time::interval(KEY_CHECK);
     key_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -399,6 +409,11 @@ async fn run_session(
             }
             _ = key_check.tick() => {
                 identities.check(&store_handle, own_id, event_tx).await;
+                if caught_up
+                    && let Err(end) = announce(None, &store_handle, own_id, identities, sinks).await
+                {
+                    return end;
+                }
                 continue;
             }
         };
@@ -406,12 +421,20 @@ async fn run_session(
         identities
             .before(&item, &store_handle, own_id, event_tx)
             .await;
+        caught_up |= matches!(item, Received::QueueEmpty);
+        if caught_up {
+            let told = announce(Some(&item), &store_handle, own_id, identities, sinks);
+            if let Err(end) = told.await {
+                return end;
+            }
+        }
         let hydrate = async |events: &mut Vec<SignalEvent>| {
             attachments::hydrate(
                 events,
                 &item,
                 &mut attachments_manager,
                 store_file,
+                identities,
                 download_dir,
             )
             .await;
@@ -444,6 +467,9 @@ async fn run_session(
                 let _ = profile_jobs.send(job);
             }
         }
+    }
+    if let Err(end) = announce(None, &store_handle, own_id, identities, sinks).await {
+        return end;
     }
     SessionEnd::Retry("receive stream ended".into())
 }
@@ -697,32 +723,59 @@ async fn process_item(
     let mut events = receive::map_received(item, own_aci, resolver);
     hydrate(&mut events).await;
     for event in events {
-        // KTD-2 ordering: the journal append commits before this
-        // iteration ends, i.e. before the next stream pull can ack
-        // anything further. (This item's own envelope was acked just
-        // before presage yielded it: the window `journal.rs` covers.)
-        let journal_id = match (sinks.journal, JournalEvent::from_signal(&event)) {
-            (Some(writer), Some(journaled)) => match writer.append(&journaled) {
-                Ok(id) => Some(id),
-                Err(e) => {
-                    // A failed append re-opens the ack window for this
-                    // one event; log loudly and still deliver rather
-                    // than dropping it on the floor.
-                    debug_log::logf(format_args!("journal append failed: {e}"));
-                    None
-                }
-            },
-            _ => None,
-        };
-        if sinks
-            .events
-            .send(EngineEvent { journal_id, event })
-            .is_err()
-        {
-            return Err(SessionEnd::Terminal("event channel closed".into()));
-        }
+        deliver(event, sinks)?;
     }
     Ok(true)
+}
+
+/// Journal `event`, if it is of a kind that is, and hand it to the app.
+fn deliver(event: SignalEvent, sinks: &ItemSinks<'_>) -> Result<(), SessionEnd> {
+    // KTD-2 ordering: the journal append commits before this
+    // iteration ends, i.e. before the next stream pull can ack
+    // anything further. (This item's own envelope was acked just
+    // before presage yielded it: the window `journal.rs` covers.)
+    let journal_id = match (sinks.journal, JournalEvent::from_signal(&event)) {
+        (Some(writer), Some(journaled)) => match writer.append(&journaled) {
+            Ok(id) => Some(id),
+            Err(e) => {
+                // A failed append re-opens the ack window for this
+                // one event; log loudly and still deliver rather
+                // than dropping it on the floor.
+                debug_log::logf(format_args!("journal append failed: {e}"));
+                None
+            }
+        },
+        _ => None,
+    };
+    let sent = sinks.events.send(EngineEvent { journal_id, event });
+    sent.map_err(|_| SessionEnd::Terminal("event channel closed".into()))
+}
+
+/// Say in the chats whose safety number has changed since the last time
+/// (#1012), all of them in one event. If `item` brought the new key, it says
+/// so before that message.
+pub(super) async fn announce(
+    item: Option<&Received>,
+    store: &SqliteStore,
+    own_aci: Uuid,
+    identities: &Identities,
+    sinks: &ItemSinks<'_>,
+) -> Result<(), SessionEnd> {
+    let Some(mut news) = identities.news(store, own_aci).await else {
+        return Ok(());
+    };
+    if let Some(Received::Content(content)) = item
+        && let SignalEvent::KeysChanged { timestamp_ms, .. } = &mut news.event
+    {
+        // Not far back, where nobody would see it.
+        let sent = content.metadata.client_timestamp.timestamp_millis();
+        if (*timestamp_ms - 60_000..*timestamp_ms).contains(&sent) {
+            *timestamp_ms = sent;
+        }
+    }
+    deliver(news.event.clone(), sinks)?;
+    identities.told(&news);
+    Ok(())
 }
 
 /// Q4 default: auth/registration problems terminate with actionable copy;

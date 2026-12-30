@@ -13,15 +13,16 @@
 //! siggy didn't make.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use presage::libsignal_service::proto;
-use presage::manager::{Manager, Registered};
-use presage_store_sqlite::SqliteStore;
 
 use crate::debug_log;
 use crate::signal::parse::helpers::{place_attachment_bytes, sanitize_attachment_name};
 use crate::signal::types::{Attachment, SignalEvent, SignalMessage, Sticker};
 
+use super::guarded_store::Engine;
+use super::identities::Identities;
 use super::receive;
 
 /// Download-dir filename for a pointer, via the shared (signal-cli
@@ -44,8 +45,9 @@ pub(super) fn pointer_dest_name(ap: &proto::AttachmentPointer) -> String {
 pub(super) async fn hydrate(
     events: &mut [SignalEvent],
     item: &presage::model::messages::Received,
-    manager: &mut Option<Manager<SqliteStore, Registered>>,
+    manager: &mut Option<Engine>,
     store_file: &Path,
+    identities: &Arc<Identities>,
     download_dir: &Path,
 ) {
     let Some(dm) = item_data_message(item) else {
@@ -62,7 +64,7 @@ pub(super) async fn hydrate(
                 continue;
             }
             let name = pointer_dest_name(ap);
-            if let Some(bytes) = download(ap, manager, store_file).await
+            if let Some(bytes) = download(ap, manager, store_file, identities).await
                 && let Some(saved) =
                     save_bytes(&bytes, &name, &receive::attachment_id(ap), download_dir)
             {
@@ -75,7 +77,7 @@ pub(super) async fn hydrate(
         // the sticker's pack.
         if let Some(sticker) = message.missing_sticker.take()
             && let Some(ap) = dm.sticker.as_ref().and_then(|s| s.data.as_ref())
-            && let Some(bytes) = download(ap, manager, store_file).await
+            && let Some(bytes) = download(ap, manager, store_file, identities).await
         {
             show_sticker(message, &sticker, ap, &bytes, download_dir);
         }
@@ -141,11 +143,12 @@ struct Saved {
 /// The decrypted bytes that `ap` points to.
 async fn download(
     ap: &proto::AttachmentPointer,
-    manager: &mut Option<Manager<SqliteStore, Registered>>,
+    manager: &mut Option<Engine>,
     store_file: &Path,
+    identities: &Arc<Identities>,
 ) -> Option<Vec<u8>> {
     if manager.is_none() {
-        match super::send::load_manager(store_file).await {
+        match super::send::load_manager(store_file, identities.clone()).await {
             Ok(m) => *manager = Some(m),
             Err(e) => {
                 debug_log::logf(format_args!("attachment manager load failed: {e}"));
@@ -290,6 +293,7 @@ mod tests {
             &test_received_with_attachment(&ap),
             &mut manager,
             &store,
+            &Arc::new(Identities::open(&store)),
             dir.path(),
         )
         .await;
@@ -399,7 +403,16 @@ mod tests {
         let item = sticker_item(Some("\u{1F389}"), None);
         let mut events = receive::map_received(&item, OWN_ACI, &NoopResolver);
         assert!(only_message(&events).missing_sticker.is_some());
-        hydrate(&mut events, &item, &mut None, &store, &downloads).await;
+        let identities = Arc::new(Identities::open(&store));
+        hydrate(
+            &mut events,
+            &item,
+            &mut None,
+            &store,
+            &identities,
+            &downloads,
+        )
+        .await;
         crate::instance_lock::release_for_process(&super::super::store::lock_file_for(&store));
 
         let message = only_message(&events);
