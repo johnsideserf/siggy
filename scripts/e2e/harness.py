@@ -262,12 +262,12 @@ class Session:
         self._phone_sets_blocked(chats, False)
 
     def number_known(self, *people):
-        """signal-cli learns their numbers. Only while siggy is not running."""
+        """signal-cli learns their numbers. Only while siggy is not running.
+        An order, as a save of the old fake can still land after its end and
+        undo a change to its state."""
         assert not self.running
-        state = self._fake_state()
         for person in people:
-            state["account"]["people"][person.uuid]["number"] = person.number
-        self._write(os.path.join(self.fake_dir, "state.json"), json.dumps(state))
+            self._order(person={"uuid": person.uuid, "number": person.number})
 
     def rules(self, *rules):
         """Script the fake, see fake_signal_cli.py. Applies to later requests."""

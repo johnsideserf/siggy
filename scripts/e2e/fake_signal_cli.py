@@ -12,6 +12,8 @@ DIR is how the test talks to it:
                                            those of its state (account.py)
                  {"contact": {...}}        the phone changed the contact "uuid";
                                            the other keys as for a group
+                 {"person": {...}}         signal-cli learned something about
+                                           the person "uuid", e.g. the number
                  {"rules": [...]}          replace the scripted behaviour
                  {"exit_on_start": {...}}  fail the account check like this at
                                            every start, or at the next N with
@@ -169,6 +171,9 @@ class Fake:
                     contact = dict(order["contact"])
                     contacts = self.stored["account"]["contacts"]
                     contacts.setdefault(contact.pop("uuid"), new_contact()).update(contact)
+                if "person" in order:
+                    person = order["person"]
+                    self.stored["account"]["people"][person["uuid"]].update(person)
             self.save()
         for order in orders:
             if "frame" in order:
