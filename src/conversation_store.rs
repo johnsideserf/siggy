@@ -594,6 +594,15 @@ impl DisplayMessage {
         local.format("%H:%M").to_string()
     }
 
+    /// The file of the picture it shows, or of its link preview's.
+    pub fn picture(&self, is_preview: bool) -> Option<&String> {
+        if is_preview {
+            self.preview.as_ref()?.image_path.as_ref()
+        } else {
+            self.image_path.as_ref()
+        }
+    }
+
     /// Whether this message was sent from this account (vs. received from a
     /// contact): our messages have a delivery status, received ones never do.
     ///
@@ -684,6 +693,16 @@ pub struct Conversation {
     pub archived: bool,
 }
 
+/// Which of our messages of one millisecond the outcome of a send is for: the
+/// lowest, see [`Conversation::find_sent_idx`].
+pub(crate) fn outcome_rank(status: Option<MessageStatus>) -> u8 {
+    match status {
+        Some(MessageStatus::Sending) => 0,
+        Some(MessageStatus::Failed) => 1,
+        _ => 2,
+    }
+}
+
 impl Conversation {
     /// Whether this conversation is stale and should be hidden from the default sidebar view.
     /// A conversation is stale if it has no messages AND has no meaningful name
@@ -746,15 +765,23 @@ impl Conversation {
     /// The message we sent at `local_ts`, for the outcome of that send
     /// (#1020). If several of ours share the millisecond, it is the first
     /// that still waits for one, else the first that failed: it may have been
-    /// given up on too early (#1006).
+    /// given up on too early (#1006). `Database::sent_rows` is the same rule
+    /// for the DB.
     pub fn find_sent_idx(&self, local_ts: i64) -> Option<usize> {
         self.rows_at(local_ts)
             .filter(|&i| self.messages[i].is_outgoing())
-            .min_by_key(|&i| match self.messages[i].status {
-                Some(MessageStatus::Sending) => 0,
-                Some(MessageStatus::Failed) => 1,
-                _ => 2,
-            })
+            .min_by_key(|&i| outcome_rank(self.messages[i].status))
+    }
+
+    /// How many unsent messages of ours come after the one at `index` in its
+    /// millisecond. They stay in the order they were written, here and in the
+    /// DB, so this tells them apart there. Those before may not be loaded.
+    pub fn unsent_after(&self, index: usize) -> usize {
+        let end = self.rows_at(self.messages[index].timestamp_ms).end;
+        self.messages[index + 1..end]
+            .iter()
+            .filter(|m| m.status.is_some_and(MessageStatus::is_unsent))
+            .count()
     }
 
     /// The poll sent at `ts`, if it is loaded. Another message may share

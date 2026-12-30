@@ -2917,7 +2917,9 @@ pub(crate) fn mark_send_failed(app: &mut App, conv_id: &str, local_ts: i64) {
 }
 
 /// Try to upgrade an outgoing message's status in a single conversation: every
-/// row of ours at `ts`, as in the DB. Returns true if there is one.
+/// row of ours at `ts`, as in the DB. One that isn't sent yet has only its
+/// local time, so it is only meant if there is no other. Returns true if
+/// there is one.
 fn try_upgrade_receipt(
     db: &Database,
     conv_id: &str,
@@ -2927,7 +2929,13 @@ fn try_upgrade_receipt(
 ) -> bool {
     let (mut found, mut upgraded) = (false, false);
     let rows = conv.rows_at(ts);
-    for msg in conv.messages[rows].iter_mut().filter(|m| m.is_outgoing()) {
+    let rows = &mut conv.messages[rows];
+    let is_unsent = |m: &DisplayMessage| m.status.is_some_and(MessageStatus::is_unsent);
+    let one_is_sent = rows.iter().any(|m| m.is_outgoing() && !is_unsent(m));
+    for msg in rows.iter_mut().filter(|m| m.is_outgoing()) {
+        if one_is_sent && is_unsent(msg) {
+            continue;
+        }
         found = true;
         if msg.status.is_some_and(|current| new_status > current) {
             msg.status = Some(new_status);
