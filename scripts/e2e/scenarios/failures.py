@@ -3,7 +3,7 @@
 import json
 import os
 
-from records import ALICE, BOB, CAROL, CLUB, ME, message, reaction, receipt
+from records import ALICE, BOB, CAROL, CLUB, ME, message, phone_sent, reaction, receipt
 
 from .messages import _edit_twice
 
@@ -71,6 +71,40 @@ def send_beside_a_message_of_its_millisecond(t):
         t.open_chat(chat)
         t.sees_line("●", "<you>", "sent")
         t.sees_line("✗", "<you>", "lost")
+
+
+def sent_on_the_phone_while_sending(t):
+    """A message from the phone isn't lost if ours of the same millisecond is
+    on its way or has failed. Delivered again, it is still one message."""
+    t.start()
+    t.rules({"method": "send", "when": "lost", "delay": 2, "fail": "network"}, {"method": "send", "delay": 2})
+    local = "SELECT timestamp_ms FROM messages WHERE conversation_id = ? AND body = ? AND status = ?"
+    stored = "SELECT body FROM messages WHERE conversation_id = ? AND status <> 0 ORDER BY body"
+
+    def all_there():
+        for status, text in (("○", "sent"), ("○", "phone 1"), ("✗", "lost"), ("○", "phone 2")):
+            t.sees_line(status, "<you>", text)
+        t.stored([("lost",), ("phone 1",), ("phone 2",), ("sent",)], stored, chat.id)
+
+    for chat in (ALICE, CAROL):
+        t.open_chat(chat)
+        t.submit("sent")
+        [(sending,)] = t.eventually(lambda: t.query(local, chat.id, "sent", SENDING), "ours on its way")
+        first = phone_sent(chat, sending, "phone 1")
+        t.receive(first, first)
+        t.sees_line("○", "<you>", "phone 1")
+        t.sees_line("○", "<you>", "sent")
+        t.submit("lost")
+        t.sees_line("✗", "<you>", "lost")
+        [(failed,)] = t.query(local, chat.id, "lost", FAILED)
+        second = phone_sent(chat, failed, "phone 2")
+        t.receive(second, first, second)
+        t.catch_up(chat)
+        all_there()
+    t.restart()
+    for chat in (ALICE, CAROL):
+        t.open_chat(chat)
+        all_there()
 
 
 def _send_and_focus(t, chat, text):

@@ -582,17 +582,17 @@ def _signal_cli_attachment(t, name):
     return os.path.join(folder, name)
 
 
-def _save_png(path, side=16):
-    """A square red picture."""
+def _save_png(path, width=16, height=16):
+    """A red picture."""
 
     def chunk(kind, data):
         checksum = struct.pack(">I", zlib.crc32(kind + data))
         return struct.pack(">I", len(data)) + kind + data + checksum
 
-    pixels = (b"\0" + b"\xc8\x1e\x1e" * side) * side
+    pixels = (b"\0" + b"\xc8\x1e\x1e" * width) * height
     with open(path, "wb") as file:
         file.write(b"\x89PNG\r\n\x1a\n")
-        file.write(chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0)))
+        file.write(chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)))
         file.write(chunk(b"IDAT", zlib.compress(pixels)))
         file.write(chunk(b"IEND", b""))
 
@@ -669,6 +669,24 @@ def image_received(t):
     t.open_chat(ALICE)
     t.sees("[image: sunset at sea.png]", "from the boat")
     t.eventually(lambda: _picture_rows(t) == rows, "the picture after a restart")
+
+
+def two_images_received(t):
+    """Every picture of a message is shown, also after a restart."""
+    parts = []
+    for name in ("sunrise", "sunset"):
+        _save_png(_signal_cli_attachment(t, f"fictional-{name}.png"), 64, 16)
+        parts += attachment(f"fictional-{name}.png", "image/png", f"{name}.png", 100)["attachments"]
+    t.start()
+    t.open_chat(ALICE)
+    t.receive(message(ALICE, t.timestamp(), "one", attachments=parts[:1]))
+    rows = t.eventually(lambda: _picture_rows(t), "one picture")
+    t.receive(message(ALICE, t.timestamp(), "two", attachments=parts))
+    t.sees("two", "[image: sunset.png]")
+    t.eventually(lambda: _picture_rows(t) == 3 * rows, "all pictures")
+    t.restart()
+    t.open_chat(ALICE)
+    t.eventually(lambda: _picture_rows(t) == 3 * rows, "all pictures after a restart")
 
 
 def image_sent(t):

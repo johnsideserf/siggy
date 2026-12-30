@@ -1421,10 +1421,11 @@ async fn ensure_active_images_queues_newest_first(mut app: App) {
     app.ensure_active_images();
 
     let cap = crate::image_render::max_render_concurrency();
-    let expected: std::collections::HashSet<(String, i64, bool)> = (0..cap as i64)
-        .map(|k| (conv_id.to_string(), 1019 - k, false))
+    let expected: std::collections::HashSet<(String, String, bool)> = (0..cap as i64)
+        .map(|k| format!("/nonexistent/siggy-767-{}.png", 19 - k))
+        .map(|path| (conv_id.to_string(), path, false))
         .collect();
-    let in_flight: std::collections::HashSet<(String, i64, bool)> =
+    let in_flight: std::collections::HashSet<(String, String, bool)> =
         app.image.image_render_in_flight.iter().cloned().collect();
     assert_eq!(in_flight, expected, "newest {cap} images queued first");
 }
@@ -1452,6 +1453,152 @@ fn setup_image_then_marker(app: &mut App, path: &str) {
     conv.messages.push(outgoing_sending_msg(2000, "MARKER"));
     app.active_conversation = Some("+1".to_string());
     app.scroll.offset = 0;
+}
+
+/// The renders of `app`, held back until [`Renders::settle`] lets them land.
+struct Renders {
+    done: std::sync::mpsc::Receiver<ImageRenderResult>,
+    land: std::sync::mpsc::Sender<ImageRenderResult>,
+}
+
+impl Renders {
+    fn of(app: &mut App) -> Self {
+        let (tx, done) = std::sync::mpsc::channel();
+        let land = std::mem::replace(&mut app.image.image_render_tx, tx);
+        Self { done, land }
+    }
+
+    /// Let them land, and those that `app` starts then, until there are no
+    /// more. Returns how many there were.
+    fn settle(self, app: &mut App) -> usize {
+        for renders in 0..50 {
+            app.ensure_active_images();
+            if app.image.image_render_in_flight.is_empty() {
+                // One that nobody waits for counts too. This ends when every
+                // render has dropped its sender.
+                app.image.image_render_tx = self.land;
+                return renders + self.done.iter().count();
+            }
+            let timeout = std::time::Duration::from_secs(20);
+            let result = self.done.recv_timeout(timeout).expect("a render");
+            self.land.send(result).unwrap();
+        }
+        panic!("it renders the same again and again");
+    }
+}
+
+/// Several pictures in one millisecond, of one message or of several people,
+/// and a link's. Each is rendered once and shown where it belongs.
+#[rstest]
+#[case::halfblock(crate::domain::ImageMode::Halfblock, ImageProtocol::Halfblock)]
+#[case::kitty(crate::domain::ImageMode::Native, ImageProtocol::Kitty)]
+#[case::sixel(crate::domain::ImageMode::Native, ImageProtocol::Sixel)]
+#[tokio::test]
+async fn every_picture_of_a_millisecond_is_rendered_once(
+    mut app: App,
+    #[case] mode: crate::domain::ImageMode,
+    #[case] protocol: ImageProtocol,
+) {
+    app.image.image_mode = mode;
+    app.image.image_protocol = protocol;
+    let dir = crate::test_support::test_tempdir();
+    app.image.thumbs.dir = Some(dir.join("thumbs"));
+    // Their heights tell them apart.
+    let paths = [64, 16, 32, 48].map(|h| write_sized_png(&format!("{h}.png"), 64, h));
+    let mut rows = vec![outgoing_sending_msg(1000, "see https://example.com")];
+    rows[0].preview = Some(crate::signal::types::LinkPreview {
+        url: "https://example.com".to_string(),
+        title: None,
+        description: None,
+        image_path: Some(paths[0].clone()),
+        image_created_by_siggy: false,
+    });
+    for path in &paths[1..] {
+        let mut m = outgoing_sending_msg(1000, "[image: x.png]");
+        m.image_path = Some(path.clone());
+        rows.push(m);
+    }
+    rows.push(outgoing_sending_msg(1000, "last"));
+    app.store
+        .get_or_create_conversation("+1", "Alice", false, &app.db)
+        .messages = rows;
+    app.active_conversation = Some("+1".to_string());
+
+    let renders = Renders::of(&mut app);
+    assert_eq!(renders.settle(&mut app), 4);
+    let messages = &app.store.conversations["+1"].messages;
+    let height = |lines: &Option<Vec<_>>| lines.as_ref().map(Vec::len);
+    let pictures: Vec<_> = messages.iter().map(|m| height(&m.image_lines)).collect();
+    assert_eq!(pictures, [None, Some(5), Some(10), Some(15), None]);
+    let links: Vec<_> = messages
+        .iter()
+        .map(|m| height(&m.preview_image_lines))
+        .collect();
+    assert_eq!(links, [Some(15), None, None, None, None]);
+    let indexed = app.db.thumb_rows_lru().unwrap().len();
+    assert_eq!(indexed, 4, "thumbnails");
+}
+
+fn rows_of_1(app: &mut App) -> &mut Vec<DisplayMessage> {
+    &mut app.store.conversations.get_mut("+1").unwrap().messages
+}
+
+/// The messages change while a picture renders. It lands on its own, and only
+/// there. Its thumbnail is dropped if the picture is gone (#788).
+#[rstest]
+#[case::another_came(|app: &mut App| rows_of_1(app).push(outgoing_sending_msg(1000, "new")), 1)]
+#[case::older_were_loaded(|app: &mut App| {
+    rows_of_1(app).insert(0, outgoing_sending_msg(1000, "[image: old.png]"));
+    rows_of_1(app).insert(0, outgoing_sending_msg(900, "old"));
+}, 1)]
+#[case::the_other_went(|app: &mut App| rows_of_1(app).truncate(1), 1)]
+#[case::it_was_sent(|app: &mut App| rows_of_1(app)[0].timestamp_ms = 1001, 1)]
+#[case::it_was_deleted(|app: &mut App| rows_of_1(app)[0].tombstone(), 0)]
+#[case::it_expired(|app: &mut App| { rows_of_1(app).remove(0); }, 0)]
+#[tokio::test]
+async fn a_picture_lands_on_its_message_whatever_happened_meanwhile(
+    mut app: App,
+    #[case] meanwhile: fn(&mut App),
+    #[case] shown: usize,
+) {
+    app.image.image_mode = crate::domain::ImageMode::Halfblock;
+    let dir = crate::test_support::test_tempdir();
+    app.image.thumbs.dir = Some(dir.join("thumbs"));
+    let path = write_sized_png("mine.png", 64, 32);
+    setup_image_then_marker(&mut app, &path);
+    rows_of_1(&mut app)[1].timestamp_ms = 1000;
+    let renders = Renders::of(&mut app);
+    app.ensure_active_images();
+    assert_eq!(app.image.image_render_in_flight.len(), 1);
+    meanwhile(&mut app);
+
+    assert_eq!(renders.settle(&mut app), 1);
+    let rendered = |m: &&mut DisplayMessage| m.image_lines.is_some();
+    let rendered: Vec<_> = rows_of_1(&mut app).iter_mut().filter(rendered).collect();
+    assert_eq!(rendered.len(), shown);
+    assert!(
+        rendered
+            .iter()
+            .all(|m| m.image_path.as_ref() == Some(&path))
+    );
+    assert_eq!(app.db.thumb_rows_lru().unwrap().len(), shown);
+}
+
+/// A file that two messages show is rendered once for both.
+#[rstest]
+#[tokio::test]
+async fn a_file_shown_twice_is_rendered_once(mut app: App) {
+    app.image.image_mode = crate::domain::ImageMode::Halfblock;
+    let path = write_sized_png("twice.png", 64, 32);
+    setup_image_then_marker(&mut app, &path);
+    let mut again = rows_of_1(&mut app)[0].clone();
+    again.timestamp_ms = 3000;
+    rows_of_1(&mut app).push(again);
+    assert_eq!(Renders::of(&mut app).settle(&mut app), 1);
+    let rendered = rows_of_1(&mut app)
+        .iter()
+        .filter(|m| m.image_lines.is_some());
+    assert_eq!(rendered.count(), 2);
 }
 
 /// Draw the whole UI and return how many screen rows lie between the first
@@ -1706,7 +1853,7 @@ fn render_result_fills_missing_dims(mut app: App) {
             timestamp_ms: 1000,
             is_preview: false,
             lines: Some(Vec::new()),
-            image_path: None,
+            path: "/nonexistent/siggy-767-render.png".to_string(),
             pre_native_png: None,
             pre_sixel: None,
             dims: Some((10, 20)),
@@ -4888,9 +5035,11 @@ fn search_select_missing_message_reports_not_found(mut app: App) {
     assert_eq!(app.store.conversations["+1"].messages.len(), 100);
 
     // Between message 150 (ts 1300) and 151 (ts 1302): one page back.
+    app.search.open("needle".to_string(), Some("+1"), &app.db);
+    let mut hit = app.search.results[0].clone();
+    hit.timestamp_ms = 1301;
     app.dispatch_search_action(SearchAction::Select {
-        conv_id: "+1".to_string(),
-        timestamp_ms: 1301,
+        hit,
         status: Some("1/1".to_string()),
     });
 
@@ -11009,7 +11158,7 @@ fn statuses_1020(app: &App) -> Vec<(&str, i64, Option<MessageStatus>)> {
     let mut rows: Vec<_> = rows
         .map(|m| (m.body.as_str(), m.timestamp_ms, m.status))
         .collect();
-    rows.sort_by_key(|row| row.0);
+    rows.sort_by_key(|row| (row.0, row.1, row.2.map(|s| s.to_i32())));
     rows
 }
 
@@ -11037,17 +11186,15 @@ fn a_send_gets_its_outcome_beside_a_message_of_its_millisecond(
 }
 
 /// Two auto-replies, say. Which of them an answer is for isn't known, so they
-/// get the answers in the order they were sent. In the DB an answer still
-/// changes both.
+/// get the answers in the order they were sent.
 #[rstest]
 #[case::both_arrive([Some(1), Some(2)])]
 #[case::both_fail([None, None])]
 #[case::first_fails([None, Some(2)])]
 #[case::second_fails([Some(1), None])]
-fn two_sends_of_one_millisecond_both_get_an_outcome(
-    mut app: App,
-    #[case] answers: [Option<i64>; 2],
-) {
+#[case::first_keeps_its_time([Some(0), None])]
+fn two_sends_of_one_millisecond_both_get_an_outcome(#[case] answers: [Option<i64>; 2]) {
+    let (mut app, db_path) = app_with_file_db();
     let ts = 1_700_000_000_000;
     let tokens = ["a", "b"].map(|body| on_its_way_1020(&mut app, body, ts));
     for (token, later) in tokens.into_iter().zip(answers) {
@@ -11058,7 +11205,9 @@ fn two_sends_of_one_millisecond_both_get_an_outcome(
         None => (body, ts, Some(MessageStatus::Failed)),
     };
     let expected = [expected("a", answers[0]), expected("b", answers[1])];
-    assert_eq!(statuses_1020(&app), expected);
+    assert_eq!(statuses_1020(&app), expected, "live");
+    let restarted = restart_852(&db_path);
+    assert_eq!(statuses_1020(&restarted), expected, "after restart");
 }
 
 /// The other one was sent on the phone. Ours is still on its way, or has been
@@ -11221,6 +11370,225 @@ fn a_quote_leads_to_its_message_among_those_of_its_millisecond() {
         app.jump_to_quote();
         assert_eq!(app.scroll.focused_index, Some(0), "{when}");
     }
+}
+
+/// Our message `body`, sent on the phone at `ts` to `GROUP_866`.
+fn from_the_phone(app: &App, body: &str, ts: i64) -> SignalMessage {
+    make_msg_with_ts(&app.account, Some(body), Some(GROUP_866), true, ts)
+}
+
+/// Ours is on its way, or has been given up on (#1006), and has only the time
+/// it was written here. A message from the phone with that time is another
+/// one, also with the same text. Delivered again, it is known.
+#[rstest]
+fn a_message_from_the_phone_is_kept_beside_ours_of_its_millisecond(
+    #[values(false, true)] overdue: bool,
+    #[values(false, true)] arrives: bool,
+    #[values("ours", "phone")] text: &str,
+) {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    let token = on_its_way_1020(&mut app, "ours", ts);
+    if overdue {
+        let token = token.clone();
+        app.handle_signal_event(SignalEvent::SendOverdue { token });
+    }
+    let mut echo = from_the_phone(&app, text, ts);
+    echo.attachments = vec![image_866("a.png")];
+    for _ in 0..2 {
+        app.handle_signal_event(SignalEvent::MessageReceived(echo.clone()));
+    }
+    answer_1020(&mut app, token, arrives.then_some(ts + 5));
+    app.handle_signal_event(SignalEvent::MessageReceived(echo.clone()));
+
+    let sent = Some(MessageStatus::Sent);
+    let ours = if arrives {
+        ("ours", ts + 5, sent)
+    } else {
+        ("ours", ts, Some(MessageStatus::Failed))
+    };
+    let mut expected = [("[image: a.png]", ts, sent), (text, ts, sent), ours];
+    expected.sort_by_key(|row| (row.0, row.1, row.2.map(|s| s.to_i32())));
+    assert_eq!(statuses_1020(&app), expected, "live");
+    let mut restarted = restart_852(&db_path);
+    assert_eq!(statuses_1020(&restarted), expected, "after restart");
+    restarted.handle_signal_event(SignalEvent::MessageReceived(echo));
+    assert_eq!(statuses_1020(&restarted), expected, "delivered again");
+}
+
+/// A receipt names the time a message was sent, which ours doesn't have yet.
+#[test]
+fn a_receipt_for_the_phones_message_is_not_for_ours_on_its_way() {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    let token = on_its_way_1020(&mut app, "ours", ts);
+    let echo = from_the_phone(&app, "phone", ts);
+    app.handle_signal_event(SignalEvent::MessageReceived(echo));
+    app.handle_signal_event(SignalEvent::ReceiptReceived {
+        sender: ALICE_866.to_string(),
+        receipt_type: ReceiptKind::Read,
+        timestamps: vec![ts],
+    });
+    let read = ("phone", ts, Some(MessageStatus::Read));
+    let sending = ("ours", ts, Some(MessageStatus::Sending));
+    assert_eq!(statuses_1020(&app), [sending, read]);
+    answer_1020(&mut app, token, None);
+    let expected = [("ours", ts, Some(MessageStatus::Failed)), read];
+    assert_eq!(statuses_1020(&app), expected, "live");
+    let restarted = restart_852(&db_path);
+    assert_eq!(statuses_1020(&restarted), expected, "after restart");
+}
+
+/// Two messages of one millisecond failed, or had no outcome yet when siggy
+/// was closed. The one that is sent again is the one that gets the outcome.
+#[rstest]
+fn a_resend_gets_its_outcome_beside_a_failed_message_of_its_millisecond(
+    #[values("a", "b")] resent: &str,
+    #[values(0, 1, 2)] answered: usize,
+    #[values(false, true)] arrives: bool,
+) {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    let tokens = ["a", "b"].map(|body| on_its_way_1020(&mut app, body, ts));
+    for token in tokens.into_iter().take(answered) {
+        answer_1020(&mut app, token, None);
+    }
+    let mut app = restart_852(&db_path);
+    let body = match resend_1020(&mut app, resent) {
+        Some(SendRequest::Message { body, .. }) => body,
+        _ => panic!("a message: {}", app.status_message),
+    };
+    assert_eq!(body, resent);
+    let token = SendToken::new("again");
+    let send = (GROUP_866.to_string(), ts);
+    app.pending.sends.insert(token.clone(), send);
+    answer_1020(&mut app, token, arrives.then_some(ts + 5));
+
+    let expected = ["a", "b"].map(|body| {
+        if arrives && body == resent {
+            (body, ts + 5, Some(MessageStatus::Sent))
+        } else {
+            (body, ts, Some(MessageStatus::Failed))
+        }
+    });
+    assert_eq!(statuses_1020(&app), expected, "live");
+    let restarted = restart_852(&db_path);
+    assert_eq!(statuses_1020(&restarted), expected, "after restart");
+}
+
+/// Select the message that shows `body` and send it again.
+fn resend_1020(app: &mut App, body: &str) -> Option<SendRequest> {
+    app.active_conversation = Some(GROUP_866.to_string());
+    let rows = &app.store.conversations[GROUP_866].messages;
+    app.scroll.focused_index = rows.iter().position(|m| m.body == body);
+    assert!(app.scroll.focused_index.is_some(), "{body}");
+    app.execute_action_by_hint(ActionMenuHint::Resend)
+}
+
+/// The file of one message never goes out with another, and is kept while
+/// its own can be sent again.
+#[rstest]
+fn a_file_stays_with_its_message_beside_another_of_ours(
+    #[values(false, true)] file_first: bool,
+    #[values(false, true)] text_arrives: bool,
+) {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    let path = write_tmp_png("mine.png");
+    let (text, photo) = ("just text", "[image: mine.png] look");
+    for is_file in [file_first, !file_first] {
+        let token = on_its_way_1020(&mut app, if is_file { photo } else { text }, ts);
+        if is_file {
+            let recorded = app.db.record_outgoing_attachment(GROUP_866, ts, &path);
+            recorded.unwrap();
+        }
+        let arrives = text_arrives && !is_file;
+        answer_1020(&mut app, token, arrives.then_some(ts));
+    }
+    let mut app = restart_852(&db_path);
+    if !text_arrives {
+        let request = resend_1020(&mut app, text);
+        let Some(SendRequest::Message {
+            body, attachment, ..
+        }) = request
+        else {
+            panic!("a message: {}", app.status_message);
+        };
+        assert_eq!((body.as_str(), attachment), (text, None));
+    }
+    let request = resend_1020(&mut app, photo);
+    let Some(SendRequest::Message {
+        body, attachment, ..
+    }) = request
+    else {
+        panic!("a message: {}", app.status_message);
+    };
+    assert_eq!(body, "look");
+    assert_eq!(attachment.unwrap().to_string_lossy(), path);
+}
+
+/// Search for `query` in `GROUP_866` and press Enter on the hit in `author`'s
+/// message. Returns the author and the text of the message it leads to.
+fn jump_to_hit(app: &mut App, query: &str, author: &str) -> (String, String) {
+    app.active_conversation = Some(GROUP_866.to_string());
+    app.open_overlay(OverlayKind::Search);
+    app.search.open(query.to_string(), Some(GROUP_866), &app.db);
+    let name = match author {
+        "you" => author.to_string(),
+        id => crate::conversation_store::short_name(id),
+    };
+    let mut hits = app.search.results.iter();
+    app.search.index = hits.position(|r| r.sender == name).expect("a hit");
+    app.handle_search_key(KeyCode::Enter);
+    let focused = app.scroll.focused_index.expect("a focused message");
+    let m = &app.store.conversations[GROUP_866].messages[focused];
+    let by = if m.is_outgoing() { "you" } else { &m.sender_id };
+    (by.to_string(), m.body.clone())
+}
+
+/// Alice's message is a text and a photo, and Bob and we wrote in the same
+/// millisecond. With `newer` messages after it, that millisecond can be split
+/// between two pages of the history.
+#[rstest]
+#[case::the_text("sunset", ALICE_866, "sunset today")]
+#[case::the_photo("a.png", ALICE_866, "[image: a.png]")]
+#[case::the_word_from_alice("today", ALICE_866, "sunset today")]
+#[case::the_word_from_bob("today", BOB_866, "today")]
+#[case::ours("ours", "you", "ours")]
+fn search_leads_to_the_hit_among_the_messages_of_its_millisecond(
+    #[case] query: &str,
+    #[case] author: &str,
+    #[case] hit: &str,
+    #[values(1, 96, 97, 98, 99, 150)] newer: i64,
+) {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = 1_700_000_000_000;
+    let photo = vec![image_866("a.png")];
+    let text = Some("sunset today");
+    receive_866(&mut app, ALICE_866, Some(GROUP_866), ts, text, None, photo);
+    group_text_866(&mut app, BOB_866, ts, "today");
+    let echo = from_the_phone(&app, "ours", ts);
+    app.handle_signal_event(SignalEvent::MessageReceived(echo));
+    group_text_866(&mut app, CAROL_UUID_866, ts, "last");
+    for i in 1..=newer {
+        group_text_866(&mut app, BOB_866, ts + i, "filler");
+    }
+    let mut restarted = restart_852(&db_path);
+    for (when, app) in [("live", &mut app), ("after restart", &mut restarted)] {
+        let found = jump_to_hit(app, query, author);
+        assert_eq!(found, (author.to_string(), hit.to_string()), "{when}");
+    }
+}
+
+/// Two people say the same in the same millisecond.
+#[rstest]
+fn search_leads_to_the_author_of_the_hit(#[values(ALICE_866, BOB_866)] author: &str) {
+    let (mut app, _) = app_with_file_db();
+    for person in [ALICE_866, BOB_866] {
+        group_text_866(&mut app, person, 1_700_000_000_000, "yes!");
+    }
+    let found = jump_to_hit(&mut app, "yes!", author);
+    assert_eq!(found, (author.to_string(), "yes!".to_string()));
 }
 
 #[test]

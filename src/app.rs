@@ -1086,49 +1086,41 @@ impl App {
         let mut thumbs = Vec::new();
         let mut unwanted_thumbs = Vec::new();
         while let Ok(result) = self.image.image_render_rx.try_recv() {
+            let is_preview = result.is_preview;
             self.image.image_render_in_flight.remove(&(
                 result.conv_id.clone(),
-                result.timestamp_ms,
-                result.is_preview,
+                result.path.clone(),
+                is_preview,
             ));
-            let live = self
-                .store
-                .conversations
-                .get(&result.conv_id)
-                .and_then(|c| c.find_msg_idx(result.timestamp_ms).map(|i| &c.messages[i]))
-                .is_some_and(|m| !m.is_deleted);
-            // A thumbnail written for a message that expired or was deleted
-            // while it rendered is dropped, not indexed (#788).
             if result.from_cache {
                 crate::debug_log::logf(format_args!(
                     "image render from thumbnail cache: ts={}",
                     result.timestamp_ms
                 ));
             }
+            // For every message that shows the file, wherever it is by now.
+            // A message can have several pictures, and others can share its
+            // millisecond, so its time doesn't tell which one this is.
+            let mut live = false;
+            let conv = self.store.conversations.get_mut(&result.conv_id);
+            for msg in conv.into_iter().flat_map(|conv| &mut conv.messages) {
+                if msg.picture(is_preview) != Some(&result.path) {
+                    continue;
+                }
+                live = true;
+                // Store empty vec on None to prevent infinite retry for broken images
+                let lines = Some(result.lines.clone().unwrap_or_default());
+                if is_preview {
+                    msg.preview_image_lines = lines;
+                    msg.preview_image_path = Some(result.path.clone());
+                    msg.preview_image_dims = msg.preview_image_dims.or(result.dims);
+                } else {
+                    msg.image_lines = lines;
+                    msg.image_dims = msg.image_dims.or(result.dims);
+                }
+            }
             if live {
                 thumbs.extend(result.thumb);
-            } else {
-                unwanted_thumbs.extend(result.thumb);
-            }
-            if let Some(conv) = self.store.conversations.get_mut(&result.conv_id)
-                && let Some(idx) = conv.find_msg_idx(result.timestamp_ms)
-            {
-                let msg = &mut conv.messages[idx];
-                if result.is_preview {
-                    // Store empty vec on None to prevent infinite retry for broken images
-                    msg.preview_image_lines = Some(result.lines.unwrap_or_default());
-                    if let Some(p) = result.image_path {
-                        msg.preview_image_path = Some(p);
-                    }
-                    if msg.preview_image_dims.is_none() {
-                        msg.preview_image_dims = result.dims;
-                    }
-                } else {
-                    msg.image_lines = Some(result.lines.unwrap_or_default());
-                    if msg.image_dims.is_none() {
-                        msg.image_dims = result.dims;
-                    }
-                }
                 // Pre-populate native image caches from background task
                 if let Some((path, b64, pw, ph)) = result.pre_native_png {
                     self.image.native_image_cache.insert(path, (b64, pw, ph));
@@ -1137,6 +1129,11 @@ impl App {
                     self.image.sixel_cache.insert(path, sixel);
                 }
                 drained = true;
+            } else {
+                // A thumbnail written for a message that expired or was
+                // deleted while it rendered is dropped, not indexed (#788).
+                // A deleted message has no picture.
+                unwanted_thumbs.extend(result.thumb);
             }
         }
         self.record_thumbs(thumbs);
@@ -1233,6 +1230,12 @@ impl App {
             }
         };
         let cap = image_render::max_render_concurrency();
+        // One render does for every message that shows the file.
+        let in_flight = &self.image.image_render_in_flight;
+        let is_coming = |work: &[(i64, String, u32, u32, bool)], path: &String, is_preview| {
+            in_flight.contains(&(id.clone(), path.clone(), is_preview))
+                || work.iter().any(|w| w.1 == *path && w.4 == is_preview)
+        };
         for msg in conv.messages[start..end].iter().rev() {
             let render_full = self.image.image_render_in_flight.len() + work.len() >= cap;
             if msg.body.starts_with("[image:")
@@ -1268,9 +1271,8 @@ impl App {
                     } else {
                         !self.image.native_image_cache.contains_key(p)
                     };
-                let key = (id.clone(), msg.timestamp_ms, false);
                 if (msg.image_lines.is_none() || image_too_wide || native_cache_missing)
-                    && !self.image.image_render_in_flight.contains(&key)
+                    && !is_coming(&work, p, false)
                 {
                     work.push((
                         msg.timestamp_ms,
@@ -1301,9 +1303,8 @@ impl App {
                     } else {
                         !self.image.native_image_cache.contains_key(p)
                     };
-                let key = (id.clone(), msg.timestamp_ms, true);
                 if (msg.preview_image_lines.is_none() || image_too_wide || native_cache_missing)
-                    && !self.image.image_render_in_flight.contains(&key)
+                    && !is_coming(&work, p, true)
                 {
                     work.push((
                         msg.timestamp_ms,
@@ -1343,7 +1344,7 @@ impl App {
         for (ts, path, max_width, max_height, is_preview) in work {
             self.image
                 .image_render_in_flight
-                .insert((id.clone(), ts, is_preview));
+                .insert((id.clone(), path.clone(), is_preview));
             let tx = self.image.image_render_tx.clone();
             let cid = id.clone();
             let thumb_dir = thumb_dir.clone();
@@ -1409,7 +1410,7 @@ impl App {
                     timestamp_ms: ts,
                     is_preview,
                     lines,
-                    image_path: if is_preview { Some(path) } else { None },
+                    path,
                     pre_native_png,
                     pre_sixel,
                     dims: src_dims,
@@ -2357,27 +2358,34 @@ impl App {
     /// Search results come from the whole DB, but only the newest page of a
     /// conversation is in memory, so older history is paged in until the
     /// target is loaded (#821). Returns false (and sets a status message)
-    /// when the message can't be found. If `author` is given, their message
-    /// comes before others of the same millisecond.
-    fn jump_to_message_timestamp(&mut self, target_ts: i64, author: Option<&RowAuthor>) -> bool {
+    /// when the message can't be found. `author`'s message comes before others
+    /// of the same millisecond, and its row with the text `body` before its
+    /// other rows.
+    fn jump_to_message_timestamp(
+        &mut self,
+        target_ts: i64,
+        author: &RowAuthor,
+        body: Option<&str>,
+    ) -> bool {
         let Some(conv_id) = self.active_conversation.clone() else {
             return false;
         };
-        let idx = loop {
+        let is_theirs = |m: &DisplayMessage| author.owns(m, false);
+        let is_it = |m: &DisplayMessage| is_theirs(m) && body.is_none_or(|body| m.body == body);
+        let exact = loop {
             let Some(conv) = self.store.conversations.get(&conv_id) else {
                 return false;
             };
-            let is_theirs = |&i: &usize| author.is_some_and(|a| a.owns(&conv.messages[i], false));
-            let theirs = conv.rows_at(target_ts).rev().find(is_theirs);
-            if let Some(i) = theirs.or_else(|| conv.find_msg_idx(target_ts)) {
+            let mut rows = conv.rows_at(target_ts).rev();
+            if let Some(i) = rows.find(|&i| is_it(&conv.messages[i])) {
                 break Some(i);
             }
             // Messages are sorted oldest first: once the oldest loaded one is
-            // at or before the target, paging further back can't find it.
+            // before the target, paging further back can't find it.
             let reached = conv
                 .messages
                 .first()
-                .is_some_and(|m| m.timestamp_ms <= target_ts);
+                .is_some_and(|m| m.timestamp_ms < target_ts);
             if reached || !self.store.has_more_messages.contains(&conv_id) {
                 break None;
             }
@@ -2393,16 +2401,19 @@ impl App {
             }
         };
 
-        let Some(i) = idx else {
+        let Some(conv) = self.store.conversations.get(&conv_id) else {
+            return false;
+        };
+        let next_best = || {
+            let mut rows = conv.rows_at(target_ts).rev();
+            rows.find(|&i| is_theirs(&conv.messages[i]))
+                .or_else(|| conv.find_msg_idx(target_ts))
+        };
+        let Some(i) = exact.or_else(next_best) else {
             self.status_message = "Message not found in history".to_string();
             return false;
         };
-        let total = self
-            .store
-            .conversations
-            .get(&conv_id)
-            .map_or(0, |c| c.messages.len());
-        let from_bottom = total.saturating_sub(i + 1);
+        let from_bottom = conv.messages.len().saturating_sub(i + 1);
         // Widen the render window so it reaches back to the target; the
         // chat pane only draws the newest messages plus `window_extra`.
         self.scroll.window_extra = self.scroll.window_extra.max(from_bottom + 1);
@@ -2439,7 +2450,7 @@ impl App {
 
         // Pages older history in when the quote is outside the loaded page,
         // like a search hit (#821). Paging shifts the saved index along.
-        if !self.jump_to_message_timestamp(quote_ts, Some(&author)) {
+        if !self.jump_to_message_timestamp(quote_ts, &author, None) {
             // Pop the saved position since we didn't actually jump
             self.scroll.jump_stack.pop();
             self.status_message = "Quoted message not found in history".to_string();
@@ -2464,14 +2475,11 @@ impl App {
     /// Dispatch a `SearchAction` returned by `SearchState` methods.
     pub(crate) fn dispatch_search_action(&mut self, action: SearchAction) {
         match action {
-            SearchAction::Select {
-                conv_id,
-                timestamp_ms,
-                status,
-            } => {
+            SearchAction::Select { hit, status } => {
                 self.close_overlay();
-                self.join_conversation(&conv_id);
-                if self.jump_to_message_timestamp(timestamp_ms, None)
+                self.join_conversation(&hit.conv_id);
+                let body = Some(hit.body.as_str());
+                if self.jump_to_message_timestamp(hit.timestamp_ms, &hit.author, body)
                     && let Some(msg) = status
                 {
                     self.status_message = msg;

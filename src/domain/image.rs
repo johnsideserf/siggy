@@ -37,10 +37,12 @@ pub struct VisibleImage {
 /// Result from a background image render task.
 pub struct ImageRenderResult {
     pub conv_id: String,
+    /// The message it was rendered for. Others can show the same file.
     pub timestamp_ms: i64,
     pub is_preview: bool,
     pub lines: Option<Vec<Line<'static>>>,
-    pub image_path: Option<String>,
+    /// The file, as the message refers to it.
+    pub path: String,
     /// Pre-encoded PNG for native_image_cache: (path, base64, pixel_w, pixel_h)
     pub pre_native_png: Option<(String, String, u32, u32)>,
     /// Pre-encoded full Sixel for sixel_cache: (path, sixel_string)
@@ -213,8 +215,8 @@ pub struct ImageState {
     pub image_render_tx: mpsc::Sender<ImageRenderResult>,
     /// Background image render channel (receiver)
     pub image_render_rx: mpsc::Receiver<ImageRenderResult>,
-    /// In-flight background renders: (conv_id, timestamp, is_preview)
-    pub image_render_in_flight: HashSet<(String, i64, bool)>,
+    /// In-flight background renders: (conv_id, path, is_preview)
+    pub image_render_in_flight: HashSet<(String, String, bool)>,
     /// Cached inputs of the last viewport scan in `ensure_active_images`:
     /// (conv_id, scroll_offset, message_count, image_mode, show_link_previews).
     /// When unchanged and no render just completed, the per-tick scan is

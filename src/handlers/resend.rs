@@ -69,6 +69,7 @@ pub(crate) fn resend_selected(app: &mut App) -> Option<SendRequest> {
         return None;
     }
     let local_ts_ms = msg.timestamp_ms;
+    let later = conv.unsent_after(index);
     let mut on_their_way = app.pending.sends.values();
     if on_their_way.any(|(conv, at)| *conv == conv_id && *at == local_ts_ms) {
         // It would arrive twice (#1006).
@@ -89,7 +90,10 @@ pub(crate) fn resend_selected(app: &mut App) -> Option<SendRequest> {
     } else {
         // Only the path recorded when it was sent may be attached. The body
         // is typed text and can contain a forged `file://` URI.
-        let recorded = match app.db.outgoing_attachment_path(&conv_id, local_ts_ms) {
+        let path = app
+            .db
+            .outgoing_attachment_path(&conv_id, local_ts_ms, later);
+        let recorded = match path {
             Ok(path) => path.map(PathBuf::from),
             Err(e) => {
                 app.status_message = format!("can't resend: {e}");
@@ -145,7 +149,8 @@ pub(crate) fn resend_selected(app: &mut App) -> Option<SendRequest> {
         msg.expiration_start_ms = now_ms;
     }
     app.db_warn_visible(
-        app.db.mark_message_sending(&conv_id, local_ts_ms, now_ms),
+        app.db
+            .mark_message_sending(&conv_id, local_ts_ms, later, now_ms),
         "mark_message_sending",
     );
     Some(request)

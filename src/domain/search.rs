@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::KeyCode;
 
-use crate::db::Database;
+use crate::db::{Database, RowAuthor};
 
 /// Idle time after the last keystroke before a debounced search runs, so a fast
 /// typist triggers one scan instead of one per character (#491).
@@ -30,14 +30,14 @@ pub struct SearchResult {
     pub timestamp_ms: i64,
     pub conv_id: String,
     pub conv_name: String,
+    pub author: RowAuthor,
 }
 
 /// Action returned by `SearchState::handle_key` / `jump_to_result` for App to dispatch.
 pub enum SearchAction {
-    /// User selected a result — jump to this conversation + timestamp.
+    /// User selected a result — jump to this message.
     Select {
-        conv_id: String,
-        timestamp_ms: i64,
+        hit: SearchResult,
         status: Option<String>,
     },
     /// Status message to display.
@@ -94,13 +94,10 @@ impl SearchState {
                     self.run(active_conversation, db);
                 }
                 if let Some(result) = self.results.get(self.index) {
-                    let conv_id = result.conv_id.clone();
-                    let target_ts = result.timestamp_ms;
                     // Keep query for n/N navigation status display.
                     // Caller closes the overlay on Select.
                     return SearchAction::Select {
-                        conv_id,
-                        timestamp_ms: target_ts,
+                        hit: result.clone(),
                         status: None,
                     };
                 }
@@ -163,12 +160,13 @@ impl SearchState {
                 self.results = rows
                     .into_iter()
                     .map(
-                        |(sender, body, timestamp_ms, conv_id, conv_name)| SearchResult {
+                        |(sender, body, timestamp_ms, conv_id, conv_name, author)| SearchResult {
                             sender,
                             body,
                             timestamp_ms,
                             conv_id,
                             conv_name,
+                            author,
                         },
                     )
                     .collect();
@@ -239,7 +237,6 @@ impl SearchState {
 
         self.index = next_idx;
         if let Some(result) = self.results.get(next_idx) {
-            let ts = result.timestamp_ms;
             let pos = conv_results
                 .iter()
                 .position(|&i| i == next_idx)
@@ -252,8 +249,7 @@ impl SearchState {
                 self.query
             );
             return SearchAction::Select {
-                conv_id: result.conv_id.clone(),
-                timestamp_ms: ts,
+                hit: result.clone(),
                 status: Some(status),
             };
         }

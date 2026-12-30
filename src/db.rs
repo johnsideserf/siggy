@@ -16,7 +16,7 @@ use rusqlite::{Connection, params};
 
 use crate::app::{Conversation, DisplayMessage};
 use crate::attachment_path::quote_text;
-use crate::conversation_store::{OUTGOING_SENDER, short_name};
+use crate::conversation_store::{OUTGOING_SENDER, outcome_rank, short_name};
 use crate::handlers::calls::RingingCall;
 use crate::mute::MuteState;
 use crate::person_name::shown_name;
@@ -24,8 +24,8 @@ use crate::signal::types::{
     LinkPreview, Mention, MessageStatus, PollData, PollVote, Reaction, StyleType,
 };
 
-/// (sender, body, timestamp_ms, conversation_id, conversation_name)
-pub type SearchRow = (String, String, i64, String, String);
+/// (sender, body, timestamp_ms, conversation_id, conversation_name, author)
+pub type SearchRow = (String, String, i64, String, String, RowAuthor);
 
 /// A schema migration: the target version it brings the database up to, and
 /// the SQL batch that performs the change. Each batch is responsible for its
@@ -515,6 +515,10 @@ pub enum PinChange {
 const OUTGOING_ROW_SQL: &str = "(status <> 0 OR sender_id = 'you'
      OR (sender_id = '' AND is_system = 0 AND sender = 'you'))";
 
+/// A message of ours that isn't sent (`MessageStatus::is_unsent`): it failed,
+/// or is on its way.
+const UNSENT_ROW_SQL: &str = "(status IN (1, 2))";
+
 /// The messages rows that count as unread while past the read marker:
 /// neither ours ([`OUTGOING_ROW_SQL`]) nor a system row.
 const UNREAD_ROW_SQL: &str = "(is_system = 0 AND status = 0 AND sender_id <> 'you'
@@ -546,9 +550,15 @@ const SEARCH_COLUMNS: &str =
 
 fn search_row(row: &rusqlite::Row) -> rusqlite::Result<SearchRow> {
     let (conv_id, sender_id): (String, String) = (row.get(3)?, row.get(6)?);
-    let sender = stored_sender(row.get(0)?, &sender_id, row.get(7)?);
+    let is_ours = row.get(7)?;
+    let sender = stored_sender(row.get(0)?, &sender_id, is_ours);
     let conv_name = stored_sender(row.get(4)?, &conv_id, row.get(5)?);
-    Ok((sender, row.get(1)?, row.get(2)?, conv_id, conv_name))
+    let author = if is_ours {
+        RowAuthor::Me
+    } else {
+        RowAuthor::Ids(vec![sender_id])
+    };
+    Ok((sender, row.get(1)?, row.get(2)?, conv_id, conv_name, author))
 }
 
 impl RowAuthor {
@@ -1371,6 +1381,11 @@ impl Database {
     /// this `entry_seq` already exists. Its text doesn't matter, as the
     /// message may have been edited or deleted since (#915). Outgoing rows
     /// from before schema v16 are not numbered, so the body counts too.
+    ///
+    /// A message of ours that isn't sent has only the time it was written
+    /// here, so it is never the one a transcript is about. That one was sent
+    /// on another device, and comes with its own time (nobody gets
+    /// transcripts of what they sent themselves).
     pub fn outgoing_message_exists(
         &self,
         conv_id: &str,
@@ -1384,7 +1399,8 @@ impl Database {
                 &format!(
                     "SELECT 1 FROM messages
                       WHERE conversation_id = ?1 AND timestamp_ms = ?2
-                        AND {OUTGOING_ROW_SQL} AND (entry_seq = ?3 OR body = ?4)
+                        AND {OUTGOING_ROW_SQL} AND NOT {UNSENT_ROW_SQL}
+                        AND (entry_seq = ?3 OR body = ?4)
                       LIMIT 1"
                 ),
                 params![conv_id, timestamp_ms, entry_seq, body],
@@ -1397,6 +1413,8 @@ impl Database {
     }
 
     /// Update delivery status for an outgoing message by its ms epoch timestamp.
+    /// One of ours that isn't sent is only meant if no other has that time
+    /// (see `MessageStatus::is_unsent`).
     pub fn update_message_status(
         &self,
         conv_id: &str,
@@ -1407,11 +1425,66 @@ impl Database {
             &format!(
                 "UPDATE messages SET status = ?3
                  WHERE conversation_id = ?1 AND timestamp_ms = ?2
-                   AND {OUTGOING_ROW_SQL} AND status < ?3"
+                   AND {OUTGOING_ROW_SQL} AND status < ?3
+                   AND NOT ({UNSENT_ROW_SQL} AND EXISTS (
+                       SELECT 1 FROM messages
+                       WHERE conversation_id = ?1 AND timestamp_ms = ?2
+                         AND {OUTGOING_ROW_SQL} AND NOT {UNSENT_ROW_SQL}))"
             ),
             params![conv_id, timestamp_ms, status],
         )?;
         Ok(())
+    }
+
+    /// Our messages at `timestamp_ms` in the order they were written: the
+    /// status and the rows of each. The first row of a message is number 0,
+    /// and all of them have the same status.
+    fn own_messages_at(
+        &self,
+        conv_id: &str,
+        timestamp_ms: i64,
+    ) -> Result<Vec<(Option<MessageStatus>, Vec<i64>)>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT rowid, status, entry_seq FROM messages
+             WHERE conversation_id = ?1 AND timestamp_ms = ?2 AND {OUTGOING_ROW_SQL}
+             ORDER BY rowid"
+        ))?;
+        let mut rows = stmt.query(params![conv_id, timestamp_ms])?;
+        let mut messages: Vec<(Option<MessageStatus>, Vec<i64>)> = Vec::new();
+        while let Some(row) = rows.next()? {
+            let (rowid, entry_seq): (i64, i64) = (row.get(0)?, row.get(2)?);
+            let status = MessageStatus::from_i32(row.get(1)?);
+            // Rows of another message can be in between: a caption or a
+            // missing file is stored later (#880, #915).
+            let mut earlier = messages.iter_mut().rev();
+            match earlier.find(|(of, _)| entry_seq > 0 && *of == status) {
+                Some((_, rowids)) => rowids.push(rowid),
+                None => messages.push((status, vec![rowid])),
+            }
+        }
+        Ok(messages)
+    }
+
+    /// The rows of the message sent at `local_ts` that an outcome is for, as
+    /// `Conversation::find_sent_idx` finds it. Others of ours can share the
+    /// millisecond.
+    fn sent_rows(&self, conv_id: &str, local_ts: i64) -> Result<Vec<i64>> {
+        let messages = self.own_messages_at(conv_id, local_ts)?;
+        let sent = messages
+            .into_iter()
+            .min_by_key(|(status, _)| outcome_rank(*status));
+        Ok(sent.map(|(_, rows)| rows).unwrap_or_default())
+    }
+
+    /// The rows of the message of ours at `timestamp_ms` that isn't sent and
+    /// has `later` more such after it, see `Conversation::unsent_after`.
+    fn unsent_rows(&self, conv_id: &str, timestamp_ms: i64, later: usize) -> Result<Vec<i64>> {
+        let messages = self.own_messages_at(conv_id, timestamp_ms)?;
+        let mut unsent = messages
+            .into_iter()
+            .rev()
+            .filter(|(status, _)| status.is_some_and(MessageStatus::is_unsent));
+        Ok(unsent.nth(later).map(|(_, rows)| rows).unwrap_or_default())
     }
 
     /// Author fields of every message row at `timestamp_ms`:
@@ -1472,43 +1545,51 @@ impl Database {
     /// dropped (#486). A failure is only valid from the Sending state, so
     /// that is the guard here.
     pub fn mark_message_failed(&self, conv_id: &str, timestamp_ms: i64) -> Result<()> {
-        self.conn.execute(
-            "UPDATE messages SET status = ?3
-             WHERE conversation_id = ?1 AND timestamp_ms = ?2 AND status = ?4",
-            params![
-                conv_id,
-                timestamp_ms,
-                MessageStatus::Failed.to_i32(),
-                MessageStatus::Sending.to_i32()
-            ],
-        )?;
+        for row in self.sent_rows(conv_id, timestamp_ms)? {
+            self.conn.execute(
+                "UPDATE messages SET status = ?2 WHERE rowid = ?1 AND status = ?3",
+                params![
+                    row,
+                    MessageStatus::Failed.to_i32(),
+                    MessageStatus::Sending.to_i32()
+                ],
+            )?;
+        }
         Ok(())
     }
 
-    /// Flip a failed message of ours back to Sending for a resend at
-    /// `now_ms` (#812). A disappearing one starts its timer again (#972).
+    /// Flip the failed message of ours at `timestamp_ms` that has `later`
+    /// unsent ones after it (`Conversation::unsent_after`) back to Sending
+    /// for a resend at `now_ms` (#812). A disappearing one starts its timer
+    /// again (#972). The others of that time have failed too, as a resend
+    /// waits for them. siggy may have ended before that was stored.
     pub fn mark_message_sending(
         &self,
         conv_id: &str,
         timestamp_ms: i64,
+        later: usize,
         now_ms: i64,
     ) -> Result<()> {
         self.conn.execute(
-            "UPDATE messages SET status = ?3,
-                 expiration_start_ms = CASE WHEN expires_in_seconds > 0 THEN ?5 ELSE 0 END
-             WHERE conversation_id = ?1 AND timestamp_ms = ?2 AND status = ?4",
-            params![
-                conv_id,
-                timestamp_ms,
-                MessageStatus::Sending.to_i32(),
-                MessageStatus::Failed.to_i32(),
-                now_ms
-            ],
+            &format!(
+                "UPDATE messages SET status = ?3
+                 WHERE conversation_id = ?1 AND timestamp_ms = ?2 AND {UNSENT_ROW_SQL}"
+            ),
+            params![conv_id, timestamp_ms, MessageStatus::Failed.to_i32()],
         )?;
+        for row in self.unsent_rows(conv_id, timestamp_ms, later)? {
+            self.conn.execute(
+                "UPDATE messages SET status = ?2,
+                     expiration_start_ms = CASE WHEN expires_in_seconds > 0 THEN ?3 ELSE 0 END
+                 WHERE rowid = ?1",
+                params![row, MessageStatus::Sending.to_i32(), now_ms],
+            )?;
+        }
         Ok(())
     }
 
-    /// Remember the file attached to a message of ours until it is sent (#812).
+    /// Remember the file attached to a message of ours until it is sent
+    /// (#812). The message was just written, so it is the last of its time.
     pub fn record_outgoing_attachment(
         &self,
         conv_id: &str,
@@ -1519,29 +1600,32 @@ impl Database {
             &format!(
                 "INSERT OR REPLACE INTO outgoing_attachments (message_rowid, path)
                  SELECT rowid, ?3 FROM messages
-                 WHERE conversation_id = ?1 AND timestamp_ms = ?2 AND {OUTGOING_ROW_SQL}"
+                 WHERE conversation_id = ?1 AND timestamp_ms = ?2 AND {OUTGOING_ROW_SQL}
+                 ORDER BY rowid DESC LIMIT 1"
             ),
             params![conv_id, timestamp_ms, path],
         )?;
         Ok(())
     }
 
-    /// The file recorded for a message of ours that isn't sent yet, if any.
+    /// The file recorded for the message of ours at `timestamp_ms` that isn't
+    /// sent yet and has `later` more such after it, if any.
     pub fn outgoing_attachment_path(
         &self,
         conv_id: &str,
         timestamp_ms: i64,
+        later: usize,
     ) -> Result<Option<String>> {
         use rusqlite::OptionalExtension;
+        let rows = self.unsent_rows(conv_id, timestamp_ms, later)?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
         let path = self
             .conn
             .query_row(
-                &format!(
-                    "SELECT path FROM outgoing_attachments
-                     JOIN messages ON messages.rowid = message_rowid
-                     WHERE conversation_id = ?1 AND timestamp_ms = ?2 AND {OUTGOING_ROW_SQL}"
-                ),
-                params![conv_id, timestamp_ms],
+                "SELECT path FROM outgoing_attachments WHERE message_rowid = ?1",
+                params![row],
                 |row| row.get(0),
             )
             .optional()?;
@@ -1561,7 +1645,8 @@ impl Database {
     }
 
     /// Update timestamp_ms and status for an outgoing message when the server assigns
-    /// a canonical timestamp (replacing the local one).
+    /// a canonical timestamp (replacing the local one). Its file needs no
+    /// record any more.
     pub fn update_message_timestamp_ms(
         &self,
         conv_id: &str,
@@ -1570,15 +1655,19 @@ impl Database {
         status: i32,
     ) -> Result<()> {
         let sent = chrono::DateTime::from_timestamp_millis(new_ts).map(|t| t.to_rfc3339());
-        self.conn.execute(
-            &format!(
-                "UPDATE messages SET timestamp_ms = ?3, status = ?4,
-                                     timestamp = COALESCE(?5, timestamp)
-                 WHERE conversation_id = ?1 AND timestamp_ms = ?2 AND {OUTGOING_ROW_SQL}"
-            ),
-            params![conv_id, old_ts, new_ts, status, sent],
-        )?;
-        self.forget_outgoing_attachment(conv_id, new_ts)
+        for row in self.sent_rows(conv_id, old_ts)? {
+            self.conn.execute(
+                "UPDATE messages SET timestamp_ms = ?2, status = ?3,
+                                     timestamp = COALESCE(?4, timestamp)
+                 WHERE rowid = ?1",
+                params![row, new_ts, status, sent],
+            )?;
+            self.conn.execute(
+                "DELETE FROM outgoing_attachments WHERE message_rowid = ?1",
+                params![row],
+            )?;
+        }
+        Ok(())
     }
 
     // --- Ringing calls ---
@@ -2437,7 +2526,7 @@ impl Database {
     // --- Search ---
 
     /// Search messages in a specific conversation using case-insensitive LIKE.
-    /// Returns (sender, body, timestamp_ms, conversation_id, conversation_name) tuples,
+    /// Returns (sender, body, timestamp_ms, conversation_id, conversation_name, author) tuples,
     /// most recent first, limited to `limit` results.
     pub fn search_messages(
         &self,
@@ -2468,7 +2557,7 @@ impl Database {
     }
 
     /// Search messages across all conversations using case-insensitive LIKE.
-    /// Returns (sender, body, timestamp_ms, conversation_id, conversation_name) tuples,
+    /// Returns (sender, body, timestamp_ms, conversation_id, conversation_name, author) tuples,
     /// most recent first, limited to `limit` results.
     pub fn search_all_messages(&self, query: &str, limit: usize) -> Result<Vec<SearchRow>> {
         let escaped = query
@@ -3286,11 +3375,63 @@ mod tests {
         .unwrap();
         db.migrate().unwrap();
         assert_eq!(db.load_messages_page("a", 10, 0).unwrap()[0].body, "v1");
-        assert_eq!(db.outgoing_attachment_path("a", 1000).unwrap(), None);
+        assert_eq!(db.outgoing_attachment_path("a", 1000, 0).unwrap(), None);
         db.record_outgoing_attachment("a", 1000, "/x/a.png")
             .unwrap();
-        let path = db.outgoing_attachment_path("a", 1000).unwrap();
+        let path = db.outgoing_attachment_path("a", 1000, 0).unwrap();
         assert_eq!(path.as_deref(), Some("/x/a.png"));
+    }
+
+    /// The rows of a message get its outcome together, and those of other
+    /// messages of ours with the same time don't, wherever they are stored.
+    #[rstest]
+    fn an_outcome_is_for_every_row_of_one_message(db: Database) {
+        use MessageStatus::{Failed, Sending, Sent};
+        db.upsert_conversation("a", "a", false).unwrap();
+        let rows = [
+            ("phone", 0, Sent),
+            ("one", 0, Sending),
+            ("one.png", 1, Sending),
+            ("phone.png", 1, Sent),
+            ("two", 0, Sending),
+            ("two.png", 1, Sending),
+        ];
+        for (body, entry_seq, status) in rows {
+            let at = "2026-01-01T00:00:00Z";
+            db.insert_message("a", "you", at, body, false, Some(status), 1000)
+                .unwrap();
+            db.conn
+                .execute(
+                    "UPDATE messages SET entry_seq = ?2 WHERE body = ?1",
+                    params![body, entry_seq],
+                )
+                .unwrap();
+        }
+        // The time and status of "one" and "two" and their files.
+        let check = |one: (i64, MessageStatus), two: (i64, MessageStatus)| {
+            for m in db.load_messages_page("a", 10, 0).unwrap() {
+                let expected = match m.body.as_str() {
+                    "one" | "one.png" => one,
+                    "two" | "two.png" => two,
+                    _ => (1000, Sent),
+                };
+                assert_eq!(
+                    (m.timestamp_ms, m.status),
+                    (expected.0, Some(expected.1)),
+                    "{}",
+                    m.body
+                );
+            }
+        };
+        db.mark_message_failed("a", 1000).unwrap();
+        check((1000, Failed), (1000, Sending));
+        db.mark_message_failed("a", 1000).unwrap();
+        check((1000, Failed), (1000, Failed));
+        db.mark_message_sending("a", 1000, 1, 1).unwrap();
+        check((1000, Sending), (1000, Failed));
+        db.update_message_timestamp_ms("a", 1000, 1005, Sent.to_i32())
+            .unwrap();
+        check((1005, Sent), (1000, Failed));
     }
 
     /// The path of a sent file is only kept while the message can still be

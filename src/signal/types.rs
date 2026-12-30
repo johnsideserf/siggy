@@ -22,6 +22,12 @@ pub enum MessageStatus {
 }
 
 impl MessageStatus {
+    /// Failed or still on its way. Until the server has it, a message has
+    /// only the time it was written here.
+    pub fn is_unsent(self) -> bool {
+        self <= MessageStatus::Sending
+    }
+
     /// Convert to integer for DB storage.
     pub fn to_i32(self) -> i32 {
         match self {
