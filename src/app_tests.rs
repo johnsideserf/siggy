@@ -11553,6 +11553,32 @@ fn rekey_into_a_request_accepts_it_for_good() {
     }
 }
 
+/// #1020: an archived chat stays archived, unless the other one was in the list.
+#[rstest]
+#[case::only_uuid(None, true, true)]
+#[case::both(Some(true), true, true)]
+#[case::number_in_list(Some(false), true, false)]
+#[case::uuid_in_list(Some(true), false, false)]
+#[case::none(None, false, false)]
+fn rekey_keeps_the_archive(
+    #[case] number: Option<bool>,
+    #[case] uuid: bool,
+    #[case] archived: bool,
+) {
+    let (mut app, db_path) = app_with_file_db();
+    for (id, state) in [(RACE_NUMBER, number), (RACE_UUID, Some(uuid))] {
+        let Some(state) = state else { continue };
+        app.store
+            .get_or_create_conversation(id, "Ada", false, &app.db);
+        app.store.conversations.get_mut(id).unwrap().archived = state;
+        app.db.set_archived(id, state).unwrap();
+    }
+    app.handle_signal_event(SignalEvent::ContactList(vec![race_contact()]));
+    for app in [&app, &restart_852(&db_path)] {
+        assert_eq!(app.store.conversations[RACE_NUMBER].archived, archived);
+    }
+}
+
 /// Unread messages stay unread, whichever chat was read. There is one marker
 /// for both, so a read message after the first unread one counts again.
 #[rstest]
