@@ -123,6 +123,7 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
             super::outcome::sent_partly(app, &undelivered, total);
         }
         SignalEvent::SendFailed { token, why } => handle_send_failed(app, &token, &why),
+        SignalEvent::SendOverdue { token } => super::outcome::overdue(app, &token),
         SignalEvent::RequestFinished { token, error } => {
             if !super::profile::finish_save(app, &token, error.as_deref()) {
                 super::undo::finish(app, &token, error.as_deref());

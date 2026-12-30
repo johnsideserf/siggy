@@ -282,6 +282,13 @@ pub enum SignalEvent {
         token: SendToken,
         why: SendFailure,
     },
+    /// No outcome yet, and it has taken too long. One of the others follows
+    /// (#1006).
+    // Only the native engine keeps waiting for an answer.
+    #[cfg_attr(not(feature = "native-backend"), allow(dead_code))]
+    SendOverdue {
+        token: SendToken,
+    },
     /// The outcome of a request that changes something here
     /// (`PendingState::undos`, #912): `error` says why it failed.
     RequestFinished {
@@ -504,6 +511,7 @@ impl SignalEvent {
                 undelivered.len()
             ),
             Self::SendFailed { token, .. } => format!("SendFailed(token={token})"),
+            Self::SendOverdue { token } => format!("SendOverdue(token={token})"),
             Self::Call { step, .. } => format!("Call({step:?})"),
             Self::RequestFinished { token, error } => {
                 format!("RequestFinished(token={token}, ok={})", error.is_none())
