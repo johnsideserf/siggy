@@ -815,6 +815,13 @@ impl Database {
                 "UPDATE OR IGNORE reactions SET conversation_id = ?2 WHERE conversation_id = ?1",
                 params![from, to],
             )?;
+            // A vote of the same person that is already under `to` stays.
+            self.conn.execute(
+                "UPDATE OR IGNORE poll_votes SET conv_id = ?2 WHERE conv_id = ?1",
+                params![from, to],
+            )?;
+            self.conn
+                .execute("DELETE FROM poll_votes WHERE conv_id = ?1", params![from])?;
             self.save_read_marker(to, unread.map_or(read, |first| first - 1))?;
             self.conn.execute(
                 "UPDATE ringing_calls SET conversation_id = ?2 WHERE conversation_id = ?1",
@@ -943,6 +950,13 @@ impl Database {
         )?;
         self.conn.execute(
             "DELETE FROM read_markers WHERE conversation_id = ?1",
+            params![id],
+        )?;
+        self.conn
+            .execute("DELETE FROM poll_votes WHERE conv_id = ?1", params![id])?;
+        // Or the call brings the chat back.
+        self.conn.execute(
+            "DELETE FROM ringing_calls WHERE conversation_id = ?1",
             params![id],
         )?;
         self.conn
