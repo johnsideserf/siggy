@@ -76,7 +76,7 @@ done
 
 ### Version
 ```sh
-siggy --version   # or -V  -> "siggy <x.y.z>"
+siggy --version   # or -V  -> "siggy <x.y.z> (signal-cli)" or "(native)"
 ```
 
 ## Notes

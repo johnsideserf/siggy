@@ -559,6 +559,13 @@ fn check_verdict(
     (if ready { 0 } else { 1 }, hint)
 }
 
+/// The version and the engine, so that a bug report names both (#644). The
+/// version stays the second word, for scripts.
+fn version_line() -> String {
+    let (version, engine) = (env!("CARGO_PKG_VERSION"), backend::ACTIVE_ENGINE_NAME);
+    format!("siggy {version} ({engine})")
+}
+
 /// Non-interactive setup health report for scripts/CI (#257; rewritten on the
 /// adapter's link-state probe in #640 U5). Plain stdout, no TUI. Reports the
 /// active engine and, when it can be probed, the account's actual link
@@ -567,9 +574,15 @@ fn check_verdict(
 /// signal-cli, so it shares `--send`'s caveat - while the siggy TUI holds the
 /// account lock the probe times out and reports unlinked.
 async fn run_check(config: &Config, resolved_config_path: &std::path::Path) -> i32 {
-    let (found, location, _resolved) = setup::check_signal_cli(&config.signal_cli_path).await;
+    // The native engine has no other program to look for.
+    let (found, location) = if backend::NEEDS_CLI_BINARY {
+        let (found, location, _) = setup::check_signal_cli(&config.signal_cli_path).await;
+        (found, location)
+    } else {
+        (true, String::new())
+    };
     let account_ok = !config.account.is_empty();
-    println!("siggy {}", env!("CARGO_PKG_VERSION"));
+    println!("{}", version_line());
     println!("backend:      {}", backend::ACTIVE_ENGINE_NAME);
     println!("config:       {}", resolved_config_path.display());
     println!(
@@ -581,14 +594,16 @@ async fn run_check(config: &Config, resolved_config_path: &std::path::Path) -> i
         }
     );
     let outdated = found.then(|| engine_version::warning(&location)).flatten();
-    println!(
-        "signal-cli:   {}",
-        if found {
-            location
-        } else {
-            format!("NOT FOUND (configured: {})", config.signal_cli_path)
-        }
-    );
+    if backend::NEEDS_CLI_BINARY {
+        println!(
+            "signal-cli:   {}",
+            if found {
+                location
+            } else {
+                format!("NOT FOUND (configured: {})", config.signal_cli_path)
+            }
+        );
+    }
     println!("download dir: {}", config.download_dir.display());
     // Probe registration only when the probe can succeed: it needs the
     // binary and an account. Otherwise the report is already "not ready".
@@ -837,8 +852,8 @@ async fn main() -> Result<()> {
                 std::process::exit(0);
             }
             "-V" | "--version" => {
-                // Plain "siggy x.y.z" on stdout for scripts/CI (#257).
-                println!("siggy {}", env!("CARGO_PKG_VERSION"));
+                // On stdout for scripts/CI (#257).
+                println!("{}", version_line());
                 std::process::exit(0);
             }
             _ => {
@@ -2739,6 +2754,18 @@ mod tests {
     // The reconnect backoff test moved to src/backend/mod.rs
     // (reconnect_policy_backoff_is_exponential_and_capped) when the schedule
     // became adapter policy (#640 U5).
+
+    #[test]
+    fn the_version_names_the_engine() {
+        let line = version_line();
+        let words: Vec<&str> = line.split(' ').collect();
+        let engine = if cfg!(feature = "native-backend") {
+            "(native)"
+        } else {
+            "(signal-cli)"
+        };
+        assert_eq!(words, ["siggy", env!("CARGO_PKG_VERSION"), engine]);
+    }
 
     // --- --check verdict (plan U5: fix the "reports OK without checking" lie) ---
 

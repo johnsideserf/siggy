@@ -28,6 +28,7 @@
 - [signal-cli Protocol](dev-guide/protocol.md)
 - [Testing](dev-guide/testing.md)
 - [End-to-end Tests](dev-guide/e2e-testing.md)
+- [Parity Checklist](dev-guide/parity-checklist.md)
 - [Contributing](dev-guide/contributing.md)
 - [CI & Releases](dev-guide/ci-releases.md)
 - [Roadmap](dev-guide/roadmap.md)

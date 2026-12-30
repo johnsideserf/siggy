@@ -94,7 +94,7 @@ Use the
 Include:
 
 - Your OS and terminal emulator
-- siggy version (`siggy --version` or the release tag)
+- siggy version and engine (the whole line from `siggy --version`)
 - Steps to reproduce the issue
 
 ## Suggesting features
