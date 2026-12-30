@@ -32,6 +32,14 @@ by hand from the Actions tab). A crash uploads its input as a workflow
 artifact; reproduce it with `cargo +nightly fuzz run <target> <file>`. It
 isn't a required check.
 
+### Native test builds
+
+`.github/workflows/native-test-builds.yml` builds the native engine for Linux
+x86_64 and both macOS targets, and checks that it starts. It only runs by hand,
+from the Actions tab, and keeps no binaries. See the
+[Parity checklist](parity-checklist.md) for what has to pass before the native
+engine can ship.
+
 ### Security audit
 
 `.github/workflows/audit.yml` runs `cargo audit` against the RustSec
