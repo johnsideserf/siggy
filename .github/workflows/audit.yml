@@ -80,3 +80,8 @@ jobs:
 
       - name: Generate
         run: cargo about generate --locked --fail about.hbs -o THIRD-PARTY-LICENSES.txt
+
+      # Not in a release yet (#644).
+      - name: Generate (native engine)
+        if: ${{ !cancelled() }}
+        run: cargo about generate --locked --fail --no-default-features --features native-backend about.hbs -o native.txt

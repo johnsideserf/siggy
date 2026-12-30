@@ -12,6 +12,8 @@ accepted = [
     "Unicode-3.0",
     "CDLA-Permissive-2.0",
     "MPL-2.0",
+    # siggy itself, and in the native build presage and libsignal.
+    "AGPL-3.0-only",
 ]
 
 # What release.yml builds.
@@ -25,7 +27,3 @@ targets = [
 # Not part of the program.
 ignore-dev-dependencies = true
 ignore-build-dependencies = true
-
-# Only siggy itself. A library under the AGPL has to be added on purpose.
-[siggy]
-accepted = ["AGPL-3.0-only"]
