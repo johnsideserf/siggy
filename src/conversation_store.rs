@@ -881,18 +881,39 @@ impl ConversationStore {
     /// when `from` does not exist. `last_read_index` for the source is
     /// dropped rather than translated - indices are positions within a
     /// message list that just changed shape; the unread count carries the
-    /// user-visible state.
+    /// user-visible state. The caller sets the target's.
+    ///
+    /// A new target takes over whether the source was accepted: learning a
+    /// stranger's number doesn't accept their request.
     pub fn rekey_conversation(&mut self, db: &Database, from: &str, to: &str, name: &str) {
         let Some(source) = self.conversations.remove(from) else {
             return;
         };
-        self.conversation_order.retain(|id| id != from);
+        let is_new = !self.conversations.contains_key(to);
         self.last_read_index.remove(from);
         // Target's conversations row must exist BEFORE rows move under it:
         // messages.conversation_id carries a foreign key, and FK violations
         // are not subject to OR IGNORE - the whole move would error.
         self.get_or_create_conversation(to, name, source.is_group, db);
         db_warn(db.merge_conversation(from, to), "merge_conversation");
+
+        // The chat stands where the upper one of the two did.
+        let order = &mut self.conversation_order;
+        if let Some(place) = order.iter().position(|id| id == from || id == to) {
+            order.retain(|id| id != from && id != to);
+            order.insert(place, to.to_string());
+        }
+
+        // Older messages are paged in by how many are loaded, so what is
+        // loaded can't have gaps.
+        let mut oldest = Vec::new();
+        if self.has_more_messages.remove(from) {
+            oldest.extend(source.messages.first());
+        }
+        if self.has_more_messages.contains(to) {
+            oldest.extend(self.conversations[to].messages.first());
+        }
+        let loaded_from = oldest.iter().map(|m| m.timestamp_ms).max();
 
         let target = self
             .conversations
@@ -901,10 +922,23 @@ impl ConversationStore {
         target.messages.extend(source.messages);
         // Stable sort: same-timestamp messages keep their relative order.
         target.messages.sort_by_key(|m| m.timestamp_ms);
+        if let Some(from_ts) = loaded_from {
+            target.messages.retain(|m| m.timestamp_ms >= from_ts);
+            self.has_more_messages.insert(to.to_string());
+        }
         target.unread += source.unread;
-        target.accepted = target.accepted || source.accepted;
-        if target.expiration_timer == 0 {
+        if target.unread > 0 {
+            // As after a restart.
+            target.unread = db.unread_count(to).unwrap_or(target.unread);
+        }
+        target.accepted = source.accepted || (target.accepted && !is_new);
+        db_warn(db.update_accepted(to, target.accepted), "update_accepted");
+        if target.expiration_timer == 0 && source.expiration_timer != 0 {
             target.expiration_timer = source.expiration_timer;
+            db_warn(
+                db.update_expiration_timer(to, target.expiration_timer),
+                "update_expiration_timer",
+            );
         }
 
         // Lookups that referenced the retired key follow the conversation.
@@ -919,7 +953,6 @@ impl ConversationStore {
                 .insert(handle.to_lowercase(), to.to_string());
             self.usernames.entry(to.to_string()).or_insert(handle);
         }
-        self.has_more_messages.remove(from);
     }
 
     /// Chat-pane title for a conversation: its name, with ` (@handle)`

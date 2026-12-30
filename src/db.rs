@@ -782,9 +782,15 @@ impl Database {
     /// the rest of the source conversation, which is exactly dedup. Of two
     /// twins, the one that was edited stays (#915). Only received rows have
     /// twins: ours ([`OUTGOING_ROW_SQL`]) are never dropped.
+    ///
+    /// The read marker ends up before the first unread message of both, so
+    /// that none of them turns read.
     pub fn merge_conversation(&self, from: &str, to: &str) -> Result<()> {
         self.conn.execute_batch("SAVEPOINT rekey;")?;
         let moved = (|| -> Result<()> {
+            let read = self.read_marker(from)?.max(self.read_marker(to)?);
+            let unread = [self.first_unread_rowid(from)?, self.first_unread_rowid(to)?];
+            let unread = unread.into_iter().flatten().min();
             self.conn.execute(
                 "DELETE FROM messages WHERE rowid IN (
                     SELECT kept.rowid FROM message_revisions r
@@ -809,10 +815,7 @@ impl Database {
                 "UPDATE OR IGNORE reactions SET conversation_id = ?2 WHERE conversation_id = ?1",
                 params![from, to],
             )?;
-            self.conn.execute(
-                "UPDATE OR IGNORE read_markers SET conversation_id = ?2 WHERE conversation_id = ?1",
-                params![from, to],
-            )?;
+            self.save_read_marker(to, unread.map_or(read, |first| first - 1))?;
             self.conn.execute(
                 "UPDATE ringing_calls SET conversation_id = ?2 WHERE conversation_id = ?1",
                 params![from, to],
@@ -1675,6 +1678,18 @@ impl Database {
                     0
                  )",
             params![conv_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    fn first_unread_rowid(&self, conv_id: &str) -> Result<Option<i64>> {
+        Ok(self.conn.query_row(
+            &format!(
+                "SELECT MIN(rowid) FROM messages
+                 WHERE conversation_id = ?1 AND rowid > ?2
+                   AND {UNREAD_ROW_SQL} AND NOT {LATE_CAPTION_SQL}"
+            ),
+            params![conv_id, self.read_marker(conv_id)?],
             |row| row.get(0),
         )?)
     }

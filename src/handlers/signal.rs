@@ -2404,6 +2404,12 @@ fn handle_contact_list(app: &mut App, contacts: Vec<Contact>) {
             let focused = app.focused_target();
             app.store.rekey_conversation(&app.db, uuid, &key, &display);
             app.pending.rekey(uuid, &key);
+            let first_unread = App::first_unread(&app.store.conversations[&key]);
+            app.store.last_read_index.insert(key.clone(), first_unread);
+            if let Some(mute) = app.muted_conversations.remove(uuid) {
+                let kept = app.muted_conversations.get(&key).copied();
+                app.apply_mute(&key, Some(kept.map_or(mute, |kept| kept.longer(mute))));
+            }
             if app.blocked.rekey(uuid, &key) {
                 app.db_warn_visible(app.db.set_blocked(&key, true), "set_blocked");
             }

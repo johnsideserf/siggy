@@ -2682,7 +2682,7 @@ impl App {
     /// The index of the first unread message, going by how many are unread.
     /// Our own can come after it, e.g. one we forwarded to this chat without
     /// opening it.
-    fn first_unread(conv: &Conversation) -> usize {
+    pub(crate) fn first_unread(conv: &Conversation) -> usize {
         let mut read_index = conv.messages.len();
         let mut unread = std::collections::HashSet::new();
         for (i, m) in conv.messages.iter().enumerate().rev() {

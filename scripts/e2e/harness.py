@@ -261,6 +261,14 @@ class Session:
         """signal-cli learns of it from the storage service, and says nothing."""
         self._phone_sets_blocked(chats, False)
 
+    def number_known(self, *people):
+        """signal-cli learns their numbers. Only while siggy is not running."""
+        assert not self.running
+        state = self._fake_state()
+        for person in people:
+            state["account"]["people"][person.uuid]["number"] = person.number
+        self._write(os.path.join(self.fake_dir, "state.json"), json.dumps(state))
+
     def rules(self, *rules):
         """Script the fake, see fake_signal_cli.py. Applies to later requests."""
         before = self._fake_state()["inbox_read"]
