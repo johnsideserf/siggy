@@ -519,6 +519,10 @@ A contact or group that you blocked on your phone shows as blocked in siggy too:
   `/unblock` only count in siggy on this device. siggy tells you if a chat is
   blocked on your phone, and you have to unblock it there.
 
+After a start siggy first has to load who is blocked. Until then it sends no
+typing indicators and holds read receipts back. If the list doesn't come within
+a minute of connecting, it goes on without it.
+
 ### Profile editor
 
 Use `/profile` to edit your Signal profile: given name, family name, about

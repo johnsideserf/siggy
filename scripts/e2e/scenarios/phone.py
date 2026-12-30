@@ -130,6 +130,52 @@ def blocked_on_phone(t):
     assert not any(marked in t.pane() for marked in chats.values())
 
 
+def read_before_the_block_list(t):
+    """Chats that were blocked on the phone while siggy was closed, opened
+    before signal-cli has listed them: no receipt and no typing. Everyone
+    else's receipt goes out with the lists (#1020)."""
+    t.start()
+    chats = {ALICE: ALICE, CLUB: BOB, CAROL: CAROL, BOB: BOB}
+    sent = {}
+    for chat, sender in chats.items():
+        sent[chat] = t.timestamp()
+        t.receive(message(sender, sent[chat], "are you there?", chat if chat == CLUB else None))
+    t.stored([(4,)], "SELECT COUNT(*) FROM messages")
+    t.stop()
+    t.phone_blocks(ALICE, CLUB)
+    t.rules({"method": "listContacts", "delay": 5}, {"method": "listGroups", "delay": 5})
+    answered = len(t.rpc("reply", "listContacts"))
+    t.start(wait=False)
+    t.sees("Alice (1)", "Carol (1)", "Bob (1)")
+    t.eventually(lambda: len(t.rpc("reply", "listIdentities")) == 2, "siggy is connected")
+    for chat in chats:
+        t.open_chat(chat)
+        t.sees("are you there?")
+        t.type("typing")
+        t.press("C-w")
+    t.catch_up(BOB)
+    early = t.rpc("request", "sendReceipt") + t.rpc("request", "sendTyping")
+    assert not early, "nobody hears of it yet"
+    assert len(t.rpc("reply", "listContacts")) == answered, "the list is still on its way"
+
+    t.sees("Alice x", "#Climbing Club x")
+    for friend in (CAROL, BOB):
+        t.delivered("sendReceipt", type="read", targetTimestamp=[sent[friend]])
+    t.type("typing")
+    t.delivered("sendTyping", recipient=[BOB.id])
+    for chat in (ALICE, CLUB):
+        t.press("C-w")
+        t.open_chat(chat)
+        t.type("typing")
+    t.press("C-w")
+    t.open_chat(BOB)
+    t.catch_up(BOB)
+    read = [ts for request in t.rpc("request", "sendReceipt") for ts in request["params"]["targetTimestamp"]]
+    assert not {sent[ALICE], sent[CLUB]} & set(read), "a receipt for a blocked chat"
+    typing = [request["params"] for request in t.rpc("request", "sendTyping")]
+    assert all(params.get("recipient") == [BOB.id] for params in typing), "typing in a blocked chat"
+
+
 def unblocked_on_phone(t):
     """Unblocking on the phone also ends a block that was made in siggy."""
     stored = "SELECT id FROM conversations WHERE blocked = 1"

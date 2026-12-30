@@ -49,5 +49,5 @@ pub use pending::{
 pub use reaction::ReactionState;
 pub use scroll::ScrollState;
 pub use search::{SearchAction, SearchState};
-pub use send::{InFlight, SendRequest, Undo};
+pub use send::{InFlight, ReadReceipt, SendRequest, Undo};
 pub use typing::TypingState;

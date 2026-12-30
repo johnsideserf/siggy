@@ -262,6 +262,7 @@ mod tests {
     use super::mock::MockBackend;
     use super::*;
     use crate::db::Database;
+    use crate::domain::ReadReceipt;
 
     fn test_app() -> App {
         let config_path = crate::test_support::test_tempdir().join("config.toml");
@@ -406,15 +407,16 @@ mod tests {
         route(
             &mut mock,
             &mut app,
-            SendRequest::ReadReceipt {
+            SendRequest::ReadReceipt(ReadReceipt {
                 recipient: "+15551234567".into(),
                 timestamps: vec![5, 6],
-            },
+                conv_id: String::new(),
+            }),
         )
         .await;
         assert!(matches!(
             &mock.dispatched[..],
-            [SendRequest::ReadReceipt { timestamps, .. }] if timestamps == &[5, 6]
+            [SendRequest::ReadReceipt(receipt)] if receipt.timestamps == [5, 6]
         ));
     }
 

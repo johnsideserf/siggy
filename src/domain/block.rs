@@ -14,7 +14,7 @@
 //! chat in question. A person can be on a list by number or by uuid.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::signal::types::{BlockReport, ListedChat};
 
@@ -25,6 +25,12 @@ pub struct BlockState {
     pub conversations: HashSet<String>,
     /// The engine's list, as of its last report.
     pub remote: Vec<RemoteBlock>,
+    /// Whether the engine has reported the people, and the groups, since
+    /// siggy started. See [`Self::is_known`].
+    pub people_reported: bool,
+    pub groups_reported: bool,
+    /// When the engine last connected.
+    pub connected_at: Option<Instant>,
     /// KTD-10 capability gate (#643 U16): true when the active backend
     /// cannot sync a block to the user's other devices (the native engine).
     /// `/block` and `/unblock` then only change siggy's own list.
@@ -54,6 +60,24 @@ impl RemoteBlock {
 }
 
 impl BlockState {
+    /// How long after connecting siggy waits for the engine to say whom it
+    /// blocks. By then an unanswered request to signal-cli counts as lost
+    /// anyway (`PENDING_REQUEST_TTL`). A list that failed isn't asked for
+    /// again.
+    pub const REPORT_WAIT: Duration = Duration::from_secs(60);
+
+    /// Whether siggy knows whom the engine blocks (#1020). Until then, a chat
+    /// that doesn't look blocked may be, so nobody gets to hear that the user
+    /// reads or types. What was reported stays known when the engine
+    /// reconnects.
+    ///
+    /// A report can fail or never come. After [`Self::REPORT_WAIT`]
+    /// siggy goes by what it has.
+    pub fn is_known(&self) -> bool {
+        let waited = |since: Instant| since.elapsed() >= Self::REPORT_WAIT;
+        (self.people_reported && self.groups_reported) || self.connected_at.is_some_and(waited)
+    }
+
     pub fn is_blocked(&self, is: impl Fn(&str) -> bool) -> bool {
         self.conversations.iter().any(|id| is(id)) || self.is_blocked_by_engine(is)
     }
@@ -144,6 +168,11 @@ impl BlockState {
         let mut unblocked = Vec::new();
         for (list, is_group) in [(report.people, false), (report.groups, true)] {
             let Some(list) = list else { continue };
+            if is_group {
+                self.groups_reported = true;
+            } else {
+                self.people_reported = true;
+            }
             let (unknown, told): (Vec<ListedChat>, Vec<ListedChat>) = list
                 .into_iter()
                 .partition(|chat| chat.blocked.is_none() || is_changed(&chat.ids));
