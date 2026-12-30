@@ -24,8 +24,8 @@ use crate::domain::{
     ActionMenuState, BlockState, ContactsOverlayState, EmojiPickerState, FilePickerState,
     ForwardOverlayState, GroupMenuOverlayState, ImageState, InputState, KeybindingsOverlayState,
     LockState, MediaState, MouseState, NotificationState, PaletteItem, PaletteState, PendingState,
-    PinDurationOverlayState, PollVoteOverlayState, ProfileOverlayState, ReactionState, ScrollState,
-    SearchAction, SearchState, SettingsOverlayState, SettingsProfileOverlayState,
+    PinDurationOverlayState, PollVoteOverlayState, ProfileOverlayState, ReactionState, ReadReceipt,
+    ScrollState, SearchAction, SearchState, SettingsOverlayState, SettingsProfileOverlayState,
     SidebarFilterState, ThemePickerState, TypingState, VerifyOverlayState,
 };
 // These value types were relocated into `domain` so the domain layer is a leaf
@@ -3036,7 +3036,11 @@ impl App {
         }
         for (recipient, timestamps) in by_sender {
             if !timestamps.is_empty() {
-                self.pending.read_receipts.push((recipient, timestamps));
+                self.pending.read_receipts.push(ReadReceipt {
+                    recipient,
+                    timestamps,
+                    conv_id: conv_id.to_string(),
+                });
             }
         }
     }
@@ -3055,7 +3059,7 @@ impl App {
             .push((sender_id.to_string(), timestamp_ms));
     }
 
-    /// Queue a read receipt for a single incoming message.
+    /// Queue a read receipt for a single incoming message in `conv_id`.
     ///
     /// Intended for use when a message arrives while its conversation is active and
     /// the user is therefore "reading" it immediately.
@@ -3065,27 +3069,47 @@ impl App {
     /// self-sent receipts as a safety net, but callers should not rely on those
     /// guards as a way to send "ambiguous" receipts — pre-resolve identity instead.
     /// The fn is also a no-op when `send_read_receipts` is disabled in settings.
-    pub(crate) fn queue_single_read_receipt(&mut self, sender_id: &str, timestamp_ms: i64) {
+    pub(crate) fn queue_single_read_receipt(
+        &mut self,
+        conv_id: &str,
+        sender_id: &str,
+        timestamp_ms: i64,
+    ) {
         if !self.send_read_receipts {
             return;
         }
         if sender_id.is_empty() || sender_id == self.account {
             return;
         }
-        self.pending
-            .read_receipts
-            .push((sender_id.to_string(), vec![timestamp_ms]));
+        let receipt = ReadReceipt {
+            recipient: sender_id.to_string(),
+            timestamps: vec![timestamp_ms],
+            conv_id: conv_id.to_string(),
+        };
+        self.pending.read_receipts.push(receipt);
     }
 
-    /// The queued read receipts, once the engine can send them (#946). They
-    /// may have waited, so they go by the settings as they are now.
-    pub(crate) fn take_read_receipts(&mut self) -> Vec<(String, Vec<i64>)> {
-        if !self.connected {
+    /// The queued read receipts, once the engine can send them (#946) and
+    /// has said whom it blocks (#1020). They may have waited, so they go by
+    /// the settings and blocks as they are now.
+    pub(crate) fn take_read_receipts(&mut self) -> Vec<ReadReceipt> {
+        if !self.connected || !self.blocked.is_known() {
             return Vec::new();
         }
         let mut receipts = std::mem::take(&mut self.pending.read_receipts);
-        receipts.retain(|(recipient, _)| self.send_read_receipts && !self.is_blocked(recipient));
+        let is_blocked = |r: &ReadReceipt| {
+            // Not only the sender: the group may be blocked.
+            self.is_blocked(&r.recipient) || self.is_blocked(&r.conv_id)
+        };
+        receipts.retain(|r| self.send_read_receipts && !is_blocked(r));
         receipts
+    }
+
+    /// Whether the open chat may hear that the user types: not if it is
+    /// blocked, or may be (#1020). Like a receipt, only while connected.
+    pub(crate) fn may_show_typing(&self) -> bool {
+        let open = self.active_conversation.as_ref();
+        self.connected && self.blocked.is_known() && open.is_some_and(|id| !self.is_blocked(id))
     }
 
     /// Build a Typing SendRequest for the active conversation, or None if no conversation is active.
@@ -4195,10 +4219,7 @@ impl App {
         if !self.typing.sent
             && !self.input.buffer.is_empty()
             && !self.input.buffer.starts_with('/')
-            && self
-                .active_conversation
-                .as_ref()
-                .is_some_and(|id| !self.is_blocked(id))
+            && self.may_show_typing()
         {
             self.typing.sent = true;
             return self.build_typing_request(false);
@@ -4690,6 +4711,7 @@ impl App {
 
     pub fn set_connected(&mut self) {
         self.connected = true;
+        self.blocked.connected_at = Some(Instant::now());
         self.status_message = format!("{AMBIENT_STATUS_PREFIX}no conversation selected");
     }
 

@@ -46,7 +46,7 @@ use anyhow::Context as _;
 use crate::app::{App, SendRequest};
 use crate::config::Config;
 use crate::debug_log;
-use crate::domain::Undo;
+use crate::domain::{ReadReceipt, Undo};
 use crate::handlers::{self, undo};
 use crate::signal::types::{IdentityInfo, LinkState, SendFailure, SendToken, SignalEvent};
 
@@ -601,10 +601,11 @@ impl Backend for NativeBackend {
                     debug_log::logf(format_args!("native typing: engine stopped"));
                 }
             }
-            SendRequest::ReadReceipt {
+            SendRequest::ReadReceipt(ReadReceipt {
                 recipient,
                 timestamps,
-            } => {
+                ..
+            }) => {
                 // Like the signal-cli adapter's sendReceipt: no tracking,
                 // failures reach the debug log only. `send_read_receipts`
                 // was already honored app-side before this was queued.
@@ -1790,10 +1791,11 @@ mod tests {
         backend
             .dispatch(
                 &mut app,
-                SendRequest::ReadReceipt {
+                SendRequest::ReadReceipt(ReadReceipt {
                     recipient: "+15550001111".into(),
                     timestamps: vec![1_700_000_000_005, 1_700_000_000_006],
-                },
+                    conv_id: String::new(),
+                }),
             )
             .await;
         let send::SendCommand::ReadReceipt {
@@ -1811,20 +1813,22 @@ mod tests {
         no_engine
             .dispatch(
                 &mut app,
-                SendRequest::ReadReceipt {
+                SendRequest::ReadReceipt(ReadReceipt {
                     recipient: "+15550001111".into(),
                     timestamps: vec![1],
-                },
+                    conv_id: String::new(),
+                }),
             )
             .await;
         drop(command_rx);
         backend
             .dispatch(
                 &mut app,
-                SendRequest::ReadReceipt {
+                SendRequest::ReadReceipt(ReadReceipt {
                     recipient: "+15550001111".into(),
                     timestamps: vec![1],
-                },
+                    conv_id: String::new(),
+                }),
             )
             .await;
         assert_eq!(app.status_message, status_before);
@@ -2360,6 +2364,36 @@ mod tests {
         assert_eq!(mirrored(&backend), app.blocked.conversations);
         assert_eq!(app.blocked.conversations.len(), 1);
         assert!(command_rx.try_recv().is_err(), "nothing is sent");
+    }
+
+    /// The engine reports the blocks before it says that it is connected, so
+    /// no receipt has to wait (#1020). Without a report (the store can't be
+    /// read) they wait.
+    #[tokio::test]
+    async fn receipts_go_out_once_connected_if_the_blocks_are_known() {
+        for reported in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = file_backed_app(dir.path());
+            let (event_tx, status_tx, _command_rx, mut backend) = engine_backend();
+            app.queue_single_read_receipt("a chat", "a friend", 1);
+            if reported {
+                let report = crate::signal::types::BlockReport {
+                    people: Some(vec![]),
+                    groups: Some(vec![]),
+                    asked_at: None,
+                };
+                let sent = event_tx.send(supervisor::EngineEvent {
+                    journal_id: None,
+                    event: SignalEvent::BlockList(report),
+                });
+                assert!(sent.is_ok());
+            }
+            backend.drain_events(&mut app);
+            assert!(app.take_read_receipts().is_empty(), "not connected");
+            status_tx.send(EngineStatus::Connected).unwrap();
+            backend.drain_events(&mut app);
+            assert_eq!(app.take_read_receipts().len(), usize::from(reported));
+        }
     }
 
     // --- U15 PR 2: reactions ---

@@ -32,6 +32,8 @@ impl Backend for DemoBackend {
     async fn startup(&mut self, app: &mut App) {
         app.is_demo = true;
         app.connected = true;
+        app.blocked.people_reported = true;
+        app.blocked.groups_reported = true;
         app.loading = false;
         app.status_message = "connected | demo mode".to_string();
         app.populate_demo_data(chrono::Utc::now().date_naive());
@@ -80,5 +82,17 @@ mod tests {
         let conv = &app.store.conversations[&conv_id];
         assert!(conv.messages[own].is_deleted);
         assert_eq!(conv.expiration_timer, 3600);
+    }
+
+    /// Nobody says whom the engine blocks either (#1020).
+    #[tokio::test]
+    async fn receipts_and_typing_are_not_held() {
+        let config_path = crate::test_support::test_tempdir().join("config.toml");
+        let db = crate::db::Database::open_in_memory().unwrap();
+        let mut app = App::new("me".to_string(), db, &config_path);
+        DemoBackend.startup(&mut app).await;
+        app.queue_single_read_receipt("a chat", "a friend", 1);
+        assert_eq!(app.take_read_receipts().len(), 1);
+        assert!(app.handle_paste("hi".to_string()).is_some());
     }
 }

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use crate::app::{self, App, SendRequest};
 use crate::config::Config;
 use crate::debug_log;
-use crate::domain::EngineStart;
+use crate::domain::{EngineStart, ReadReceipt};
 use crate::handlers::{self, undo};
 use crate::link;
 use crate::signal::client::SignalClient;
@@ -167,9 +167,8 @@ pub struct SignalCliBackend<'a> {
     contact_refresh: ContactRefreshGate,
     /// When the last `listGroups` went out, and its RPC id.
     group_refresh: Option<(Instant, Option<String>)>,
-    /// Read receipts signal-cli may not have answered: RPC id, recipient,
-    /// timestamps (#946).
-    receipts: Vec<(String, String, Vec<i64>)>,
+    /// Read receipts signal-cli may not have answered, by RPC id (#946).
+    receipts: Vec<(String, ReadReceipt)>,
 }
 
 /// Shortest gap between two `listGroups` calls that events ask for. Short,
@@ -542,18 +541,18 @@ impl Backend for SignalCliBackend<'_> {
             } => {
                 let _ = self.client.send_typing(&recipient, is_group, stop).await;
             }
-            SendRequest::ReadReceipt {
-                recipient,
-                timestamps,
-            } => {
+            SendRequest::ReadReceipt(receipt) => {
                 let client = &*self.client;
                 self.receipts
-                    .retain(|(id, ..)| client.is_request_pending(id));
-                match client.send_read_receipt(&recipient, &timestamps).await {
-                    Ok(id) => self.receipts.push((id, recipient, timestamps)),
+                    .retain(|(id, _)| client.is_request_pending(id));
+                match client
+                    .send_read_receipt(&receipt.recipient, &receipt.timestamps)
+                    .await
+                {
+                    Ok(id) => self.receipts.push((id, receipt)),
                     Err(e) => {
                         debug_log::logf(format_args!("read receipt waits: {e}"));
-                        app.pending.read_receipts.push((recipient, timestamps));
+                        app.pending.read_receipts.push(receipt);
                     }
                 }
             }
@@ -789,9 +788,9 @@ impl Backend for SignalCliBackend<'_> {
             // Normally nothing: the reader has settled every request, and
             // later ones are refused. This is for a reader that broke off.
             undo::fail_all(app, "signal-cli stopped");
-            for (id, recipient, timestamps) in std::mem::take(&mut self.receipts) {
+            for (id, receipt) in std::mem::take(&mut self.receipts) {
                 if self.client.is_request_pending(&id) {
-                    app.pending.read_receipts.push((recipient, timestamps));
+                    app.pending.read_receipts.push(receipt);
                 }
             }
         }
@@ -1059,9 +1058,12 @@ mod tests {
     async fn unanswered_read_receipts_go_back_to_the_queue() {
         let mut app = test_app();
         let (mut client, mut wire) = SignalClient::for_test("+10000000000");
-        let receipt = |ts| SendRequest::ReadReceipt {
-            recipient: "+15550001111".into(),
-            timestamps: vec![ts],
+        let receipt = |ts| {
+            SendRequest::ReadReceipt(ReadReceipt {
+                recipient: "+15550001111".into(),
+                timestamps: vec![ts],
+                conv_id: "a group".into(),
+            })
         };
         let mut ids = Vec::new();
         let mut backend = SignalCliBackend::new(&mut client);
@@ -1081,8 +1083,13 @@ mod tests {
         for _ in 0..2 {
             backend.drain_events(&mut app);
         }
-        let queued: Vec<_> = app.pending.read_receipts.iter().map(|r| &r.1[..]).collect();
-        assert_eq!(queued, [[3], [2]]);
+        let queued: Vec<_> = app
+            .pending
+            .read_receipts
+            .iter()
+            .map(|r| (r.timestamps[0], &r.conv_id[..]))
+            .collect();
+        assert_eq!(queued, [(3, "a group"), (2, "a group")]);
     }
 
     /// #918: typed while signal-cli is down. The in-flight sends were failed

@@ -2207,15 +2207,9 @@ async fn run_app<B: backend::Backend>(
         }
 
         // Dispatch queued read receipts
-        for (recipient, timestamps) in app.take_read_receipts() {
+        for receipt in app.take_read_receipts() {
             backend
-                .dispatch(
-                    &mut app,
-                    SendRequest::ReadReceipt {
-                        recipient,
-                        timestamps,
-                    },
-                )
+                .dispatch(&mut app, SendRequest::ReadReceipt(receipt))
                 .await;
         }
 

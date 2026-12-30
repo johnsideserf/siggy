@@ -37,6 +37,7 @@ use super::supervisor::{self, EngineEvent, EngineStatus, ItemSinks, ReceiveEngin
 use crate::app::{App, EditTarget, OverlayKind, SendRequest};
 use crate::backend::Backend as _;
 use crate::db::Database;
+use crate::domain::ReadReceipt;
 use crate::signal::types::{MessageStatus, SignalEvent, TrustLevel};
 
 fn uuid(who: Who) -> Uuid {
@@ -1383,10 +1384,11 @@ async fn what_else_is_held() {
             })
             .await;
         }
-        rig.dispatch(SendRequest::ReadReceipt {
+        rig.dispatch(SendRequest::ReadReceipt(ReadReceipt {
             recipient: Alice.key().to_string(),
             timestamps: vec![T as i64],
-        })
+            conv_id: String::new(),
+        }))
         .await;
         rig.run();
         assert_eq!(rig.status(), "", "nobody waits for these");
@@ -1425,10 +1427,11 @@ async fn small_things_still_go_out() {
         stop: false,
     })
     .await;
-    rig.dispatch(SendRequest::ReadReceipt {
+    rig.dispatch(SendRequest::ReadReceipt(ReadReceipt {
         recipient: Alice.key().to_string(),
         timestamps: vec![T as i64],
-    })
+        conv_id: String::new(),
+    }))
     .await;
     rig.run();
     let mut got = rig.got(Alice);
