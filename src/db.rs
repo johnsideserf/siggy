@@ -472,6 +472,31 @@ pub struct EditedRow {
     pub has_attachment: bool,
 }
 
+/// The messages that another of our devices had when it deleted a chat
+/// (#860). [`Database::delete_messages_up_to`] and the loaded messages go by
+/// the same rule, [`Self::covers`].
+pub struct DeletedPart {
+    /// When the newest of them was sent.
+    pub up_to_ms: i64,
+    /// Messages of ours that are still being sent, by their local time. The
+    /// other device didn't have them yet.
+    pub in_flight: Vec<i64>,
+}
+
+impl DeletedPart {
+    /// Whether a row belongs to it. The first versions stored no
+    /// `timestamp_ms` (0), only when it was `written_ms`. A row that has
+    /// neither time stays.
+    pub fn covers(&self, timestamp_ms: i64, written_ms: i64, is_ours: bool) -> bool {
+        let sent = if timestamp_ms > 0 {
+            timestamp_ms
+        } else {
+            written_ms
+        };
+        sent > 0 && sent <= self.up_to_ms && !(is_ours && self.in_flight.contains(&timestamp_ms))
+    }
+}
+
 /// What happens to a message's pin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PinChange {
@@ -920,6 +945,90 @@ impl Database {
         self.conn
             .execute("DELETE FROM conversations WHERE id = ?1", params![id])?;
         Ok(())
+    }
+
+    /// Run `work` so that all of it happens or none. A SAVEPOINT, as the
+    /// caller may hold a batch transaction.
+    fn all_or_nothing<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.conn.execute_batch("SAVEPOINT all_or_nothing;")?;
+        let result = work();
+        let end = match result {
+            Ok(_) => "RELEASE all_or_nothing;",
+            Err(_) => "ROLLBACK TO all_or_nothing; RELEASE all_or_nothing;",
+        };
+        let ended = self.conn.execute_batch(end);
+        let result = result?;
+        ended?;
+        Ok(result)
+    }
+
+    /// Delete the messages of `conv_id` that `deleted` covers, loaded or
+    /// not, with their reactions and votes (edits and unsent files go with
+    /// the row). Reactions and votes that wait for a message siggy doesn't
+    /// have yet stay. Returns `(body, link_preview)` of the rows, as
+    /// [`Self::file_ref_rows`] does. `attachment_files` is left alone, as
+    /// by [`Self::delete_conversation`].
+    pub fn delete_messages_up_to(
+        &self,
+        conv_id: &str,
+        deleted: &DeletedPart,
+    ) -> Result<Vec<(String, Option<String>)>> {
+        self.all_or_nothing(|| {
+            let mut stmt = self.conn.prepare(
+                "SELECT rowid, timestamp_ms, timestamp, status,
+                        CASE WHEN instr(body, 'file://') > 0 THEN body ELSE '' END, link_preview
+                 FROM messages WHERE conversation_id = ?1 AND timestamp_ms <= ?2",
+            )?;
+            let mut rows = stmt.query(params![conv_id, deleted.up_to_ms])?;
+            let mut rowids = Vec::new();
+            let mut times = std::collections::BTreeSet::new();
+            let mut files = Vec::new();
+            while let Some(row) = rows.next()? {
+                let timestamp_ms = row.get(1)?;
+                let written: String = row.get(2)?;
+                let written = DateTime::parse_from_rfc3339(&written).ok();
+                let written = written.map_or(0, |at| at.timestamp_millis());
+                let is_ours = MessageStatus::from_i32(row.get(3)?).is_some();
+                if !deleted.covers(timestamp_ms, written, is_ours) {
+                    continue;
+                }
+                rowids.push(row.get::<_, i64>(0)?);
+                times.insert(timestamp_ms);
+                let (body, preview): (String, Option<String>) = (row.get(4)?, row.get(5)?);
+                if !body.is_empty() || preview.is_some() {
+                    files.push((body, preview));
+                }
+            }
+            let mut stmt = self.conn.prepare("DELETE FROM messages WHERE rowid = ?1")?;
+            for rowid in rowids {
+                stmt.execute(params![rowid])?;
+            }
+            // Nobody's who stays: one time can be that of several messages.
+            for sql in [
+                "DELETE FROM reactions WHERE conversation_id = ?1 AND target_ts_ms = ?2",
+                "DELETE FROM poll_votes WHERE conv_id = ?1 AND poll_timestamp = ?2",
+            ] {
+                let mut stmt = self.conn.prepare(&format!(
+                    "{sql} AND NOT EXISTS (SELECT 1 FROM messages
+                                           WHERE conversation_id = ?1 AND timestamp_ms = ?2)"
+                ))?;
+                for timestamp_ms in &times {
+                    stmt.execute(params![conv_id, timestamp_ms])?;
+                }
+            }
+            Ok(files)
+        })
+    }
+
+    /// How many rows a conversation has, and how many of them are messages
+    /// rather than siggy's own notices.
+    pub fn count_rows(&self, conv_id: &str) -> Result<(i64, i64)> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*), COUNT(CASE WHEN is_system = 0 THEN 1 END)
+             FROM messages WHERE conversation_id = ?1",
+            params![conv_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
     }
 
     /// Load a page of messages for a conversation, ordered chronologically (oldest first).

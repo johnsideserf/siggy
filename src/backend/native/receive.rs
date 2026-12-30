@@ -706,53 +706,42 @@ fn sync_kind(sm: &proto::SyncMessage) -> &'static str {
     }
 }
 
-/// "Delete for me" from another of our devices (#860). Only
-/// `messageDeletes` maps: one [`SignalEvent::DeleteForMeReceived`] per
-/// message, keyed like the conversation (KTD-6). An entry missing its
+/// "Delete for me" from another of our devices (#860): one
+/// [`SignalEvent::DeleteForMeReceived`] per message, and one event per
+/// deleted chat, keyed like the conversation (KTD-6). An entry missing its
 /// conversation, author or a non-zero timestamp, or naming one that does
-/// not parse, is dropped whole: a delete is never guessed at.
-/// Whole-conversation deletes (`conversationDeletes`,
-/// `localOnlyConversationDeletes`) and `attachmentDeletes` are left
-/// unmapped (logged): see the #860 report for the proposal.
+/// not parse, is dropped whole: a delete is never guessed at. A deleted chat
+/// can lose some of the messages it names that way, which deletes less, but
+/// not all. `attachmentDeletes` are left unmapped (logged): siggy stores
+/// nothing that identifies one attachment of a message.
 fn map_delete_for_me(
     delete: &proto::sync_message::DeleteForMe,
     resolver: &impl IdentityResolver,
 ) -> Vec<SignalEvent> {
-    let unmapped = delete.conversation_deletes.len()
-        + delete.local_only_conversation_deletes.len()
-        + delete.attachment_deletes.len();
+    let unmapped = delete.attachment_deletes.len();
     if unmapped > 0 {
         crate::debug_log::logf(format_args!(
-            "native receive: {unmapped} conversation/attachment delete-for-me item(s) not applied"
+            "native receive: {unmapped} attachment delete-for-me item(s) not applied"
         ));
     }
-    let mut events = Vec::new();
-    for deletes in &delete.message_deletes {
-        let Some(conv_id) = deletes
-            .conversation
+    let chat = |conversation: &Option<proto::ConversationIdentifier>| {
+        let id = conversation
             .as_ref()
-            .and_then(|c| delete_for_me_conversation(c, resolver))
-        else {
+            .and_then(|c| delete_for_me_conversation(c, resolver));
+        if id.is_none() {
             crate::debug_log::logf(format_args!(
                 "native receive: delete-for-me without a usable conversation dropped"
             ));
+        }
+        id
+    };
+    let mut events = Vec::new();
+    for deletes in &delete.message_deletes {
+        let Some(conv_id) = chat(&deletes.conversation) else {
             continue;
         };
-        for message in &deletes.messages {
-            let author = message
-                .author
-                .as_ref()
-                .and_then(|a| delete_for_me_author(a, resolver));
-            let timestamp = message
-                .sent_timestamp
-                .filter(|ts| *ts > 0)
-                .and_then(|ts| i64::try_from(ts).ok());
-            let (Some(target_author), Some(target_timestamp)) = (author, timestamp) else {
-                crate::debug_log::logf(format_args!(
-                    "native receive: delete-for-me entry without a usable author or timestamp dropped"
-                ));
-                continue;
-            };
+        for (target_author, target_timestamp) in delete_for_me_messages(&deletes.messages, resolver)
+        {
             events.push(SignalEvent::DeleteForMeReceived {
                 conv_id: conv_id.clone(),
                 target_author,
@@ -760,7 +749,54 @@ fn map_delete_for_me(
             });
         }
     }
+    for deleted in &delete.conversation_deletes {
+        let Some(conv_id) = chat(&deleted.conversation) else {
+            continue;
+        };
+        let recent = delete_for_me_messages(&deleted.most_recent_messages, resolver);
+        let recent_lasting =
+            delete_for_me_messages(&deleted.most_recent_non_expiring_messages, resolver);
+        if recent.is_empty() && recent_lasting.is_empty() {
+            crate::debug_log::log("native receive: chat delete without a usable message dropped");
+            continue;
+        }
+        events.push(SignalEvent::ChatDeleteForMeReceived {
+            conv_id,
+            recent,
+            recent_lasting,
+            is_full_delete: deleted.is_full_delete.unwrap_or(false),
+        });
+    }
+    let local_only = delete.local_only_conversation_deletes.iter();
+    let local_only = local_only.filter_map(|deleted| chat(&deleted.conversation));
+    events.extend(local_only.map(|conv_id| SignalEvent::LocalChatDeleteForMeReceived { conv_id }));
     events
+}
+
+/// The messages a delete-for-me names, as `(author, timestamp)`, without
+/// those that can't be found by it.
+fn delete_for_me_messages(
+    messages: &[proto::AddressableMessage],
+    resolver: &impl IdentityResolver,
+) -> Vec<(String, i64)> {
+    let usable = |message: &proto::AddressableMessage| {
+        let author = message
+            .author
+            .as_ref()
+            .and_then(|a| delete_for_me_author(a, resolver));
+        let timestamp = message
+            .sent_timestamp
+            .filter(|ts| *ts > 0)
+            .and_then(|ts| i64::try_from(ts).ok());
+        let named = author.zip(timestamp);
+        if named.is_none() {
+            crate::debug_log::logf(format_args!(
+                "native receive: delete-for-me entry without a usable author or timestamp dropped"
+            ));
+        }
+        named
+    };
+    messages.iter().filter_map(usable).collect()
 }
 
 /// The conversation key a delete-for-me names: a 1:1 thread by service id
@@ -2171,33 +2207,262 @@ mod tests {
         );
     }
 
-    /// Whole-conversation and attachment deletes are not mapped (#860
-    /// proposal): they must never turn into message deletes.
+    /// Attachment deletes are not mapped: they must never turn into message
+    /// or chat deletes.
     #[test]
-    fn conversation_and_attachment_deletes_map_to_nothing() {
-        let alice = thread(Identifier::ThreadServiceIdBinary(aci_bytes(ALICE_ACI)));
-        let recent = addressable(
-            Some(Author::AuthorServiceIdBinary(aci_bytes(ALICE_ACI))),
-            Some(1_700_000_000_007),
-        );
+    fn attachment_deletes_map_to_nothing() {
         let delete = DeleteForMe {
-            conversation_deletes: vec![ConversationDelete {
-                conversation: alice.clone(),
-                most_recent_messages: vec![recent.clone()],
-                is_full_delete: Some(true),
-                most_recent_non_expiring_messages: vec![recent.clone()],
-            }],
-            local_only_conversation_deletes: vec![LocalOnlyConversationDelete {
-                conversation: alice.clone(),
-            }],
             attachment_deletes: vec![AttachmentDelete {
-                conversation: alice,
-                target_message: Some(recent),
+                conversation: thread(Identifier::ThreadServiceIdBinary(aci_bytes(ALICE_ACI))),
+                target_message: Some(by_binary(ALICE_ACI, 1_700_000_000_007)),
                 ..Default::default()
             }],
             ..Default::default()
         };
         assert!(map_delete_for_me(delete, &FakeResolver::with_alice()).is_empty());
+    }
+
+    fn by_binary(author: &str, ts: u64) -> proto::AddressableMessage {
+        addressable(
+            Some(Author::AuthorServiceIdBinary(aci_bytes(author))),
+            Some(ts),
+        )
+    }
+
+    fn chat_deletes(deletes: Vec<ConversationDelete>) -> Vec<SignalEvent> {
+        let delete = DeleteForMe {
+            conversation_deletes: deletes,
+            ..Default::default()
+        };
+        map_delete_for_me(delete, &FakeResolver::with_alice())
+    }
+
+    const BOB_ACI: &str = "bbbbbbbb-8600-4000-8000-000000000002";
+
+    /// `(chat, recent, recent_lasting, is_full_delete)`.
+    type ChatDelete = (String, Vec<(String, i64)>, Vec<(String, i64)>, bool);
+
+    fn chat_deletes_of(events: Vec<SignalEvent>) -> Vec<ChatDelete> {
+        let parts = events.into_iter().map(|event| match event {
+            SignalEvent::ChatDeleteForMeReceived {
+                conv_id,
+                recent,
+                recent_lasting,
+                is_full_delete,
+            } => (conv_id, recent, recent_lasting, is_full_delete),
+            other => panic!("expected ChatDeleteForMeReceived, got {other:?}"),
+        });
+        parts.collect()
+    }
+
+    /// A phone's binary-only chat deletes, a 1:1 and a group.
+    #[test]
+    fn chat_deletes_map_with_their_newest_messages() {
+        let group = [7u8; 32];
+        let events = chat_deletes(vec![
+            ConversationDelete {
+                conversation: thread(Identifier::ThreadServiceIdBinary(aci_bytes(ALICE_ACI))),
+                most_recent_messages: vec![by_binary(ALICE_ACI, 20), by_binary(OWN_ACI, 10)],
+                is_full_delete: Some(true),
+                most_recent_non_expiring_messages: vec![by_binary(ALICE_ACI, 5)],
+            },
+            ConversationDelete {
+                conversation: thread(Identifier::ThreadGroupId(group.to_vec())),
+                most_recent_messages: vec![by_binary(BOB_ACI, 30)],
+                is_full_delete: None,
+                most_recent_non_expiring_messages: vec![],
+            },
+        ]);
+        let alice = |ts| (ALICE_E164.to_string(), ts);
+        assert_eq!(
+            chat_deletes_of(events),
+            [
+                (
+                    ALICE_E164.to_string(),
+                    vec![alice(20), (OWN_ACI.to_string(), 10)],
+                    vec![alice(5)],
+                    true
+                ),
+                (
+                    BASE64.encode(group),
+                    vec![(BOB_ACI.to_string(), 30)],
+                    vec![],
+                    false
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn chat_deletes_read_string_and_e164_forms() {
+        let events = chat_deletes(vec![ConversationDelete {
+            conversation: thread(Identifier::ThreadServiceId(ALICE_ACI.to_string())),
+            most_recent_messages: vec![
+                addressable(
+                    Some(Author::AuthorServiceId(ALICE_ACI.to_string())),
+                    Some(2),
+                ),
+                addressable(Some(Author::AuthorE164(ALICE_E164.to_string())), Some(1)),
+            ],
+            is_full_delete: Some(false),
+            most_recent_non_expiring_messages: vec![],
+        }]);
+        let recent = vec![(ALICE_E164.to_string(), 2), (ALICE_E164.to_string(), 1)];
+        assert_eq!(
+            chat_deletes_of(events),
+            [(ALICE_E164.to_string(), recent, vec![], false)]
+        );
+    }
+
+    /// An unusable anchor is left out, which can only delete less. Without
+    /// any, or without a chat, there is nothing to go by. It never becomes
+    /// the delete of a chat without messages.
+    #[test]
+    fn chat_deletes_drop_what_they_cannot_address() {
+        let alice = || thread(Identifier::ThreadServiceIdBinary(aci_bytes(ALICE_ACI)));
+        let author = || Some(Author::AuthorServiceIdBinary(aci_bytes(ALICE_ACI)));
+        let bad = || {
+            vec![
+                addressable(None, Some(9)),
+                addressable(author(), None),
+                addressable(author(), Some(0)),
+                addressable(author(), Some(u64::MAX)),
+                addressable(Some(Author::AuthorServiceIdBinary(vec![1, 2])), Some(9)),
+                addressable(Some(Author::AuthorE164(String::new())), Some(9)),
+            ]
+        };
+        let delete = |conversation, recent, lasting| ConversationDelete {
+            conversation,
+            most_recent_messages: recent,
+            is_full_delete: Some(true),
+            most_recent_non_expiring_messages: lasting,
+        };
+        let one = || vec![by_binary(ALICE_ACI, 3)];
+        let mut mixed = bad();
+        mixed.extend(one());
+        let events = chat_deletes(vec![
+            delete(None, one(), one()),
+            delete(thread(Identifier::ThreadGroupId(vec![1; 16])), one(), one()),
+            delete(alice(), bad(), bad()),
+            delete(alice(), vec![], vec![]),
+            delete(alice(), mixed, bad()),
+        ]);
+        let recent = vec![(ALICE_E164.to_string(), 3)];
+        assert_eq!(
+            chat_deletes_of(events),
+            [(ALICE_E164.to_string(), recent, vec![], true)]
+        );
+    }
+
+    #[test]
+    fn local_only_chat_deletes_map_to_their_chat() {
+        let chats = [
+            thread(Identifier::ThreadServiceIdBinary(aci_bytes(ALICE_ACI))),
+            None,
+            thread(Identifier::ThreadGroupId(vec![7; 32])),
+        ];
+        let delete = DeleteForMe {
+            local_only_conversation_deletes: chats
+                .into_iter()
+                .map(|conversation| LocalOnlyConversationDelete { conversation })
+                .collect(),
+            ..Default::default()
+        };
+        let events = map_delete_for_me(delete, &FakeResolver::with_alice());
+        let ids: Vec<_> = events
+            .iter()
+            .map(|event| match event {
+                SignalEvent::LocalChatDeleteForMeReceived { conv_id } => conv_id.clone(),
+                other => panic!("expected LocalChatDeleteForMeReceived, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(ids, [ALICE_E164.to_string(), BASE64.encode([7; 32])]);
+    }
+
+    /// Only our own devices can delete a chat here.
+    #[test]
+    fn chat_deletes_from_another_account_map_to_nothing() {
+        let alice = || thread(Identifier::ThreadServiceIdBinary(aci_bytes(ALICE_ACI)));
+        let delete = DeleteForMe {
+            conversation_deletes: vec![ConversationDelete {
+                conversation: alice(),
+                most_recent_messages: vec![by_binary(ALICE_ACI, 1)],
+                is_full_delete: Some(true),
+                most_recent_non_expiring_messages: vec![],
+            }],
+            local_only_conversation_deletes: vec![LocalOnlyConversationDelete {
+                conversation: alice(),
+            }],
+            ..Default::default()
+        };
+        let map = |sender: &str| {
+            let sync = proto::SyncMessage::from(delete.clone());
+            map_received(
+                &Received::Content(Box::new(content(sender, sync))),
+                OWN_ACI,
+                &FakeResolver::with_alice(),
+            )
+        };
+        assert_eq!(map(OWN_ACI).len(), 2);
+        assert!(map(ALICE_ACI).is_empty());
+    }
+
+    /// From the wire to the DB: the phone deletes a chat with one of ours in
+    /// it, and what came in after that stays.
+    #[test]
+    fn a_chat_deleted_on_the_phone_goes_through_the_app() {
+        const OWN_E164: &str = "+15555550199";
+        let mut resolver = FakeResolver::with_alice();
+        let numbers = &mut resolver.numbers;
+        numbers.insert(OWN_ACI.to_string(), OWN_E164.to_string());
+        let dir = crate::test_support::test_tempdir();
+        let open = || {
+            let db = crate::db::Database::open(&dir.join("siggy.db")).unwrap();
+            let config = dir.join("config.toml");
+            let mut app = crate::app::App::new(OWN_E164.into(), db, &config);
+            app.load_from_db().unwrap();
+            app
+        };
+        let mut app = open();
+        let feed = |app: &mut crate::app::App, sender: &str, body: ContentBody| {
+            let received = Received::Content(Box::new(content(sender, body)));
+            for event in map_received(&received, OWN_ACI, &resolver) {
+                app.handle_signal_event(event);
+            }
+        };
+        let phone_deletes = |ts: u64| {
+            let delete = DeleteForMe {
+                conversation_deletes: vec![ConversationDelete {
+                    conversation: thread(Identifier::ThreadServiceIdBinary(aci_bytes(ALICE_ACI))),
+                    most_recent_messages: vec![by_binary(OWN_ACI, ts), by_binary(ALICE_ACI, ts)],
+                    is_full_delete: Some(true),
+                    most_recent_non_expiring_messages: vec![],
+                }],
+                ..Default::default()
+            };
+            ContentBody::SynchronizeMessage(proto::SyncMessage::from(delete))
+        };
+        const T: u64 = 1_700_000_000_000;
+        feed(&mut app, ALICE_ACI, text_data_message("hi", T).into());
+        let ours = binary_sync_sent(aci_bytes(ALICE_ACI), text_data_message("hello", T + 1));
+        feed(&mut app, OWN_ACI, ours.into());
+        feed(
+            &mut app,
+            ALICE_ACI,
+            text_data_message("newer", T + 2).into(),
+        );
+
+        feed(&mut app, OWN_ACI, phone_deletes(T + 1));
+        for app in [&app, &open()] {
+            let messages = &app.store.conversations[ALICE_E164].messages;
+            let bodies: Vec<_> = messages.iter().map(|m| m.body.as_str()).collect();
+            assert_eq!(bodies, ["newer"]);
+        }
+
+        feed(&mut app, OWN_ACI, phone_deletes(T + 2));
+        for app in [&app, &open()] {
+            assert!(app.store.conversations.is_empty());
+        }
     }
 
     // --- sync messages are only valid from our own account ---

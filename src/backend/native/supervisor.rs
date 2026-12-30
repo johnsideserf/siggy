@@ -1596,6 +1596,50 @@ mod tests {
         assert_eq!(rig.journal_rows(), 3);
     }
 
+    /// A chat deleted on the phone (#860) is in the journal before the app
+    /// has it, and only if our own account says so.
+    #[tokio::test]
+    async fn a_chat_delete_is_journaled_from_our_own_account_only() {
+        use proto::addressable_message::Author;
+        use proto::conversation_identifier::Identifier;
+        use proto::sync_message::delete_for_me::{ConversationDelete, LocalOnlyConversationDelete};
+        let alice = uuid(ALICE).as_bytes().to_vec();
+        let chat = proto::ConversationIdentifier {
+            identifier: Some(Identifier::ThreadServiceIdBinary(alice.clone())),
+        };
+        let sync = proto::SyncMessage::from(proto::sync_message::DeleteForMe {
+            conversation_deletes: vec![ConversationDelete {
+                conversation: Some(chat.clone()),
+                most_recent_messages: vec![proto::AddressableMessage {
+                    author: Some(Author::AuthorServiceIdBinary(alice)),
+                    sent_timestamp: Some(1),
+                }],
+                is_full_delete: Some(true),
+                ..Default::default()
+            }],
+            local_only_conversation_deletes: vec![LocalOnlyConversationDelete {
+                conversation: Some(chat),
+            }],
+            ..Default::default()
+        });
+
+        let mut rig = Rig::new(&[]);
+        rig.feed(item(ALICE, 12, sync.clone())).await;
+        rig.feed(to_our_pni(item(ALICE, 12, sync.clone()))).await;
+        assert!(rig.events().is_empty());
+        assert_eq!(rig.journal_rows(), 0);
+
+        rig.feed(item(OWN, 12, sync)).await;
+        assert_eq!(rig.journal_rows(), 2);
+        assert!(matches!(
+            &rig.events()[..],
+            [
+                SignalEvent::ChatDeleteForMeReceived { .. },
+                SignalEvent::LocalChatDeleteForMeReceived { .. },
+            ]
+        ));
+    }
+
     // --- U16 PR D: profile names for non-contacts ---
 
     use super::super::profiles::{self, KeyBytes, ProfileResult, Repair, fixtures as fx};

@@ -114,6 +114,16 @@ pub enum JournalEvent {
         target_author: String,
         target_timestamp: i64,
     },
+    /// #860: a chat deleted on another of our devices.
+    ChatDeleteForMe {
+        conv_id: String,
+        recent: Vec<(String, i64)>,
+        recent_lasting: Vec<(String, i64)>,
+        is_full_delete: bool,
+    },
+    LocalChatDeleteForMe {
+        conv_id: String,
+    },
     /// The kinds of #999, from here on.
     Poll {
         message: SignalMessage,
@@ -264,6 +274,22 @@ impl JournalEvent {
                 target_author: target_author.clone(),
                 target_timestamp: *target_timestamp,
             }),
+            SignalEvent::ChatDeleteForMeReceived {
+                conv_id,
+                recent,
+                recent_lasting,
+                is_full_delete,
+            } => Some(Self::ChatDeleteForMe {
+                conv_id: conv_id.clone(),
+                recent: recent.clone(),
+                recent_lasting: recent_lasting.clone(),
+                is_full_delete: *is_full_delete,
+            }),
+            SignalEvent::LocalChatDeleteForMeReceived { conv_id } => {
+                Some(Self::LocalChatDeleteForMe {
+                    conv_id: conv_id.clone(),
+                })
+            }
             SignalEvent::PollCreated { message, poll_data } => Some(Self::Poll {
                 message: message.clone(),
                 poll_data: poll_data.clone(),
@@ -434,6 +460,20 @@ impl JournalEvent {
                 target_author,
                 target_timestamp,
             },
+            Self::ChatDeleteForMe {
+                conv_id,
+                recent,
+                recent_lasting,
+                is_full_delete,
+            } => SignalEvent::ChatDeleteForMeReceived {
+                conv_id,
+                recent,
+                recent_lasting,
+                is_full_delete,
+            },
+            Self::LocalChatDeleteForMe { conv_id } => {
+                SignalEvent::LocalChatDeleteForMeReceived { conv_id }
+            }
             Self::Poll { message, poll_data } => SignalEvent::PollCreated { message, poll_data },
             Self::PollVote {
                 conv_id,
@@ -834,6 +874,23 @@ mod tests {
             }
             other => panic!("wrong variant: {other:?}"),
         }
+    }
+
+    /// The same for a whole chat: a replay may not reach further than the
+    /// messages that the phone named.
+    #[test]
+    fn chat_deletes_roundtrip_exactly() {
+        let event = SignalEvent::ChatDeleteForMeReceived {
+            conv_id: "Z3JvdXBpZA==".into(),
+            recent: vec![("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(), 42)],
+            recent_lasting: vec![("+15550001111".into(), 7)],
+            is_full_delete: true,
+        };
+        assert_eq!(format!("{:?}", roundtrip(&event)), format!("{event:?}"));
+        let event = SignalEvent::LocalChatDeleteForMeReceived {
+            conv_id: "+15550001111".into(),
+        };
+        assert_eq!(format!("{:?}", roundtrip(&event)), format!("{event:?}"));
     }
 
     #[test]

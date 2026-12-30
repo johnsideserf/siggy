@@ -85,7 +85,24 @@ siggy only deletes a file it created itself for that message. It does
 - signal-cli's own attachment store in its data directory.
 
 "Delete for me" keeps the downloaded file. If the message was a disappearing
-one, the file is still deleted when its timer runs out.
+one, the file is still deleted when its timer runs out. Deleting a whole chat
+keeps the files of its messages too.
+
+#### Deleted on your phone
+
+This only works in the native backend preview: signal-cli doesn't pass these
+deletions on. There, a message you delete for yourself on your phone is deleted
+in siggy too, and so is a chat:
+
+- siggy removes the messages that the phone deleted and keeps anything newer.
+  The chat itself goes once nothing is left in it. If you only cleared the
+  chat's history on the phone, the empty chat stays.
+- The phone names the newest messages it had. If siggy has none of them, it
+  can't tell how far to go, so it deletes nothing.
+- An older message that reaches siggy after the deletion still shows up.
+- If the chat is open, siggy leaves it. What you were typing isn't lost: press
+  Up in the composer to get it back.
+- Downloaded files stay, as when you delete a chat in siggy.
 
 The image cache's thumbnails of a message's images are deleted when it
 expires or is deleted by its sender, including images siggy does not own

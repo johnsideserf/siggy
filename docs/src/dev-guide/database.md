@@ -195,7 +195,8 @@ CREATE INDEX idx_attachment_files_msg ON attachment_files(conversation_id, times
   and a received attachment can reuse an existing file of the same name.
 - Files received before v18 have no row, so they are never deleted.
 - No foreign key: no other table cascades from `conversations`. Deleting a
-  conversation or "delete for me" leaves the rows in place.
+  conversation, here or on another device, or "delete for me" leaves the rows
+  in place.
 
 ### `outgoing_attachments`
 

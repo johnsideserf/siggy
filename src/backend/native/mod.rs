@@ -847,6 +847,46 @@ mod tests {
         assert!(backend.engine.is_none());
     }
 
+    /// #860: a chat deleted on the phone, delivered several times around a
+    /// crash. The message after it stays, and so does the chat.
+    #[tokio::test]
+    async fn a_replayed_chat_delete_keeps_the_newer_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let first = incoming_message();
+        let chat = first.source.clone();
+        let sent = first.timestamp.timestamp_millis();
+        let delete = SignalEvent::ChatDeleteForMeReceived {
+            conv_id: chat.clone(),
+            recent: vec![(chat.clone(), sent)],
+            recent_lasting: vec![],
+            is_full_delete: true,
+        };
+        let newer = SignalMessage {
+            timestamp: chrono::DateTime::from_timestamp_millis(sent + 1).unwrap(),
+            body: Some("newer".into()),
+            ..incoming_message()
+        };
+        let writer = JournalWriter::open(&app.db.path().unwrap()).unwrap();
+        let first = SignalEvent::MessageReceived(first);
+        let newer = SignalEvent::MessageReceived(newer);
+        for event in [&first, &delete, &delete, &newer, &delete] {
+            let journaled = JournalEvent::from_signal(event).expect("journaled");
+            writer.append(&journaled).unwrap();
+        }
+
+        NativeBackend::new().startup(&mut app).await;
+
+        assert!(app.db.journal_pending().unwrap().is_empty());
+        let mut restarted = file_backed_app(dir.path());
+        restarted.load_from_db().unwrap();
+        for app in [&app, &restarted] {
+            let messages = &app.store.conversations[&chat].messages;
+            let bodies: Vec<_> = messages.iter().map(|m| m.body.as_str()).collect();
+            assert_eq!(bodies, ["newer"]);
+        }
+    }
+
     #[tokio::test]
     async fn startup_with_unparseable_journal_row_drops_it_and_continues() {
         let dir = tempfile::tempdir().unwrap();

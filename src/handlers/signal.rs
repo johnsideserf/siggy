@@ -187,6 +187,17 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
         } => {
             handle_delete_for_me(app, &conv_id, &target_author, target_timestamp);
         }
+        SignalEvent::ChatDeleteForMeReceived {
+            conv_id,
+            recent,
+            recent_lasting,
+            is_full_delete,
+        } => {
+            super::chat_delete::handle(app, &conv_id, &recent, &recent_lasting, is_full_delete);
+        }
+        SignalEvent::LocalChatDeleteForMeReceived { conv_id } => {
+            super::chat_delete::handle_local_only(app, &conv_id);
+        }
         SignalEvent::PinReceived {
             conv_id,
             sender,
@@ -1818,7 +1829,7 @@ fn handle_delete_for_me(app: &mut App, conv_id: &str, target_author: &str, targe
 /// which holds every row (the loaded page may not). A row with no stored
 /// sender id (pre-schema-v6) matches any author in `RowAuthor`'s update
 /// SQL, so one at that timestamp makes the target ambiguous: refuse.
-fn delete_for_me_matches_exactly(
+pub(super) fn delete_for_me_matches_exactly(
     app: &App,
     conv_id: &str,
     target_timestamp: i64,

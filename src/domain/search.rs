@@ -186,6 +186,15 @@ impl SearchState {
         }
     }
 
+    /// Drop the results that `is_gone` says, and stay on the selected one,
+    /// or on the next if that goes.
+    pub fn forget(&mut self, is_gone: impl Fn(&SearchResult) -> bool) {
+        let before = self.results[..self.index.min(self.results.len())].iter();
+        self.index = before.filter(|r| !is_gone(r)).count();
+        self.results.retain(|r| !is_gone(r));
+        self.index = self.index.min(self.results.len().saturating_sub(1));
+    }
+
     /// Jump to the next/previous search result in the active conversation.
     /// `forward` = true means next (older), false means previous (newer).
     pub fn jump_to_result(
