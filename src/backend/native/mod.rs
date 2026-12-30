@@ -19,6 +19,7 @@ mod account_tests;
 #[cfg(test)]
 mod action_tests;
 pub mod attachments;
+mod delivery;
 mod identities;
 #[cfg(test)]
 mod identity_tests;

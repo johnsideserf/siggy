@@ -8,9 +8,10 @@
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Duration;
 
 use crossterm::event::KeyCode;
-use presage::libsignal_service::prelude::phonenumber;
+use presage::libsignal_service::prelude::{MessageSenderError, phonenumber};
 use presage::libsignal_service::proto;
 use presage::manager::RegistrationData;
 use presage::store::StateStore as _;
@@ -18,6 +19,7 @@ use serde_json::json;
 use tokio::sync::{mpsc, watch};
 
 use super::NativeBackend;
+use super::delivery::{Missed, Results, tests as delivery, to_anyone};
 use super::identities::Identities;
 use super::outgoing::{Action, with_group_context};
 use super::profiles::fixtures as fx;
@@ -35,7 +37,7 @@ use crate::app::{ActionMenuHint, App, SendRequest};
 use crate::backend::Backend as _;
 use crate::conversation_store::DisplayMessage;
 use crate::db::Database;
-use crate::signal::types::{MessageStatus, ReceiptKind, SignalEvent};
+use crate::signal::types::{MessageStatus, ReceiptKind, SendToken, SignalEvent};
 
 const CHATS: [Chat; 4] = [With(Alice), With(Carol), Chat::Group, With(Me)];
 
@@ -567,27 +569,29 @@ async fn a_late_success_shows_the_action_again() {
     }
 }
 
+/// Run the real send loop on what the engine was asked.
+fn run(rig: &mut Rig, store_file: PathBuf) {
+    let commands = rig.commands.take().unwrap();
+    let events = rig.events.clone().unwrap();
+    // The loop ends once all it was asked has been taken.
+    rig.backend.engine.as_mut().unwrap().commands = mpsc::unbounded_channel().0;
+    // presage's futures need the engine thread's stack.
+    let engine = EngineThread::spawn("test-send", move || async move {
+        let (tx, mut answers) = mpsc::unbounded_channel();
+        let identities = Rc::new(Identities::open(&store_file));
+        send::run_send_loop(store_file, commands, tx, identities).await;
+        while let Some(answer) = answers.recv().await {
+            events.send(answer).ok().unwrap();
+        }
+    });
+    engine.unwrap().join().unwrap();
+    rig.backend.drain_events(&mut rig.app);
+}
+
 /// The real send loop: people and groups that aren't in the store, and a
 /// store that can't be read. Every request is answered, and undone.
 #[tokio::test]
 async fn what_the_engine_cannot_address_is_undone() {
-    fn run(rig: &mut Rig, store_file: PathBuf) {
-        let commands = rig.commands.take().unwrap();
-        let events = rig.events.clone().unwrap();
-        // The loop ends once all it was asked has been taken.
-        rig.backend.engine.as_mut().unwrap().commands = mpsc::unbounded_channel().0;
-        // presage's futures need the engine thread's stack.
-        let engine = EngineThread::spawn("test-send", move || async move {
-            let (tx, mut answers) = mpsc::unbounded_channel();
-            let identities = Rc::new(Identities::open(&store_file));
-            send::run_send_loop(store_file, commands, tx, identities).await;
-            while let Some(answer) = answers.recv().await {
-                events.send(answer).ok().unwrap();
-            }
-        });
-        engine.unwrap().join().unwrap();
-        rig.backend.drain_events(&mut rig.app);
-    }
     let dir = tempfile::tempdir().unwrap();
     let store_file = linked_store(dir.path()).await;
     let broken = dir.path().join("broken.sqlite");
@@ -715,6 +719,350 @@ async fn what_the_engine_cannot_address_is_undone() {
     drop(manager);
     for file in [&store_file, &broken] {
         crate::instance_lock::release_for_process(&super::store::lock_file_for(file));
+    }
+}
+
+/// The same for a message and an edit, which say why (#1008).
+#[tokio::test]
+async fn a_message_the_engine_cannot_address_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_file = linked_store(dir.path()).await;
+    for (chat, unknown, why) in [
+        (
+            With(Alice),
+            STRANGER,
+            "no Signal identity for this conversation",
+        ),
+        (Chat::Group, "AAAA", "group not found"),
+    ] {
+        for (kind, what) in [(Kind::Text, "Message"), (Kind::Edit, "Edit")] {
+            let mut rig = Rig::seeded(chat);
+            let mut command = kind.send(&mut rig, chat).await;
+            match &mut command {
+                SendCommand::Message { recipient, .. } => *recipient = unknown.to_string(),
+                SendCommand::GroupMessage { group_id, .. } => *group_id = unknown.to_string(),
+                SendCommand::Edit(edit) => edit.recipient = unknown.to_string(),
+                _ => unreachable!(),
+            }
+            let engine = rig.backend.engine.as_ref().unwrap();
+            assert!(engine.commands.send(command).is_ok());
+            run(&mut rig, store_file.clone());
+            assert_eq!(rig.app.status_message, format!("{what} not sent: {why}"));
+            assert!(rig.app.pending.sends.is_empty());
+        }
+    }
+    crate::instance_lock::release_for_process(&super::store::lock_file_for(&store_file));
+}
+
+// --- whom a send reached (#1008) ---
+
+/// What is sent like a message, and tracked by its token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Text,
+    Poll,
+    Edit,
+}
+
+impl Kind {
+    const ALL: [Kind; 3] = [Kind::Text, Kind::Poll, Kind::Edit];
+
+    /// Send it from the composer. Returns what the engine is asked.
+    async fn send(self, rig: &mut Rig, chat: Chat) -> SendCommand {
+        let compose = |app: &mut App, text: &str| {
+            app.active_conversation = Some(chat.id());
+            app.input.buffer = text.to_string();
+            app.input.cursor = text.len();
+            app.handle_input().expect("a request")
+        };
+        let request = match self {
+            Kind::Text => compose(&mut rig.app, "hi"),
+            Kind::Poll => create_poll(&mut rig.app),
+            Kind::Edit => {
+                let first = compose(&mut rig.app, "helo");
+                rig.dispatch(first).await;
+                let (token, ts) = tracked(&rig.command().expect("a message"));
+                rig.engine(SignalEvent::SendTimestamp {
+                    token,
+                    server_ts: ts as i64,
+                });
+                let conv = &rig.app.store.conversations[&chat.id()];
+                rig.app.scroll.focused_index = conv.messages.iter().position(|m| m.body == "helo");
+                rig.app.execute_action_by_hint(ActionMenuHint::Edit);
+                compose(&mut rig.app, "hello")
+            }
+        };
+        rig.dispatch(request).await;
+        rig.command().expect("a command")
+    }
+
+    /// Check that it is on its way out, sent or failed: its status, or for
+    /// an edit which text shows. Live, and after a restart.
+    fn assert_shows(self, rig: &Rig, chat: Chat, status: MessageStatus, case: &str) {
+        for (app, when) in [(&rig.app, "live"), (&open_as(Me, &rig.dir), "restarted")] {
+            let row = app.store.conversations[&chat.id()].messages.last().unwrap();
+            let shown = (row.body.as_str(), row.status);
+            let failed = status == MessageStatus::Failed;
+            match self {
+                Kind::Text => assert_eq!(shown, ("hi", Some(status)), "{case}, {when}"),
+                Kind::Poll => assert_eq!(row.status, Some(status), "{case}, {when}"),
+                Kind::Edit if failed => assert_eq!(row.body, "helo", "{case}, {when}"),
+                Kind::Edit => assert_eq!(shown, ("hello", Some(status)), "{case}, {when}"),
+            }
+        }
+    }
+}
+
+fn tracked(command: &SendCommand) -> (SendToken, u64) {
+    let (token, ts) = match command {
+        SendCommand::Message {
+            token,
+            timestamp_ms,
+            ..
+        }
+        | SendCommand::GroupMessage {
+            token,
+            timestamp_ms,
+            ..
+        } => (token, timestamp_ms),
+        SendCommand::PollCreate(poll) => (&poll.token, &poll.timestamp_ms),
+        SendCommand::Edit(edit) => (&edit.token, &edit.timestamp_ms),
+        _ => panic!("not tracked"),
+    };
+    (token.clone(), *ts)
+}
+
+/// presage answers the send of `command`, maybe long after siggy asked.
+async fn answer(rig: &mut Rig, command: &SendCommand, outcome: Result<(), Missed>, late: bool) {
+    let (token, ts) = tracked(command);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let quick = Duration::from_millis(5);
+    let send = async {
+        if late {
+            tokio::time::sleep(quick * 10).await;
+        }
+        outcome
+    };
+    send::drive_send_within(quick, send, token, ts, tx).await;
+    let mut overdue = false;
+    while let Some(answer) = rx.recv().await {
+        overdue |= matches!(answer.event, SignalEvent::SendOverdue { .. });
+        rig.engine(answer.event);
+    }
+    assert_eq!(overdue, late);
+    assert!(rig.app.pending.sends.is_empty() && rig.app.pending.edits.is_empty());
+}
+
+/// Alice and Carol are the members, each with a result.
+fn members(alice: Got, carol: Got) -> Results<()> {
+    let result = |who, got| {
+        let result = match got {
+            Got::It => Ok(()),
+            Got::Nothing => Err(delivery::offline()),
+            Got::Left => Err(delivery::gone(who)),
+        };
+        (delivery::id(who), result)
+    };
+    vec![result(Alice, alice), result(Carol, carol)]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Got {
+    It,
+    Nothing,
+    /// Has left Signal.
+    Left,
+}
+
+/// Messages, polls and edits: in time and late.
+#[tokio::test]
+async fn a_group_message_that_missed_someone_is_sent_and_says_whom() {
+    let carol = Carol.key();
+    for kind in Kind::ALL {
+        for (alice, carols, status) in [
+            (Got::It, Got::It, String::new()),
+            (Got::It, Got::Left, String::new()),
+            (
+                Got::Nothing,
+                Got::It,
+                "Not delivered to 1 of 2: Signal could not be reached for Alice".to_string(),
+            ),
+            (
+                Got::It,
+                Got::Nothing,
+                format!("Not delivered to 1 of 2: Signal could not be reached for {carol}"),
+            ),
+        ] {
+            for late in [false, true] {
+                let case = format!("{kind:?}, {alice:?}, {carols:?}, late {late}");
+                let mut rig = Rig::seeded(Chat::Group);
+                let command = kind.send(&mut rig, Chat::Group).await;
+                rig.app.status_message.clear();
+                let outcome = delivery::outcome(Ok(members(alice, carols))).await;
+                answer(&mut rig, &command, outcome, late).await;
+
+                kind.assert_shows(&rig, Chat::Group, MessageStatus::Sent, &case);
+                if !(late && status.is_empty()) {
+                    assert_eq!(rig.app.status_message, status, "{case}");
+                }
+
+                // Those who have it say so, about an edit by its own time.
+                let (_, ts) = tracked(&command);
+                rig.engine(SignalEvent::ReceiptReceived {
+                    sender: Alice.key().to_string(),
+                    receipt_type: ReceiptKind::Delivery,
+                    timestamps: vec![ts as i64],
+                });
+                kind.assert_shows(&rig, Chat::Group, MessageStatus::Delivered, &case);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_group_message_nobody_got_has_failed() {
+    let everyone_left = format!("not on Signal any more: Alice and {}", Carol.key());
+    for kind in Kind::ALL {
+        for (sent, why) in [
+            (Ok(members(Got::Left, Got::Left)), everyone_left.as_str()),
+            (
+                Err(delivery::offline().into()),
+                "Signal could not be reached for them",
+            ),
+        ] {
+            let mut rig = Rig::seeded(Chat::Group);
+            let command = kind.send(&mut rig, Chat::Group).await;
+            let outcome = delivery::outcome(sent).await;
+            answer(&mut rig, &command, outcome, false).await;
+            kind.assert_shows(&rig, Chat::Group, MessageStatus::Failed, why);
+            let what = if kind == Kind::Edit {
+                "Edit"
+            } else {
+                "Message"
+            };
+            assert_eq!(rig.app.status_message, format!("{what} not sent: {why}"));
+        }
+    }
+}
+
+/// Nobody is missed in a group without other members, or in Note to Self.
+#[tokio::test]
+async fn a_message_only_we_get_is_sent() {
+    for kind in Kind::ALL {
+        for chat in [Chat::Group, With(Me)] {
+            let mut rig = Rig::seeded(chat);
+            let command = kind.send(&mut rig, chat).await;
+            rig.app.status_message.clear();
+            let outcome = match chat {
+                Chat::Group => delivery::outcome(Ok(Vec::new())).await,
+                With(_) => super::delivery::to_person(Ok(()), Me.key()),
+            };
+            answer(&mut rig, &command, outcome, false).await;
+            kind.assert_shows(&rig, chat, MessageStatus::Sent, "alone");
+            assert_eq!(rig.app.status_message, "");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_direct_message_says_why_it_failed() {
+    for (error, why) in [
+        (
+            delivery::offline(),
+            "Signal could not be reached for Alice".to_string(),
+        ),
+        (
+            delivery::gone(Alice),
+            "not on Signal any more: Alice".to_string(),
+        ),
+        (
+            MessageSenderError::MaximumRetriesLimitExceeded,
+            "libsignal-service sending error: Exceeded maximum number of retries".to_string(),
+        ),
+    ] {
+        let mut rig = Rig::seeded(With(Alice));
+        let command = Kind::Text.send(&mut rig, With(Alice)).await;
+        let outcome = super::delivery::to_person::<()>(Err(error.into()), Alice.key());
+        answer(&mut rig, &command, outcome, false).await;
+        Kind::Text.assert_shows(&rig, With(Alice), MessageStatus::Failed, &why);
+        assert_eq!(rig.app.status_message, format!("Message not sent: {why}"));
+    }
+}
+
+/// This build can neither trust a safety number nor answer a captcha, and it
+/// is not signal-cli that sends.
+#[tokio::test]
+async fn a_missed_member_is_not_blamed_on_signal_cli() {
+    let token = String::new();
+    let options = Vec::new();
+    for (error, why) in [
+        (
+            MessageSenderError::UntrustedIdentity {
+                address: delivery::id(Alice),
+            },
+            "the safety number of Alice changed, check it in /verify",
+        ),
+        (
+            MessageSenderError::ProofRequired { token, options },
+            "Signal asks for a captcha",
+        ),
+        (
+            MessageSenderError::MaximumRetriesLimitExceeded,
+            "siggy could not send it to Alice",
+        ),
+    ] {
+        let mut rig = Rig::seeded(Chat::Group);
+        let command = Kind::Text.send(&mut rig, Chat::Group).await;
+        let results = vec![
+            (delivery::id(Alice), Err(error)),
+            (delivery::id(Carol), Ok(())),
+        ];
+        let outcome = delivery::outcome(Ok(results)).await;
+        answer(&mut rig, &command, outcome, false).await;
+        let status = format!("Not delivered to 1 of 2: {why}");
+        assert_eq!(rig.app.status_message, status);
+    }
+}
+
+/// Pins, votes and poll ends stay as long as one person got them. As with
+/// signal-cli, whose answer is then a success, nothing is said about it.
+#[tokio::test]
+async fn an_action_that_reached_someone_stays() {
+    for act in ACTS {
+        let finish = async |alice: Got, carol: Got, late: bool| {
+            let mut rig = Rig::seeded(Chat::Group);
+            let before = rig.state();
+            let request = act.request(&mut rig.app);
+            let action = rig.action(request).await;
+            let outcome = delivery::outcome(Ok(members(alice, carol))).await;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let quick = Duration::from_millis(5);
+            let send = async {
+                if late {
+                    tokio::time::sleep(quick * 10).await;
+                }
+                to_anyone(outcome)
+            };
+            send::drive_action(send, action, &tx, quick).await;
+            drop(tx);
+            while let Some(answer) = rx.recv().await {
+                rig.engine(answer.event);
+            }
+            assert!(rig.app.pending.undos.is_empty());
+            (rig.state() == before, rig.state(), rig.app.status_message)
+        };
+        let (_, sent, said) = finish(Got::It, Got::It, false).await;
+        for partly in [(Got::Nothing, Got::It), (Got::It, Got::Left)] {
+            let (undone, state, status) = finish(partly.0, partly.1, false).await;
+            assert!(!undone, "{act:?}, {partly:?}");
+            assert_eq!((&state, &status), (&sent, &said), "{act:?}, {partly:?}");
+            let (_, state, _) = finish(partly.0, partly.1, true).await;
+            assert_eq!(state, sent, "{act:?}, {partly:?}, late");
+        }
+        let (undone, _, status) = finish(Got::Left, Got::Left, false).await;
+        assert!(undone, "{act:?}: nobody got it");
+        let why = "nobody else in the group could be reached";
+        assert_eq!(status, format!("{}: {why}", act.failed()));
     }
 }
 
