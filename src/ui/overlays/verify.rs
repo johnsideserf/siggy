@@ -27,7 +27,8 @@ pub(in crate::ui) fn draw_verify(frame: &mut Frame, app: &App, area: Rect) {
         .map(|c| c.is_group)
         .unwrap_or(false);
 
-    let pref_height: u16 = if is_group { 18 } else { 14 };
+    let held = app.verify.identities.iter().any(|id| id.held);
+    let pref_height: u16 = if is_group { 18 } else { 14 } + u16::from(held);
     let pref_width: u16 = 50;
     let (popup_area, block) = centered_popup(
         frame,
@@ -53,9 +54,11 @@ pub(in crate::ui) fn draw_verify(frame: &mut Frame, app: &App, area: Rect) {
             "  Esc: close",
             Style::default().fg(theme.fg_muted),
         )));
+    } else if app.verify.sending_anyway {
+        push_question(&mut lines, app);
     } else if is_group {
         // Group view: scrollable member list with trust badges
-        let member_rows = inner.height.saturating_sub(7) as usize; // reserve for safety number + footer
+        let member_rows = inner.height.saturating_sub(7 + u16::from(held)) as usize; // reserve for safety number + footer
         let scroll_offset = if app.verify.index >= member_rows {
             app.verify.index - member_rows + 1
         } else {
@@ -125,6 +128,7 @@ pub(in crate::ui) fn draw_verify(frame: &mut Frame, app: &App, area: Rect) {
 
         lines.push(Line::from(""));
         push_scope(&mut lines, app);
+        push_held(&mut lines, app);
         if app.verify.confirming {
             lines.push(Line::from(Span::styled(
                 "  Compare the numbers, then press v to confirm",
@@ -191,6 +195,7 @@ pub(in crate::ui) fn draw_verify(frame: &mut Frame, app: &App, area: Rect) {
         }
 
         push_scope(&mut lines, app);
+        push_held(&mut lines, app);
         if app.verify.confirming {
             lines.push(Line::from(Span::styled(
                 "  Compare the numbers, then press v to confirm",
@@ -206,6 +211,41 @@ pub(in crate::ui) fn draw_verify(frame: &mut Frame, app: &App, area: Rect) {
 
     let popup = Paragraph::new(lines).block(block);
     frame.render_widget(popup, popup_area);
+}
+
+/// That messages wait for somebody here, and the way on (#1012).
+fn push_held(lines: &mut Vec<Line>, app: &App) {
+    if app.verify.identities.iter().any(|id| id.held) {
+        lines.push(Line::from(Span::styled(
+            "  Messages are held. s: send without comparing",
+            Style::default().fg(app.theme.warning),
+        )));
+    }
+}
+
+/// Whether to send without comparing, and to whom.
+fn push_question(lines: &mut Vec<Line>, app: &App) {
+    let theme = &app.theme;
+    lines.push(Line::from(Span::styled(
+        "  Send without comparing the new number to:",
+        Style::default().fg(theme.warning),
+    )));
+    for identity in crate::handlers::keys::held_in_overlay(app) {
+        let id = identity.person().unwrap_or("unknown");
+        let name = app.store.person_name(id).unwrap_or(id);
+        lines.push(Line::from(Span::styled(
+            format!("    {name}"),
+            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        "  Someone else could be reading. Not verified.",
+        Style::default().fg(theme.fg_muted),
+    )));
+    lines.push(Line::from(Span::styled(
+        "  Y (capital): send anyway  other keys: back",
+        Style::default().fg(theme.warning),
+    )));
 }
 
 /// What `v` is worth, if not the same on all our devices (#999).

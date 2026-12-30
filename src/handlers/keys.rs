@@ -2425,8 +2425,31 @@ pub fn handle_delete_conversation_confirm_key(app: &mut App, code: KeyCode) -> O
     }
 }
 
+/// Those in the `/verify` overlay whose messages are held (#1012).
+pub(crate) fn held_in_overlay(app: &App) -> Vec<&crate::signal::types::IdentityInfo> {
+    let held = app.verify.identities.iter().filter(|id| id.held);
+    held.take(MAX_ASKED).collect()
+}
+
+/// Most people that one question is about: all of them have to be named.
+const MAX_ASKED: usize = 8;
+
 /// Handle a key press while the safety-number verify overlay is open.
 pub fn handle_verify_key(app: &mut App, code: KeyCode) -> Option<SendRequest> {
+    // Send without comparing (#1012): `s` asks, naming those it is for, and
+    // only a capital `Y` right after it says yes.
+    let asked = std::mem::take(&mut app.verify.sending_anyway);
+    if asked && code == KeyCode::Char('Y') {
+        let held = held_in_overlay(app).into_iter();
+        let people = held.filter_map(|id| Some((id.person()?.to_string(), id.fingerprint.clone())));
+        let people = people.collect();
+        return Some(SendRequest::SendAnyway { people });
+    }
+    if !asked && code == KeyCode::Char('s') && !held_in_overlay(app).is_empty() {
+        app.verify.confirming = false;
+        app.verify.sending_anyway = true;
+        return None;
+    }
     let action = classify_list_key(code, false);
     // Any navigation cancels a pending confirmation, matching the original
     // per-key reset.

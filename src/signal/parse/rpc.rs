@@ -295,6 +295,7 @@ pub fn parse_rpc_result(
                         .and_then(|v| v.as_i64())
                         .unwrap_or(0);
                     IdentityInfo {
+                        held: false,
                         number,
                         uuid,
                         fingerprint,

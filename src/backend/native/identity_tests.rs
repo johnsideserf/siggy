@@ -61,8 +61,8 @@ pub(super) async fn set_key(store: &SqliteStore, who: Who, key: &IdentityKey) {
     protocol.save_identity(&address, key).await.unwrap();
 }
 
-/// A connection with one of their devices that was made with `key`.
-async fn set_session(store: &SqliteStore, who: Who, device: u32, theirs: &IdentityKey) {
+/// A connection that was made with `theirs`.
+pub(super) fn session_with(theirs: &IdentityKey) -> SessionRecord {
     fn field(number: u8, bytes: &[u8]) -> Vec<u8> {
         let mut out = vec![number << 3 | 2, bytes.len() as u8];
         out.extend(bytes);
@@ -74,14 +74,19 @@ async fn set_session(store: &SqliteStore, who: Who, device: u32, theirs: &Identi
         field(3, &theirs.serialize()),
     ]
     .concat();
-    let record = SessionRecord::deserialize(&field(1, &session)).unwrap();
+    SessionRecord::deserialize(&field(1, &session)).unwrap()
+}
+
+/// A connection with one of their devices that was made with `key`.
+pub(super) async fn set_session(store: &SqliteStore, who: Who, device: u32, theirs: &IdentityKey) {
+    let record = session_with(theirs);
     let address = id(who).to_protocol_address(device.try_into().unwrap());
     let mut protocol = store.aci_protocol_store();
     protocol.store_session(&address, &record).await.unwrap();
 }
 
 /// What the phone's contact list says about a key of theirs.
-async fn phone_says(store: &mut SqliteStore, who: Who, key: &IdentityKey, state: State) {
+pub(super) async fn phone_says(store: &mut SqliteStore, who: Who, key: &IdentityKey, state: State) {
     let mut contact = fx::contact(who.aci(), who.number(), "Contact", None);
     contact.verified = Verified {
         destination_aci: Some(who.aci().to_string()),
@@ -327,7 +332,8 @@ async fn the_phones_state_counts_for_the_key_it_names() {
         (&current, State::Unverified, Untrusted),
         (&old, State::Default, TrustedUnverified),
         (&old, State::Verified, Untrusted),
-        (&old, State::Unverified, TrustedUnverified),
+        // Verified once, and now another key (#1012).
+        (&old, State::Unverified, Untrusted),
     ] {
         let mut rig = Rig::new().await;
         phone_says(&mut rig.store, Alice, named, state).await;
@@ -376,23 +382,15 @@ async fn the_phone_can_take_back_its_own_verification() {
 
 // --- the key that messages really use ---
 
-/// The storage service overwrites presage's key with the phone's, while the
-/// connection goes on with the one it was made with. Messages then go to a
-/// key that nobody verified.
+/// Their devices can have connections that were made with another key.
+/// Messages don't go over these (#1012, `hold_tests`), so the number that was
+/// compared is the one that counts.
 #[tokio::test]
-async fn a_connection_with_another_key_is_not_verified() {
+async fn a_connection_with_another_key_does_not_stop_the_user_from_verifying() {
     for device in [1, 2] {
-        let mut rig = Rig::new().await;
-        let current = key(VECTOR_B);
-        set_session(&rig.store, Alice, 1, &current).await;
-        rig.verify(Alice).await;
-
+        let rig = Rig::new().await;
         set_session(&rig.store, Alice, device, &new_key(9)).await;
-        assert_eq!(rig.level(Alice).await, TrustedUnverified, "{device}");
-        rig.trust(Alice, OUR_NUMBER).await.unwrap_err();
-
-        phone_says(&mut rig.store, Alice, &current, State::Verified).await;
-        assert_eq!(rig.level(Alice).await, TrustedUnverified, "{device}");
+        rig.verify(Alice).await;
     }
 }
 

@@ -43,13 +43,13 @@ use presage::libsignal_service::content::ContentBody;
 use presage::libsignal_service::prelude::{ProfileKey, ServiceError, Uuid};
 use presage::libsignal_service::profile_name::ProfileName;
 use presage::libsignal_service::protocol::{Aci, ServiceId};
-use presage::manager::{Manager, Registered};
 use presage::model::contacts::Contact as StoreContact;
 use presage::model::messages::Received;
 use presage::store::ContentsStore;
 use presage_store_sqlite::{SqliteStore, SqliteStoreError};
 use tokio::sync::mpsc;
 
+use super::guarded_store::Engine;
 use crate::debug_log;
 
 /// A raw 32-byte profile key.
@@ -351,7 +351,7 @@ pub(super) fn classify_fetch_error(e: &presage::Error<SqliteStoreError>) -> Fetc
 
 /// The production fetcher: presage's cached profile lookup, which fetches
 /// and stores the profile on a cache miss.
-pub(super) struct ManagerFetcher(pub Manager<SqliteStore, Registered>);
+pub(super) struct ManagerFetcher(pub Engine);
 
 impl ProfileFetcher for ManagerFetcher {
     async fn fetch(&mut self, aci: &str, key: KeyBytes) -> Result<Option<String>, FetchError> {

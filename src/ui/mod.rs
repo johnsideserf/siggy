@@ -1132,6 +1132,7 @@ mod snapshot_tests {
                 safety_number: "12345".repeat(12),
                 trust_level: TrustLevel::TrustedUnverified,
                 added_timestamp: 0,
+                held: false,
             }];
             for confirming in [false, true] {
                 app.verify.confirming = confirming;
@@ -1146,6 +1147,51 @@ mod snapshot_tests {
                     "Esc: close"
                 };
                 assert!(shown.contains(footer), "{shown}");
+            }
+        }
+    }
+
+    /// #1012: `/verify` says that messages are held, and the question names
+    /// everybody it is for, also on a small screen.
+    #[test]
+    fn the_verify_overlay_asks_before_sending_anyway() {
+        use crate::signal::types::{IdentityInfo, TrustLevel};
+        use crossterm::event::KeyCode;
+        for (group, people) in [(false, 1), (true, 1), (true, 8), (true, 9)] {
+            let mut app = demo_app();
+            let mut chats = app.store.conversations.iter();
+            let chat = chats.find(|(_, conv)| conv.is_group == group);
+            app.active_conversation = Some(chat.expect("a demo chat").0.clone());
+            app.open_overlay(OverlayKind::Verify);
+            let person = |n: usize| IdentityInfo {
+                number: Some(format!("person-{n}")),
+                uuid: None,
+                fingerprint: format!("05 0{n}"),
+                safety_number: "12345".repeat(12),
+                trust_level: TrustLevel::Untrusted,
+                added_timestamp: 0,
+                held: false,
+            };
+            app.verify.this_device_only = true;
+            app.verify.identities = (0..people).map(person).collect();
+            assert!(!render_to_string(&mut app, 80, 24).contains("held"));
+            for identity in &mut app.verify.identities {
+                identity.held = true;
+            }
+            let shown = render_to_string(&mut app, 80, 24);
+            assert!(shown.contains("Messages are held. s: send"), "{shown}");
+            assert!(shown.contains("Esc: close"), "{shown}");
+
+            app.handle_overlay_key(KeyCode::Char('s'));
+            let shown = render_to_string(&mut app, 80, 24);
+            assert!(shown.contains("Y (capital): send anyway"), "{shown}");
+            let (_, request) = app.handle_overlay_key(KeyCode::Char('Y'));
+            let Some(crate::app::SendRequest::SendAnyway { people: asked }) = request else {
+                panic!("not asked");
+            };
+            assert_eq!(asked.len(), people.min(8), "the rest is asked about next");
+            for (id, _) in asked {
+                assert!(shown.contains(&id), "{id}: {shown}");
             }
         }
     }

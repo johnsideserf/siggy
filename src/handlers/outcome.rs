@@ -29,6 +29,7 @@ fn names(app: &App, undelivered: &[Undelivered], problem: SendProblem) -> String
 fn reason(app: &App, undelivered: &[Undelivered]) -> Option<String> {
     let problems = [
         SendProblem::Identity,
+        SendProblem::Unknown,
         SendProblem::Captcha,
         SendProblem::RateLimit,
         SendProblem::Network,
@@ -43,7 +44,23 @@ fn reason(app: &App, undelivered: &[Undelivered]) -> Option<String> {
     Some(match problem {
         SendProblem::Captcha if native => "Signal asks for a captcha".to_string(),
         SendProblem::Other if native => format!("siggy could not send it to {who}"),
+        // It holds messages to them (#1012).
+        SendProblem::Identity if native => {
+            let people = undelivered.iter().filter(|m| m.problem == problem);
+            let (numbers, them) = match people.count() {
+                1 => ("number", "it"),
+                _ => ("numbers", "them"),
+            };
+            format!(
+                "the safety {numbers} of {who} changed. \
+                 Compare {them} in /verify, or choose there to send anyway"
+            )
+        }
         SendProblem::Identity => format!("the safety number of {who} changed, check it in /verify"),
+        SendProblem::Unknown => format!(
+            "siggy can't read whether you verified {who}. \
+             Compare the number in /verify, or choose there to send anyway"
+        ),
         SendProblem::Captcha => "Signal asks for a captcha, see the signal-cli docs".to_string(),
         SendProblem::RateLimit => "Signal limits how much you can send, try later".to_string(),
         SendProblem::Network => format!("Signal could not be reached for {who}"),
@@ -99,10 +116,49 @@ pub(super) fn overdue(app: &mut App, token: &SendToken) {
 /// The edit sent at `local_ts` reached nobody.
 pub(crate) fn edit_failed(app: &mut App, conv_id: &str, local_ts: i64, why: &SendFailure) {
     let edit = app.pending.edits.remove(&(conv_id.to_string(), local_ts));
+    let typed = edit.as_ref().map(|edit| edit.typed.clone());
     if let Some(edit) = edit {
         undo_edit(app, conv_id, local_ts, edit);
     }
     say(app, "Edit", why);
+    let is_held = why.undelivered.iter().any(|missed| {
+        cfg!(feature = "native-backend")
+            && matches!(missed.problem, SendProblem::Identity | SendProblem::Unknown)
+    });
+    if is_held && typed.is_some_and(|typed| typed != app.input.buffer) {
+        app.status_message
+            .push_str(". Up brings back what you typed");
+    }
+}
+
+/// What `--send` says about a message that is held (#1012). signal-cli has
+/// words of its own for its refusals.
+pub(crate) fn held_text(why: &SendFailure) -> Option<String> {
+    let held = |problem| {
+        why.undelivered
+            .iter()
+            .any(|missed| missed.problem == problem)
+    };
+    if !cfg!(feature = "native-backend") {
+        return None;
+    }
+    let what = if held(SendProblem::Identity) {
+        "the safety number has changed for"
+    } else if held(SendProblem::Unknown) {
+        "siggy can't read whether you verified"
+    } else {
+        return None;
+    };
+    let people = why
+        .undelivered
+        .iter()
+        .filter_map(|missed| missed.person.as_deref());
+    let people: Vec<&str> = people.collect();
+    Some(format!(
+        "not sent: {what} {}. Start siggy, open the chat and compare the number in /verify, \
+         or choose there to send anyway",
+        people.join(", ")
+    ))
 }
 
 /// Our own text row at `timestamp_ms`.

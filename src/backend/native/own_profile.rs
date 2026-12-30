@@ -15,11 +15,11 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use presage::libsignal_service::Profile;
 use presage::libsignal_service::prelude::{ProfileKey, Uuid};
-use presage::manager::{Manager, Registered};
 use presage::store::ContentsStore;
 use presage_store_sqlite::SqliteStore;
 use tokio::sync::mpsc;
 
+use super::guarded_store::Engine;
 use super::send::{answered_within, emit, finish_action, without_ids};
 use super::supervisor::EngineEvent;
 use crate::debug_log;
@@ -30,9 +30,7 @@ use crate::signal::types::{ProfileFields, SendToken, SignalEvent};
 const STORE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Ask Signal for our profile. Tests must never get as far as the network.
-pub(super) async fn retrieve(
-    mut manager: Manager<SqliteStore, Registered>,
-) -> Result<Profile, String> {
+pub(super) async fn retrieve(mut manager: Engine) -> Result<Profile, String> {
     if cfg!(test) {
         panic!("a test tried to fetch a profile from Signal");
     }

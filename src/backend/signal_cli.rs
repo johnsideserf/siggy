@@ -745,6 +745,8 @@ impl Backend for SignalCliBackend<'_> {
                     }
                 }
             }
+            // It never holds anybody (`IdentityInfo::held`).
+            SendRequest::SendAnyway { .. } => {}
             // Without an answer the editor shows the fields as unchanged.
             SendRequest::LoadProfile => {
                 app.profile.load = self.client.load_own_profile().await.ok();

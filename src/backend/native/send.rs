@@ -28,8 +28,9 @@
 //! each is answered with one `RequestFinished`, which undoes it if it failed.
 
 use std::collections::HashMap;
+use std::future::ready;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::FutureExt as _;
@@ -39,8 +40,6 @@ use presage::libsignal_service::proto;
 use presage::libsignal_service::protocol::{Aci, ServiceId};
 use presage::libsignal_service::sender::AttachmentSpec;
 use presage::libsignal_service::zkgroup::GroupMasterKeyBytes;
-use presage::manager::{Manager, Registered};
-use presage::model::identity::OnNewIdentity;
 use presage::store::{ContentsStore, Thread};
 use presage_store_sqlite::SqliteStore;
 use tokio::sync::mpsc;
@@ -49,7 +48,10 @@ use crate::debug_log;
 use crate::signal::types::{SendFailure, SendToken, SignalEvent, UserStatus};
 
 use super::delivery::{self, Missed, to_anyone};
-use super::identities::Identities;
+#[cfg(not(test))]
+use super::delivery::{Results, SendError};
+use super::guarded_store::{self, Engine, Sending, Use};
+use super::identities::{Held, Identities};
 use super::outgoing::{self, Action, Poll, RichBody, WireRich};
 use super::own_profile;
 use super::supervisor::EngineEvent;
@@ -62,6 +64,48 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) fn not_listed(why: &str) -> String {
     format!("Identities not loaded: {why}")
 }
+
+/// Where messages leave siggy. Test builds have their own ([`fake_wire`]), so
+/// that no test can reach Signal, whatever it breaks.
+#[cfg(not(test))]
+mod wire {
+    use super::*;
+
+    pub(super) async fn person(
+        manager: &mut Engine,
+        to: ServiceId,
+        message: ContentBody,
+        timestamp_ms: u64,
+    ) -> Result<(), SendError> {
+        let sent = manager.send_message(to, message, timestamp_ms).await;
+        sent.map(drop)
+    }
+
+    pub(super) async fn group(
+        manager: &mut Engine,
+        to: &GroupMasterKeyBytes,
+        message: ContentBody,
+        timestamp_ms: u64,
+    ) -> Result<Results<()>, SendError> {
+        let sent = manager.send_message_to_group_with_results(to, message, timestamp_ms);
+        let (_, results) = sent.await?;
+        let results = results.into_iter();
+        Ok(results.map(|(id, sent)| (id, sent.map(drop))).collect())
+    }
+
+    pub(super) async fn upload(
+        manager: &Engine,
+        file: (AttachmentSpec, Vec<u8>),
+    ) -> Result<proto::AttachmentPointer, String> {
+        let uploads = manager.upload_attachments(vec![file]).await;
+        let first = uploads.map_err(|e| e.to_string())?.into_iter().next();
+        first
+            .ok_or_else(|| "upload returned no pointer".to_string())?
+            .map_err(|e| e.to_string())
+    }
+}
+#[cfg(test)]
+use super::fake_wire as wire;
 
 /// The adapter → engine send vocabulary (U12: 1:1 messages and username
 /// resolution; U13 adds group sends; U14 attachments; U15 rich bodies).
@@ -149,6 +193,13 @@ pub enum SendCommand {
         token: SendToken,
         recipient: String,
         safety_number: String,
+    },
+    /// Send to `people` without comparing (#1012): each by conversation key,
+    /// with the key that was shown. Sends nothing. Answered by one
+    /// `RequestFinished`.
+    SendAnyway {
+        token: SendToken,
+        people: Vec<(String, String)>,
     },
     /// Our own profile (#999). Answered by one `OwnProfile`, or by a
     /// `RequestFinished` with the error.
@@ -279,6 +330,8 @@ pub struct OutgoingReaction {
     pub target_author: String,
     pub target_timestamp: u64,
     pub remove: bool,
+    /// Our reaction from before, for when this one is held.
+    pub previous: Option<String>,
     /// Wire timestamp, already uniqueness-adjusted by the adapter (KTD-4).
     pub timestamp_ms: u64,
 }
@@ -335,13 +388,14 @@ pub(super) async fn run_send_loop(
     store_file: PathBuf,
     mut commands: mpsc::UnboundedReceiver<SendCommand>,
     event_tx: mpsc::UnboundedSender<EngineEvent>,
-    identities: Rc<Identities>,
+    identities: Arc<Identities>,
 ) {
-    let mut manager: Option<Manager<SqliteStore, Registered>> = None;
+    let mut manager: Option<Engine> = None;
     // Started with the first typing command (it needs the Manager).
     let mut typing_queue: Option<mpsc::UnboundedSender<OutgoingTyping>> = None;
     while let Some(command) = commands.recv().await {
-        let Some(manager) = ensure_manager(&mut manager, &store_file, &command, &event_tx).await
+        let Some(manager) =
+            ensure_manager(&mut manager, &store_file, &identities, &command, &event_tx).await
         else {
             continue;
         };
@@ -499,13 +553,27 @@ pub(super) async fn run_send_loop(
                     finish_action(&event_tx, &token, answer.err());
                 });
             }
+            SendCommand::SendAnyway { token, people } => {
+                let (manager, identities) = (manager.clone(), identities.clone());
+                let event_tx = event_tx.clone();
+                tokio::task::spawn_local(async move {
+                    let (store, own_aci) = (manager.store(), own_aci(&manager));
+                    let accept = identities.send_anyway(store, own_aci, &people);
+                    let answer = answered_within(accept, SEND_TIMEOUT).await;
+                    debug_log::logf(format_args!("native send anyway: ok={}", answer.is_ok()));
+                    // Also if it failed: maybe the number has changed.
+                    let list = identities.send_list(store, own_aci, &event_tx);
+                    let _ = tokio::time::timeout(SEND_TIMEOUT, list).await;
+                    finish_action(&event_tx, &token, answer.err());
+                });
+            }
             SendCommand::LoadProfile { token } => {
                 let manager = manager.clone();
                 let event_tx = event_tx.clone();
                 tokio::task::spawn_local(async move {
                     let data = manager.registration_data();
                     let whose = (data.service_ids.aci, data.profile_key());
-                    let store = manager.store().clone();
+                    let store = SqliteStore::clone(manager.store());
                     let fetch = move || own_profile::retrieve(manager);
                     own_profile::answer(store, whose, fetch, token, &event_tx, SEND_TIMEOUT).await;
                 });
@@ -532,7 +600,7 @@ pub(super) async fn run_typing_queue<F, Fut>(
 
 /// One typing indicator. Silent by agreement: typing failures are
 /// frequent offline and not actionable, so they only reach the debug log.
-async fn send_typing(mut manager: Manager<SqliteStore, Registered>, typing: OutgoingTyping) {
+async fn send_typing(mut manager: Engine, typing: OutgoingTyping) {
     let ts = typing.timestamp_ms;
     if typing.is_group {
         let Some((master_key, _)) = resolve_group(&manager, &typing.conv_id).await else {
@@ -543,9 +611,14 @@ async fn send_typing(mut manager: Manager<SqliteStore, Registered>, typing: Outg
             debug_log::logf(format_args!("native typing: malformed group id"));
             return;
         };
+        // Nobody waits for it, so it isn't worth a word.
+        let to = Destination::Group(master_key);
+        if check_held(&manager, &to).await.is_err() {
+            return;
+        }
         let message = outgoing::typing_message(typing.stop, ts, Some(identifier));
         drive_silent(
-            manager.send_message_to_group(&master_key, message, ts),
+            wire::group(&mut manager, &master_key, message.into(), ts),
             "typing",
             SEND_TIMEOUT,
         )
@@ -562,9 +635,18 @@ async fn send_typing(mut manager: Manager<SqliteStore, Registered>, typing: Outg
             debug_log::logf(format_args!("native typing: skipped for own account"));
             return;
         }
+        let to = Destination::Person(Aci::from(recipient).into());
+        if check_held(&manager, &to).await.is_err() {
+            return;
+        }
         let message = outgoing::typing_message(typing.stop, ts, None);
         drive_silent(
-            manager.send_message(Aci::from(recipient), message, ts),
+            wire::person(
+                &mut manager,
+                Aci::from(recipient).into(),
+                message.into(),
+                ts,
+            ),
             "typing",
             SEND_TIMEOUT,
         )
@@ -584,7 +666,7 @@ pub(super) fn typing_to_self(recipient: Uuid, own_aci: Uuid) -> bool {
 /// messages). Failures only reach the debug log, like the signal-cli
 /// adapter's handling of `sendReceipt`.
 async fn send_read_receipt(
-    mut manager: Manager<SqliteStore, Registered>,
+    mut manager: Engine,
     sender: String,
     timestamps: Vec<u64>,
     timestamp_ms: u64,
@@ -596,9 +678,13 @@ async fn send_read_receipt(
         ));
         return;
     };
+    let to = Destination::Person(recipient);
+    if check_held(&manager, &to).await.is_err() {
+        return;
+    }
     let message = outgoing::read_receipt(timestamps);
     drive_silent(
-        manager.send_message(recipient, message, timestamp_ms),
+        wire::person(&mut manager, recipient, message.into(), timestamp_ms),
         "read receipt",
         SEND_TIMEOUT,
     )
@@ -612,11 +698,7 @@ async fn send_read_receipt(
 /// (debug log). Silent like receipts: a lost read sync only leaves the
 /// phone's unread badge up. libsignal-service delivers a sync to our own
 /// ACI twice (Phase A §0); marking read is idempotent, so that is harmless.
-async fn send_read_sync(
-    mut manager: Manager<SqliteStore, Registered>,
-    messages: Vec<(String, u64)>,
-    timestamp_ms: u64,
-) {
+async fn send_read_sync(mut manager: Engine, messages: Vec<(String, u64)>, timestamp_ms: u64) {
     let mut acis: HashMap<String, Option<Uuid>> = HashMap::new();
     let mut reads = Vec::with_capacity(messages.len());
     for (author, ts) in messages {
@@ -640,8 +722,9 @@ async fn send_read_sync(
     let own_aci = manager.registration_data().service_ids.aci;
     let sync = outgoing::read_sync(&reads, outgoing::sync_padding());
     drive_silent(
-        manager.send_message(
-            Aci::from(own_aci),
+        wire::person(
+            &mut manager,
+            Aci::from(own_aci).into(),
             ContentBody::SynchronizeMessage(sync),
             timestamp_ms,
         ),
@@ -678,13 +761,14 @@ where
 /// honestly (a Message gets its SendFailed, a lookup gets an unregistered
 /// answer) instead of wedging.
 async fn ensure_manager<'a>(
-    slot: &'a mut Option<Manager<SqliteStore, Registered>>,
+    slot: &'a mut Option<Engine>,
     store_file: &Path,
+    identities: &Arc<Identities>,
     command: &SendCommand,
     event_tx: &mpsc::UnboundedSender<EngineEvent>,
-) -> Option<&'a mut Manager<SqliteStore, Registered>> {
+) -> Option<&'a mut Engine> {
     if slot.is_none() {
-        match load_manager(store_file).await {
+        match load_manager(store_file, identities.clone()).await {
             Ok(manager) => *slot = Some(manager),
             Err(e) => {
                 debug_log::logf(format_args!("native send: manager load failed: {e}"));
@@ -734,7 +818,8 @@ async fn ensure_manager<'a>(
                         let text = not_listed(&e.to_string());
                         emit(event_tx, SignalEvent::Error(text));
                     }
-                    SendCommand::TrustIdentity { token, .. } => {
+                    SendCommand::TrustIdentity { token, .. }
+                    | SendCommand::SendAnyway { token, .. } => {
                         finish_action(event_tx, token, Some(e.to_string()));
                     }
                     SendCommand::LoadProfile { token } => {
@@ -749,17 +834,15 @@ async fn ensure_manager<'a>(
     slot.as_mut()
 }
 
+/// A manager that only sends what [`Identities`] lets it.
 pub(super) async fn load_manager(
     store_file: &Path,
-) -> anyhow::Result<Manager<SqliteStore, Registered>> {
+    identities: Arc<Identities>,
+) -> anyhow::Result<Engine> {
     // Already held via supervisor::spawn; kept so no store open bypasses
     // the single-instance guard (#685).
     super::store::lock_store(store_file)?;
-    let path = store_file
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("native store path is not valid UTF-8"))?;
-    let store = SqliteStore::open(path, OnNewIdentity::Trust).await?;
-    Ok(Manager::load_registered(store).await?)
+    guarded_store::open_engine(store_file, identities, Use::Sending).await
 }
 
 /// Upload spec for an outgoing file. The basename passes the shared
@@ -790,25 +873,16 @@ pub(super) fn attachment_spec(path: &Path, len: usize) -> AttachmentSpec {
 /// Read + upload one attachment with the KTD-4 timeout; errors surface
 /// as strings so the caller fails the send honestly.
 async fn prepare_attachment(
-    manager: &Manager<SqliteStore, Registered>,
+    manager: &Engine,
     path: &Path,
 ) -> Result<proto::AttachmentPointer, String> {
     let bytes = tokio::fs::read(path)
         .await
         .map_err(|e| format!("read {}: {e}", path.display()))?;
     let spec = attachment_spec(path, bytes.len());
-    let uploads = tokio::time::timeout(
-        SEND_TIMEOUT,
-        manager.upload_attachments(vec![(spec, bytes)]),
-    )
-    .await
-    .map_err(|_| "attachment upload timed out".to_string())?
-    .map_err(|e| e.to_string())?;
-    uploads
-        .into_iter()
-        .next()
-        .ok_or_else(|| "upload returned no pointer".to_string())?
-        .map_err(|e| e.to_string())
+    let upload = wire::upload(manager, (spec, bytes));
+    let uploaded = tokio::time::timeout(SEND_TIMEOUT, upload).await;
+    uploaded.unwrap_or_else(|_| Err("attachment upload timed out".to_string()))
 }
 
 /// The message half of a send command, carried into its task.
@@ -824,7 +898,7 @@ struct Outgoing {
 /// the wire fields. Never fails the send: an unresolvable key drops only
 /// its own range or the quote, and a failed thumbnail upload drops only the
 /// image (the preview keeps its text).
-async fn wire_rich(manager: &Manager<SqliteStore, Registered>, rich: &RichBody) -> WireRich {
+async fn wire_rich(manager: &Engine, rich: &RichBody) -> WireRich {
     let mut acis = HashMap::new();
     for key in rich.identity_keys() {
         if let Some(aci) = resolve_aci(manager, key).await {
@@ -848,7 +922,7 @@ async fn wire_rich(manager: &Manager<SqliteStore, Registered>, rich: &RichBody) 
 
 /// Upload the optional attachment; `Err` fails the send honestly.
 async fn attachment_pointers(
-    manager: &Manager<SqliteStore, Registered>,
+    manager: &Engine,
     attachment: Option<&Path>,
 ) -> Result<Vec<proto::AttachmentPointer>, String> {
     match attachment {
@@ -859,12 +933,13 @@ async fn attachment_pointers(
 
 /// One send, one task: resolve → send with the KTD-4 timeout contract.
 async fn send_one(
-    mut manager: Manager<SqliteStore, Registered>,
+    mut manager: Engine,
     token: SendToken,
     recipient_key: String,
     outgoing: Outgoing,
     event_tx: mpsc::UnboundedSender<EngineEvent>,
 ) {
+    let ts = outgoing.timestamp_ms;
     let Some(recipient) = resolve_recipient(&manager, &recipient_key).await else {
         debug_log::logf(format_args!(
             "native send: no wire identity for {}",
@@ -873,6 +948,11 @@ async fn send_one(
         fail_send(&event_tx, token, NO_PERSON);
         return;
     };
+    let to = Destination::Person(recipient);
+    if let Err(held) = check_held(&manager, &to).await {
+        drive_send(ready(Err::<(), _>(held)), token, ts, event_tx).await;
+        return;
+    }
     let attachments = match attachment_pointers(&manager, outgoing.attachment.as_deref()).await {
         Ok(pointers) => pointers,
         Err(e) => {
@@ -885,7 +965,6 @@ async fn send_one(
     let timestamp_ms = outgoing.timestamp_ms;
     let message = outgoing::data_message(outgoing.body, timestamp_ms, attachments, rich);
 
-    let to = Destination::Person(recipient);
     let send = send_to(&mut manager, to, &recipient_key, message, timestamp_ms);
     drive_send(send, token, timestamp_ms, event_tx).await;
 }
@@ -982,10 +1061,7 @@ pub(super) fn find_group(
     })
 }
 
-async fn resolve_group(
-    manager: &Manager<SqliteStore, Registered>,
-    group_id: &str,
-) -> Option<(GroupMasterKeyBytes, u32)> {
+async fn resolve_group(manager: &Engine, group_id: &str) -> Option<(GroupMasterKeyBytes, u32)> {
     let groups = match manager.store().groups().await {
         Ok(groups) => groups,
         Err(e) => {
@@ -1023,7 +1099,7 @@ fn group_data_message(
 /// One group send, one task: resolve the master key and revision, then
 /// the same KTD-4 contract as 1:1.
 async fn send_group_one(
-    mut manager: Manager<SqliteStore, Registered>,
+    mut manager: Engine,
     token: SendToken,
     group_id: String,
     outgoing: Outgoing,
@@ -1037,6 +1113,12 @@ async fn send_group_one(
         fail_send(&event_tx, token, NO_GROUP);
         return;
     };
+    let to = Destination::Group(master_key);
+    if let Err(held) = check_held(&manager, &to).await {
+        let ts = outgoing.timestamp_ms;
+        drive_send(ready(Err::<(), _>(held)), token, ts, event_tx).await;
+        return;
+    }
     let attachments = match attachment_pointers(&manager, outgoing.attachment.as_deref()).await {
         Ok(pointers) => pointers,
         Err(e) => {
@@ -1055,7 +1137,6 @@ async fn send_group_one(
         attachments,
         rich,
     );
-    let to = Destination::Group(master_key);
     let send = send_to(&mut manager, to, &group_id, message, timestamp_ms);
     drive_send(send, token, timestamp_ms, event_tx).await;
 }
@@ -1065,7 +1146,7 @@ async fn send_group_one(
 /// DB before dispatch, nothing is rolled back, and a failure surfaces only
 /// as an `Error` event (status bar), like signal-cli's RPC error path.
 async fn send_reaction(
-    mut manager: Manager<SqliteStore, Registered>,
+    mut manager: Engine,
     reaction: OutgoingReaction,
     event_tx: mpsc::UnboundedSender<EngineEvent>,
 ) {
@@ -1089,6 +1170,7 @@ async fn send_reaction(
         reaction.timestamp_ms,
     );
     let ts = reaction.timestamp_ms;
+    let own = own_number(&manager);
     if reaction.is_group {
         let Some((master_key, revision)) = resolve_group(&manager, &reaction.conv_id).await else {
             debug_log::logf(format_args!(
@@ -1101,7 +1183,8 @@ async fn send_reaction(
         let message = outgoing::with_group_context(message, &master_key, revision);
         let to = Destination::Group(master_key);
         let send = send_to(&mut manager, to, &reaction.conv_id, message, ts);
-        drive_fire_and_forget(send.map(to_anyone), REACTION, &event_tx).await;
+        let send = send.map(|sent| put_back_if_held(sent, &reaction, own, &event_tx));
+        drive_fire_and_forget(send, REACTION, &event_tx).await;
     } else {
         let Some(recipient) = resolve_recipient(&manager, &reaction.conv_id).await else {
             debug_log::logf(format_args!(
@@ -1113,8 +1196,33 @@ async fn send_reaction(
         };
         let to = Destination::Person(recipient);
         let send = send_to(&mut manager, to, &reaction.conv_id, message, ts);
-        drive_fire_and_forget(send.map(to_anyone), REACTION, &event_tx).await;
+        let send = send.map(|sent| put_back_if_held(sent, &reaction, own, &event_tx));
+        drive_fire_and_forget(send, REACTION, &event_tx).await;
     }
+}
+
+/// A held reaction shows here already, so the one from before comes back
+/// (#1012). `own` is our number.
+fn put_back_if_held(
+    sent: Result<(), Missed>,
+    reaction: &OutgoingReaction,
+    own: String,
+    event_tx: &mpsc::UnboundedSender<EngineEvent>,
+) -> Result<(), String> {
+    if delivery::is_held(&sent) {
+        let previous = reaction.previous.clone();
+        let back = SignalEvent::ReactionReceived {
+            conv_id: reaction.conv_id.clone(),
+            is_remove: previous.is_none(),
+            emoji: previous.unwrap_or_else(|| reaction.emoji.clone()),
+            sender: own,
+            sender_name: None,
+            target_author: reaction.target_author.clone(),
+            target_timestamp: reaction.target_timestamp as i64,
+        };
+        emit(event_tx, back);
+    }
+    to_anyone(sent)
 }
 
 /// Why something can't be addressed.
@@ -1180,7 +1288,7 @@ async fn drive_fire_and_forget<F, T, E>(
 /// DB, the edit's token is in `pending.sends`, and the outcome arrives as
 /// SendTimestamp / SendFailed under the KTD-4 contract (`drive_send`).
 async fn send_edit(
-    mut manager: Manager<SqliteStore, Registered>,
+    mut manager: Engine,
     edit: OutgoingEdit,
     event_tx: mpsc::UnboundedSender<EngineEvent>,
 ) {
@@ -1233,7 +1341,7 @@ async fn send_edit(
 /// the DB, nothing is rolled back, and a failure surfaces only as an
 /// `Error` event (status bar).
 async fn send_delete(
-    mut manager: Manager<SqliteStore, Registered>,
+    mut manager: Engine,
     delete: OutgoingDelete,
     event_tx: mpsc::UnboundedSender<EngineEvent>,
 ) {
@@ -1250,7 +1358,7 @@ async fn send_delete(
         };
         let message = outgoing::with_group_context(message, &master_key, revision);
         let to = Destination::Group(master_key);
-        let send = send_to(&mut manager, to, &delete.recipient, message, ts);
+        let send = send_harmless(&mut manager, to, &delete.recipient, message, ts);
         drive_fire_and_forget(send.map(to_anyone), DELETE, &event_tx).await;
     } else {
         let Some(recipient) = resolve_recipient(&manager, &delete.recipient).await else {
@@ -1262,7 +1370,7 @@ async fn send_delete(
             return;
         };
         let to = Destination::Person(recipient);
-        let send = send_to(&mut manager, to, &delete.recipient, message, ts);
+        let send = send_harmless(&mut manager, to, &delete.recipient, message, ts);
         drive_fire_and_forget(send.map(to_anyone), DELETE, &event_tx).await;
     }
 }
@@ -1276,7 +1384,7 @@ pub(super) enum Destination {
 
 /// Find who gets `message`, and add the group to it if it is for one.
 async fn address(
-    manager: &Manager<SqliteStore, Registered>,
+    manager: &Engine,
     conv_id: &str,
     is_group: bool,
     message: DataMessage,
@@ -1292,7 +1400,7 @@ async fn address(
 
 /// The message for `outgoing` and who gets it, from the store alone.
 pub(super) async fn prepare_action(
-    manager: &Manager<SqliteStore, Registered>,
+    manager: &Engine,
     outgoing: &OutgoingAction,
 ) -> Result<(Destination, DataMessage), &'static str> {
     let author = match outgoing.action.author() {
@@ -1305,16 +1413,94 @@ pub(super) async fn prepare_action(
 
 /// Like [`prepare_action`], for a poll.
 pub(super) async fn prepare_poll(
-    manager: &Manager<SqliteStore, Registered>,
+    manager: &Engine,
     outgoing: &OutgoingPoll,
 ) -> Result<(Destination, DataMessage), &'static str> {
     let message = outgoing::poll_message(outgoing.poll.clone(), outgoing.timestamp_ms);
     address(manager, &outgoing.recipient, outgoing.is_group, message).await
 }
 
-/// Send `message` to `destination`, whose conversation key is `conv_id`.
+/// Our number, as the app has it.
+fn own_number(manager: &Engine) -> String {
+    let number = &manager.registration_data().phone_number;
+    number.format().mode(phonenumber::Mode::E164).to_string()
+}
+
+fn own_aci(manager: &Engine) -> Uuid {
+    manager.registration_data().service_ids.aci
+}
+
+/// Refuse a message to someone whose messages are held (#1012), before
+/// anything leaves. The store refuses too, if a key changes from here on
+/// ([`guarded_store`]).
+async fn check_held(manager: &Engine, to: &Destination) -> Result<(), Missed> {
+    let store = manager.store();
+    let people = match to {
+        Destination::Person(id) => vec![id.raw_uuid()],
+        Destination::Group(key) => match store.group(*key).await {
+            Ok(group) => {
+                let members = group.into_iter().flat_map(|group| group.members);
+                members.map(|member| Uuid::from(member.aci)).collect()
+            }
+            Err(e) => {
+                let e = without_ids(&e.to_string());
+                debug_log::logf(format_args!("native send: group read failed: {e}"));
+                let error = Some("the group's members can't be read".to_string());
+                let undelivered = Vec::new();
+                return Err(Missed::Everyone(SendFailure { error, undelivered }));
+            }
+        },
+    };
+    let held = store.identities().held(store, own_aci(manager), &people);
+    let held = held.await;
+    if held.is_empty() {
+        return Ok(());
+    }
+    debug_log::logf(format_args!("native send: held for {} people", held.len()));
+    Err(delivery::held(store, &held).await)
+}
+
+/// Send `message` to `destination`, whose conversation key is `conv_id`, if
+/// it isn't held.
 async fn send_to(
-    manager: &mut Manager<SqliteStore, Registered>,
+    manager: &mut Engine,
+    destination: Destination,
+    conv_id: &str,
+    message: impl Into<ContentBody>,
+    timestamp_ms: u64,
+) -> Result<(), Missed> {
+    check_held(manager, &destination).await?;
+    let sending = Arc::new(Sending::default());
+    let send = send_now(manager, destination, conv_id, message, timestamp_ms);
+    let sent = sending.run(send).await;
+    let refused = sending.refused();
+    match sent {
+        // The first error presage met can be about somebody else.
+        Err(Missed::Everyone(_)) if !refused.is_empty() => {
+            debug_log::log("native send: held, a key changed meanwhile");
+            let held: Vec<_> = refused.iter().map(|aci| (*aci, Held::Changed)).collect();
+            Err(delivery::held(manager.store(), &held).await)
+        }
+        sent => sent,
+    }
+}
+
+/// [`send_to`] for what has no content in it, like a delete: it goes to
+/// everybody.
+async fn send_harmless(
+    manager: &mut Engine,
+    destination: Destination,
+    conv_id: &str,
+    message: impl Into<ContentBody>,
+    timestamp_ms: u64,
+) -> Result<(), Missed> {
+    let sending = Arc::new(Sending::harmless());
+    let send = send_now(manager, destination, conv_id, message, timestamp_ms);
+    sending.run(send).await
+}
+
+async fn send_now(
+    manager: &mut Engine,
     destination: Destination,
     conv_id: &str,
     message: impl Into<ContentBody>,
@@ -1322,13 +1508,11 @@ async fn send_to(
 ) -> Result<(), Missed> {
     match destination {
         Destination::Person(id) => {
-            let sent = manager.send_message(id, message, timestamp_ms).await;
+            let sent = wire::person(manager, id, message.into(), timestamp_ms).await;
             delivery::to_person(sent, conv_id)
         }
         Destination::Group(key) => {
-            let sent = manager
-                .send_message_to_group_with_results(&key, message, timestamp_ms)
-                .await;
+            let sent = wire::group(manager, &key, message.into(), timestamp_ms).await;
             delivery::to_group(manager.store(), sent).await
         }
     }
@@ -1336,7 +1520,7 @@ async fn send_to(
 
 /// One pin, unpin, vote or end of a poll, one task (#999).
 async fn send_action(
-    mut manager: Manager<SqliteStore, Registered>,
+    mut manager: Engine,
     outgoing: OutgoingAction,
     event_tx: mpsc::UnboundedSender<EngineEvent>,
 ) {
@@ -1356,7 +1540,7 @@ async fn send_action(
 
 /// One new poll, one task (#999), tracked like a message.
 async fn send_poll(
-    mut manager: Manager<SqliteStore, Registered>,
+    mut manager: Engine,
     outgoing: OutgoingPoll,
     event_tx: mpsc::UnboundedSender<EngineEvent>,
 ) {
@@ -1457,10 +1641,7 @@ pub(super) fn without_ids(text: &str) -> String {
 /// DataMessage itself (`restore_thread_timer`) but not inside an
 /// EditMessage, so edits read it here. A failed read stamps nothing, the
 /// same as presage's own `unwrap_or_default`.
-async fn thread_timer(
-    manager: &Manager<SqliteStore, Registered>,
-    thread: &Thread,
-) -> Option<(u32, u32)> {
+async fn thread_timer(manager: &Engine, thread: &Thread) -> Option<(u32, u32)> {
     match manager.store().expire_timer(thread).await {
         Ok(stored) => stored,
         Err(e) => {
@@ -1481,7 +1662,7 @@ async fn thread_timer(
 /// fixed): with no presage `Contact` row for the peer that write-back is a
 /// no-op, so later messages go out without the new timer.
 async fn send_expiration_timer(
-    mut manager: Manager<SqliteStore, Registered>,
+    mut manager: Engine,
     timer: OutgoingTimer,
     event_tx: mpsc::UnboundedSender<EngineEvent>,
 ) {
@@ -1495,12 +1676,9 @@ async fn send_expiration_timer(
     };
     let ts = timer.timestamp_ms;
     let message = outgoing::expiration_timer_update(timer.seconds, ts);
-    drive_fire_and_forget(
-        manager.send_message(recipient, message, ts),
-        EXPIRATION_TIMER,
-        &event_tx,
-    )
-    .await;
+    let to = Destination::Person(recipient);
+    let send = send_to(&mut manager, to, &timer.recipient, message, ts);
+    drive_fire_and_forget(send.map(to_anyone), EXPIRATION_TIMER, &event_tx).await;
 }
 
 /// One message-request response, one task (U16 PR C). Mirrors signal-cli's
@@ -1516,7 +1694,7 @@ async fn send_expiration_timer(
 /// update on accept: presage puts our profile key on every outgoing
 /// DataMessage, so the peer gets it with our first reply.
 async fn send_request_response(
-    mut manager: Manager<SqliteStore, Registered>,
+    mut manager: Engine,
     response: OutgoingRequestResponse,
     event_tx: mpsc::UnboundedSender<EngineEvent>,
 ) {
@@ -1546,8 +1724,9 @@ async fn send_request_response(
         outgoing::sync_padding(),
     );
     drive_fire_and_forget(
-        manager.send_message(
-            Aci::from(own_aci),
+        wire::person(
+            &mut manager,
+            Aci::from(own_aci).into(),
             ContentBody::SynchronizeMessage(sync),
             ts,
         ),
@@ -1568,10 +1747,7 @@ pub(super) fn own_aci_for_number(number: &str, own_e164: &str, own_aci: Uuid) ->
     (number == own_e164).then_some(own_aci)
 }
 
-async fn resolve_recipient(
-    manager: &Manager<SqliteStore, Registered>,
-    key: &str,
-) -> Option<ServiceId> {
+async fn resolve_recipient(manager: &Engine, key: &str) -> Option<ServiceId> {
     resolve_aci(manager, key)
         .await
         .map(|uuid| Aci::from(uuid).into())
@@ -1579,16 +1755,12 @@ async fn resolve_recipient(
 
 /// Conversation key → ACI: the lookup behind both recipients and the
 /// identities inside a rich body (mention targets, quote authors, U15).
-async fn resolve_aci(manager: &Manager<SqliteStore, Registered>, key: &str) -> Option<Uuid> {
+async fn resolve_aci(manager: &Engine, key: &str) -> Option<Uuid> {
     match classify_recipient(key) {
         RecipientKind::Aci(uuid) => Some(uuid),
         RecipientKind::Number(number) => {
             let data = manager.registration_data();
-            let own_e164 = data
-                .phone_number
-                .format()
-                .mode(phonenumber::Mode::E164)
-                .to_string();
+            let own_e164 = own_number(manager);
             if let Some(own) = own_aci_for_number(&number, &own_e164, data.service_ids.aci) {
                 return Some(own);
             }
@@ -1614,7 +1786,7 @@ async fn resolve_aci(manager: &Manager<SqliteStore, Registered>, key: &str) -> O
 /// mirrors signal-cli's `u:`-prefixed recipient echo so
 /// `handle_user_status_list` matches it unchanged.
 async fn resolve_username(
-    manager: &mut Manager<SqliteStore, Registered>,
+    manager: &mut Engine,
     username: &str,
     event_tx: &mpsc::UnboundedSender<EngineEvent>,
 ) {

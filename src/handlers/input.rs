@@ -1109,6 +1109,7 @@ fn verify(app: &mut App) -> Option<SendRequest> {
                         safety_number: String::new(),
                         trust_level: *app.identity_trust.get(num)?,
                         added_timestamp: 0,
+                        held: false,
                     })
                 })
                 .collect();
@@ -1127,6 +1128,7 @@ fn verify(app: &mut App) -> Option<SendRequest> {
                     safety_number: String::new(),
                     trust_level: *tl,
                     added_timestamp: 0,
+                    held: false,
                 }]
             })
             .unwrap_or_default();

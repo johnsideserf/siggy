@@ -3,11 +3,12 @@
 //! A group message counts as sent once a single member got it, as with
 //! signal-cli. Those it missed are named by conversation key.
 
-use presage::libsignal_service::prelude::{MessageSenderError, ServiceError};
+use presage::libsignal_service::prelude::{MessageSenderError, ServiceError, Uuid};
 use presage::libsignal_service::protocol::{ServiceId, SignalProtocolError};
 use presage::store::ContentsStore as _;
 use presage_store_sqlite::{SqliteStore, SqliteStoreError};
 
+use super::identities::Held;
 use super::send::without_ids;
 use super::supervisor::contact_e164;
 use crate::debug_log;
@@ -97,6 +98,36 @@ fn failure(error: &SendError, person: Option<String>) -> SendFailure {
     }
 }
 
+/// Why a message to `people` is held (#1012). The text is for those requests
+/// that have no names in their answer.
+pub(super) async fn held(store: &SqliteStore, people: &[(Uuid, Held)]) -> Missed {
+    let undelivered = people.iter().map(|(aci, why)| Undelivered {
+        person: Some(aci.to_string()),
+        problem: match why {
+            Held::Changed => SendProblem::Identity,
+            Held::Unknown => SendProblem::Unknown,
+        },
+    });
+    let mut undelivered: Vec<_> = undelivered.collect();
+    name_by_key(store, &mut undelivered).await;
+    let text = match people.iter().any(|(_, why)| *why == Held::Changed) {
+        true => "a safety number has changed, see /verify",
+        false => "siggy can't read who you verified, see /verify",
+    };
+    Missed::Everyone(SendFailure {
+        error: Some(text.to_string()),
+        undelivered,
+    })
+}
+
+/// Whether nobody got it because it is held for someone.
+pub(super) fn is_held(sent: &Result<(), Missed>) -> bool {
+    let holds = |missed: &Undelivered| {
+        matches!(missed.problem, SendProblem::Identity | SendProblem::Unknown)
+    };
+    matches!(sent, Err(Missed::Everyone(why)) if why.undelivered.iter().any(holds))
+}
+
 /// How sending to the person with the conversation key `person` ended.
 pub(super) fn to_person<T>(sent: Result<T, SendError>, person: &str) -> Result<(), Missed> {
     match sent {
@@ -106,12 +137,12 @@ pub(super) fn to_person<T>(sent: Result<T, SendError>, person: &str) -> Result<(
 }
 
 /// How sending to a group ended.
-pub(super) async fn to_group<C, T>(
+pub(super) async fn to_group<T>(
     store: &SqliteStore,
-    sent: Result<(C, Results<T>), SendError>,
+    sent: Result<Results<T>, SendError>,
 ) -> Result<(), Missed> {
     let results = match sent {
-        Ok((_, results)) => results,
+        Ok(results) => results,
         Err(error) => {
             let mut why = failure(&error, culprit(&error));
             name_by_key(store, &mut why.undelivered).await;
@@ -180,7 +211,6 @@ pub(super) fn to_anyone(outcome: Result<(), Missed>) -> Result<(), String> {
 pub(super) mod tests {
     use std::io;
 
-    use presage::libsignal_service::prelude::Uuid;
     use presage::libsignal_service::protocol::Aci;
     use presage::libsignal_service::push_service::ProofRequired;
 
@@ -200,7 +230,7 @@ pub(super) mod tests {
         let mut store = fx::open_store(dir.path()).await;
         let alice = fx::contact(Alice.aci(), Alice.number(), "Alice", None);
         fx::save_contact(&mut store, alice).await;
-        to_group(&store, sent.map(|results| ("the content", results))).await
+        to_group(&store, sent).await
     }
 
     pub(in super::super) fn offline() -> MessageSenderError {
