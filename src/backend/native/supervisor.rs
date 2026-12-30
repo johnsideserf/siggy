@@ -40,10 +40,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::Result;
 use futures::StreamExt;
+use presage::libsignal_service::prelude::Uuid;
 use presage::manager::{Manager, Registered};
 use presage::model::identity::OnNewIdentity;
 use presage::model::messages::Received;
@@ -57,6 +59,7 @@ use crate::signal::types::{
 };
 
 use super::attachments;
+use super::identities::Identities;
 use super::journal::{JournalEvent, JournalWriter};
 use super::profiles::{self, KeyBytes, ProfileBook, ProfileJob, ProfilePlanner, ProfileResult};
 use super::receive::{self, IdentityResolver};
@@ -146,10 +149,12 @@ pub fn spawn(
         // The send loop shares the LocalSet with the receive supervisor
         // (one engine thread, one Manager model each - plan KTD-8); it
         // exits on its own once the adapter's command sender is gone.
+        let identities = Rc::new(Identities::open(&store_file));
         tokio::task::spawn_local(super::send::run_send_loop(
             store_file.clone(),
             command_rx,
             event_tx.clone(),
+            identities.clone(),
         ));
         run_supervisor(
             store_file,
@@ -158,6 +163,7 @@ pub fn spawn(
             event_tx,
             status_tx,
             blocked_rx,
+            identities,
         )
         .await;
     })?;
@@ -177,6 +183,9 @@ fn backoff(attempt: u32) -> Duration {
     Duration::from_secs((1u64 << attempt.min(6)).min(30))
 }
 
+/// How often the keys of those shown as verified are looked at (#999).
+const KEY_CHECK: Duration = Duration::from_secs(2);
+
 enum SessionEnd {
     /// Retry after backoff (network-class, or the stream simply ended).
     Retry(String),
@@ -191,6 +200,7 @@ async fn run_supervisor(
     event_tx: mpsc::UnboundedSender<EngineEvent>,
     status_tx: watch::Sender<EngineStatus>,
     blocked: watch::Receiver<HashSet<String>>,
+    identities: Rc<Identities>,
 ) {
     let journal = match &journal_db {
         Some(path) => match JournalWriter::open(path) {
@@ -219,6 +229,7 @@ async fn run_supervisor(
             &sinks,
             &status_tx,
             &blocked,
+            &identities,
             &mut attempt,
         )
         .await;
@@ -254,6 +265,7 @@ async fn run_session(
     sinks: &ItemSinks<'_>,
     status_tx: &watch::Sender<EngineStatus>,
     blocked: &watch::Receiver<HashSet<String>>,
+    identities: &Identities,
     attempt: &mut u32,
 ) -> SessionEnd {
     let event_tx = sinks.events;
@@ -275,7 +287,8 @@ async fn run_session(
         Ok(manager) => manager,
         Err(e) => return classify_manager_error(e),
     };
-    let own_aci = manager.registration_data().service_ids.aci.to_string();
+    let own_id = manager.registration_data().service_ids.aci;
+    let own_aci = own_id.to_string();
     let own_e164 = {
         use presage::libsignal_service::prelude::phonenumber::Mode;
         manager
@@ -298,7 +311,7 @@ async fn run_session(
 
     // Directory snapshot so conversations render with names immediately
     // (native twin of the startup listContacts/listGroups round-trip).
-    let mut resolver = reload_directory(&store_handle, &own_aci, &own_e164, event_tx).await;
+    let mut resolver = reload(&store_handle, own_id, &own_e164, identities, event_tx).await;
 
     // Contacts and block flags come from the storage service (#777). Sync
     // at every session start, before receive, even on a store that has
@@ -317,7 +330,7 @@ async fn run_session(
     )
     .await
     {
-        resolver = reload_directory(&store_handle, &own_aci, &own_e164, event_tx).await;
+        resolver = reload(&store_handle, own_id, &own_e164, identities, event_tx).await;
     }
 
     // Profile fetches (U16 PR D) run beside the stream on their own
@@ -347,6 +360,9 @@ async fn run_session(
     // receive-only session that never sees an attachment pointer never
     // pays for it.
     let mut attachments_manager: Option<Manager<SqliteStore, Registered>> = None;
+
+    let mut key_check = tokio::time::interval(KEY_CHECK);
+    key_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         // Also wake for profile-fetch results. `biased`: a ready stream
@@ -381,8 +397,15 @@ async fn run_session(
                 }
                 continue;
             }
+            _ = key_check.tick() => {
+                identities.check(&store_handle, own_id, event_tx).await;
+                continue;
+            }
         };
         let Some(item) = next else { break };
+        identities
+            .before(&item, &store_handle, own_id, event_tx)
+            .await;
         let hydrate = async |events: &mut Vec<SignalEvent>| {
             attachments::hydrate(
                 events,
@@ -405,7 +428,7 @@ async fn run_session(
             // changed group, before it yielded this item: re-read
             // what it wrote. Whether that sync worked, presage only
             // logs, so a pending #878 repair stays pending.
-            resolver = reload_directory(&store_handle, &own_aci, &own_e164, event_tx).await;
+            resolver = reload(&store_handle, own_id, &own_e164, identities, event_tx).await;
             queue_profile_backfill(&mut planner, &mut resolver, &own_aci, &profile_jobs);
         }
         // Nor a profile fetch for a sender who is ignored.
@@ -518,6 +541,19 @@ async fn reload_directory(
     let resolver = load_resolver(store, own_aci, own_e164).await;
     emit_blocked(store, &resolver, event_tx).await;
     emit_directory(store, &resolver, own_aci, own_e164, event_tx).await;
+    resolver
+}
+
+/// [`reload_directory`], and who is verified (#999).
+pub(super) async fn reload(
+    store: &SqliteStore,
+    own_aci: Uuid,
+    own_e164: &str,
+    identities: &Identities,
+    event_tx: &mpsc::UnboundedSender<EngineEvent>,
+) -> StoreResolver {
+    let resolver = reload_directory(store, &own_aci.to_string(), own_e164, event_tx).await;
+    identities.send_list(store, own_aci, event_tx).await;
     resolver
 }
 

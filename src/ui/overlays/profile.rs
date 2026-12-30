@@ -3,7 +3,8 @@
 //! Edit your own Signal profile: given/family name, about line, and
 //! about-emoji. Each field can be selected and entered for editing
 //! (block-cursor visible while typing). A `[ Save ]` button after them
-//! commits the changed fields (`handlers::profile`).
+//! commits the changed fields (`handlers::profile`). With a backend that
+//! can't change the profile (#999) it only shows the fields.
 
 use ratatui::{
     Frame,
@@ -79,9 +80,6 @@ pub(in crate::ui) fn draw_profile(frame: &mut Frame, app: &App, area: Rect) {
         ]));
     }
 
-    // Blank line before Save
-    lines.push(Line::from(""));
-
     // Save button
     let saving = app.profile.save.is_some();
     let save_selected = app.profile.index == SAVE_INDEX;
@@ -106,11 +104,16 @@ pub(in crate::ui) fn draw_profile(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(theme.warning),
         ));
     }
-    lines.push(Line::from(save_line));
+    if !app.profile.read_only {
+        lines.push(Line::from(""));
+        lines.push(Line::from(save_line));
+    }
 
     // Footer
     lines.push(Line::from(""));
-    let footer = if app.profile.confirming_close {
+    let footer = if app.profile.read_only {
+        "  Change it on your phone | Esc close"
+    } else if app.profile.confirming_close {
         "  Save changes? Enter save | Esc discard"
     } else if app.profile.editing {
         "  Type to edit | Enter confirm | Esc cancel"
@@ -130,7 +133,11 @@ pub(in crate::ui) fn draw_profile(frame: &mut Frame, app: &App, area: Rect) {
         area,
         PROFILE_POPUP_WIDTH,
         pref_height,
-        " Edit Profile ",
+        if app.profile.read_only {
+            " Your Profile "
+        } else {
+            " Edit Profile "
+        },
         theme,
     );
 

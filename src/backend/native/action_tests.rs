@@ -7,6 +7,7 @@
 //! would be sent, the test answers instead.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use crossterm::event::KeyCode;
 use presage::libsignal_service::prelude::phonenumber;
@@ -17,6 +18,7 @@ use serde_json::json;
 use tokio::sync::{mpsc, watch};
 
 use super::NativeBackend;
+use super::identities::Identities;
 use super::outgoing::{Action, with_group_context};
 use super::profiles::fixtures as fx;
 use super::receive::map_received;
@@ -62,7 +64,7 @@ fn peer(chat: Chat) -> Who {
 }
 
 /// A store as linking leaves it, that knows Alice's number and the group.
-async fn linked_store(dir: &Path) -> PathBuf {
+pub(super) async fn linked_store(dir: &Path) -> PathBuf {
     let number = phonenumber::parse(None, Me.key()).unwrap();
     let data = json!({
         "signal_servers": "Staging", "device_name": null, "phone_number": number,
@@ -577,7 +579,8 @@ async fn what_the_engine_cannot_address_is_undone() {
         // presage's futures need the engine thread's stack.
         let engine = EngineThread::spawn("test-send", move || async move {
             let (tx, mut answers) = mpsc::unbounded_channel();
-            send::run_send_loop(store_file, commands, tx).await;
+            let identities = Rc::new(Identities::open(&store_file));
+            send::run_send_loop(store_file, commands, tx, identities).await;
             while let Some(answer) = answers.recv().await {
                 events.send(answer).ok().unwrap();
             }

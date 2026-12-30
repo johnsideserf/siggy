@@ -124,6 +124,7 @@ pub(in crate::ui) fn draw_verify(frame: &mut Frame, app: &App, area: Rect) {
         }
 
         lines.push(Line::from(""));
+        push_scope(&mut lines, app);
         if app.verify.confirming {
             lines.push(Line::from(Span::styled(
                 "  Compare the numbers, then press v to confirm",
@@ -189,6 +190,7 @@ pub(in crate::ui) fn draw_verify(frame: &mut Frame, app: &App, area: Rect) {
             lines.push(Line::from(""));
         }
 
+        push_scope(&mut lines, app);
         if app.verify.confirming {
             lines.push(Line::from(Span::styled(
                 "  Compare the numbers, then press v to confirm",
@@ -204,6 +206,16 @@ pub(in crate::ui) fn draw_verify(frame: &mut Frame, app: &App, area: Rect) {
 
     let popup = Paragraph::new(lines).block(block);
     frame.render_widget(popup, popup_area);
+}
+
+/// What `v` is worth, if not the same on all our devices (#999).
+fn push_scope(lines: &mut Vec<Line>, app: &App) {
+    if app.verify.this_device_only {
+        lines.push(Line::from(Span::styled(
+            "  v counts on this device only, not on the phone",
+            Style::default().fg(app.theme.fg_muted),
+        )));
+    }
 }
 
 /// Format a safety number string as groups of 5 digits, 6 per line.

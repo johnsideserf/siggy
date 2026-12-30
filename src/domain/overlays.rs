@@ -227,6 +227,9 @@ pub struct VerifyOverlayState {
     pub identities: Vec<IdentityInfo>,
     /// Confirmation pending for verify action
     pub confirming: bool,
+    /// Capability gate (#999): the active backend doesn't tell our other
+    /// devices who was verified here, and the overlay says so.
+    pub this_device_only: bool,
 }
 
 /// State for the profile editor overlay (#917). The keys and the backend's
@@ -253,6 +256,9 @@ pub struct ProfileOverlayState {
     pub save: Option<SendToken>,
     /// Closing would drop changes, so the editor asks first.
     pub confirming_close: bool,
+    /// Capability gate (#999): the active backend can show the profile but
+    /// not change it.
+    pub read_only: bool,
 }
 
 impl ProfileOverlayState {

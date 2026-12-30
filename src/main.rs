@@ -1832,6 +1832,9 @@ async fn run_app<B: backend::Backend>(
     // Same for blocks (#643 U16): they still apply locally, the copy says
     // when they cannot reach the phone.
     app.blocked.sync_gated = !backend.supports_block_sync();
+    // And for what /verify and /profile can do (#999).
+    app.verify.this_device_only = !backend.supports_verified_sync();
+    app.profile.read_only = !backend.supports_profile_update();
     // Per-backend startup: mark connected and kick off the initial sync
     // (signal-cli), or populate the demo fixtures (see src/backend/).
     backend.startup(&mut app).await;

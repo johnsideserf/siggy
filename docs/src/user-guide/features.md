@@ -542,7 +542,10 @@ Versions before v1.18.1 sent all four fields, always starting out empty. Saving
 there cleared every field you didn't retype, so check your profile if you used
 `/profile` with an older version.
 
-The native backend preview can't read or change your profile yet.
+The native backend preview can show your profile but not change it yet, so
+`/profile` has no Save there. Change it on your phone. If siggy can't get the
+profile from Signal, it shows the last one it has and says that it may be out of
+date.
 
 ## Privacy and security
 
@@ -602,6 +605,19 @@ Use `/verify` to verify the identity keys of your contacts. In 1:1 chats, the
 overlay shows the contact's safety number and current trust level. In group
 chats, browse members and verify individually. You can trust or untrust
 identity keys directly from the overlay.
+
+The native backend preview shows the same safety numbers, with some limits:
+
+- Verifying someone counts on this device only. siggy doesn't tell your phone, so
+  your other devices don't show it. It is lost when you link siggy again or use
+  `--reset-account`.
+- What you verified on your phone shows in siggy too, once siggy has read the
+  phone's contact list: at startup and when the phone says that it changed. If the
+  phone has a key as not verified, siggy can't verify it, so do that on the phone.
+- Someone is only verified with the key you compared. With a new key they show as
+  `untrusted` until you compare the numbers again.
+- If someone you never verified gets a new key, siggy doesn't tell you, and your
+  messages go to the new key. Verify the people for whom that matters.
 
 ## Navigation and layout
 
