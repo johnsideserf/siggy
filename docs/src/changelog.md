@@ -22,7 +22,8 @@ when siggy learns the person's phone number.
 
 - **Images stay in Kitty and Ghostty when you switch chats.** siggy used to send
   every visible image again. Going back to a chat with three photos now sends
-  about 21 KB instead of 506 KB, which helps most over SSH
+  about 21 KB instead of 506 KB, which helps most over SSH. Inside tmux they are
+  still sent again, as tmux can drop them
   ([#768](https://github.com/johnsideserf/siggy/issues/768)).
 - **`siggy --version` names the engine**, e.g. `siggy 1.21.0 (signal-cli)`. The
   version is still the second word. Check scripts that compare the whole line
@@ -35,6 +36,13 @@ when siggy learns the person's phone number.
   divider was gone, and some older messages couldn't be reached until a restart
   ([#1016](https://github.com/johnsideserf/siggy/pull/1016),
   [#895](https://github.com/johnsideserf/siggy/issues/895)).
+- **A delete prompt no longer deletes more than it was opened on.** If siggy learned
+  the person's number while a message request or the `/delete` question was open, the
+  chat could become part of a longer one with the same person, and confirming deleted
+  all of it. The prompt now closes
+  ([#1019](https://github.com/johnsideserf/siggy/pull/1019)).
+- **Poll votes stay when two chats with one person are merged.** They were gone after
+  a restart ([#1019](https://github.com/johnsideserf/siggy/pull/1019)).
 - **A call that ends while siggy is closed gets its line.** If you quit while it was
   still ringing, siggy never mentioned it
   ([#994](https://github.com/johnsideserf/siggy/issues/994)).
@@ -54,8 +62,15 @@ when siggy learns the person's phone number.
 
 - If you unblock a chat on your phone while siggy is open, it stays marked until
   siggy reads the contact list again, at the latest when you restart siggy.
+- A call that you answered on your phone while siggy was closed can show as missed, if
+  siggy then starts without a connection for more than 90 seconds.
 
 ### Upgrading and downgrading
+
+**Check your blocked chats after the update.** siggy now goes by the block list of your
+Signal account. Before v1.18.1, a `/block` that failed could still show as blocked in
+siggy. Such a chat now shows as not blocked, and the person can see again when you read
+or type. Use `/block` to block them.
 
 The database moves to schema v25, which remembers calls that are still ringing.
 Going back to v1.20.0 works: it opens the upgraded database with your full history.
