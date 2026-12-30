@@ -16,6 +16,13 @@ impl MuteState {
         }
     }
 
+    pub fn longer(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Until(a), Self::Until(b)) => Self::Until(a.max(b)),
+            _ => Self::Permanent,
+        }
+    }
+
     /// Sidebar suffix for the mute badge. `None` for timed mutes past their expiry
     /// (the periodic sweep will drop them on the next tick).
     pub fn sidebar_indicator(&self, now: DateTime<Utc>) -> Option<String> {

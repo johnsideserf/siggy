@@ -1,5 +1,7 @@
 """What the user does on their phone reaches siggy as sync messages."""
 
+from dataclasses import replace
+
 from records import (
     ALICE,
     BOB,
@@ -194,6 +196,33 @@ def group_read_on_phone(t):
     t.catch_up(BOB)
     t.stored([(0,)], UNREAD, CLUB.id, CLUB.id)
     t.stored([(1,)], UNREAD, ALICE.id, ALICE.id)
+
+
+def number_becomes_known(t):
+    """A chat keeps its mute and its place when signal-cli learns the person's
+    number."""
+    muted = "SELECT muted FROM conversations WHERE id = ?"
+    alice = replace(ALICE, number=None)
+    t.account(contacts=(alice, BOB), groups=())
+    t.start()
+    t.receive(message(BOB, t.timestamp(), "lunch?"), message(alice, t.timestamp(), "the number is hidden"))
+    t.open_chat(alice)
+    t.sees_line("<Alice>", "the number is hidden")
+    t.submit("/mute")
+    t.stored([(1,)], muted, alice.id)
+    t.stored([(0,)], UNREAD, alice.id, alice.id)
+    t.stop()
+
+    t.number_known(ALICE)
+    t.start()
+    for _ in range(2):
+        t.stored([(1,)], muted, ALICE.id)
+        t.stored([], muted, alice.id)
+        t.stored([(0,)], UNREAD, ALICE.id, ALICE.id)
+        t.sees("Alice ~")
+        pane = t.pane()
+        assert pane.index("Alice ~") < pane.index("Bob"), "the newest chat is not on top"
+        t.restart()
 
 
 def contacts_arrive_after_linking(t):

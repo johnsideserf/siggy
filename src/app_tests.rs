@@ -11422,6 +11422,200 @@ fn rekey_follows_the_active_conversation() {
     );
 }
 
+/// What the sidebar and the settings of a chat say, now and after a restart.
+fn chat_state(app: &App, id: &str) -> (bool, i64, Option<MuteState>, usize, Vec<String>) {
+    let chat = &app.store.conversations[id];
+    let mute = app.active_mute(id, Utc::now()).copied();
+    let order = app.store.conversation_order.clone();
+    (
+        chat.accepted,
+        chat.expiration_timer,
+        mute,
+        chat.unread,
+        order,
+    )
+}
+
+/// The other id of a chat keeps what the user set for it.
+#[rstest]
+#[case::new_chat(false)]
+#[case::both_exist(true)]
+fn rekey_keeps_mute_timer_and_place(#[case] both: bool) {
+    let (mut app, db_path) = app_with_file_db();
+    app.store
+        .contact_names
+        .insert(RACE_UUID.to_string(), "Ada".to_string());
+    app.store
+        .contact_names
+        .insert("+1".to_string(), "Bo".to_string());
+    let bo = make_msg_with_ts("+1", Some("hello"), None, false, 1_600_000_000_000);
+    if both {
+        let mut early = uuid_keyed_message(1_500_000_000_000, "number-keyed");
+        (early.source, early.source_uuid) = (RACE_NUMBER.to_string(), None);
+        app.store
+            .contact_names
+            .insert(RACE_NUMBER.to_string(), "Ada".to_string());
+        app.handle_signal_event(SignalEvent::MessageReceived(early));
+    }
+    app.handle_signal_event(SignalEvent::MessageReceived(bo));
+    let msg = uuid_keyed_message(1_700_000_000_000, "hi");
+    app.handle_signal_event(SignalEvent::MessageReceived(msg));
+    app.apply_mute(RACE_UUID, Some(MuteState::Permanent));
+    let chat = app.store.conversations.get_mut(RACE_UUID).unwrap();
+    chat.expiration_timer = 60;
+    app.db.update_expiration_timer(RACE_UUID, 60).unwrap();
+
+    app.handle_signal_event(SignalEvent::ContactList(vec![race_contact()]));
+
+    let order = vec![RACE_NUMBER.to_string(), "+1".to_string()];
+    let unread = if both { 2 } else { 1 };
+    let expected = (true, 60, Some(MuteState::Permanent), unread, order);
+    assert_eq!(chat_state(&app, RACE_NUMBER), expected);
+    assert_eq!(chat_state(&restart_852(&db_path), RACE_NUMBER), expected);
+    assert!(!app.muted_conversations.contains_key(RACE_UUID));
+}
+
+/// Of two mutes the longer one stays.
+#[rstest]
+#[case(None, Some(5), Some(5))]
+#[case(Some(5), None, Some(5))]
+#[case(Some(5), Some(9), Some(9))]
+#[case(Some(9), Some(5), Some(9))]
+#[case(Some(0), Some(5), Some(0))]
+#[case(Some(5), Some(0), Some(0))]
+#[case(None, Some(-5), None)]
+#[case(None, None, None)]
+fn rekey_keeps_the_longer_mute(
+    #[case] number: Option<i64>,
+    #[case] uuid: Option<i64>,
+    #[case] kept: Option<i64>,
+) {
+    // Hours from now, 0 for good.
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+    let mute = |hours: i64| match hours {
+        0 => MuteState::Permanent,
+        hours => MuteState::Until(now + chrono::Duration::hours(hours)),
+    };
+    let (mut app, db_path) = app_with_file_db();
+    for (id, hours) in [(RACE_NUMBER, number), (RACE_UUID, uuid)] {
+        app.store
+            .get_or_create_conversation(id, "Ada", false, &app.db);
+        app.apply_mute(id, hours.map(mute));
+    }
+    app.handle_signal_event(SignalEvent::ContactList(vec![race_contact()]));
+    for app in [&app, &restart_852(&db_path)] {
+        assert_eq!(
+            app.active_mute(RACE_NUMBER, now).copied(),
+            kept.map(mute),
+            "{number:?} {uuid:?}"
+        );
+    }
+}
+
+/// Learning someone's number doesn't accept their request, or they would see
+/// it as read. Being a contact with a name does.
+#[rstest]
+#[case::no_name(None, false)]
+#[case::contact(Some("Ada"), true)]
+fn rekey_does_not_accept_a_request(#[case] name: Option<&str>, #[case] accepted: bool) {
+    let (mut app, db_path) = app_with_file_db();
+    let msg = uuid_keyed_message(1_700_000_000_000, "hi");
+    app.handle_signal_event(SignalEvent::MessageReceived(msg));
+    assert!(!app.store.conversations[RACE_UUID].accepted);
+    let contact = Contact {
+        name: name.map(str::to_string),
+        ..race_contact()
+    };
+    app.handle_signal_event(SignalEvent::ContactList(vec![contact]));
+    for app in [&app, &restart_852(&db_path)] {
+        assert_eq!(app.store.conversations[RACE_NUMBER].accepted, accepted);
+    }
+}
+
+/// A request under the number, and the accepted chat under the uuid.
+#[rstest]
+fn rekey_into_a_request_accepts_it_for_good() {
+    let (mut app, db_path) = app_with_file_db();
+    for id in [RACE_NUMBER, RACE_UUID] {
+        app.store
+            .get_or_create_conversation(id, "Ada", false, &app.db);
+    }
+    let request = app.store.conversations.get_mut(RACE_NUMBER).unwrap();
+    request.accepted = false;
+    app.db.update_accepted(RACE_NUMBER, false).unwrap();
+    let contact = Contact {
+        name: None,
+        ..race_contact()
+    };
+    app.handle_signal_event(SignalEvent::ContactList(vec![contact]));
+    for app in [&app, &restart_852(&db_path)] {
+        assert!(app.store.conversations[RACE_NUMBER].accepted);
+    }
+}
+
+/// Unread messages stay unread, whichever chat was read. There is one marker
+/// for both, so a read message after the first unread one counts again.
+#[rstest]
+#[case::uuid_read(RACE_UUID, 0, 4)]
+#[case::number_read(RACE_NUMBER, 1, 3)]
+fn rekey_loses_no_unread_message(
+    #[case] read: &str,
+    #[case] first_unread: i64,
+    #[case] unread: usize,
+) {
+    let (mut app, db_path) = app_with_file_db();
+    for (i, id) in [RACE_NUMBER, RACE_UUID, RACE_NUMBER, RACE_UUID]
+        .into_iter()
+        .enumerate()
+    {
+        app.store
+            .contact_names
+            .insert(id.to_string(), "Ada".to_string());
+        let mut msg = uuid_keyed_message(1_700_000_000_000 + i as i64, "hi");
+        msg.source = id.to_string();
+        msg.source_uuid = None;
+        app.handle_signal_event(SignalEvent::MessageReceived(msg));
+    }
+    app.join_conversation(read);
+    app.join_conversation("+1");
+    app.handle_signal_event(SignalEvent::ContactList(vec![race_contact()]));
+
+    for app in [&app, &restart_852(&db_path)] {
+        let chat = &app.store.conversations[RACE_NUMBER];
+        assert_eq!(chat.unread, unread);
+        let first = &chat.messages[app.store.last_read_index[RACE_NUMBER]];
+        assert_eq!(first.timestamp_ms - 1_700_000_000_000, first_unread);
+    }
+}
+
+/// All of the older messages can still be paged in.
+#[rstest]
+fn rekey_can_still_load_older_messages() {
+    let (mut app, db_path) = app_with_file_db();
+    app.db.upsert_conversation(RACE_UUID, "Ada", false).unwrap();
+    app.db
+        .upsert_conversation(RACE_NUMBER, "Ada", false)
+        .unwrap();
+    for i in 0..250_i64 {
+        let ts = 1_700_000_000_000 + i;
+        let id = if i % 10 == 0 { RACE_NUMBER } else { RACE_UUID };
+        let time = DateTime::from_timestamp_millis(ts).unwrap().to_rfc3339();
+        app.db
+            .insert_message(id, "Ada", &time, &i.to_string(), false, None, ts)
+            .unwrap();
+    }
+    app = restart_852(&db_path);
+    app.handle_signal_event(SignalEvent::ContactList(vec![race_contact()]));
+    app.join_conversation(RACE_NUMBER);
+    for _ in 0..4 {
+        app.load_more_messages();
+    }
+    let messages = &app.store.conversations[RACE_NUMBER].messages;
+    let bodies: Vec<&str> = messages.iter().map(|m| m.body.as_str()).collect();
+    let all: Vec<String> = (0..250).map(|i| i.to_string()).collect();
+    assert_eq!(bodies, all);
+}
+
 #[rstest]
 fn contact_sync_without_prior_uuid_conversation_rekeys_nothing(mut app: App) {
     app.handle_signal_event(SignalEvent::ContactList(vec![race_contact()]));
