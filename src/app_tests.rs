@@ -11588,6 +11588,87 @@ fn rekey_loses_no_unread_message(
     }
 }
 
+/// A prompt that was opened on one chat doesn't delete the bigger one that it
+/// becomes part of.
+#[rstest]
+#[case::command(OverlayKind::DeleteConversationConfirm, 'y', true)]
+#[case::request(OverlayKind::MessageRequest, 'd', true)]
+#[case::same_chat(OverlayKind::DeleteConversationConfirm, 'y', false)]
+fn rekey_closes_a_delete_prompt(
+    #[case] prompt: OverlayKind,
+    #[case] yes: char,
+    #[case] both: bool,
+) {
+    let (mut app, db_path) = app_with_file_db();
+    if both {
+        let mut old = uuid_keyed_message(1_600_000_000_000, "history");
+        (old.source, old.source_uuid) = (RACE_NUMBER.to_string(), None);
+        app.handle_signal_event(SignalEvent::MessageReceived(old));
+    }
+    let new = uuid_keyed_message(1_700_000_000_000, "hi");
+    app.handle_signal_event(SignalEvent::MessageReceived(new));
+    app.join_conversation(RACE_UUID);
+    app.close_overlay();
+    app.open_overlay(prompt);
+
+    app.handle_signal_event(SignalEvent::ContactList(vec![race_contact()]));
+    assert_eq!(app.is_overlay(prompt), !both);
+    if both {
+        assert!(app.status_message.contains("merged"));
+    }
+    if app.has_overlay() {
+        app.handle_overlay_key(KeyCode::Char(yes));
+    }
+    let left = if both { 2 } else { 0 };
+    let fresh = restart_852(&db_path);
+    let chat = fresh.store.conversations.get(RACE_NUMBER);
+    assert_eq!(chat.map_or(0, |chat| chat.messages.len()), left);
+}
+
+/// Votes move with their poll. If one person voted under both ids, the vote
+/// under the number stays.
+#[rstest]
+fn rekey_keeps_poll_votes() {
+    let (mut app, db_path) = app_with_file_db();
+    for (id, voter, option) in [
+        (RACE_UUID, "+1", 0),
+        (RACE_UUID, "+2", 0),
+        (RACE_NUMBER, "+2", 1),
+    ] {
+        app.store
+            .get_or_create_conversation(id, "Ada", false, &app.db);
+        let vote = crate::signal::types::PollVote {
+            voter: voter.to_string(),
+            voter_name: None,
+            option_indexes: vec![option],
+            vote_count: 1,
+        };
+        app.db.upsert_poll_vote(id, 5, &vote).unwrap();
+    }
+    app.handle_signal_event(SignalEvent::ContactList(vec![race_contact()]));
+    let fresh = restart_852(&db_path);
+    let votes = fresh.db.load_poll_votes(RACE_NUMBER, 5).unwrap();
+    let mut votes: Vec<_> = votes
+        .iter()
+        .map(|v| (v.voter.as_str(), v.option_indexes[0]))
+        .collect();
+    votes.sort_unstable();
+    assert_eq!(votes, [("+1", 0), ("+2", 1)]);
+    assert!(fresh.db.load_poll_votes(RACE_UUID, 5).unwrap().is_empty());
+}
+
+/// In tmux siggy can't know what the terminal has, so it sends images again
+/// after a chat switch.
+#[rstest]
+#[case::terminal(false)]
+#[case::tmux(true)]
+fn a_chat_switch_sends_images_again_in_tmux(mut app: App, #[case] in_tmux: bool) {
+    app.image.in_tmux = in_tmux;
+    app.image.kitty_sent.insert(1, 10, 5);
+    app.join_conversation("+1");
+    assert_eq!(app.image.kitty_sent.show(1, 10, 5), !in_tmux);
+}
+
 /// All of the older messages can still be paged in.
 #[rstest]
 fn rekey_can_still_load_older_messages() {

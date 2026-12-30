@@ -3725,6 +3725,7 @@ impl App {
         self.muted_conversations.remove(conv_id);
         self.blocked.conversations.remove(conv_id);
         self.sync.suppressed_notifications.remove(conv_id);
+        self.pending.calls.retain(|call| call.conv_id != conv_id);
         self.db_warn_visible(self.db.delete_conversation(conv_id), "delete_conversation");
 
         if self.active_conversation.as_deref() == Some(conv_id) {
@@ -4397,6 +4398,11 @@ impl App {
         self.sync.pin = None;
         self.scroll.window_extra = 0;
         self.scroll.can_extend_in_memory = false;
+        if self.image.in_tmux {
+            // tmux drops what is sent while another window is shown, and the
+            // terminal behind it can change, so don't rely on what was sent.
+            self.image.kitty_sent.clear();
+        }
     }
 
     /// Focus an existing conversation: queue read receipts, clear unread,
