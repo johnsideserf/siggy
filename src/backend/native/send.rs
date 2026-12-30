@@ -818,9 +818,8 @@ async fn send_one(
 }
 
 /// KTD-4 driving shared by 1:1 and group sends: `Ok` -> `SendTimestamp`,
-/// `Err` or 30s timeout -> `SendFailed` - and a timed-out future keeps
-/// driving so a late `Ok` still upgrades Failed -> Sent exactly once via
-/// the dedicated status route (#486).
+/// `Err` -> `SendFailed`. After 30 s without either it says `SendOverdue`
+/// and keeps driving, so the outcome still follows, however late (#1006).
 async fn drive_send<F, T, E>(
     send: F,
     token: SendToken,
@@ -830,40 +829,45 @@ async fn drive_send<F, T, E>(
     F: std::future::Future<Output = Result<T, E>>,
     E: std::fmt::Display,
 {
+    drive_send_within(SEND_TIMEOUT, send, token, timestamp_ms, event_tx).await;
+}
+
+async fn drive_send_within<F, T, E>(
+    timeout: Duration,
+    send: F,
+    token: SendToken,
+    timestamp_ms: u64,
+    event_tx: mpsc::UnboundedSender<EngineEvent>,
+) where
+    F: std::future::Future<Output = Result<T, E>>,
+    E: std::fmt::Display,
+{
     tokio::pin!(send);
-    tokio::select! {
-        result = &mut send => match result {
-            // Spike finding (#639 question 2): Ok means server-accepted;
-            // the local timestamp IS the wire timestamp, so the #480
-            // rewrite dance no-ops. (The sent Content presage returns
-            // since #481 is not needed.)
-            Ok(_) => emit(&event_tx, SignalEvent::SendTimestamp {
-                token,
-                server_ts: timestamp_ms as i64,
-            }),
-            Err(e) => {
-                debug_log::logf(format_args!(
-                    "native send failed: {}",
-                    without_ids(&e.to_string())
-                ));
-                emit(&event_tx, SignalEvent::SendFailed { token, why: Default::default() });
-            }
-        },
-        _ = tokio::time::sleep(SEND_TIMEOUT) => {
-            // KTD-4: report the timeout, but keep driving the future - a
-            // late Ok upgrades Failed → Sent exactly once via the
-            // dedicated status route (#486).
-            emit(&event_tx, SignalEvent::SendFailed { token: token.clone(), why: Default::default() });
-            match send.await {
-                Ok(_) => emit(&event_tx, SignalEvent::SendTimestamp {
-                    token,
-                    server_ts: timestamp_ms as i64,
-                }),
-                Err(e) => debug_log::logf(format_args!(
-                    "native send failed after timeout: {}",
-                    without_ids(&e.to_string())
-                )),
-            }
+    let result = match tokio::time::timeout(timeout, &mut send).await {
+        Ok(result) => result,
+        Err(_) => {
+            debug_log::logf(format_args!("native send {timestamp_ms}: overdue"));
+            let token = token.clone();
+            emit(&event_tx, SignalEvent::SendOverdue { token });
+            send.await
+        }
+    };
+    match result {
+        // Spike finding (#639 question 2): Ok means server-accepted;
+        // the local timestamp IS the wire timestamp, so the #480
+        // rewrite dance no-ops. (The sent Content presage returns
+        // since #481 is not needed.)
+        Ok(_) => {
+            let server_ts = timestamp_ms as i64;
+            emit(&event_tx, SignalEvent::SendTimestamp { token, server_ts });
+        }
+        Err(e) => {
+            debug_log::logf(format_args!(
+                "native send failed: {}",
+                without_ids(&e.to_string())
+            ));
+            let why = SendFailure::default();
+            emit(&event_tx, SignalEvent::SendFailed { token, why });
         }
     }
 }
@@ -1773,6 +1777,33 @@ mod tests {
             rx.try_recv().unwrap().event,
             SignalEvent::SendFailed { token: t, .. } if t == token
         ));
+    }
+
+    /// #1006: a slow send is reported, and its outcome follows.
+    #[tokio::test]
+    async fn an_overdue_send_still_reports_its_outcome() {
+        for outcome in [Ok(()), Err("offline")] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (answer, answered) = tokio::sync::oneshot::channel();
+            let token = SendToken::new("5".to_string());
+            let send = async { answered.await.unwrap() };
+            let driven = drive_send_within(Duration::from_millis(5), send, token.clone(), 5, tx);
+            let watch = async {
+                let first = rx.recv().await.unwrap().event;
+                assert!(matches!(first, SignalEvent::SendOverdue { token: t } if t == token));
+                assert!(rx.try_recv().is_err());
+                answer.send(outcome).unwrap();
+                rx.recv().await.unwrap().event
+            };
+            let ((), last) = tokio::join!(driven, watch);
+            match outcome {
+                Ok(()) => assert!(matches!(
+                    last,
+                    SignalEvent::SendTimestamp { server_ts: 5, .. }
+                )),
+                Err(_) => assert!(matches!(last, SignalEvent::SendFailed { .. })),
+            }
+        }
     }
 
     /// presage's sends return the sent Content since #481 (#777): any

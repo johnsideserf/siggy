@@ -7930,6 +7930,98 @@ fn resend_failed_message_flips_status_and_keeps_timestamp(mut app: App) {
     assert_eq!(reloaded[0].status, Some(MessageStatus::Sending));
 }
 
+/// #1006: a send without an outcome for too long shows as failed, but is not
+/// sent a second time while it may still go out.
+#[rstest]
+#[case::goes_out_late(true)]
+#[case::fails_late(false)]
+fn an_overdue_message_waits_for_its_outcome(mut app: App, #[case] goes_out: bool) {
+    let ts = 1700000000000_i64;
+    push_outgoing(&mut app, "+1", "hello", MessageStatus::Sending, ts);
+    let token = SendToken::new("slow".to_string());
+    let sent = ("+1".to_string(), ts);
+    app.pending.sends.insert(token.clone(), sent);
+    let status = |app: &App| {
+        let stored = app.db.load_messages_page("+1", 10, 0).unwrap();
+        let shown = app.store.conversations["+1"].messages[0].status;
+        assert_eq!(stored[0].status, shown);
+        shown
+    };
+
+    app.handle_signal_event(SignalEvent::SendOverdue {
+        token: token.clone(),
+    });
+    assert_eq!(status(&app), Some(MessageStatus::Failed));
+    assert_eq!(
+        app.status_message,
+        "Message not confirmed, it may still go out"
+    );
+    let again = app.execute_action_by_hint(ActionMenuHint::Resend);
+    assert!(again.is_none(), "it would arrive twice");
+    assert_eq!(status(&app), Some(MessageStatus::Failed));
+
+    app.handle_signal_event(match goes_out {
+        true => SignalEvent::SendTimestamp {
+            token,
+            server_ts: ts,
+        },
+        false => SignalEvent::SendFailed {
+            token,
+            why: Default::default(),
+        },
+    });
+    let expected = match goes_out {
+        true => MessageStatus::Sent,
+        false => MessageStatus::Failed,
+    };
+    assert_eq!(status(&app), Some(expected));
+    let again = app.execute_action_by_hint(ActionMenuHint::Resend);
+    assert_eq!(again.is_some(), !goes_out);
+}
+
+/// The same for an edit, which stays on screen until it has failed.
+#[rstest]
+#[case::goes_out_late(true)]
+#[case::fails_late(false)]
+fn an_overdue_edit_waits_for_its_outcome(#[case] goes_out: bool) {
+    let (mut app, db_path) = app_with_file_db();
+    let ts = compose_852(&mut app, "helo");
+    let SendRequest::Edit { local_ts_ms, .. } = edit_875(&mut app, ts, "hello", &[]) else {
+        panic!("an edit");
+    };
+    let token = SendToken::new("slow".to_string());
+    let sent = ("+1".to_string(), local_ts_ms);
+    app.pending.sends.insert(token.clone(), sent);
+    app.handle_signal_event(SignalEvent::SendOverdue {
+        token: token.clone(),
+    });
+    assert_eq!(msg_852(&app, "+1", ts).body, "hello");
+    assert_ne!(
+        msg_852(&app, "+1", ts).status,
+        Some(MessageStatus::Failed),
+        "the message itself went out long ago"
+    );
+    assert_eq!(
+        app.status_message,
+        "Edit not confirmed, it may still go out"
+    );
+
+    app.handle_signal_event(match goes_out {
+        true => SignalEvent::SendTimestamp {
+            token,
+            server_ts: ts + 60_000,
+        },
+        false => SignalEvent::SendFailed {
+            token,
+            why: Default::default(),
+        },
+    });
+    let expected = if goes_out { "hello" } else { "helo" };
+    assert_eq!(msg_852(&app, "+1", ts).body, expected);
+    let fresh = restart_852(&db_path);
+    assert_eq!(msg_852(&fresh, "+1", ts).body, expected);
+}
+
 #[rstest]
 fn resend_reattaches_existing_file(mut app: App) {
     let path = write_tmp_png("again.png");

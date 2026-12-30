@@ -5,7 +5,7 @@ use crate::app::{App, EditTarget};
 use crate::conversation_store::DisplayMessage;
 use crate::db::RowAuthor;
 use crate::domain::PendingEdit;
-use crate::signal::types::{SendFailure, SendProblem, Undelivered};
+use crate::signal::types::{SendFailure, SendProblem, SendToken, Undelivered};
 
 /// The names of those with `problem`, "them" if none is known.
 fn names(app: &App, undelivered: &[Undelivered], problem: SendProblem) -> String {
@@ -74,6 +74,22 @@ pub(crate) fn failed(app: &mut App, conv_id: &str, local_ts: i64, why: &SendFail
         super::signal::mark_send_failed(app, conv_id, local_ts);
         say(app, "Message", why);
     }
+}
+
+/// A message or an edit has no outcome after a long time (#1006). It is still
+/// tracked, as it may go out yet: a message then turns from Failed to Sent,
+/// and an edit is only undone once it has failed.
+pub(super) fn overdue(app: &mut App, token: &SendToken) {
+    let Some(sent) = app.pending.sends.get(token).cloned() else {
+        return;
+    };
+    let what = if app.pending.edits.contains_key(&sent) {
+        "Edit"
+    } else {
+        super::signal::mark_send_failed(app, &sent.0, sent.1);
+        "Message"
+    };
+    app.status_message = format!("{what} not confirmed, it may still go out");
 }
 
 /// The edit sent at `local_ts` reached nobody.

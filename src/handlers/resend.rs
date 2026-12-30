@@ -69,6 +69,12 @@ pub(crate) fn resend_selected(app: &mut App) -> Option<SendRequest> {
         return None;
     }
     let local_ts_ms = msg.timestamp_ms;
+    let mut on_their_way = app.pending.sends.values();
+    if on_their_way.any(|(conv, at)| *conv == conv_id && *at == local_ts_ms) {
+        // It would arrive twice (#1006).
+        app.status_message = "can't resend yet: the message may still go out".to_string();
+        return None;
+    }
 
     let mut status = None;
     let request = if let Some(poll) = &msg.poll_data {
