@@ -9,7 +9,8 @@
 //!
 //! Status semantics (KTD-4): the caller-chosen wire timestamp doubles as
 //! the [`SendToken`], `Ok` synthesizes `SendTimestamp` (spike finding:
-//! `Ok` means server-accepted), `Err` or a 30s timeout synthesizes
+//! `Ok` means server-accepted), `SentPartly` if a group message missed
+//! someone ([`delivery`], #1008), `Err` or a 30s timeout synthesizes
 //! `SendFailed` - and a timed-out future is deliberately NOT dropped: a
 //! late `Ok` still emits `SendTimestamp`, which upgrades the message
 //! Failed → Sent through the dedicated status route (the #486 lesson).
@@ -31,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
+use futures::FutureExt as _;
 use presage::libsignal_service::content::{ContentBody, DataMessage};
 use presage::libsignal_service::prelude::{Uuid, phonenumber};
 use presage::libsignal_service::proto;
@@ -46,6 +48,7 @@ use tokio::sync::mpsc;
 use crate::debug_log;
 use crate::signal::types::{SendFailure, SendToken, SignalEvent, UserStatus};
 
+use super::delivery::{self, Missed, to_anyone};
 use super::identities::Identities;
 use super::outgoing::{self, Action, Poll, RichBody, WireRich};
 use super::own_profile;
@@ -660,7 +663,10 @@ where
 {
     match tokio::time::timeout(timeout, send).await {
         Ok(Ok(_)) => debug_log::logf(format_args!("native {what} sent")),
-        Ok(Err(e)) => debug_log::logf(format_args!("native {what} failed: {e}")),
+        Ok(Err(e)) => debug_log::logf(format_args!(
+            "native {what} failed: {}",
+            without_ids(&e.to_string())
+        )),
         Err(_) => debug_log::logf(format_args!(
             "native {what} timed out after {}s",
             timeout.as_secs()
@@ -687,13 +693,7 @@ async fn ensure_manager<'a>(
                     | SendCommand::GroupMessage { token, .. }
                     | SendCommand::Edit(OutgoingEdit { token, .. })
                     | SendCommand::PollCreate(OutgoingPoll { token, .. }) => {
-                        emit(
-                            event_tx,
-                            SignalEvent::SendFailed {
-                                token: token.clone(),
-                                why: Default::default(),
-                            },
-                        );
+                        fail_send(event_tx, token.clone(), &e.to_string());
                     }
                     SendCommand::RemoteDelete(_) => {
                         emit(
@@ -870,26 +870,14 @@ async fn send_one(
             "native send: no wire identity for {}",
             debug_log::mask_phone(&recipient_key)
         ));
-        emit(
-            &event_tx,
-            SignalEvent::SendFailed {
-                token,
-                why: Default::default(),
-            },
-        );
+        fail_send(&event_tx, token, NO_PERSON);
         return;
     };
     let attachments = match attachment_pointers(&manager, outgoing.attachment.as_deref()).await {
         Ok(pointers) => pointers,
         Err(e) => {
             debug_log::logf(format_args!("native send: attachment failed: {e}"));
-            emit(
-                &event_tx,
-                SignalEvent::SendFailed {
-                    token,
-                    why: Default::default(),
-                },
-            );
+            fail_send(&event_tx, token, &e);
             return;
         }
     };
@@ -897,18 +885,24 @@ async fn send_one(
     let timestamp_ms = outgoing.timestamp_ms;
     let message = outgoing::data_message(outgoing.body, timestamp_ms, attachments, rich);
 
-    drive_send(
-        manager.send_message(recipient, message, timestamp_ms),
-        token,
-        timestamp_ms,
-        event_tx,
-    )
-    .await;
+    let to = Destination::Person(recipient);
+    let send = send_to(&mut manager, to, &recipient_key, message, timestamp_ms);
+    drive_send(send, token, timestamp_ms, event_tx).await;
+}
+
+/// A message, edit or poll that never went out.
+fn fail_send(event_tx: &mpsc::UnboundedSender<EngineEvent>, token: SendToken, why: &str) {
+    let why = SendFailure {
+        error: Some(why.to_string()),
+        ..Default::default()
+    };
+    emit(event_tx, SignalEvent::SendFailed { token, why });
 }
 
 /// KTD-4 driving shared by 1:1 and group sends: `Ok` -> `SendTimestamp`,
-/// `Err` -> `SendFailed`. After 30 s without either it says `SendOverdue`
-/// and keeps driving, so the outcome still follows, however late (#1006).
+/// `Err` -> `SentPartly` if someone got it (#1008), else `SendFailed`. After
+/// 30 s without either it says `SendOverdue` and keeps driving, so the
+/// outcome still follows, however late (#1006).
 async fn drive_send<F, T, E>(
     send: F,
     token: SendToken,
@@ -916,12 +910,12 @@ async fn drive_send<F, T, E>(
     event_tx: mpsc::UnboundedSender<EngineEvent>,
 ) where
     F: std::future::Future<Output = Result<T, E>>,
-    E: std::fmt::Display,
+    E: Into<Missed>,
 {
     drive_send_within(SEND_TIMEOUT, send, token, timestamp_ms, event_tx).await;
 }
 
-async fn drive_send_within<F, T, E>(
+pub(super) async fn drive_send_within<F, T, E>(
     timeout: Duration,
     send: F,
     token: SendToken,
@@ -929,7 +923,7 @@ async fn drive_send_within<F, T, E>(
     event_tx: mpsc::UnboundedSender<EngineEvent>,
 ) where
     F: std::future::Future<Output = Result<T, E>>,
-    E: std::fmt::Display,
+    E: Into<Missed>,
 {
     tokio::pin!(send);
     let result = match tokio::time::timeout(timeout, &mut send).await {
@@ -950,14 +944,29 @@ async fn drive_send_within<F, T, E>(
             let server_ts = timestamp_ms as i64;
             emit(&event_tx, SignalEvent::SendTimestamp { token, server_ts });
         }
-        Err(e) => {
-            debug_log::logf(format_args!(
-                "native send failed: {}",
-                without_ids(&e.to_string())
-            ));
-            let why = SendFailure::default();
-            emit(&event_tx, SignalEvent::SendFailed { token, why });
-        }
+        Err(e) => match e.into() {
+            Missed::Some { undelivered, total } => {
+                let problems: Vec<_> = undelivered.iter().map(|missed| missed.problem).collect();
+                debug_log::logf(format_args!(
+                    "native send {timestamp_ms}: not delivered to {} of {total}: {problems:?}",
+                    problems.len()
+                ));
+                let event = SignalEvent::SentPartly {
+                    token,
+                    server_ts: timestamp_ms as i64,
+                    undelivered,
+                    total,
+                };
+                emit(&event_tx, event);
+            }
+            Missed::Everyone(why) => {
+                debug_log::logf(format_args!(
+                    "native send {timestamp_ms} failed: {}",
+                    without_ids(why.error.as_deref().unwrap_or_default())
+                ));
+                emit(&event_tx, SignalEvent::SendFailed { token, why });
+            }
+        },
     }
 }
 
@@ -1022,28 +1031,17 @@ async fn send_group_one(
 ) {
     let Some((master_key, revision)) = resolve_group(&manager, &group_id).await else {
         debug_log::logf(format_args!(
-            "native group send: no master key for group {group_id}"
+            "native group send: no master key for group {}",
+            debug_log::mask_phone(&group_id)
         ));
-        emit(
-            &event_tx,
-            SignalEvent::SendFailed {
-                token,
-                why: Default::default(),
-            },
-        );
+        fail_send(&event_tx, token, NO_GROUP);
         return;
     };
     let attachments = match attachment_pointers(&manager, outgoing.attachment.as_deref()).await {
         Ok(pointers) => pointers,
         Err(e) => {
             debug_log::logf(format_args!("native group send: attachment failed: {e}"));
-            emit(
-                &event_tx,
-                SignalEvent::SendFailed {
-                    token,
-                    why: Default::default(),
-                },
-            );
+            fail_send(&event_tx, token, &e);
             return;
         }
     };
@@ -1057,13 +1055,9 @@ async fn send_group_one(
         attachments,
         rich,
     );
-    drive_send(
-        manager.send_message_to_group(&master_key, message, timestamp_ms),
-        token,
-        timestamp_ms,
-        event_tx,
-    )
-    .await;
+    let to = Destination::Group(master_key);
+    let send = send_to(&mut manager, to, &group_id, message, timestamp_ms);
+    drive_send(send, token, timestamp_ms, event_tx).await;
 }
 
 /// One reaction, one task (U15). Mirrors signal-cli's fire-and-forget
@@ -1101,37 +1095,31 @@ async fn send_reaction(
                 "native reaction: no master key for group {}",
                 debug_log::mask_phone(&reaction.conv_id)
             ));
-            not_sent(&event_tx, REACTION, "group not found");
+            not_sent(&event_tx, REACTION, NO_GROUP);
             return;
         };
         let message = outgoing::with_group_context(message, &master_key, revision);
-        drive_fire_and_forget(
-            manager.send_message_to_group(&master_key, message, ts),
-            REACTION,
-            &event_tx,
-        )
-        .await;
+        let to = Destination::Group(master_key);
+        let send = send_to(&mut manager, to, &reaction.conv_id, message, ts);
+        drive_fire_and_forget(send.map(to_anyone), REACTION, &event_tx).await;
     } else {
         let Some(recipient) = resolve_recipient(&manager, &reaction.conv_id).await else {
             debug_log::logf(format_args!(
                 "native reaction: no wire identity for {}",
                 debug_log::mask_phone(&reaction.conv_id)
             ));
-            not_sent(
-                &event_tx,
-                REACTION,
-                "no Signal identity for this conversation",
-            );
+            not_sent(&event_tx, REACTION, NO_PERSON);
             return;
         };
-        drive_fire_and_forget(
-            manager.send_message(recipient, message, ts),
-            REACTION,
-            &event_tx,
-        )
-        .await;
+        let to = Destination::Person(recipient);
+        let send = send_to(&mut manager, to, &reaction.conv_id, message, ts);
+        drive_fire_and_forget(send.map(to_anyone), REACTION, &event_tx).await;
     }
 }
+
+/// Why something can't be addressed.
+const NO_PERSON: &str = "no Signal identity for this conversation";
+const NO_GROUP: &str = "group not found";
 
 /// Status-bar names of the fire-and-forget operations.
 const REACTION: &str = "Reaction";
@@ -1164,8 +1152,9 @@ async fn drive_fire_and_forget<F, T, E>(
         result = &mut send => match result {
             Ok(_) => debug_log::logf(format_args!("native {what} sent")),
             Err(e) => {
+                let e = without_ids(&e.to_string());
                 debug_log::logf(format_args!("native {what} failed: {e}"));
-                not_sent(event_tx, what, &e.to_string());
+                not_sent(event_tx, what, &e);
             }
         },
         _ = tokio::time::sleep(SEND_TIMEOUT) => {
@@ -1178,7 +1167,8 @@ async fn drive_fire_and_forget<F, T, E>(
             match send.await {
                 Ok(_) => debug_log::logf(format_args!("native {what} sent after timeout")),
                 Err(e) => debug_log::logf(format_args!(
-                    "native {what} failed after timeout: {e}"
+                    "native {what} failed after timeout: {}",
+                    without_ids(&e.to_string())
                 )),
             }
         }
@@ -1204,13 +1194,7 @@ async fn send_edit(
                 "native edit: no master key for group {}",
                 debug_log::mask_phone(&edit.recipient)
             ));
-            emit(
-                &event_tx,
-                SignalEvent::SendFailed {
-                    token,
-                    why: Default::default(),
-                },
-            );
+            fail_send(&event_tx, token, NO_GROUP);
             return;
         };
         // group_v2 goes INSIDE the edit's data message (Signal clients and
@@ -1223,38 +1207,24 @@ async fn send_edit(
             revision,
         );
         let message = outgoing::edit_message(edit.target_timestamp, inner);
-        drive_send(
-            manager.send_message_to_group(&master_key, message, ts),
-            token,
-            ts,
-            event_tx,
-        )
-        .await;
+        let to = Destination::Group(master_key);
+        let send = send_to(&mut manager, to, &edit.recipient, message, ts);
+        drive_send(send, token, ts, event_tx).await;
     } else {
         let Some(recipient) = resolve_recipient(&manager, &edit.recipient).await else {
             debug_log::logf(format_args!(
                 "native edit: no wire identity for {}",
                 debug_log::mask_phone(&edit.recipient)
             ));
-            emit(
-                &event_tx,
-                SignalEvent::SendFailed {
-                    token,
-                    why: Default::default(),
-                },
-            );
+            fail_send(&event_tx, token, NO_PERSON);
             return;
         };
         let stored = thread_timer(&manager, &Thread::Contact(recipient)).await;
         let inner = outgoing::with_thread_timer(inner, stored);
         let message = outgoing::edit_message(edit.target_timestamp, inner);
-        drive_send(
-            manager.send_message(recipient, message, ts),
-            token,
-            ts,
-            event_tx,
-        )
-        .await;
+        let to = Destination::Person(recipient);
+        let send = send_to(&mut manager, to, &edit.recipient, message, ts);
+        drive_send(send, token, ts, event_tx).await;
     }
 }
 
@@ -1275,35 +1245,25 @@ async fn send_delete(
                 "native delete: no master key for group {}",
                 debug_log::mask_phone(&delete.recipient)
             ));
-            not_sent(&event_tx, DELETE, "group not found");
+            not_sent(&event_tx, DELETE, NO_GROUP);
             return;
         };
         let message = outgoing::with_group_context(message, &master_key, revision);
-        drive_fire_and_forget(
-            manager.send_message_to_group(&master_key, message, ts),
-            DELETE,
-            &event_tx,
-        )
-        .await;
+        let to = Destination::Group(master_key);
+        let send = send_to(&mut manager, to, &delete.recipient, message, ts);
+        drive_fire_and_forget(send.map(to_anyone), DELETE, &event_tx).await;
     } else {
         let Some(recipient) = resolve_recipient(&manager, &delete.recipient).await else {
             debug_log::logf(format_args!(
                 "native delete: no wire identity for {}",
                 debug_log::mask_phone(&delete.recipient)
             ));
-            not_sent(
-                &event_tx,
-                DELETE,
-                "no Signal identity for this conversation",
-            );
+            not_sent(&event_tx, DELETE, NO_PERSON);
             return;
         };
-        drive_fire_and_forget(
-            manager.send_message(recipient, message, ts),
-            DELETE,
-            &event_tx,
-        )
-        .await;
+        let to = Destination::Person(recipient);
+        let send = send_to(&mut manager, to, &delete.recipient, message, ts);
+        drive_fire_and_forget(send.map(to_anyone), DELETE, &event_tx).await;
     }
 }
 
@@ -1322,15 +1282,11 @@ async fn address(
     message: DataMessage,
 ) -> Result<(Destination, DataMessage), &'static str> {
     if is_group {
-        let (master_key, revision) = resolve_group(manager, conv_id)
-            .await
-            .ok_or("group not found")?;
+        let (master_key, revision) = resolve_group(manager, conv_id).await.ok_or(NO_GROUP)?;
         let message = outgoing::with_group_context(message, &master_key, revision);
         return Ok((Destination::Group(master_key), message));
     }
-    let recipient = resolve_recipient(manager, conv_id)
-        .await
-        .ok_or("no Signal identity for this conversation")?;
+    let recipient = resolve_recipient(manager, conv_id).await.ok_or(NO_PERSON)?;
     Ok((Destination::Person(recipient), message))
 }
 
@@ -1356,21 +1312,26 @@ pub(super) async fn prepare_poll(
     address(manager, &outgoing.recipient, outgoing.is_group, message).await
 }
 
+/// Send `message` to `destination`, whose conversation key is `conv_id`.
 async fn send_to(
     manager: &mut Manager<SqliteStore, Registered>,
     destination: Destination,
-    message: DataMessage,
+    conv_id: &str,
+    message: impl Into<ContentBody>,
     timestamp_ms: u64,
-) -> Result<(), String> {
-    let sent = match destination {
-        Destination::Person(id) => manager.send_message(id, message, timestamp_ms).await,
-        Destination::Group(key) => {
-            manager
-                .send_message_to_group(&key, message, timestamp_ms)
-                .await
+) -> Result<(), Missed> {
+    match destination {
+        Destination::Person(id) => {
+            let sent = manager.send_message(id, message, timestamp_ms).await;
+            delivery::to_person(sent, conv_id)
         }
-    };
-    sent.map(drop).map_err(|e| e.to_string())
+        Destination::Group(key) => {
+            let sent = manager
+                .send_message_to_group_with_results(&key, message, timestamp_ms)
+                .await;
+            delivery::to_group(manager.store(), sent).await
+        }
+    }
 }
 
 /// One pin, unpin, vote or end of a poll, one task (#999).
@@ -1382,8 +1343,9 @@ async fn send_action(
     let ts = outgoing.timestamp_ms;
     match prepare_action(&manager, &outgoing).await {
         Ok((destination, message)) => {
-            let send = send_to(&mut manager, destination, message, ts);
-            drive_action(send, outgoing, &event_tx, SEND_TIMEOUT).await;
+            let conv_id = outgoing.conv_id.clone();
+            let send = send_to(&mut manager, destination, &conv_id, message, ts);
+            drive_action(send.map(to_anyone), outgoing, &event_tx, SEND_TIMEOUT).await;
         }
         Err(why) => {
             debug_log::logf(format_args!("native action {ts}: {why}"));
@@ -1401,17 +1363,12 @@ async fn send_poll(
     let ts = outgoing.timestamp_ms;
     match prepare_poll(&manager, &outgoing).await {
         Ok((destination, message)) => {
-            let send = send_to(&mut manager, destination, message, ts);
+            let send = send_to(&mut manager, destination, &outgoing.recipient, message, ts);
             drive_send(send, outgoing.token, ts, event_tx).await;
         }
         Err(why) => {
             debug_log::logf(format_args!("native poll {ts}: {why}"));
-            let why = SendFailure {
-                error: Some(why.to_string()),
-                ..Default::default()
-            };
-            let token = outgoing.token;
-            emit(&event_tx, SignalEvent::SendFailed { token, why });
+            fail_send(&event_tx, outgoing.token, why);
         }
     }
 }
@@ -1441,7 +1398,7 @@ pub(super) fn finish_action(
 /// failed and is undone, but the send goes on, like a message's
 /// ([`drive_send`]). If it goes out after all, everyone else sees it, so it is
 /// done here again.
-async fn drive_action<F, T, E>(
+pub(super) async fn drive_action<F, T, E>(
     send: F,
     outgoing: OutgoingAction,
     event_tx: &mpsc::UnboundedSender<EngineEvent>,
@@ -1533,11 +1490,7 @@ async fn send_expiration_timer(
             "native timer: no wire identity for {}",
             debug_log::mask_phone(&timer.recipient)
         ));
-        not_sent(
-            &event_tx,
-            EXPIRATION_TIMER,
-            "no Signal identity for this conversation",
-        );
+        not_sent(&event_tx, EXPIRATION_TIMER, NO_PERSON);
         return;
     };
     let ts = timer.timestamp_ms;
@@ -1580,11 +1533,7 @@ async fn send_request_response(
                 "native request response: no wire identity for {}",
                 debug_log::mask_phone(&response.recipient)
             ));
-            not_sent(
-                &event_tx,
-                MESSAGE_REQUEST_RESPONSE,
-                "no Signal identity for this conversation",
-            );
+            not_sent(&event_tx, MESSAGE_REQUEST_RESPONSE, NO_PERSON);
             return;
         };
         outgoing::RequestThread::Aci(aci)
@@ -1697,7 +1646,112 @@ pub(super) fn emit(event_tx: &mpsc::UnboundedSender<EngineEvent>, event: SignalE
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::signal::types::{SendProblem, Undelivered};
     use presage::libsignal_service::sender::MessageSenderError;
+
+    impl From<&str> for Missed {
+        fn from(error: &str) -> Self {
+            Missed::from(error.to_string())
+        }
+    }
+
+    impl From<String> for Missed {
+        fn from(error: String) -> Self {
+            let error = Some(error);
+            let undelivered = Vec::new();
+            Missed::Everyone(SendFailure { error, undelivered })
+        }
+    }
+
+    fn missed_one() -> Vec<Undelivered> {
+        vec![Undelivered {
+            person: Some("a".to_string()),
+            problem: SendProblem::Network,
+        }]
+    }
+
+    fn missed_one_of_two() -> Missed {
+        Missed::Some {
+            undelivered: missed_one(),
+            total: 2,
+        }
+    }
+
+    /// #1008: what someone got is sent, and the event says whom it missed.
+    /// It takes the same way when it is late (#1006).
+    #[tokio::test]
+    async fn a_send_that_missed_someone_is_partly_sent() {
+        let quick = Duration::from_millis(5);
+        for late in [false, true] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let token = SendToken::new("5".to_string());
+            let send = async {
+                if late {
+                    tokio::time::sleep(quick * 10).await;
+                }
+                Err::<(), _>(missed_one_of_two())
+            };
+            drive_send_within(quick, send, token.clone(), 5, tx).await;
+            if late {
+                let first = rx.try_recv().unwrap().event;
+                assert!(matches!(first, SignalEvent::SendOverdue { .. }));
+            }
+            let event = rx.try_recv().unwrap().event;
+            let SignalEvent::SentPartly {
+                token: named,
+                server_ts,
+                undelivered,
+                total,
+            } = event
+            else {
+                panic!("got {event:?}");
+            };
+            assert_eq!((named, server_ts, total), (token, 5, 2));
+            assert_eq!(undelivered, missed_one());
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_send_says_why() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let failure = || SendFailure {
+            error: Some("offline".to_string()),
+            undelivered: missed_one(),
+        };
+        let send = async { Err::<(), _>(Missed::Everyone(failure())) };
+        drive_send(send, SendToken::new("5".to_string()), 5, tx).await;
+        let event = rx.try_recv().unwrap().event;
+        let SignalEvent::SendFailed { why, .. } = event else {
+            panic!("got {event:?}");
+        };
+        assert_eq!(why, failure());
+    }
+
+    /// Someone has it, so it is as silent as one that everyone got.
+    #[tokio::test]
+    async fn a_reaction_or_delete_that_missed_someone_is_no_failure() {
+        for what in [REACTION, DELETE] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let send = async { Err(missed_one_of_two()) };
+            drive_fire_and_forget(send.map(to_anyone), what, &tx).await;
+            assert!(rx.try_recv().is_err(), "{what}");
+        }
+    }
+
+    /// presage names people in its errors, and the status bar shows them.
+    #[tokio::test]
+    async fn a_failed_reaction_shows_no_uuid() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let id = "abcdef12-3456-7890-abcd-ef1234567890";
+        let send = async { Err::<(), _>(format!("not <ACI:{id}>")) };
+        drive_fire_and_forget(send, REACTION, &tx).await;
+        let event = rx.try_recv().unwrap().event;
+        assert!(
+            matches!(&event, SignalEvent::Error(text) if text == "Reaction not sent: not <ACI:[id]>"),
+            "got {event:?}"
+        );
+    }
 
     /// Note to Self (Tier-3 finding, #642): the account's own number never
     /// appears in the synced contact list, so the contacts walk alone fails

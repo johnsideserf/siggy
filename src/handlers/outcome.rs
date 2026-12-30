@@ -38,7 +38,11 @@ fn reason(app: &App, undelivered: &[Undelivered]) -> Option<String> {
     let has = |problem| undelivered.iter().any(|missed| missed.problem == problem);
     let problem = problems.into_iter().find(|&problem| has(problem))?;
     let who = names(app, undelivered, problem);
+    // The native engine has nothing to answer a captcha with.
+    let native = cfg!(feature = "native-backend");
     Some(match problem {
+        SendProblem::Captcha if native => "Signal asks for a captcha".to_string(),
+        SendProblem::Other if native => format!("siggy could not send it to {who}"),
         SendProblem::Identity => format!("the safety number of {who} changed, check it in /verify"),
         SendProblem::Captcha => "Signal asks for a captcha, see the signal-cli docs".to_string(),
         SendProblem::RateLimit => "Signal limits how much you can send, try later".to_string(),
