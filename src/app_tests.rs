@@ -11158,11 +11158,7 @@ fn statuses_1020(app: &App) -> Vec<(&str, i64, Option<MessageStatus>)> {
     let mut rows: Vec<_> = rows
         .map(|m| (m.body.as_str(), m.timestamp_ms, m.status))
         .collect();
-<<<<<<< HEAD
     rows.sort_by_key(|row| (row.0, row.1, row.2.map(|s| s.to_i32())));
-=======
-    rows.sort_by_key(|row| row.0);
->>>>>>> origin/master
     rows
 }
 
@@ -11190,27 +11186,15 @@ fn a_send_gets_its_outcome_beside_a_message_of_its_millisecond(
 }
 
 /// Two auto-replies, say. Which of them an answer is for isn't known, so they
-<<<<<<< HEAD
 /// get the answers in the order they were sent.
-=======
-/// get the answers in the order they were sent. In the DB an answer still
-/// changes both.
->>>>>>> origin/master
 #[rstest]
 #[case::both_arrive([Some(1), Some(2)])]
 #[case::both_fail([None, None])]
 #[case::first_fails([None, Some(2)])]
 #[case::second_fails([Some(1), None])]
-<<<<<<< HEAD
 #[case::first_keeps_its_time([Some(0), None])]
 fn two_sends_of_one_millisecond_both_get_an_outcome(#[case] answers: [Option<i64>; 2]) {
     let (mut app, db_path) = app_with_file_db();
-=======
-fn two_sends_of_one_millisecond_both_get_an_outcome(
-    mut app: App,
-    #[case] answers: [Option<i64>; 2],
-) {
->>>>>>> origin/master
     let ts = 1_700_000_000_000;
     let tokens = ["a", "b"].map(|body| on_its_way_1020(&mut app, body, ts));
     for (token, later) in tokens.into_iter().zip(answers) {
@@ -11221,13 +11205,9 @@ fn two_sends_of_one_millisecond_both_get_an_outcome(
         None => (body, ts, Some(MessageStatus::Failed)),
     };
     let expected = [expected("a", answers[0]), expected("b", answers[1])];
-<<<<<<< HEAD
     assert_eq!(statuses_1020(&app), expected, "live");
     let restarted = restart_852(&db_path);
     assert_eq!(statuses_1020(&restarted), expected, "after restart");
-=======
-    assert_eq!(statuses_1020(&app), expected);
->>>>>>> origin/master
 }
 
 /// The other one was sent on the phone. Ours is still on its way, or has been
@@ -11392,7 +11372,6 @@ fn a_quote_leads_to_its_message_among_those_of_its_millisecond() {
     }
 }
 
-<<<<<<< HEAD
 /// Our message `body`, sent on the phone at `ts` to `GROUP_866`.
 fn from_the_phone(app: &App, body: &str, ts: i64) -> SignalMessage {
     make_msg_with_ts(&app.account, Some(body), Some(GROUP_866), true, ts)
@@ -11612,8 +11591,6 @@ fn search_leads_to_the_author_of_the_hit(#[values(ALICE_866, BOB_866)] author: &
     assert_eq!(found, (author.to_string(), "yes!".to_string()));
 }
 
-=======
->>>>>>> origin/master
 #[test]
 fn local_delete_tombstones_only_the_focused_message() {
     let (mut app, db_path) = app_with_file_db();

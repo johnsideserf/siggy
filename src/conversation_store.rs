@@ -765,7 +765,6 @@ impl Conversation {
     /// The message we sent at `local_ts`, for the outcome of that send
     /// (#1020). If several of ours share the millisecond, it is the first
     /// that still waits for one, else the first that failed: it may have been
-<<<<<<< HEAD
     /// given up on too early (#1006). `Database::sent_rows` is the same rule
     /// for the DB.
     pub fn find_sent_idx(&self, local_ts: i64) -> Option<usize> {
@@ -783,17 +782,6 @@ impl Conversation {
             .iter()
             .filter(|m| m.status.is_some_and(MessageStatus::is_unsent))
             .count()
-=======
-    /// given up on too early (#1006).
-    pub fn find_sent_idx(&self, local_ts: i64) -> Option<usize> {
-        self.rows_at(local_ts)
-            .filter(|&i| self.messages[i].is_outgoing())
-            .min_by_key(|&i| match self.messages[i].status {
-                Some(MessageStatus::Sending) => 0,
-                Some(MessageStatus::Failed) => 1,
-                _ => 2,
-            })
->>>>>>> origin/master
     }
 
     /// The poll sent at `ts`, if it is loaded. Another message may share

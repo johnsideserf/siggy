@@ -2358,7 +2358,6 @@ impl App {
     /// Search results come from the whole DB, but only the newest page of a
     /// conversation is in memory, so older history is paged in until the
     /// target is loaded (#821). Returns false (and sets a status message)
-<<<<<<< HEAD
     /// when the message can't be found. `author`'s message comes before others
     /// of the same millisecond, and its row with the text `body` before its
     /// other rows.
@@ -2368,11 +2367,6 @@ impl App {
         author: &RowAuthor,
         body: Option<&str>,
     ) -> bool {
-=======
-    /// when the message can't be found. If `author` is given, their message
-    /// comes before others of the same millisecond.
-    fn jump_to_message_timestamp(&mut self, target_ts: i64, author: Option<&RowAuthor>) -> bool {
->>>>>>> origin/master
         let Some(conv_id) = self.active_conversation.clone() else {
             return false;
         };
@@ -2382,14 +2376,8 @@ impl App {
             let Some(conv) = self.store.conversations.get(&conv_id) else {
                 return false;
             };
-<<<<<<< HEAD
             let mut rows = conv.rows_at(target_ts).rev();
             if let Some(i) = rows.find(|&i| is_it(&conv.messages[i])) {
-=======
-            let is_theirs = |&i: &usize| author.is_some_and(|a| a.owns(&conv.messages[i], false));
-            let theirs = conv.rows_at(target_ts).rev().find(is_theirs);
-            if let Some(i) = theirs.or_else(|| conv.find_msg_idx(target_ts)) {
->>>>>>> origin/master
                 break Some(i);
             }
             // Messages are sorted oldest first: once the oldest loaded one is
@@ -2462,11 +2450,7 @@ impl App {
 
         // Pages older history in when the quote is outside the loaded page,
         // like a search hit (#821). Paging shifts the saved index along.
-<<<<<<< HEAD
         if !self.jump_to_message_timestamp(quote_ts, &author, None) {
-=======
-        if !self.jump_to_message_timestamp(quote_ts, Some(&author)) {
->>>>>>> origin/master
             // Pop the saved position since we didn't actually jump
             self.scroll.jump_stack.pop();
             self.status_message = "Quoted message not found in history".to_string();
@@ -2493,14 +2477,9 @@ impl App {
         match action {
             SearchAction::Select { hit, status } => {
                 self.close_overlay();
-<<<<<<< HEAD
                 self.join_conversation(&hit.conv_id);
                 let body = Some(hit.body.as_str());
                 if self.jump_to_message_timestamp(hit.timestamp_ms, &hit.author, body)
-=======
-                self.join_conversation(&conv_id);
-                if self.jump_to_message_timestamp(timestamp_ms, None)
->>>>>>> origin/master
                     && let Some(msg) = status
                 {
                     self.status_message = msg;
