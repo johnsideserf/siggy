@@ -266,8 +266,8 @@ def member_without_number(t):
     t.sees("Members")
     t.press("Enter")
     t.sees("Alice", "Bob", "Carol")
-    t.press("Escape")
-    t.press("Escape")
+    t.close("Bob")
+    t.close("Members")
 
     # A mention names her.
     t.type("ask @Car")
@@ -286,8 +286,8 @@ def member_without_number(t):
     t.type("0")
     t.sees("Alice")
     t.no_longer_sees("  Carol")
-    t.press("Escape")
-    t.press("Escape")
+    t.close("Remove Member")
+    t.close("Members")
 
     # So does a quote of her message.
     asked = t.timestamp()
@@ -307,7 +307,7 @@ def verify_without_number(t):
     t.sees("press v to confirm")
     t.press("v")
     t.delivered("trust", recipient=CAROL.uuid)
-    t.press("Escape")
+    t.close("10300")
     t.submit("/verify")
     t.sees("Verified")
     t.no_longer_sees("Unverified")

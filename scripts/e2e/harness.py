@@ -358,6 +358,12 @@ class Session:
         # Wait: a key sent right after Escape would be read as Alt+key.
         self.sees("Press i to type")
 
+    def close(self, text):
+        """Close the overlay that shows this text, and see it go."""
+        self.press("Escape")
+        # Wait: siggy may read two Escapes, or Escape and a letter, as one key.
+        self.no_longer_sees(text)
+
     def catch_up(self, chat):
         """Wait until siggy has handled everything signal-cli wrote so far.
 
