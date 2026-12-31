@@ -446,6 +446,7 @@ mod tests {
     #[case::space_after_it("hola como estas", 9, &["hola ", "como ", "estas"])]
     #[case::long_word("ab cdefghijkl", 5, &["ab ", "cdefg", "hijkl"])]
     #[case::multiple_spaces("abc    de", 5, &["abc  ", "  de"])]
+    #[case::spaces_after_a_later_word("a bc  d", 5, &["a bc ", " d"])]
     #[case::only_spaces("       ", 3, &["   ", "   ", " "])]
     #[case::leading_spaces("  abcd", 5, &["  ", "abcd"])]
     #[case::emoji("hi 👍🏽👍🏽", 5, &["hi ", "👍🏽👍🏽"])]
