@@ -108,6 +108,7 @@ impl Rig {
         let engine = self.backend.engine.as_mut().unwrap();
         // The loop ends once all it was asked has been taken.
         engine.commands = command_tx;
+        let silent = engine.silent.clone();
         let commands = self.commands.replace(command_rx).unwrap();
         let events = self.events.clone().unwrap();
         let store_file = store_file.to_path_buf();
@@ -115,7 +116,7 @@ impl Rig {
         let engine = EngineThread::spawn("test-send", move || async move {
             let (tx, mut answers) = mpsc::unbounded_channel();
             let identities = Arc::new(Identities::open(&store_file));
-            send::run_send_loop(store_file, commands, tx, identities).await;
+            send::run_send_loop(store_file, commands, tx, identities, silent).await;
             while let Some(answer) = answers.recv().await {
                 events.send(answer).ok().unwrap();
             }

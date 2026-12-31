@@ -6,7 +6,7 @@ docstring's first line says what must work.
 
 import importlib
 
-MODULES = ("messages", "groups", "phone", "polls", "failures", "profile", "headless")
+MODULES = ("messages", "groups", "phone", "polls", "failures", "quitting", "profile", "headless")
 
 
 def collect():

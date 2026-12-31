@@ -73,7 +73,7 @@ async fn a_new_profile_key_is_sent_without_a_restart() {
         assert_eq!(keys_sent(), [LINKED_WITH, NEW]);
         drop(commands);
     };
-    let sending = run_send_loop(file, command_rx, event_tx, identities);
+    let sending = run_send_loop(file, command_rx, event_tx, identities, Default::default());
     let local = tokio::task::LocalSet::new();
     local.run_until(futures::future::join(sending, talk)).await;
 }

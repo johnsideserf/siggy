@@ -129,6 +129,7 @@ impl ReconnectPolicy {
 /// - main-loop plumbing carried over from the retired `MessagingBackend`
 ///   enum: [`startup`](Backend::startup), [`drain_events`](Backend::drain_events),
 ///   [`has_pending_events`](Backend::has_pending_events),
+///   [`has_silent_requests`](Backend::has_silent_requests),
 ///   [`supports_reconnect`](Backend::supports_reconnect),
 ///   [`reconnect_policy`](Backend::reconnect_policy),
 ///   [`try_reconnect`](Backend::try_reconnect),
@@ -200,6 +201,14 @@ pub trait Backend {
     /// without waiting so the backlog isn't slowed by idle timeouts. Engines
     /// that drain everything each call keep the default.
     fn has_pending_events(&self) -> bool {
+        false
+    }
+
+    /// Whether the engine is still busy with something the user asked for
+    /// that `app.pending` doesn't list, because its success isn't reported.
+    /// Quitting waits for that too (#1042). Its failure is: once this is
+    /// false, the next [`drain_events`](Backend::drain_events) handles it.
+    fn has_silent_requests(&self) -> bool {
         false
     }
 

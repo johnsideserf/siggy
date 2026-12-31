@@ -2107,6 +2107,12 @@ async fn run_app<B: backend::Backend>(
                 break;
             }
             match terminal_event {
+                // Whoever has quit can only quit again (#1042).
+                Event::Key(key) if app.should_quit && key.kind == KeyEventKind::Press => {
+                    needs_redraw = true;
+                    handlers::quit::handle_key(&mut app, key.modifiers, key.code);
+                }
+                Event::Key(_) | Event::Mouse(_) | Event::Paste(_) if app.should_quit => {}
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     needs_redraw = true;
                     last_activity = Instant::now();
@@ -2172,6 +2178,8 @@ async fn run_app<B: backend::Backend>(
             needs_redraw = true;
         }
 
+        // Before the drain, which then handles what they reported.
+        let silent = backend.has_silent_requests();
         // Drain signal events (non-blocking), detect disconnect
         if backend.drain_events(&mut app) {
             diag_signal_event = diag_signal_event.wrapping_add(1);
@@ -2353,10 +2361,15 @@ async fn run_app<B: backend::Backend>(
             diag_signal_event = 0;
         }
 
-        if app.should_quit {
+        // What was asked for is finished first (#1042).
+        if app.should_quit && handlers::quit::is_over(&mut app, silent, Instant::now()) {
             break;
         }
     }
+
+    // The engine ends with siggy. What it hasn't answered counts as failed,
+    // as if it had stopped by itself.
+    handlers::outcome::fail_unanswered(&mut app, "siggy was closed");
 
     // Stop any voice playback so the player does not outlive the app (#618).
     app.stop_voice_playback();

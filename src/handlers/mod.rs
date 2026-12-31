@@ -15,6 +15,7 @@ pub(crate) mod outcome;
 #[cfg(test)]
 mod own_rows_tests;
 pub(crate) mod profile;
+pub(crate) mod quit;
 pub(crate) mod resend;
 pub(crate) mod revisions;
 pub(crate) mod signal;

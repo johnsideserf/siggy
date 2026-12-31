@@ -96,6 +96,8 @@ pub struct ReceiveEngine {
     /// Adapter → engine send path (#642 U12). A closed receiver means the
     /// engine thread is gone; `dispatch` fails the send honestly.
     pub commands: mpsc::UnboundedSender<super::send::SendCommand>,
+    /// What the user did and the engine answers only if it fails (#1042).
+    pub silent: super::send::SilentActions,
     /// Adapter → engine mirror of the app's blocked conversations (U16
     /// PR C). The receive loop drops traffic from these before mapping,
     /// journaling or acking it, like signal-cli does for blocked contacts
@@ -108,6 +110,13 @@ pub struct ReceiveEngine {
 }
 
 impl ReceiveEngine {
+    /// Hand the engine something the user did that it answers only if it
+    /// fails. False if its thread is gone.
+    pub fn send_silent(&self, command: super::send::SendCommand) -> bool {
+        self.silent.count(&command);
+        self.commands.send(command).is_ok()
+    }
+
     /// Test seam: a ReceiveEngine around hand-fed channels, no thread. The
     /// blocked-set mirror starts empty; tests read it back via `blocked`.
     #[cfg(test)]
@@ -120,6 +129,7 @@ impl ReceiveEngine {
             events,
             status,
             commands,
+            silent: Default::default(),
             blocked: watch::Sender::new(HashSet::new()),
             thread: None,
         }
@@ -145,6 +155,8 @@ pub fn spawn(
     let (status_tx, status_rx) = watch::channel(EngineStatus::Connecting);
     let (command_tx, command_rx) = mpsc::unbounded_channel();
     let (blocked_tx, blocked_rx) = watch::channel(blocked);
+    let silent = super::send::SilentActions::default();
+    let working = silent.clone();
     let thread = EngineThread::spawn("siggy-native-receive", move || async move {
         // The send loop shares the LocalSet with the receive supervisor
         // (one engine thread, one Manager model each - plan KTD-8); it
@@ -155,6 +167,7 @@ pub fn spawn(
             command_rx,
             event_tx.clone(),
             identities.clone(),
+            working,
         ));
         run_supervisor(
             store_file,
@@ -171,6 +184,7 @@ pub fn spawn(
         events: event_rx,
         status: status_rx,
         commands: command_tx,
+        silent,
         blocked: blocked_tx,
         thread: Some(thread),
     })

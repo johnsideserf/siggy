@@ -281,19 +281,9 @@ fn show_identities(app: &mut App, list: Vec<IdentityInfo>) {
 
 const STOPPED: &str = "the native engine stopped";
 
-/// The engine is gone, so nothing that is on its way gets an answer any more:
-/// no message may stay in Sending, and no change that perhaps never went out
-/// may stay on screen.
+/// The engine is gone, and what it was asked is unanswered.
 fn fail_unanswered(app: &mut App) {
-    let tokens: Vec<SendToken> = app.pending.sends.keys().cloned().collect();
-    for token in tokens {
-        let why = SendFailure {
-            error: Some(STOPPED.to_string()),
-            ..Default::default()
-        };
-        app.handle_signal_event(SignalEvent::SendFailed { token, why });
-    }
-    undo::fail_all(app, STOPPED);
+    handlers::outcome::fail_unanswered(app, STOPPED);
     if app.profile.load.take().is_some() {
         app.status_message = own_profile::not_loaded(STOPPED);
     }
@@ -474,7 +464,7 @@ impl Backend for NativeBackend {
                     remove,
                     timestamp_ms: wire_ts as u64,
                 });
-                if engine.commands.send(command).is_err() {
+                if !engine.send_silent(command) {
                     let status = "Reaction not sent: native engine stopped";
                     not_sent(app, undo, status.to_string());
                 }
@@ -574,7 +564,7 @@ impl Backend for NativeBackend {
                     target_timestamp,
                     timestamp_ms: wire_ts as u64,
                 });
-                if engine.commands.send(command).is_err() {
+                if !engine.send_silent(command) {
                     app.status_message = "Delete not sent: native engine stopped".to_string();
                 } else if let Some(undo) = undo {
                     undo::apply(app, undo);
@@ -693,7 +683,7 @@ impl Backend for NativeBackend {
                     seconds: wire_seconds,
                     timestamp_ms: wire_ts as u64,
                 });
-                if engine.commands.send(command).is_err() {
+                if !engine.send_silent(command) {
                     app.status_message =
                         "Disappearing timer not sent: native engine stopped".to_string();
                 } else if let Some(undo) = undo {
@@ -730,7 +720,7 @@ impl Backend for NativeBackend {
                         response,
                         timestamp_ms: wire_ts as u64,
                     });
-                if engine.commands.send(command).is_err() {
+                if !engine.send_silent(command) {
                     not_sent(app, undo, format!("{what} not sent: native engine stopped"));
                 } else if let Some(undo) = undo {
                     undo::succeed(app, undo);
@@ -1038,6 +1028,13 @@ impl Backend for NativeBackend {
             }
         }
         changed
+    }
+
+    /// Reactions, deletes, timers and answers to message requests: only
+    /// their failures are reported.
+    fn has_silent_requests(&self) -> bool {
+        let engine = self.engine.as_ref();
+        engine.is_some_and(|engine| engine.silent.are_on_their_way())
     }
 
     /// The supervisor self-heals on its own thread (indefinite capped
