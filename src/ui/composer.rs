@@ -51,6 +51,10 @@ fn cluster_cols(cluster: &str) -> usize {
     }
 }
 
+fn span_cols(text: &str) -> usize {
+    text.graphemes(true).map(cluster_cols).sum()
+}
+
 struct ComposerLayout {
     /// Byte range of each row that holds text or an explicit blank line.
     rows: Vec<(usize, usize)>,
@@ -64,57 +68,79 @@ impl ComposerLayout {
     }
 }
 
-/// Soft-wrap `buffer` to `text_width` display columns. A full row puts the
-/// cursor on the next row so it stays inside the box.
+/// Soft-wrap `buffer` to `text_width` display columns, moving a word that does
+/// not fit to the next row. Only a plain space separates words; a word longer
+/// than a row is split between characters.
+///
+/// Spaces stay at the end of their row and take a cell each, so every byte has
+/// somewhere for the cursor to go: a word followed by a space that would cross
+/// the edge moves down with it. A full row puts the cursor on the next row so
+/// it stays inside the box.
 fn layout_composer(buffer: &str, cursor: usize, text_width: usize) -> ComposerLayout {
     let cursor = cursor.min(buffer.len());
     let mut rows: Vec<(usize, usize)> = Vec::new();
     let mut row_start = 0usize;
     let mut col = 0usize;
-    let mut cursor_row = None;
-    let mut cursor_col = 0usize;
+    // Where the last word of this row starts, if a space comes before it.
+    let mut word_start = None;
+    let mut after_space = false;
 
     for (idx, cluster) in buffer.grapheme_indices(true) {
-        let next = idx + cluster.len();
-        let is_break = cluster.ends_with('\n');
+        if cluster.ends_with('\n') {
+            rows.push((row_start, idx));
+            row_start = idx + cluster.len();
+            col = 0;
+            word_start = None;
+            after_space = false;
+            continue;
+        }
+        let is_space = cluster == " ";
+        if after_space && !is_space {
+            word_start = Some(idx);
+        }
         let cols = cluster_cols(cluster);
-        if !is_break && text_width > 0 && col > 0 && col + cols > text_width {
-            rows.push((row_start, idx));
-            row_start = idx;
-            col = 0;
+        if text_width > 0 && col > 0 && col + cols > text_width {
+            // A run of spaces breaks where it is, leaving the word before it.
+            if let Some(start) = word_start.take().filter(|_| !(is_space && after_space)) {
+                rows.push((row_start, start));
+                row_start = start;
+                col = span_cols(&buffer[start..idx]);
+            }
+            if col > 0 && col + cols > text_width {
+                rows.push((row_start, idx));
+                row_start = idx;
+                col = 0;
+            }
         }
-        // Between the `char`s of one cluster, the cursor is on the cluster.
-        if (idx..next).contains(&cursor) {
-            cursor_row = Some(rows.len());
-            cursor_col = col;
-        }
-        if is_break {
-            rows.push((row_start, idx));
-            row_start = next;
-            col = 0;
-        } else {
-            col += cols;
-        }
+        col += cols;
+        after_space = is_space;
     }
+    rows.push((row_start, buffer.len()));
 
-    if cursor == buffer.len() {
-        let line_is_full = text_width > 0 && col >= text_width;
-        if line_is_full {
-            cursor_row = Some(rows.len() + 1);
+    let mut cursor_row = rows
+        .iter()
+        .rposition(|&(start, _)| start <= cursor)
+        .unwrap_or(0);
+    let (start, end) = rows[cursor_row];
+    // Between the `char`s of one cluster, the cursor is on the cluster.
+    let mut cursor_col = buffer[start..end]
+        .grapheme_indices(true)
+        .take_while(|(idx, cluster)| start + idx + cluster.len() <= cursor)
+        .map(|(_, cluster)| cluster_cols(cluster))
+        .sum();
+    if text_width > 0 && cursor_col >= text_width {
+        if cursor == buffer.len() {
+            cursor_row += 1;
             cursor_col = 0;
         } else {
-            cursor_row = Some(rows.len());
-            cursor_col = col;
+            // The newline ending a full row: stay off the border.
+            cursor_col = text_width - 1;
         }
-    }
-
-    if row_start < buffer.len() || rows.is_empty() || buffer.ends_with('\n') {
-        rows.push((row_start, buffer.len()));
     }
 
     ComposerLayout {
         rows,
-        cursor_row: cursor_row.unwrap_or(0),
+        cursor_row,
         cursor_col,
     }
 }
@@ -198,6 +224,11 @@ fn byte_at_visual(buffer: &str, text_width: usize, visual_row: usize, visual_col
             return start + idx;
         }
         col += cols;
+    }
+    // Past the end of a row broken after a space, `end` belongs to the next
+    // row, so stop on the space.
+    if end < buffer.len() && buffer[start..end].ends_with(' ') && !buffer[end..].starts_with('\n') {
+        return end - 1;
     }
     end
 }
@@ -401,6 +432,101 @@ mod tests {
         assert_eq!([3, 4, 5, 6, 7].map(clicked), [0, 1, 1, b, b + 1]);
     }
 
+    fn row_texts(buffer: &str, text_width: usize) -> Vec<&str> {
+        layout_composer(buffer, 0, text_width)
+            .rows
+            .iter()
+            .map(|&(start, end)| &buffer[start..end])
+            .collect()
+    }
+
+    #[rstest]
+    #[case::issue_1037("hola como estas", 13, &["hola como ", "estas"])]
+    #[case::word_ends_at_the_edge("hola como", 9, &["hola como"])]
+    #[case::space_after_it("hola como estas", 9, &["hola ", "como ", "estas"])]
+    #[case::long_word("ab cdefghijkl", 5, &["ab ", "cdefg", "hijkl"])]
+    #[case::multiple_spaces("abc    de", 5, &["abc  ", "  de"])]
+    #[case::only_spaces("       ", 3, &["   ", "   ", " "])]
+    #[case::leading_spaces("  abcd", 5, &["  ", "abcd"])]
+    #[case::emoji("hi 👍🏽👍🏽", 5, &["hi ", "👍🏽👍🏽"])]
+    #[case::wide_word_after_a_move("a bbbb🔥", 5, &["a ", "bbbb", "🔥"])]
+    #[case::non_breaking_space("ab c\u{a0}de", 5, &["ab ", "c\u{a0}de"])]
+    #[case::newline("ab cd\nef gh", 4, &["ab ", "cd", "ef ", "gh"])]
+    fn rows_break_between_words(
+        #[case] buffer: &str,
+        #[case] text_width: usize,
+        #[case] rows: &[&str],
+    ) {
+        assert_eq!(row_texts(buffer, text_width), rows);
+    }
+
+    #[test]
+    fn the_cursor_moves_down_with_its_word() {
+        // Before the `s` of "estas", already typed past the edge.
+        let layout = layout_composer("hola como est", 12, 12);
+        assert_eq!((layout.cursor_row, layout.cursor_col), (1, 2));
+        let layout = layout_composer("hola como estas", 10, 13);
+        assert_eq!((layout.cursor_row, layout.cursor_col), (1, 0));
+    }
+
+    #[rstest]
+    #[case("hola como estas y  tu     que tal")]
+    #[case("abcdefghijkl mn\nopqrs tu\n\n  v")]
+    #[case("hi 👍🏽 日本語 ❤️ ok 🇯🇴🇯🇴🇯🇴")]
+    fn every_position_is_in_the_box_and_clickable(#[case] buffer: &str) {
+        for width in 4..12u16 {
+            let area = Rect::new(0, 0, width + 4, 60);
+            let boundaries = buffer
+                .grapheme_indices(true)
+                .map(|(i, _)| i)
+                .chain([buffer.len()]);
+            for cursor in boundaries {
+                let layout = layout_composer(buffer, cursor, width.into());
+                assert!(layout.cursor_col < usize::from(width));
+                // A newline after a full row has no cell of its own.
+                let (start, end) = layout.rows[layout.cursor_row.min(layout.rows.len() - 1)];
+                if buffer[cursor..].starts_with('\n')
+                    && span_cols(&buffer[start..end]) >= width.into()
+                {
+                    continue;
+                }
+                let x = 3 + layout.cursor_col as u16;
+                let y = 1 + layout.cursor_row as u16;
+                let clicked = cursor_byte_for_click(buffer, 0, area, 2, x, y);
+                assert_eq!(clicked, cursor, "width {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_past_a_wrapped_word_stays_on_that_row() {
+        let buffer = "hola como estas";
+        let area = Rect::new(0, 0, 17, 4); // text width 13
+        assert_eq!(cursor_byte_for_click(buffer, 0, area, 2, 15, 1), 9);
+        assert_eq!(cursor_byte_for_click(buffer, 0, area, 2, 3, 2), 10);
+    }
+
+    #[test]
+    fn the_badge_narrows_the_first_row_and_indents_the_rest() {
+        let db = crate::db::Database::open_in_memory().unwrap();
+        let mut app = App::new("+10000000000".to_string(), db, Path::new(""));
+        app.pending_attachment = Some("a.png".into());
+        app.input.buffer = "hola como estas".to_string();
+        app.input.cursor = app.input.buffer.len();
+        let area = Rect::new(0, 0, 32, 4);
+        let prefix = composer_prefix_cols(&app);
+        assert_eq!(composer_outer_height(&app, area.width, 6), 4);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(32, 4)).unwrap();
+        terminal
+            .draw(|frame| draw_input(frame, &mut app, area))
+            .unwrap();
+        let cursor = terminal.get_cursor_position().unwrap();
+        assert_eq!((cursor.x, cursor.y), (1 + prefix as u16 + 5, 2));
+        let screen = terminal.backend().buffer();
+        assert_eq!(screen[(1 + prefix as u16, 2)].symbol(), "e");
+    }
+
     /// What is drawn for `text` with the cursor after it: the cursor's cell,
     /// and the cell after the last drawn one, both from the text's start.
     fn drawn(text: &str) -> ((u16, u16), (u16, u16)) {
@@ -430,7 +556,9 @@ mod tests {
     /// The box is 10 cells wide inside.
     #[rstest]
     #[case::plain("hello", (5, 0))]
-    #[case::wrapped("hello world", (1, 1))]
+    #[case::wrapped("hello world", (5, 1))]
+    #[case::word_at_the_edge("abcd efghi j", (7, 1))]
+    #[case::long_word("abcdefghijkl", (2, 1))]
     #[case::full_row("0123456789", (0, 1))]
     #[case::wide("ab🔥", (4, 0))]
     #[case::cjk("日本語", (6, 0))]
