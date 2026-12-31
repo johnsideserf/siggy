@@ -9801,7 +9801,7 @@ fn ctrl_c_warning_cancels_on_another_key(mut app: App) {
 
     app.handle_insert_key(KeyModifiers::NONE, KeyCode::Char('a'));
     assert!(!app.input.clear_confirm);
-    assert!(app.input.buffer.starts_with('h') || app.input.buffer.contains('a'));
+    assert_eq!(app.input.buffer, "ahello");
 
     app.handle_global_key(KeyModifiers::CONTROL, KeyCode::Char('c'));
     assert!(app.input.clear_confirm);
