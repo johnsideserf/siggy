@@ -1086,6 +1086,8 @@ impl App {
         let mut thumbs = Vec::new();
         let mut unwanted_thumbs = Vec::new();
         while let Ok(result) = self.image.image_render_rx.try_recv() {
+            // Its slot is free for the next one, also if nobody shows it now.
+            drained = true;
             let is_preview = result.is_preview;
             self.image.image_render_in_flight.remove(&(
                 result.conv_id.clone(),
@@ -1128,7 +1130,6 @@ impl App {
                 if let Some((path, sixel)) = result.pre_sixel {
                     self.image.sixel_cache.insert(path, sixel);
                 }
-                drained = true;
             } else {
                 // A thumbnail written for a message that expired or was
                 // deleted while it rendered is dropped, not indexed (#788).
