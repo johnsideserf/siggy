@@ -399,6 +399,11 @@ pub(super) async fn run_send_loop(
         else {
             continue;
         };
+        // Our phone may have changed our profile key: the manager that
+        // receives has taken and saved it (`own_key_tests`).
+        if let Err(e) = manager.reload_profile_key().await {
+            debug_log::logf(format_args!("native send: profile key read failed: {e}"));
+        }
         match command {
             SendCommand::Message {
                 token,
@@ -571,8 +576,7 @@ pub(super) async fn run_send_loop(
                 let manager = manager.clone();
                 let event_tx = event_tx.clone();
                 tokio::task::spawn_local(async move {
-                    let data = manager.registration_data();
-                    let whose = (data.service_ids.aci, data.profile_key());
+                    let whose = (own_aci(&manager), manager.profile_key());
                     let store = SqliteStore::clone(manager.store());
                     let fetch = move || own_profile::retrieve(manager);
                     own_profile::answer(store, whose, fetch, token, &event_tx, SEND_TIMEOUT).await;

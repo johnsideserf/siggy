@@ -86,7 +86,7 @@ ureq = "3.3.0"
 # Native engine deps (#642 U9), active only under `native-backend`. Pinned to
 # John's presage fork, branch siggy-pin-81815ab: upstream main 81815abf1
 # (2026-12-11; libsignal v0.108.2, which clears the libcrux advisories, #777)
-# plus twelve fork commits:
+# plus seventeen fork commits:
 #   1. libsqlite3-sys widened to ">=0.36, <0.41" (#776) and a plain
 #      `bundled-sqlite` feature (no SQLCipher; one libsqlite3-sys per binary)
 #   2. no contact overwrite by profile data on first sight (#878)
@@ -105,6 +105,12 @@ ureq = "3.3.0"
 #  11. the expire timer version starts at 1, so that an unknown timer isn't
 #      switched off
 #  12. one lock for encrypting and decrypting (whisperfish/presage#524)
+#  13. a new profile key of the account is taken from the storage service
+#      (whisperfish/presage#503)
+#  14. `device_status`: whether the server still knows this device
+#  15. tests only: when pre-keys are due
+#  16. the server's own delivery receipt, for messages that weren't sealed
+#  17. `Received::Undecryptable`
 # The older pin (branch siggy-pin, b8ce61b4) stays reachable for old commits.
 # default-features = false keeps CDSI (and its boring/cmake tree) and
 # SQLCipher out. Build prereqs: protoc on PATH, and Rust >= 1.94 for this
@@ -112,13 +118,13 @@ ureq = "3.3.0"
 # release lane, which doesn't build these).
 [dependencies.presage]
 git = "https://github.com/johnsideserf/presage"
-rev = "1cf7e0d5e61ddacf703586c23357206cf7674589"
+rev = "85f0939eb950f505d48af2b83804266a89cf28d3"
 default-features = false
 optional = true
 
 [dependencies.presage-store-sqlite]
 git = "https://github.com/johnsideserf/presage"
-rev = "1cf7e0d5e61ddacf703586c23357206cf7674589"
+rev = "85f0939eb950f505d48af2b83804266a89cf28d3"
 default-features = false
 features = ["bundled-sqlite"]
 optional = true

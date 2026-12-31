@@ -186,13 +186,18 @@ fn transcript(message: &ContentBody) -> Option<ContentBody> {
     }))
 }
 
-/// `send_message`: our other devices are told whatever the result is.
+/// `send_message`, which puts our profile key on it: our other devices are told
+/// whatever the result is.
 pub(super) async fn person(
     manager: &mut Engine,
     to: ServiceId,
-    message: ContentBody,
+    mut message: ContentBody,
     _timestamp_ms: u64,
 ) -> Result<(), SendError> {
+    if let ContentBody::DataMessage(message) = &mut message {
+        let key = manager.profile_key().get_bytes();
+        message.profile_key.get_or_insert(key.to_vec());
+    }
     let own: ServiceId = Aci::from(manager.registration_data().service_ids.aci).into();
     let ours = transcript(&message);
     if to == own {
