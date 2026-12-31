@@ -256,6 +256,21 @@ mod tests {
         assert_eq!(state.category_index, 0);
     }
 
+    /// One that counts as a single column shifts the rest of its row, and
+    /// pieces of the popup's border stay on the screen.
+    #[test]
+    fn every_emoji_is_two_columns_wide() {
+        let mut state = EmojiPickerState::default();
+        state.open(EmojiPickerSource::Input, None);
+        let narrow: Vec<_> = state
+            .filtered
+            .iter()
+            .filter(|entry| unicode_width::UnicodeWidthStr::width(entry.emoji) != 2)
+            .map(|entry| entry.emoji)
+            .collect();
+        assert!(narrow.is_empty(), "{narrow:?}");
+    }
+
     #[test]
     fn filter_narrows_results() {
         let mut state = EmojiPickerState::default();

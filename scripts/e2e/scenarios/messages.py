@@ -947,3 +947,17 @@ def triggers_wait_for_acceptance(t):
     t.receive(message(STRANGER, t.timestamp(), "ping"))
     t.delivered("send", recipient=[STRANGER.number], message="pong")
     assert len(t.rpc("request", "send")) == 2
+
+
+def closed_emoji_picker_leaves_nothing_behind(t):
+    t.start()
+    t.open_chat(ALICE)
+    for number in range(20):
+        t.receive(message(ALICE, t.timestamp(), f"{number} " + "word " * 12))
+    t.sees("19 word")
+    before = t.pane()
+    for search in ("heart", "joystick", ""):
+        t.submit(f"/emoji {search}".strip())
+        t.sees("Emoji")
+        t.press("Escape")
+        t.eventually(lambda: t.pane() == before, f"the chat as before /emoji {search}")
