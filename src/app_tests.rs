@@ -1487,6 +1487,36 @@ impl Renders {
     }
 }
 
+/// Pictures that are deleted while they render make room for the others.
+#[rstest]
+#[tokio::test]
+async fn pictures_deleted_while_they_render_make_room(mut app: App) {
+    app.image.image_mode = crate::domain::ImageMode::Halfblock;
+    app.store
+        .get_or_create_conversation("+1", "Alice", false, &app.db);
+    let slots = crate::image_render::max_render_concurrency();
+    let conv = app.store.conversations.get_mut("+1").unwrap();
+    for i in 0..slots as i64 + 3 {
+        let mut m = outgoing_sending_msg(1000 + i, "[image: x.png]");
+        // The render fails, but it runs, and no size arrives in between.
+        m.image_path = Some(format!("/nonexistent/siggy-deleted-{i}.png"));
+        conv.messages.push(m);
+    }
+    app.active_conversation = Some("+1".to_string());
+    let renders = Renders::of(&mut app);
+    app.ensure_active_images();
+    assert_eq!(app.image.image_render_in_flight.len(), slots);
+
+    // The newest ones render first.
+    let messages = &mut app.store.conversations.get_mut("+1").unwrap().messages;
+    for msg in messages.iter_mut().skip(3) {
+        msg.tombstone();
+    }
+    assert_eq!(renders.settle(&mut app), slots + 3);
+    let messages = &app.store.conversations["+1"].messages;
+    assert!(messages[..3].iter().all(|msg| msg.image_lines.is_some()));
+}
+
 /// Several pictures in one millisecond, of one message or of several people,
 /// and a link's. Each is rendered once and shown where it belongs.
 #[rstest]
