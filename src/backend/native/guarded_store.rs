@@ -45,7 +45,8 @@ use presage::model::identity::OnNewIdentity;
 use presage::model::settings::Settings;
 use presage::model::stories::Story;
 use presage::store::{
-    ContentsStore, MessagesQueryParams, StateStore, StickerPack, Store, StoriesStore, Thread,
+    ContentsStore, MessagesQueryParams, SessionLock, StateStore, StickerPack, Store, StoriesStore,
+    Thread,
 };
 use presage_store_sqlite::{SqliteStore, SqliteStoreError};
 
@@ -184,6 +185,12 @@ impl Store for GuardedStore {
 
     fn pni_protocol_store(&self) -> Self::PniStore {
         self.inner.pni_protocol_store()
+    }
+
+    /// One for the whole store file: the engine that sends and the one that
+    /// receives have a store each, but the same sessions.
+    fn session_lock(&self) -> SessionLock {
+        self.inner.session_lock()
     }
 
     async fn close(&self) -> Stored<()> {

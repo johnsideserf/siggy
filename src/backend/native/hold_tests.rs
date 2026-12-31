@@ -17,14 +17,14 @@ use presage::libsignal_service::protocol::{
     Aci, Direction, IdentityKey, IdentityKeyStore as _, Pni, ServiceId, SessionStore as _,
 };
 use presage::libsignal_service::session_store::SessionStoreExt as _;
-use presage::store::Store as _;
+use presage::store::{SendingSessions, Store as _};
 use presage_store_sqlite::SqliteStore;
 use tokio::sync::{mpsc, watch};
 
 use super::NativeBackend;
 use super::action_tests::linked_store;
 use super::fake_wire::{Server, server};
-use super::guarded_store::{GuardedStore, Use};
+use super::guarded_store::{GuardedProtocolStore, GuardedStore, Use};
 use super::identities::{Held, Identities};
 use super::identity_tests::{new_key, phone_says, set_key, set_keys, set_session};
 use super::journal::JournalWriter;
@@ -510,6 +510,53 @@ async fn messages_from_a_held_person_still_arrive() {
     assert_eq!(rules.held(&[Alice]).await, [(Alice, Held::Changed)]);
 }
 
+/// Whether the receive loop could open a message now.
+async fn can_receive(rules: &Rules) -> bool {
+    let lock = rules.guarded(Use::Receiving).await.session_lock();
+    let wait = std::time::Duration::from_millis(100);
+    tokio::time::timeout(wait, lock.acquire()).await.is_ok()
+}
+
+/// What presage does with our store for one message that it sends.
+async fn sending_sessions(rules: &Rules) -> SendingSessions<GuardedProtocolStore> {
+    let store = rules.guarded(Use::Sending).await;
+    SendingSessions::new(store.aci_protocol_store(), store.session_lock())
+}
+
+/// Sending and receiving have a store each on the same connections. At once,
+/// they would undo each other's step, and messages get lost.
+#[tokio::test]
+async fn nothing_is_received_while_a_message_is_encrypted() {
+    let rules = Rules::new().await;
+    let key = first_key(&rules.store, Alice).await;
+    set_session(&rules.store, Alice, 1, &key).await;
+    let address = id(Alice).to_protocol_address(1u32.try_into().unwrap());
+
+    let mut sessions = sending_sessions(&rules).await;
+    let session = sessions.load_session(&address).await.unwrap().unwrap();
+    assert!(!can_receive(&rules).await);
+    sessions.store_session(&address, &session).await.unwrap();
+    assert!(can_receive(&rules).await, "it is on its way");
+}
+
+/// Our store hides the connection of a held person and refuses their key.
+/// Neither may leave the receive loop waiting.
+#[tokio::test]
+async fn a_message_that_is_held_does_not_stop_receiving() {
+    let rules = Rules::new().await;
+    rules.verify(Alice).await;
+    let key = new_key(9);
+    set_session(&rules.store, Alice, 1, &key).await;
+    let address = id(Alice).to_protocol_address(1u32.try_into().unwrap());
+
+    let sessions = sending_sessions(&rules).await;
+    assert!(sessions.load_session(&address).await.unwrap().is_none());
+    assert!(can_receive(&rules).await, "their new key is fetched");
+    let trusted = sessions.is_trusted_identity(&address, &key, Direction::Sending);
+    assert!(!trusted.await.unwrap());
+    assert!(can_receive(&rules).await, "it was refused");
+}
+
 /// Their old devices keep connections with the old key. Used, they would
 /// hold every message for good, as only the server says that they are gone.
 #[tokio::test]
@@ -522,7 +569,7 @@ async fn a_connection_with_a_key_that_is_not_allowed_is_not_used() {
     let device = |n: u32| id(Alice).to_protocol_address(n.try_into().unwrap());
     let sending = rules.guarded(Use::Sending).await.aci_protocol_store();
     let receiving = rules.guarded(Use::Receiving).await.aci_protocol_store();
-    let devices = async |store: &super::guarded_store::GuardedProtocolStore| {
+    let devices = async |store: &GuardedProtocolStore| {
         let subs = store.get_sub_device_sessions(&id(Alice)).await.unwrap();
         let main = store.load_session(&device(1)).await.unwrap().is_some();
         let sub = store.load_session(&device(2)).await.unwrap().is_some();
