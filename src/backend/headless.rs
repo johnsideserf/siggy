@@ -97,6 +97,7 @@ mod native_impl {
     use anyhow::Result;
 
     use super::Headless;
+    use crate::backend::native::receive::UNDECRYPTABLE;
     use crate::backend::native::send::SendCommand;
     use crate::backend::native::supervisor::{self, EngineStatus, ReceiveEngine};
     use crate::backend::native::{NativeBackend, store};
@@ -212,7 +213,9 @@ mod native_impl {
                                 return found;
                             }
                         }
-                        Some(SignalEvent::Error(e)) => return Err(anyhow::anyhow!("{e}")),
+                        Some(SignalEvent::Error(e)) if e != UNDECRYPTABLE => {
+                            return Err(anyhow::anyhow!("{e}"));
+                        }
                         Some(_) => {}
                         None => anyhow::bail!("native engine stopped during username lookup"),
                     }
@@ -421,6 +424,27 @@ mod native_impl {
             let (_event_tx, _status_tx, command_rx, mut h) = headless();
             drop(command_rx);
             assert!(h.send_text("+15550001111", "hi", false).await.is_err());
+        }
+
+        /// It is somebody else's message, not the answer to the lookup.
+        #[tokio::test]
+        async fn an_undecryptable_message_does_not_end_a_username_lookup() {
+            let (event_tx, _status_tx, _command_rx, mut h) = headless();
+            let found = UserStatus {
+                recipient: "u:ada.42".into(),
+                username: Some("ada.42".into()),
+                uuid: Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into()),
+                registered: true,
+            };
+            for event in [
+                SignalEvent::Error(UNDECRYPTABLE.into()),
+                SignalEvent::UserStatusList(vec![found]),
+            ] {
+                let journal_id = None;
+                event_tx.send(EngineEvent { journal_id, event }).unwrap();
+            }
+            let uuid = h.resolve_username("ada.42").await.unwrap();
+            assert_eq!(uuid, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
         }
 
         #[test]

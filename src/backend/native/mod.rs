@@ -31,6 +31,8 @@ mod identity_tests;
 pub mod journal;
 pub mod linking;
 pub mod outgoing;
+#[cfg(test)]
+mod own_key_tests;
 mod own_profile;
 pub mod profiles;
 pub mod receive;

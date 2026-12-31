@@ -128,6 +128,10 @@ pub(super) fn is_outsider(
     resolver.is_group_member(&group_id, &sender) == Some(false)
 }
 
+/// Shown for each message that could not be decrypted. The server has the ack
+/// already, so it doesn't come again.
+pub const UNDECRYPTABLE: &str = "a message could not be decrypted and is lost";
+
 /// Map one stream item to zero or more boundary events.
 pub fn map_received(
     item: &Received,
@@ -143,10 +147,10 @@ pub fn map_received(
         // emits ContactList itself (it needs store access this pure layer
         // refuses to own).
         Received::Content(content) => map_content(content, own_aci, resolver),
-        // New with the #777 bump: a peer's DecryptionErrorMessage, or a
-        // sealed-sender envelope presage could not decrypt (acked
-        // already). Nothing to show; presage logs it.
+        // A peer could not decrypt what we sent. Nothing to show; presage
+        // logs it.
         Received::DecryptionError(_) => vec![],
+        Received::Undecryptable(_) => vec![SignalEvent::Error(UNDECRYPTABLE.to_string())],
     }
 }
 
@@ -166,10 +170,12 @@ pub fn is_blocked(
     if blocked.is_empty() {
         return false;
     }
-    let Received::Content(content) = item else {
-        return false;
+    let (sender, body) = match item {
+        Received::Content(content) => (&content.metadata.sender, Some(&content.body)),
+        Received::Undecryptable(Some(sender)) => (sender, None),
+        _ => return false,
     };
-    let sender = content.metadata.sender.service_id_string();
+    let sender = sender.service_id_string();
     if sender == own_aci {
         return false;
     }
@@ -182,7 +188,8 @@ pub fn is_blocked(
     {
         return true;
     }
-    content_group_id(&content.body).is_some_and(|group_id| blocked.contains(&group_id))
+    body.and_then(content_group_id)
+        .is_some_and(|group_id| blocked.contains(&group_id))
 }
 
 /// The group conversation a peer's content belongs to, if any: the v2
@@ -1117,6 +1124,36 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    /// The server has the ack, so it won't come again. As signal-cli's
+    /// exceptions, it is said in the status bar, without who or what.
+    #[test]
+    fn an_undecryptable_message_is_said() {
+        let alice: ServiceId = Aci::from(ALICE_ACI.parse::<uuid::Uuid>().unwrap()).into();
+        for sender in [Some(alice), None] {
+            let item = Received::Undecryptable(sender);
+            let events = map_received(&item, OWN_ACI, &FakeResolver::with_alice());
+            let [SignalEvent::Error(text)] = &events[..] else {
+                panic!("{events:?}");
+            };
+            assert_eq!(text, UNDECRYPTABLE);
+        }
+    }
+
+    #[test]
+    fn a_blocked_senders_undecryptable_message_is_ignored() {
+        let alice: ServiceId = Aci::from(ALICE_ACI.parse::<uuid::Uuid>().unwrap()).into();
+        let resolver = FakeResolver::with_alice();
+        let blocked = std::collections::HashSet::from([ALICE_ACI.to_string()]);
+        let ignored = |sender| {
+            let item = Received::Undecryptable(sender);
+            is_blocked(&item, OWN_ACI, &resolver, &blocked)
+        };
+        assert!(ignored(Some(alice)));
+        assert!(!ignored(None));
+        let own: ServiceId = Aci::from(OWN_ACI.parse::<uuid::Uuid>().unwrap()).into();
+        assert!(!ignored(Some(own)));
     }
 
     // --- KTD-6: identity selection rule ---

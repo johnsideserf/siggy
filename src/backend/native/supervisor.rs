@@ -46,7 +46,7 @@ use std::time::Duration;
 use anyhow::Result;
 use futures::StreamExt;
 use presage::libsignal_service::prelude::Uuid;
-use presage::manager::Manager;
+use presage::manager::{DeviceStatus, Manager};
 use presage::model::messages::Received;
 use presage::store::{ContentsStore, Thread};
 use presage_store_sqlite::SqliteStore;
@@ -348,13 +348,15 @@ async fn run_session(
     let mut planner = ProfilePlanner::default();
     queue_profile_backfill(&mut planner, &mut resolver, &own_aci, &profile_jobs);
 
+    let asking = manager.clone();
     let stream = match manager.receive_messages().await {
         Ok(stream) => stream,
         Err(e) => {
             if let Err(end) = announce(None, &store_handle, own_id, identities, sinks).await {
                 return end;
             }
-            return classify_manager_error(e);
+            let end = classify_manager_error(e);
+            return after_failed_connect(end, asking.device_status(), DEVICE_STATUS_TIMEOUT).await;
         }
     };
     tokio::pin!(stream);
@@ -822,6 +824,40 @@ fn classify_manager_error(e: presage::Error<presage_store_sqlite::SqliteStoreErr
             "native engine: account store is unusable ({e}); --reset-account recovers"
         )),
         _ => SessionEnd::Retry(e.to_string()),
+    }
+}
+
+/// The status bar has room for 60 characters. The data of the old link has to
+/// go first: `--setup` alone takes the device for linked (`linking.rs`).
+const UNLINKED: &str = "no longer linked: siggy --reset-account, then siggy --setup";
+const OUTDATED: &str = "siggy is too old for Signal's server: update siggy";
+
+/// How long to wait for the server's word on this device.
+const DEVICE_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// siggy couldn't connect. That is final if the server itself says that this
+/// device is gone or that siggy is too old. Everything else, a proxy's 403
+/// too, is a network error, for which `end` stays as it is.
+async fn after_failed_connect<E: std::fmt::Display>(
+    end: SessionEnd,
+    ask: impl std::future::Future<Output = Result<Option<DeviceStatus>, E>>,
+    patience: Duration,
+) -> SessionEnd {
+    if matches!(end, SessionEnd::Terminal(_)) {
+        return end;
+    }
+    let status = match tokio::time::timeout(patience, ask).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => {
+            debug_log::logf(format_args!("native receive: device status unknown: {e}"));
+            None
+        }
+        Err(_) => None,
+    };
+    match status {
+        Some(DeviceStatus::Unlinked) => SessionEnd::Terminal(UNLINKED.into()),
+        Some(DeviceStatus::Outdated) => SessionEnd::Terminal(OUTDATED.into()),
+        Some(DeviceStatus::Linked) | None => end,
     }
 }
 
@@ -1299,6 +1335,48 @@ mod tests {
         let io = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "socket died");
         let end = classify_manager_error(presage::Error::IoError(io));
         assert!(matches!(end, SessionEnd::Retry(_)));
+    }
+
+    const SOON: Duration = Duration::from_millis(50);
+
+    fn no_network() -> SessionEnd {
+        SessionEnd::Retry("403".into())
+    }
+
+    #[tokio::test]
+    async fn an_unlinked_device_stops_and_says_how_to_link_again() {
+        let gone = async { Ok::<_, String>(Some(DeviceStatus::Unlinked)) };
+        let end = after_failed_connect(no_network(), gone, SOON).await;
+        let SessionEnd::Terminal(text) = end else {
+            panic!("{end:?}");
+        };
+        assert!(text.contains("no longer linked"), "{text}");
+        assert!(text.contains("siggy --setup"), "{text}");
+        assert!(text.len() <= 60, "the status bar cuts it off");
+    }
+
+    #[tokio::test]
+    async fn an_outdated_siggy_stops_and_says_so() {
+        let old = async { Ok::<_, String>(Some(DeviceStatus::Outdated)) };
+        let end = after_failed_connect(no_network(), old, SOON).await;
+        let SessionEnd::Terminal(text) = end else {
+            panic!("{end:?}");
+        };
+        assert!(text.contains("update siggy"), "{text}");
+        assert!(!text.contains("link"), "{text}");
+        assert!(!text.contains("reset"), "{text}");
+        assert!(text.len() <= 60, "the status bar cuts it off");
+    }
+
+    #[tokio::test]
+    async fn without_the_servers_word_siggy_keeps_trying() {
+        for answer in [Ok(None), Ok(Some(DeviceStatus::Linked)), Err("offline")] {
+            let end = after_failed_connect(no_network(), async { answer }, SOON).await;
+            assert!(matches!(end, SessionEnd::Retry(_)), "{answer:?}: {end:?}");
+        }
+        let silence = std::future::pending::<Result<_, String>>();
+        let end = after_failed_connect(no_network(), silence, SOON).await;
+        assert!(matches!(end, SessionEnd::Retry(_)), "{end:?}");
     }
 
     // --- stream items ---
