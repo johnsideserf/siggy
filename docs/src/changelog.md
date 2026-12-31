@@ -4,6 +4,76 @@
      collapsible section, newest open. Keep this above the first entry. -->
 <div class="siggy-accordion" data-open="1"></div>
 
+## v1.21.1
+
+Patch release: messages that share a millisecond no longer get stuck, lost or mixed
+up, and people you blocked get no read receipts or typing indicators while siggy
+starts.
+
+### Changed
+
+- **The downloads contain the licences.** Next to the program, each archive now has
+  siggy's own licence and `THIRD-PARTY-LICENSES.txt` for the libraries in it.
+  `install.sh` still installs only the program
+  ([#1027](https://github.com/johnsideserf/siggy/pull/1027)).
+
+### Fixed
+
+- **A sent message no longer stays on "sending"** when someone else's message has the
+  same millisecond. It had gone out, but showed as failed after a restart
+  ([#1023](https://github.com/johnsideserf/siggy/pull/1023)).
+- **A message sent from your phone no longer gets lost** when siggy is still sending
+  one from the same millisecond
+  ([#1024](https://github.com/johnsideserf/siggy/issues/1024)).
+- **Both photos of a message show.** The first one stayed blank, and siggy kept
+  trying to draw it
+  ([#1024](https://github.com/johnsideserf/siggy/issues/1024)).
+- **A failed message no longer shows as sent after a restart** when you sent two in
+  the same millisecond
+  ([#1024](https://github.com/johnsideserf/siggy/issues/1024)).
+- **Enter on a search result goes to that message**, also when another one has the
+  same millisecond
+  ([#1024](https://github.com/johnsideserf/siggy/issues/1024)).
+- **No read receipts or typing before siggy knows who is blocked.** If you opened a
+  chat right after the start, someone you had blocked on your phone could see that
+  you read or typed. siggy now waits for the block list, for up to a minute after
+  connecting. See
+  [Block and unblock](https://siggy.chat/user-guide/features.html#block-and-unblock)
+  ([#1025](https://github.com/johnsideserf/siggy/pull/1025)).
+- **An archived chat stays archived when siggy learns the person's phone number**
+  ([#1022](https://github.com/johnsideserf/siggy/pull/1022)).
+- **A call you answered on your phone no longer shows as missed** when siggy starts
+  without a connection for more than 90 seconds
+  ([#1022](https://github.com/johnsideserf/siggy/pull/1022)).
+
+### Known issues
+
+- If you unblock a chat on your phone while siggy is open, it stays marked until
+  siggy reads the contact list again, at the latest when you restart siggy.
+- If you block a chat on your phone while siggy is disconnected, it can still get a
+  read receipt right after siggy reconnects.
+
+### Upgrading and downgrading
+
+The database stays at schema v25, so you can go back to v1.21.0 at any time.
+
+### Native backend (preview, not in release builds yet)
+
+- It leaves your account's settings alone. Each connect used to turn off the
+  registration lock and make your number findable
+  ([#1031](https://github.com/johnsideserf/siggy/pull/1031)).
+- Sending no longer interrupts receiving, messages no longer get lost when siggy
+  sends and receives at the same moment, and the first message to a chat no longer
+  switches its disappearing messages off
+  ([#1031](https://github.com/johnsideserf/siggy/pull/1031)).
+- A message is kept if siggy closes while its files are still loading, and view-once
+  photos are no longer shown or saved
+  ([#1030](https://github.com/johnsideserf/siggy/pull/1030)).
+- It says when siggy was unlinked on the phone and when a message couldn't be
+  decrypted ([#1033](https://github.com/johnsideserf/siggy/pull/1033)).
+- A delivered message no longer shows as failed
+  ([#1015](https://github.com/johnsideserf/siggy/issues/1015)).
+
 ## v1.21.0
 
 Minor release: chats you blocked on your phone show as blocked, switching between
