@@ -13,14 +13,12 @@
 //! compiled-in engine's session, and everything downstream of the URI is
 //! shared.
 
-use std::io;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
     Terminal,
-    backend::CrosstermBackend,
     layout::{Alignment, Constraint, Flex, Layout},
     style::{Color, Style},
     text::{Line, Span},
@@ -44,6 +42,7 @@ use LinkPoll as ActivePoll;
 type ActiveLinkSession = crate::backend::native::linking::NativeLinkSession;
 #[cfg(feature = "native-backend")]
 use crate::backend::native::linking::NativeLinkPoll as ActivePoll;
+use crate::wide_glyph_backend::AppBackend;
 
 /// Result of a device-linking flow.
 pub enum LinkResult {
@@ -291,7 +290,7 @@ async fn start_link_session(config: &Config) -> Result<(String, LinkSession)> {
 /// engine ([`start_link_session`]), display a QR code in the TUI, and wait
 /// for completion or cancellation.
 pub async fn run_linking_flow(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    terminal: &mut Terminal<AppBackend>,
     config: &Config,
 ) -> Result<LinkResult> {
     // Show initial status
@@ -364,7 +363,7 @@ fn render_qr_lines(qr: &qrcode::QrCode) -> Vec<Line<'static>> {
 /// complete (link success) or for the user to press Esc/Ctrl+C to cancel.
 /// Backend-agnostic: everything engine-specific happens inside the session.
 async fn show_qr_and_wait(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    terminal: &mut Terminal<AppBackend>,
     qr_lines: &[Line<'static>],
     session: &mut ActiveLinkSession,
 ) -> Result<LinkResult> {

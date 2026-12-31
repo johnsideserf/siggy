@@ -5,14 +5,12 @@
 //! linking. Persists the resolved signal-cli path back to [`crate::config`]
 //! so subsequent launches skip detection.
 
-use std::io;
 use std::time::Duration;
 
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
     Terminal,
-    backend::CrosstermBackend,
     layout::{Alignment, Constraint, Flex, Layout},
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -24,6 +22,7 @@ use crate::backend;
 use crate::config::Config;
 use crate::link;
 use crate::signal::types::LinkState;
+use crate::wide_glyph_backend::AppBackend;
 
 pub enum SetupResult {
     /// Wizard finished successfully, use this config.
@@ -59,7 +58,7 @@ fn wizard_steps(needs_binary: bool) -> Vec<Step> {
 }
 
 pub async fn run_setup(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    terminal: &mut Terminal<AppBackend>,
     config: &Config,
     force: bool,
 ) -> Result<SetupResult> {
@@ -957,7 +956,7 @@ pub(crate) enum BeforeLinking {
 /// is gone. Callers also get here when it couldn't check, for example offline,
 /// and then the data may belong to a link that still works.
 pub(crate) async fn offer_account_reset(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    terminal: &mut Terminal<AppBackend>,
     config: &Config,
 ) -> Result<BeforeLinking> {
     if !account_exists_locally(&config.account) {

@@ -52,6 +52,7 @@ mod thumb_cache;
 mod trigger;
 mod ui;
 mod update_check;
+mod wide_glyph_backend;
 
 use std::collections::HashMap;
 use std::io;
@@ -73,7 +74,6 @@ use crossterm::{
 };
 use ratatui::{
     Terminal,
-    backend::CrosstermBackend,
     layout::{Constraint, Flex, Layout},
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -87,6 +87,7 @@ use setup::SetupResult;
 #[cfg(feature = "signal-cli-backend")]
 use signal::client::SignalClient;
 use signal::types::LinkState;
+use wide_glyph_backend::{AppBackend, WideGlyphBackend};
 
 /// Keyboard polling interval for the main event loop.
 const POLL_TIMEOUT: Duration = Duration::from_millis(50);
@@ -1075,7 +1076,7 @@ async fn main() -> Result<()> {
     } else {
         execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
     }
-    let backend = CrosstermBackend::new(stdout);
+    let backend = WideGlyphBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
     // Run the main flow inside a closure so we can always restore the terminal
@@ -1109,7 +1110,7 @@ async fn main() -> Result<()> {
 }
 
 async fn run_main_flow(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    terminal: &mut Terminal<AppBackend>,
     config: &mut Config,
     force_setup: bool,
     demo_mode: bool,
@@ -1226,7 +1227,7 @@ async fn run_main_flow(
 /// flow when unlinked, run the app on the borrowing adapter, shut down.
 #[cfg(feature = "signal-cli-backend")]
 async fn run_with_engine(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    terminal: &mut Terminal<AppBackend>,
     config: &mut Config,
     database: db::Database,
     incognito: bool,
@@ -1333,7 +1334,7 @@ async fn run_with_engine(
 /// own thread and the store is the only persistent artifact.
 #[cfg(feature = "native-backend")]
 async fn run_with_engine(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    terminal: &mut Terminal<AppBackend>,
     config: &mut Config,
     database: db::Database,
     incognito: bool,
@@ -1397,7 +1398,7 @@ async fn run_with_engine(
 
 /// Show a full-screen error in the TUI instead of crashing to stderr.
 async fn show_error_screen(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    terminal: &mut Terminal<AppBackend>,
     title: &str,
     message: &str,
 ) -> Result<()> {
@@ -1495,7 +1496,7 @@ fn ratatui_color_to_crossterm(c: Color) -> crossterm::style::Color {
 /// Write OSC 8 terminal hyperlink escape sequences directly to the terminal
 /// for each detected link region, bypassing ratatui's buffer.
 fn emit_osc8_links(
-    backend: &mut CrosstermBackend<io::Stdout>,
+    backend: &mut AppBackend,
     links: &[ui::LinkRegion],
     link_color: Color,
 ) -> Result<()> {
@@ -1549,11 +1550,7 @@ fn get_or_cache_png(
 /// Write a single native-image escape sequence, wrapping it in tmux's DCS
 /// passthrough envelope when `in_tmux` is true. Outside tmux this is a plain
 /// pass-through (byte-for-byte equivalent to `write!(backend, "{seq}")`).
-fn emit_passthrough_seq(
-    backend: &mut CrosstermBackend<io::Stdout>,
-    seq: &str,
-    in_tmux: bool,
-) -> io::Result<()> {
+fn emit_passthrough_seq(backend: &mut AppBackend, seq: &str, in_tmux: bool) -> io::Result<()> {
     use std::io::Write;
     if in_tmux {
         backend.write_all(image_render::wrap_for_tmux(seq).as_bytes())
@@ -1566,10 +1563,7 @@ fn emit_passthrough_seq(
 ///
 /// This is much cheaper than clearing the whole terminal and avoids re-sending
 /// current image rectangles before every Sixel payload.
-fn erase_sixel_rects(
-    backend: &mut CrosstermBackend<io::Stdout>,
-    images: &[app::VisibleImage],
-) -> Result<()> {
+fn erase_sixel_rects(backend: &mut AppBackend, images: &[app::VisibleImage]) -> Result<()> {
     if images.is_empty() {
         return Ok(());
     }
@@ -1600,7 +1594,7 @@ fn erase_sixel_rects(
 /// iTerm2 (`\x1b]1337;…\x07`) escape is wrapped in tmux's DCS passthrough
 /// envelope so the outer terminal can still see it. Requires `tmux 3.3+` with
 /// `set -g allow-passthrough on` (or `all`).
-fn emit_native_images(backend: &mut CrosstermBackend<io::Stdout>, app: &mut App) -> Result<()> {
+fn emit_native_images(backend: &mut AppBackend, app: &mut App) -> Result<()> {
     let protocol = app.image.image_protocol;
     if protocol == image_render::ImageProtocol::Halfblock {
         return Ok(());
@@ -1774,7 +1768,7 @@ fn emit_native_images(backend: &mut CrosstermBackend<io::Stdout>, app: &mut App)
 }
 
 async fn run_app<B: backend::Backend>(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    terminal: &mut Terminal<AppBackend>,
     mut backend: B,
     config: &Config,
     db: db::Database,
