@@ -2,9 +2,10 @@
 //!
 //! Downloads run on the engine thread against a lazily-loaded second
 //! Manager (`get_attachment` takes &self; the receive stream owns the
-//! session Manager mutably). Hydration happens after mapping and BEFORE
-//! journaling, so journaled events carry local_path and replays agree
-//! with the original delivery. Saving follows the signal-cli path's rules
+//! session Manager mutably). A message is journaled before its files are
+//! fetched, so a crash meanwhile loses the files and not the message, and
+//! again with their local_path, so a replay then agrees with the original
+//! delivery. Saving follows the signal-cli path's rules
 //! (#793): a file already holding the name is reused only when it has the
 //! same bytes, otherwise the attachment gets a suffixed name. That needs
 //! the bytes, so a server redelivery downloads again and then reuses the
@@ -38,8 +39,6 @@ pub(super) fn pointer_dest_name(ap: &proto::AttachmentPointer) -> String {
 }
 
 /// Fill `local_path` on every pointer-backed attachment in `events`.
-/// Pairing is by index: the mapper walked the DataMessage's attachments
-/// in order, so event attachments align with the item's pointers.
 /// Failures leave local_path None - the message renders with the
 /// existing placeholder. A sticker's picture is fetched the same way.
 pub(super) async fn hydrate(
@@ -59,7 +58,7 @@ pub(super) async fn hydrate(
             SignalEvent::PollCreated { message, .. } => message,
             _ => continue,
         };
-        for (attachment, ap) in message.attachments.iter_mut().zip(&dm.attachments) {
+        for (attachment, ap) in with_pointers(message, dm) {
             if attachment.local_path.is_some() {
                 continue;
             }
@@ -82,6 +81,17 @@ pub(super) async fn hydrate(
             show_sticker(message, &sticker, ap, &bytes, download_dir);
         }
     }
+}
+
+/// The attachments of `message`, each with what it is fetched by. Pairing is
+/// by index: the mapper walked the same [`receive::shown_attachments`] in
+/// order.
+fn with_pointers<'a>(
+    message: &'a mut SignalMessage,
+    dm: &'a proto::DataMessage,
+) -> impl Iterator<Item = (&'a mut Attachment, &'a proto::AttachmentPointer)> {
+    let pointers = receive::shown_attachments(dm);
+    message.attachments.iter_mut().zip(pointers)
 }
 
 /// What a sticker's picture is saved as. Its sender chooses the emoji, the
@@ -306,6 +316,33 @@ mod tests {
         assert!(m.attachments[0].local_path.is_none());
         assert!(!m.attachments[0].created_by_siggy);
         assert_eq!(std::fs::read(&existing).unwrap(), b"user's own");
+    }
+
+    /// A phone puts the long text before the photo.
+    #[test]
+    fn a_photo_under_a_long_text_is_fetched_by_its_own_pointer() {
+        let photo = pointer(Some("photo.jpg"), "image/jpeg", "photokey");
+        let dm = proto::DataMessage {
+            timestamp: Some(1_700_000_000_000),
+            body: Some("long".into()),
+            attachments: vec![
+                pointer(None, "text/x-signal-plain", "textkey"),
+                photo.clone(),
+            ],
+            ..Default::default()
+        };
+        let content = Content::from_body(dm.clone(), metadata_from(SENDER_ACI));
+        let item = Received::Content(Box::new(content));
+        let mut events = receive::map_received(&item, OWN_ACI, &NoopResolver);
+        let SignalEvent::MessageReceived(message) = &mut events[0] else {
+            panic!("{events:?}");
+        };
+        let pairs: Vec<_> = with_pointers(message, &dm).collect();
+        let [(attachment, ap)] = &pairs[..] else {
+            panic!("{pairs:?}");
+        };
+        assert_eq!(attachment.content_type, "image/jpeg");
+        assert_eq!(**ap, photo);
     }
 
     // --- stickers ---

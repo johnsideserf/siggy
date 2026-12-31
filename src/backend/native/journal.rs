@@ -625,6 +625,17 @@ impl JournalWriter {
         }
         Ok(id)
     }
+
+    /// Replace what [`append`](Self::append) wrote as `id`, before the main
+    /// thread is told of it.
+    pub fn update(&self, id: i64, event: &JournalEvent) -> Result<()> {
+        let payload = serde_json::to_string(event).context("serialize journal event")?;
+        self.conn.execute(
+            "UPDATE native_journal SET payload = ?2 WHERE id = ?1",
+            params![id, payload],
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

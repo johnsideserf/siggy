@@ -29,6 +29,7 @@ use presage::libsignal_service::proto;
 use presage::libsignal_service::proto::sync_message::Content as SyncContent;
 use presage::libsignal_service::protocol::ServiceId;
 use presage::libsignal_service::zkgroup::groups::{GroupMasterKey, GroupSecretParams};
+use presage::manager::LONG_TEXT_CONTENT_TYPE;
 use presage::model::messages::Received;
 
 use crate::signal::parse::described::{self, SharedContact};
@@ -416,7 +417,7 @@ fn map_data_message(
         }];
     }
 
-    let has_body = dm.body.as_deref().is_some_and(|b| !b.is_empty());
+    let has_body = has_body(dm);
     let mut sticker = dm.sticker.as_ref().map(map_sticker);
     // Stands in for the text of a message without one.
     let mut placeholder = sticker
@@ -424,7 +425,7 @@ fn map_data_message(
         .map(Sticker::placeholder)
         .or_else(|| described_content(dm))
         .filter(|_| !has_body);
-    if placeholder.is_some() && dm.is_view_once() {
+    if dm.is_view_once() {
         placeholder = Some(described::VIEW_ONCE.to_string());
         sticker = None;
     }
@@ -441,26 +442,31 @@ fn map_data_message(
         source_uuid: Some(sender_aci.to_string()),
         timestamp: DateTime::from_timestamp_millis(ts_ms).unwrap_or_default(),
         body: placeholder.or_else(|| dm.body.clone()),
-        attachments: dm.attachments.iter().map(map_attachment).collect(),
+        attachments: shown_attachments(dm).map(map_attachment).collect(),
         group_id,
         group_name: None, // resolved by the supervisor from the store
         is_outgoing,
         destination: outgoing_destination.map(|d| d.to_string()),
         mentions,
         text_styles,
-        quote: dm.quote.as_ref().map(|q| {
-            (
-                q.id.unwrap_or(0) as i64,
-                service_id_from(q.author_aci_binary.as_deref(), q.author_aci.as_deref())
-                    .map(|a| peer_id(&a, resolver))
-                    .unwrap_or_default(),
-                q.text.clone().unwrap_or_default(),
-            )
-        }),
+        quote: dm
+            .quote
+            .as_ref()
+            .map(|q| {
+                (
+                    q.id.unwrap_or(0) as i64,
+                    service_id_from(q.author_aci_binary.as_deref(), q.author_aci.as_deref())
+                        .map(|a| peer_id(&a, resolver))
+                        .unwrap_or_default(),
+                    q.text.clone().unwrap_or_default(),
+                )
+            })
+            .or_else(|| story_quote(dm, resolver)),
         expires_in_seconds: dm.expire_timer.unwrap_or(0) as i64,
         previews: dm
             .preview
             .iter()
+            .filter(|_| !dm.is_view_once())
             .map(|p| LinkPreview {
                 url: p.url.clone().unwrap_or_default(),
                 title: p.title.clone().filter(|t| !t.is_empty()),
@@ -473,6 +479,37 @@ fn map_data_message(
         missing_sticker: sticker,
     };
     vec![message.into_event(poll_data)]
+}
+
+fn has_body(dm: &proto::DataMessage) -> bool {
+    dm.body.as_deref().is_some_and(|b| !b.is_empty())
+}
+
+/// The files to fetch and show, as in the signal-cli parser: none of a
+/// message to view once, and not the whole of a long text, which presage has
+/// put into the body.
+pub(super) fn shown_attachments(
+    dm: &proto::DataMessage,
+) -> impl Iterator<Item = &proto::AttachmentPointer> {
+    let in_body = has_body(dm);
+    let hidden = move |ap: &proto::AttachmentPointer| {
+        dm.is_view_once() || (in_body && ap.content_type() == LONG_TEXT_CONTENT_TYPE)
+    };
+    dm.attachments.iter().filter(move |ap| !hidden(ap))
+}
+
+/// A reply to a story, which siggy doesn't have, looks like any other reply.
+fn story_quote(
+    dm: &proto::DataMessage,
+    resolver: &impl IdentityResolver,
+) -> Option<(i64, String, String)> {
+    let story = dm.story_context.as_ref()?;
+    let author = service_id_from(
+        story.author_aci_binary.as_deref(),
+        story.author_aci.as_deref(),
+    )?;
+    let sent = target_timestamp(story.sent_timestamp)?;
+    Some((sent, peer_id(&author, resolver), "Story".to_string()))
 }
 
 /// Drop content that lacks something it needs, with one line that says what

@@ -740,6 +740,103 @@ fn a_sticker_to_view_once() {
     assert_shows(payload, "[View-once message]");
 }
 
+fn file(kind: &str) -> (proto::AttachmentPointer, Value) {
+    let pointer = proto::AttachmentPointer {
+        content_type: Some(kind.to_string()),
+        size: Some(9),
+        ..Default::default()
+    };
+    let payload = json!({ "contentType": kind, "filename": null, "id": "k", "size": 9 });
+    (pointer, payload)
+}
+
+/// Neither the photo nor its caption may stay behind.
+#[test]
+fn a_photo_to_view_once() {
+    for caption in [None, Some("look")] {
+        let payload = || {
+            let (pointer, payload) = file("image/jpeg");
+            let message = proto::DataMessage {
+                body: caption.map(str::to_string),
+                attachments: vec![pointer],
+                is_view_once: Some(true),
+                preview: vec![proto::Preview {
+                    url: Some("https://example.org".into()),
+                    title: Some("Example".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let payload = json!({
+                "message": caption, "viewOnce": true, "attachments": [payload],
+                "previews": [{ "url": "https://example.org", "title": "Example" }],
+            });
+            (message, payload)
+        };
+        let item = item(Alice, With(Alice), T, payload().0);
+        let events = map_received(&item, Me.aci(), &Store::default());
+        let [SignalEvent::MessageReceived(message)] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert!(message.previews.is_empty());
+        assert_shows(payload, "[View-once message]");
+    }
+}
+
+#[test]
+fn a_view_once_message_without_its_photo() {
+    let payload = || {
+        let message = proto::DataMessage {
+            is_view_once: Some(true),
+            ..Default::default()
+        };
+        (message, json!({ "viewOnce": true }))
+    };
+    assert_shows(payload, "[View-once message]");
+}
+
+/// presage has put the whole text into the body.
+#[test]
+fn a_long_text_is_no_file() {
+    let long = "word ".repeat(1000);
+    let payload = || {
+        let (pointer, payload) = file("text/x-signal-plain");
+        let message = proto::DataMessage {
+            body: Some(long.clone()),
+            attachments: vec![pointer],
+            ..Default::default()
+        };
+        (
+            message,
+            json!({ "message": long, "attachments": [payload] }),
+        )
+    };
+    assert_shows(payload, &long);
+}
+
+#[test]
+fn a_reply_to_a_story() {
+    for (from, chat) in SENDERS {
+        let case = format!("{from:?} in {chat:?}");
+        let author = other(from, chat);
+        let (mut message, mut payload) = text("nice");
+        message.story_context = Some(dm::StoryContext {
+            author_aci_binary: Some(author.bytes()),
+            sent_timestamp: Some(T),
+            ..Default::default()
+        });
+        payload["storyContext"] = json!({
+            "authorNumber": author.number(), "authorUuid": author.aci(), "sentTimestamp": T,
+        });
+        let mut pair = Pair::new();
+        pair.send(from, chat, (message, payload));
+        let app = pair.assert_same(&case);
+        let quote = &app.store.conversations[&chat.id()].messages[0].quote;
+        let body = quote.as_ref().map(|q| &*q.body);
+        assert_eq!(body, Some("Story"), "{case}");
+    }
+}
+
 /// The other fields of a message come along with what is new here.
 #[test]
 fn a_poll_and_a_sticker_keep_their_timer_and_quote() {

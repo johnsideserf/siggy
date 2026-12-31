@@ -692,7 +692,7 @@ pub(super) struct ItemSinks<'a> {
 }
 
 /// One stream item, start to finish: drop it if it comes from a blocked
-/// conversation, else map it, fetch its attachments (`hydrate`), journal
+/// conversation, else map it, journal it, fetch its attachments (`hydrate`)
 /// and emit each event. `Ok(false)` = dropped as blocked, `Ok(true)` =
 /// delivered. `Err` ends the session (the app's event channel is gone).
 async fn process_item(
@@ -721,20 +721,44 @@ async fn process_item(
         return Ok(false);
     }
     let mut events = receive::map_received(item, own_aci, resolver);
+    // Before the files are fetched, which can take minutes: the server has
+    // the ack already.
+    let journaled: Vec<_> = events.iter().map(|event| journal(event, sinks)).collect();
     hydrate(&mut events).await;
-    for event in events {
-        deliver(event, sinks)?;
+    for (event, journal_id) in events.into_iter().zip(journaled) {
+        if let (Some(writer), Some(id), Some(fetched)) =
+            (sinks.journal, journal_id, with_files(&event))
+            && let Err(e) = writer.update(id, &fetched)
+        {
+            debug_log::logf(format_args!("journal update failed: {e}"));
+        }
+        emit(event, journal_id, sinks)?;
     }
     Ok(true)
 }
 
+/// What the journal is to hold of a message once its files are here.
+fn with_files(event: &SignalEvent) -> Option<JournalEvent> {
+    let (SignalEvent::MessageReceived(message) | SignalEvent::PollCreated { message, .. }) = event
+    else {
+        return None;
+    };
+    let fetched = message.attachments.iter().any(|a| a.local_path.is_some());
+    fetched.then(|| JournalEvent::from_signal(event)).flatten()
+}
+
 /// Journal `event`, if it is of a kind that is, and hand it to the app.
 fn deliver(event: SignalEvent, sinks: &ItemSinks<'_>) -> Result<(), SessionEnd> {
+    let journal_id = journal(&event, sinks);
+    emit(event, journal_id, sinks)
+}
+
+fn journal(event: &SignalEvent, sinks: &ItemSinks<'_>) -> Option<i64> {
     // KTD-2 ordering: the journal append commits before this
     // iteration ends, i.e. before the next stream pull can ack
     // anything further. (This item's own envelope was acked just
     // before presage yielded it: the window `journal.rs` covers.)
-    let journal_id = match (sinks.journal, JournalEvent::from_signal(&event)) {
+    match (sinks.journal, JournalEvent::from_signal(event)) {
         (Some(writer), Some(journaled)) => match writer.append(&journaled) {
             Ok(id) => Some(id),
             Err(e) => {
@@ -746,7 +770,14 @@ fn deliver(event: SignalEvent, sinks: &ItemSinks<'_>) -> Result<(), SessionEnd> 
             }
         },
         _ => None,
-    };
+    }
+}
+
+fn emit(
+    event: SignalEvent,
+    journal_id: Option<i64>,
+    sinks: &ItemSinks<'_>,
+) -> Result<(), SessionEnd> {
     let sent = sinks.events.send(EngineEvent { journal_id, event });
     sent.map_err(|_| SessionEnd::Terminal("event channel closed".into()))
 }
@@ -1345,6 +1376,52 @@ mod tests {
         let events = rig.events();
         assert_eq!(events.len(), 3, "all delivered: {events:?}");
         assert_eq!(rig.journal_rows(), 3, "and journaled");
+    }
+
+    /// The server has the ack by the time the files are fetched, so a crash
+    /// or a quit during a long download must not lose the message.
+    #[tokio::test]
+    async fn a_message_is_journaled_before_its_files_are_fetched() {
+        fn path(db: &crate::db::Database) -> Option<String> {
+            let rows = db.journal_pending().unwrap();
+            let [(_, payload)] = &rows[..] else {
+                panic!("one row: {rows:?}");
+            };
+            let journaled: JournalEvent = serde_json::from_str(payload).unwrap();
+            let SignalEvent::MessageReceived(message) = journaled.into_signal() else {
+                panic!("{payload}");
+            };
+            message.attachments[0].local_path.clone()
+        }
+        let mut rig = Rig::new(&[]);
+        let mut message = text(1);
+        message.attachments = vec![proto::AttachmentPointer {
+            content_type: Some("image/jpeg".into()),
+            ..Default::default()
+        }];
+        let sinks = ItemSinks {
+            journal: Some(&rig.journal),
+            events: &rig.event_tx,
+        };
+        let outcome = process_item(
+            &item(ALICE, 1, message),
+            OWN,
+            &rig.resolver,
+            &rig.blocked_rx,
+            &sinks,
+            async |events: &mut Vec<SignalEvent>| {
+                assert_eq!(path(&rig.db), None);
+                let SignalEvent::MessageReceived(message) = &mut events[0] else {
+                    panic!("{events:?}");
+                };
+                message.attachments[0].local_path = Some("/files/a.jpg".into());
+            },
+        )
+        .await;
+        assert!(outcome.is_ok());
+        let kept = path(&rig.db);
+        assert_eq!(kept.as_deref(), Some("/files/a.jpg"), "for a replay");
+        assert_eq!(rig.events().len(), 1);
     }
 
     // --- U16 PR C: traffic from blocked conversations is dropped ---
