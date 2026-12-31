@@ -10,7 +10,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use super::send::{InFlight, ReadReceipt, SendRequest};
+use super::send::{InFlight, ReadReceipt, SendRequest, WaitingBlock};
 use crate::conversation_store::DisplayMessage;
 use crate::signal::types::{
     Mention, ReceiptKind, SendToken, SignalEvent, SignalMessage, StyleType,
@@ -153,6 +153,10 @@ pub struct PendingState {
     /// in the order they were sent. Filed by the backend's dispatch,
     /// removed by the request's `RequestFinished`.
     pub undos: Vec<InFlight>,
+    /// Blocks and unblocks that wait for the answer to an earlier one of
+    /// their chat, or for signal-cli to be back (#1020), one per chat. See
+    /// `handlers::undo` and `Backend::send_waiting_blocks`.
+    pub blocks: Vec<WaitingBlock>,
     /// Auto-replies queued by message triggers (#615), drained by the main
     /// loop into `Backend::dispatch` like any composer send.
     pub trigger_sends: Vec<SendRequest>,
@@ -337,6 +341,9 @@ impl PendingState {
             .iter_mut()
             .filter_map(|request| request.undo.conv_id_mut())
             .for_each(follow);
+        self.blocks
+            .iter_mut()
+            .for_each(|block| follow(&mut block.conv_id));
         self.unmatched_poll_ends
             .iter_mut()
             .for_each(|(conv_id, _, _)| follow(conv_id));

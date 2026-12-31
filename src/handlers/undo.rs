@@ -14,8 +14,13 @@
 //! Several changes of the same thing can be on their way at once, and the
 //! answers come in any order. What shows in the end is the last one that
 //! worked, or a change made elsewhere since ([`changed_elsewhere`]).
+//!
+//! Blocks and unblocks of a chat go out one at a time (#1020): signal-cli
+//! runs requests side by side, and could do the last one first. A later one
+//! waits in `PendingState::blocks` ([`must_wait`], [`take_waiting_block`]).
 
 use std::mem::{Discriminant, discriminant};
+use std::time::Instant;
 
 use chrono::Utc;
 
@@ -24,7 +29,7 @@ use crate::conversation_store::{
     Conversation, ConversationStore, DirectTimer, OUTGOING_SENDER, db_warn,
 };
 use crate::db::{PinChange, RowAuthor};
-use crate::domain::{InFlight, Undo};
+use crate::domain::{BlockState, InFlight, Undo, WaitingBlock};
 use crate::input;
 use crate::signal::types::{Reaction, SendToken};
 
@@ -202,6 +207,7 @@ pub(crate) fn settle(app: &mut App, sent: anyhow::Result<SendToken>, undo: Optio
                 token,
                 undo,
                 superseded: false,
+                since: Instant::now(),
             });
         }
         Err(e) => {
@@ -231,6 +237,14 @@ pub(crate) fn finish(app: &mut App, token: &SendToken, error: Option<&str>) {
     let InFlight {
         undo, superseded, ..
     } = undos.remove(at);
+    // signal-cli stores a block before it uses the network, and keeps it if
+    // that fails (ManagerImpl.setContactsBlocked, BlockCommand).
+    let not_synced = matches!(undo, Undo::Block { .. })
+        && error.is_some_and(|reason| reason.starts_with("Failed to sync "));
+    let later = undos[at..].iter().any(|f| same_target(&f.undo, &undo));
+    let worked = error.is_none() || not_synced;
+    let one_waits = update_waiting_block(app, &undo, worked, superseded, later);
+    let undos = &mut app.pending.undos;
 
     let Some(reason) = error else {
         supersede(&mut undos[..at], &undo);
@@ -252,15 +266,15 @@ pub(crate) fn finish(app: &mut App, token: &SendToken, error: Option<&str>) {
         }
         return;
     };
-    // signal-cli stores a block before it uses the network, and keeps it if
-    // that fails (ManagerImpl.setContactsBlocked, BlockCommand).
     if let Undo::Block { blocked, .. } = undo
-        && reason.starts_with("Failed to sync ")
+        && not_synced
     {
         supersede(&mut undos[..at], &undo);
         block_answered(app, &undo, !superseded);
-        let done = if blocked { "Blocked" } else { "Unblocked" };
-        app.status_message = format!("{done}, but your other devices were not told: {reason}");
+        if !one_waits {
+            let done = if blocked { "Blocked" } else { "Unblocked" };
+            app.status_message = format!("{done}, but your other devices were not told: {reason}");
+        }
         return;
     }
 
@@ -280,21 +294,128 @@ pub(crate) fn finish(app: &mut App, token: &SendToken, error: Option<&str>) {
         if let Some(later) = later {
             hand_down(undo, &mut later.undo);
         }
-    } else {
+    } else if !one_waits {
         revert(app, undo);
     }
-    app.status_message = format!("{text}: {reason}");
+    // What waits is the user's last word, and has its own outcome.
+    if !one_waits {
+        app.status_message = format!("{text}: {reason}");
+    }
 }
 
-/// The chats with a block or unblock on its way.
+/// The chats with a block or unblock on its way, or waiting.
 pub(super) fn blocks_on_their_way(app: &App) -> Vec<String> {
     let undos = app.pending.undos.iter();
+    let waiting = app.pending.blocks.iter();
     undos
         .filter_map(|in_flight| match &in_flight.undo {
             Undo::Block { conv_id, .. } => Some(conv_id.clone()),
             _ => None,
         })
+        .chain(waiting.map(|block| block.conv_id.clone()))
         .collect()
+}
+
+/// What the last block or unblock of this chat that is on its way asks for.
+/// `None` if there is none, or signal-cli has had enough time for it.
+fn unanswered_block(app: &App, conv_id: &str) -> Option<bool> {
+    let is = app.store.is_account(conv_id);
+    let mut undos = app.pending.undos.iter().rev();
+    undos.find_map(|in_flight| match &in_flight.undo {
+        Undo::Block {
+            conv_id, blocked, ..
+        } if is(conv_id) && in_flight.since.elapsed() < BlockState::ANSWER_WAIT => Some(*blocked),
+        _ => None,
+    })
+}
+
+/// Whether this is a block or unblock that can't go out yet, because of an
+/// earlier one of its chat. Then it waits, instead of what waited before.
+#[cfg_attr(feature = "native-backend", allow(dead_code))]
+pub(crate) fn must_wait(app: &mut App, undo: &Undo) -> bool {
+    let Undo::Block {
+        conv_id,
+        is_group,
+        blocked,
+        ..
+    } = undo
+    else {
+        return false;
+    };
+    let is = app.store.is_account(conv_id);
+    let mut waiting = app.pending.blocks.iter_mut();
+    if let Some(block) = waiting.find(|block| is(&block.conv_id)) {
+        block.blocked = *blocked;
+        return true;
+    }
+    let Some(before) = unanswered_block(app, conv_id) else {
+        return false;
+    };
+    app.pending.blocks.push(WaitingBlock {
+        conv_id: conv_id.clone(),
+        is_group: *is_group,
+        blocked: *blocked,
+        previous: before,
+    });
+    true
+}
+
+/// Take a block or unblock that has waited long enough.
+#[cfg_attr(feature = "native-backend", allow(dead_code))]
+pub(crate) fn take_waiting_block(app: &mut App) -> Option<WaitingBlock> {
+    let mut waiting = app.pending.blocks.iter();
+    let at = waiting.position(|block| unanswered_block(app, &block.conv_id).is_none())?;
+    Some(app.pending.blocks.remove(at))
+}
+
+/// `undo` was answered, or nobody will answer it. Returns whether another
+/// block or unblock of its chat goes out after it.
+///
+/// That isn't needed if signal-cli has just done the same. After an error it
+/// is: signal-cli may have stored the change, or exited before it said so.
+fn update_waiting_block(
+    app: &mut App,
+    undo: &Undo,
+    worked: bool,
+    superseded: bool,
+    later: bool,
+) -> bool {
+    let Undo::Block {
+        conv_id,
+        is_group,
+        blocked,
+        previous,
+    } = undo
+    else {
+        return false;
+    };
+    let is = app.store.is_account(conv_id);
+    let blocks = &mut app.pending.blocks;
+    if let Some(at) = blocks.iter().position(|block| is(&block.conv_id)) {
+        // Another one was sent after this, so this doesn't say how it is now.
+        if superseded || later {
+            return true;
+        }
+        if worked && blocks[at].blocked == *blocked {
+            blocks.remove(at);
+            return false;
+        }
+        blocks[at].previous = if worked { *blocked } else { *previous };
+        return true;
+    }
+    // A later one didn't wait any more, and has worked. This one may have
+    // been done after it, so the later one has to be done again.
+    let wanted = app.is_blocked(conv_id);
+    let undone = worked && superseded && wanted != *blocked;
+    if undone {
+        app.pending.blocks.push(WaitingBlock {
+            conv_id: conv_id.clone(),
+            is_group: *is_group,
+            blocked: wanted,
+            previous: app.blocked.conversations.contains(conv_id),
+        });
+    }
+    undone
 }
 
 /// Keep the engine's block list (#895) up to date with the answer to a block
@@ -309,12 +430,14 @@ fn block_answered(app: &mut App, undo: &Undo, counts: bool) {
     else {
         return;
     };
-    let still_lifted = app.pending.undos.iter().any(|in_flight| {
-        matches!(in_flight.undo, Undo::Block { blocked: false, .. })
-            && same_target(&in_flight.undo, undo)
-    });
-    let done = counts.then_some(*blocked);
     let is = app.store.is_account(conv_id);
+    let mut waiting = app.pending.blocks.iter();
+    let still_lifted = waiting.any(|block| !block.blocked && is(&block.conv_id))
+        || app.pending.undos.iter().any(|in_flight| {
+            matches!(in_flight.undo, Undo::Block { blocked: false, .. })
+                && same_target(&in_flight.undo, undo)
+        });
+    let done = counts.then_some(*blocked);
     app.blocked
         .answered(conv_id, *is_group, done, still_lifted, is);
 }

@@ -386,6 +386,9 @@ impl Backend for SignalCliBackend<'_> {
     /// Dispatch a SendRequest to signal-cli.
     async fn dispatch(&mut self, app: &mut App, req: SendRequest) {
         let undo = undo::of(app, &req);
+        if undo.as_ref().is_some_and(|undo| undo::must_wait(app, undo)) {
+            return;
+        }
         match req {
             SendRequest::Message {
                 recipient,
@@ -845,6 +848,27 @@ impl Backend for SignalCliBackend<'_> {
 
     async fn refresh_groups_if_wanted(&mut self, app: &mut App) {
         self.refresh_groups_at(app, Instant::now()).await;
+    }
+
+    /// Only while connected: what outlasted an exit must not go to a
+    /// signal-cli that may exit at its account check.
+    async fn send_waiting_blocks(&mut self, app: &mut App) {
+        while app.connected
+            && let Some(block) = undo::take_waiting_block(app)
+        {
+            let (conv_id, is_group) = (&block.conv_id, block.is_group);
+            let sent = if block.blocked {
+                self.client.block_contact(conv_id, is_group).await
+            } else {
+                self.client.unblock_contact(conv_id, is_group).await
+            };
+            if sent.is_err() {
+                // It has exited, and siggy is about to hear of it.
+                app.pending.blocks.push(block);
+                return;
+            }
+            undo::settle(app, sent, Some(block.into()));
+        }
     }
 }
 

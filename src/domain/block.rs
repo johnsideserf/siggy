@@ -66,6 +66,11 @@ impl BlockState {
     /// again.
     pub const REPORT_WAIT: Duration = Duration::from_secs(60);
 
+    /// How long a block or unblock waits for the answer to an earlier one of
+    /// the same chat. signal-cli stores a change before it uses the network,
+    /// so by then the earlier one is done, or lost.
+    pub const ANSWER_WAIT: Duration = Duration::from_secs(60);
+
     /// Whether siggy knows whom the engine blocks (#1020). Until then, a chat
     /// that doesn't look blocked may be, so nobody gets to hear that the user
     /// reads or types. What was reported stays known when the engine
@@ -115,7 +120,7 @@ impl BlockState {
     /// A block or unblock of `conv_id` was answered, or never went out.
     /// `now_blocked` is what the engine has done, `None` if it did nothing
     /// or a later request has taken over. `still_lifted`: another unblock of
-    /// it is on its way.
+    /// it waits or is on its way.
     pub fn answered(
         &mut self,
         conv_id: &str,

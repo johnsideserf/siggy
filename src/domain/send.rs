@@ -7,6 +7,7 @@
 //! and the main loop import from.
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use crate::signal::types::{LinkPreview, PollVote, ProfileChanges, SendToken, StyleType};
 
@@ -123,6 +124,29 @@ pub struct InFlight {
     /// A later change of the same thing has worked: this one's outcome no
     /// longer shows.
     pub superseded: bool,
+    /// When it was sent.
+    pub since: Instant,
+}
+
+/// The last `/block` or `/unblock` in a chat, while an earlier one is on its
+/// way (#1020). It shows already.
+pub struct WaitingBlock {
+    pub conv_id: String,
+    pub is_group: bool,
+    pub blocked: bool,
+    /// Whether the chat is on siggy's own list again if this one fails.
+    pub previous: bool,
+}
+
+impl From<WaitingBlock> for Undo {
+    fn from(block: WaitingBlock) -> Self {
+        Self::Block {
+            conv_id: block.conv_id,
+            is_group: block.is_group,
+            blocked: block.blocked,
+            previous: block.previous,
+        }
+    }
 }
 
 /// A request from the UI to the main loop to send something.

@@ -254,6 +254,11 @@ pub trait Backend {
         app.pending.groups_refresh = false;
         app.pending.groups_refresh_now = false;
     }
+
+    /// Send the blocks and unblocks that waited for an earlier one of their
+    /// chat (#1020), called every main-loop pass. Only signal-cli makes them
+    /// wait: it carries out requests side by side, in any order.
+    async fn send_waiting_blocks(&mut self, _app: &mut App) {}
 }
 
 #[cfg(test)]

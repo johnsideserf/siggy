@@ -379,6 +379,93 @@ def failed_block(t):
     check(0)
 
 
+def _blocked(t, chat):
+    """Whether signal-cli blocks the chat."""
+    account = t.account_state()
+    state = account["groups"][chat.id] if chat == CLUB else account["contacts"][chat.uuid]
+    return state["blocked"]
+
+
+def block_and_unblock_in_a_row(t):
+    """signal-cli runs requests side by side, and here the first one takes
+    longer than the second. The last command counts, there and here (#1020)."""
+    marked = {ALICE: "Alice x", CAROL: "Carol x", CLUB: "#Climbing Club x"}
+    t.start()
+    t.rules({"method": "block", "when": BOB.id}, {"method": "block", "delay": 2})
+    for chat, mark in marked.items():
+        t.open_chat(chat)
+        t.submit("/block")
+        t.sees(mark)
+        t.submit("/unblock")
+        t.no_longer_sees(mark)
+    # Another chat doesn't wait for them.
+    t.open_chat(BOB)
+    t.submit("/block")
+    t.delivered("block", recipient=[BOB.id])
+
+    def answered(**counts):
+        for method, count in counts.items():
+            t.eventually(lambda: len(t.rpc("reply", method)) == count, f"{count} answers to {method}")
+
+    answered(block=4, unblock=3)
+    t.restart()
+    t.sees("Bob x")
+    pane = t.pane()
+    assert not any(mark in pane for mark in marked.values()), "blocked, but unblocked last"
+    assert not any(_blocked(t, chat) for chat in marked) and _blocked(t, BOB)
+
+    # The other way round.
+    t.rules({"method": "unblock", "delay": 2})
+    t.open_chat(BOB)
+    t.submit("/unblock")
+    t.no_longer_sees("Bob x")
+    t.submit("/block")
+    t.sees("Bob x")
+    answered(block=5, unblock=4)
+    t.restart()
+    t.sees("Bob x")
+    assert _blocked(t, BOB)
+
+
+def block_again_before_the_answer(t):
+    """Block, unblock and block again: the first request is enough."""
+    t.start()
+    t.open_chat(ALICE)
+    t.rules({"method": "block", "delay": 3})
+    t.submit("/block")
+    t.sees("Alice x")
+    t.submit("/unblock")
+    t.no_longer_sees("Alice x")
+    t.submit("/block")
+    t.sees("Alice x")
+    t.delivered("block", recipient=[ALICE.id])
+    t.catch_up(ALICE)
+    requests = len(t.rpc("request", "block")), len(t.rpc("request", "unblock"))
+    assert requests == (1, 0), f"blocks and unblocks sent: {requests}"
+    assert _blocked(t, ALICE)
+    t.sees("Alice x")
+    t.stored([(1,)], "SELECT blocked FROM conversations WHERE id = ?", ALICE.id)
+
+
+def unblock_outlasts_signal_cli(t):
+    """signal-cli has blocked a chat and dies before it says so. The unblock
+    that waits for the answer goes to the next signal-cli, once."""
+    t.start()
+    t.open_chat(ALICE)
+    t.rules({"method": "block", "hold": 30}, {"method": "unblock", "delay": 2})
+    t.submit("/block")
+    t.eventually(lambda: t.rpc("held", "block"), "signal-cli has blocked Alice")
+    t.submit("/unblock")
+    t.no_longer_sees("Alice x")
+    t.kill_signal_cli(stderr="Connection closed unexpectedly")
+    t.eventually(lambda: len(t.rpc("start")) == 2, "a new signal-cli")
+    t.delivered("unblock", recipient=[ALICE.id])
+    t.catch_up(ALICE)
+    assert "Alice x" not in t.pane() and not _blocked(t, ALICE)
+    assert len(t.rpc("request", "block")) == 1 and len(t.rpc("request", "unblock")) == 1
+    t.stored([(0,)], "SELECT blocked FROM conversations WHERE id = ?", ALICE.id)
+
+
 def error_during_startup_sync(t):
     """An error shows beside the sync's progress, and stays after it."""
     t.start()

@@ -29,6 +29,8 @@ const SAM: &str = "+12025550199";
 const SAM_UUID: &str = "00000000-0000-4000-8000-000000000199";
 const GROUP: &str = "dGVzdGdyb3VwaWQ=";
 const FAILED: &str = "Failed to send message";
+/// signal-cli has done it, but couldn't tell the phone.
+const NOT_SYNCED: &str = "Failed to sync block to linked devices: timeout";
 
 struct Rig {
     app: App,
@@ -37,6 +39,10 @@ struct Rig {
     wire: mpsc::Receiver<String>,
     /// Time of the last message (ms): two in one millisecond are one.
     clock: i64,
+}
+
+fn methods(sent: &[(String, String)]) -> Vec<&str> {
+    sent.iter().map(|(method, _)| method.as_str()).collect()
 }
 
 fn app_at(path: &Path) -> App {
@@ -152,6 +158,42 @@ impl Rig {
         let line: Value = serde_json::from_str(&self.wire.try_recv().unwrap()).unwrap();
         assert_eq!(line["method"], text[1..]);
         line["id"].as_str().unwrap().to_string()
+    }
+
+    /// `/block` or `/unblock` that has to wait, so nothing is sent.
+    async fn send_later(&mut self, text: &str) {
+        let request = self.command(text).expect("a request");
+        SignalCliBackend::new(&mut self.client)
+            .dispatch(&mut self.app, request)
+            .await;
+        assert_eq!(self.sent(), [], "{text} waits");
+    }
+
+    /// The main loop comes round. Returns what that sends, see [`Self::sent`].
+    async fn pass(&mut self) -> Vec<(String, String)> {
+        SignalCliBackend::new(&mut self.client)
+            .send_waiting_blocks(&mut self.app)
+            .await;
+        self.sent()
+    }
+
+    /// Method and id of each request signal-cli got.
+    fn sent(&mut self) -> Vec<(String, String)> {
+        let mut sent = Vec::new();
+        while let Ok(line) = self.wire.try_recv() {
+            let line: Value = serde_json::from_str(&line).unwrap();
+            let text = |key: &str| line[key].as_str().unwrap().to_string();
+            sent.push((text("method"), text("id")));
+        }
+        sent
+    }
+
+    /// signal-cli exits. siggy hears of the requests first, then of the end.
+    fn exit(&mut self) {
+        self.client.end_for_test();
+        for event in self.client.exit_for_test() {
+            self.app.handle_signal_event(event);
+        }
     }
 
     fn answer(&mut self, id: &str, error: Option<&str>) {
@@ -463,37 +505,306 @@ async fn a_phone_block_can_be_undone_here(
     assert_eq!(rig.shown_and_stored(conv_id), (false, false));
 }
 
-/// Changes on top of each other: the last one that worked counts.
+// --- One block or unblock of a chat at a time (#1020) ---
+
+/// signal-cli runs requests side by side, so the second of two could be done
+/// first. It goes out once the first is answered, and only if signal-cli
+/// hasn't confirmed what it asks for.
+#[rstest]
+#[case::the_other_way(&["/block", "/unblock"], None, &["unblock"])]
+#[case::and_back(&["/block", "/unblock", "/block"], None, &[])]
+#[case::often(&["/block", "/unblock", "/block", "/unblock"], None, &["unblock"])]
+#[case::kept_without_network(&["/block", "/unblock", "/block"], Some(NOT_SYNCED), &[])]
+#[case::undone_without_network(&["/block", "/unblock"], Some(NOT_SYNCED), &["unblock"])]
+#[case::failed(&["/block", "/unblock", "/block"], Some(FAILED), &["block"])]
+#[case::perhaps_failed(&["/block", "/unblock"], Some(FAILED), &["unblock"])]
+#[tokio::test]
+async fn a_later_command_waits_for_the_answer(
+    #[values(ALICE, CAROL, GROUP)] conv_id: &str,
+    #[case] commands: &[&str],
+    #[case] first_answer: Option<&str>,
+    #[case] then: &[&str],
+) {
+    let mut rig = Rig::new(conv_id);
+    let first = rig.send(commands[0]).await;
+    for command in &commands[1..] {
+        rig.send_later(command).await;
+        let wanted = *command == "/block";
+        assert_eq!(rig.shown_and_stored(conv_id), (wanted, wanted), "at once");
+        assert_eq!(rig.pass().await, [], "the first is not answered");
+    }
+    let wanted = commands.last() == Some(&"/block");
+    rig.answer(&first, first_answer);
+    assert_eq!(rig.shown_and_stored(conv_id), (wanted, wanted), "answered");
+    assert!(
+        !rig.app.status_message.starts_with("Not ") && (then.is_empty() || !told_not_synced(&rig)),
+        "not the last word: {}",
+        rig.app.status_message
+    );
+    // A list doesn't have what waits.
+    rig.list(conv_id, vec![listed(conv_id, Some(!wanted))])
+        .await;
+    if !then.is_empty() {
+        assert_eq!(rig.shown_and_stored(conv_id), (wanted, wanted), "a list");
+    }
+
+    let sent = rig.pass().await;
+    assert_eq!(methods(&sent), then);
+    let Some((_, id)) = sent.first() else { return };
+    rig.answer(id, None);
+    assert_eq!(rig.shown_and_stored(conv_id), (wanted, wanted), "done");
+    let by_engine = rig.app.blocked.is_blocked_by_engine(|id| id == conv_id);
+    assert_eq!(by_engine, wanted);
+    assert_eq!(rig.pass().await, [], "nothing is sent twice");
+}
+
+fn told_not_synced(rig: &Rig) -> bool {
+    rig.app.status_message.contains("were not told")
+}
+
+/// A failure undoes only itself: what is there then is what signal-cli did
+/// before it.
 #[rstest]
 #[case::both_work(None, None, true)]
 #[case::unblock_fails(Some(FAILED), None, true)]
 #[case::block_fails(None, Some(FAILED), false)]
 #[case::both_fail(Some(FAILED), Some(FAILED), true)]
 #[tokio::test]
-async fn an_unblock_and_a_block_on_their_way(
+async fn an_unblock_and_then_a_block(
+    #[values(ALICE, GROUP)] conv_id: &str,
+    #[values(false, true)] was_own: bool,
     #[case] unblock: Option<&str>,
     #[case] block: Option<&str>,
     #[case] expected: bool,
-    #[values(false, true)] in_order: bool,
+) {
+    let mut rig = Rig::new(conv_id);
+    rig.list(conv_id, vec![listed(conv_id, Some(true))]).await;
+    if was_own {
+        rig.blocked_before(conv_id);
+    }
+    let first = rig.send("/unblock").await;
+    rig.send_later("/block").await;
+    rig.answer(&first, unblock);
+    assert!(rig.app.is_blocked(conv_id), "the last wish");
+    let sent = rig.pass().await;
+    assert_eq!(methods(&sent), ["block"]);
+    rig.answer(&sent[0].1, block);
+    let own = block.is_none() || (expected && was_own);
+    assert_eq!(rig.shown_and_stored(conv_id), (expected, own));
+    let by_engine = rig.app.blocked.is_blocked_by_engine(|id| id == conv_id);
+    assert_eq!(by_engine, expected, "signal-cli has it so too");
+    let told = rig.app.status_message.starts_with("Not blocked: ");
+    assert_eq!(told, block.is_some());
+    assert_eq!(rig.pass().await, []);
+}
+
+/// The same with the block first.
+#[rstest]
+#[tokio::test]
+async fn a_failed_unblock_after_a_block(#[values(None, Some(FAILED))] block: Option<&str>) {
+    let mut rig = Rig::new(ALICE);
+    let first = rig.send("/block").await;
+    rig.send_later("/unblock").await;
+    rig.answer(&first, block);
+    let sent = rig.pass().await;
+    assert_eq!(methods(&sent), ["unblock"]);
+    rig.answer(&sent[0].1, Some(FAILED));
+    let blocked = block.is_none();
+    assert_eq!(rig.shown_and_stored(ALICE), (blocked, blocked));
+    assert!(rig.app.status_message.starts_with("Not unblocked: "));
+}
+
+#[tokio::test]
+async fn different_chats_do_not_wait_for_each_other() {
+    let mut rig = Rig::new(ALICE);
+    let store = &mut rig.app.store;
+    store.get_or_create_conversation(CAROL, "Carol", false, &rig.app.db);
+    store.get_or_create_conversation(GROUP, "Climbing Club", true, &rig.app.db);
+    let first = rig.send("/block").await;
+    rig.send_later("/unblock").await;
+    for id in [CAROL, GROUP] {
+        rig.app.active_conversation = Some(id.to_string());
+        rig.send("/block").await;
+    }
+    rig.answer(&first, None);
+    assert_eq!(methods(&rig.pass().await), ["unblock"]);
+}
+
+/// The chat moves from its uuid to its number in between.
+#[tokio::test]
+async fn a_waiting_unblock_follows_its_chat_to_the_number() {
+    let mut rig = Rig::new(ALICE_UUID);
+    let first = rig.send("/block").await;
+    rig.send_later("/unblock").await;
+    rig.list(ALICE, vec![listed(ALICE, Some(true))]).await;
+    assert_eq!(rig.app.active_conversation.as_deref(), Some(ALICE));
+    assert!(!rig.app.is_blocked(ALICE));
+    rig.answer(&first, None);
+    assert_eq!(rig.app.pending.blocks[0].conv_id, ALICE);
+    rig.send_later("/block").await;
+    rig.send_later("/unblock").await;
+    let sent = rig.pass().await;
+    assert_eq!(methods(&sent), ["unblock"]);
+    rig.answer(&sent[0].1, None);
+    assert_eq!(rig.shown_and_stored(ALICE), (false, false));
+}
+
+/// Nobody knows whether signal-cli did the first before it exited. So the
+/// last wish goes to the next signal-cli, once, when that has answered.
+#[rstest]
+#[tokio::test]
+async fn a_waiting_command_outlasts_an_exit(
+    #[values(&["/block", "/unblock"], &["/block", "/unblock", "/block"])] commands: &[&str],
+    #[values(false, true)] typed_after_the_end: bool,
+    #[values(false, true)] changed_while_down: bool,
 ) {
     let mut rig = Rig::new(ALICE);
-    rig.list(ALICE, vec![listed(ALICE, Some(true))]).await;
-    let first = rig.send("/unblock").await;
-    let second = rig.send("/block").await;
-    if in_order {
-        rig.answer(&first, unblock);
-        rig.answer(&second, block);
-    } else {
-        rig.answer(&second, block);
-        rig.answer(&first, unblock);
+    rig.send(commands[0]).await;
+    if typed_after_the_end {
+        rig.client.end_for_test();
     }
-    assert_eq!(rig.app.is_blocked(ALICE), expected);
-    let by_engine = rig.app.blocked.is_blocked_by_engine(|id| id == ALICE);
-    assert_eq!(by_engine, expected, "signal-cli has it so too");
-    assert_eq!(
-        rig.app.blocked.conversations.contains(ALICE),
-        block.is_none()
-    );
+    for command in &commands[1..] {
+        rig.send_later(command).await;
+    }
+    rig.exit();
+    rig.pass().await;
+    let mut wanted = commands.last() == Some(&"/block");
+    assert_eq!(rig.shown_and_stored(ALICE), (wanted, wanted), "exited");
+    rig.app.handle_signal_event(SignalEvent::Disconnected);
+    if changed_while_down {
+        wanted = !wanted;
+        let command = if wanted { "/block" } else { "/unblock" };
+        rig.send_later(command).await;
+    }
+    assert_eq!(rig.shown_and_stored(ALICE), (wanted, wanted), "down");
+    assert!(!rig.app.status_message.starts_with("Not "));
+
+    (rig.client, rig.wire) = SignalClient::for_test(ME);
+    assert_eq!(rig.pass().await, [], "started is not connected");
+    rig.app.set_connected();
+    let sent = rig.pass().await;
+    assert_eq!(methods(&sent), [if wanted { "block" } else { "unblock" }]);
+    assert_eq!(rig.pass().await, [], "once");
+    rig.answer(&sent[0].1, None);
+    assert_eq!(rig.shown_and_stored(ALICE), (wanted, wanted), "done");
+    assert_eq!(rig.pass().await, []);
+}
+
+/// It exits with the last wish on its way: that is undone, and siggy says so.
+#[tokio::test]
+async fn a_waited_command_that_is_lost_is_reported() {
+    let mut rig = Rig::new(ALICE);
+    let first = rig.send("/block").await;
+    rig.send_later("/unblock").await;
+    rig.answer(&first, None);
+    assert_eq!(rig.pass().await.len(), 1);
+    rig.exit();
+    assert_eq!(rig.app.status_message, "Not unblocked: signal-cli stopped");
+    assert_eq!(rig.shown_and_stored(ALICE), (true, true));
+    assert!(rig.app.pending.contacts_refresh_now, "what signal-cli has");
+    assert_eq!(rig.pass().await, []);
+}
+
+/// signal-cli doesn't answer the first, so the second goes out after a while.
+/// If the first is done after all, maybe after the second, the last wish is
+/// sent again.
+#[rstest]
+#[case::never(None)]
+#[case::late(Some(None))]
+#[case::late_failure(Some(Some(FAILED)))]
+#[tokio::test]
+async fn an_unanswered_command_does_not_hold_the_next_one_for_ever(
+    #[values(ALICE, GROUP)] conv_id: &str,
+    #[values("/block", "/unblock")] command: &str,
+    #[case] late: Option<Option<&str>>,
+) {
+    let mut rig = Rig::new(conv_id);
+    let wanted = command == "/unblock";
+    let other = if wanted { "/block" } else { "/unblock" };
+    if wanted {
+        rig.blocked_before(conv_id);
+    }
+    let first = rig.send(command).await;
+    rig.send_later(other).await;
+    assert_eq!(rig.pass().await, []);
+    let since = &mut rig.app.pending.undos[0].since;
+    *since = since.checked_sub(BlockState::ANSWER_WAIT).unwrap();
+    let sent = rig.pass().await;
+    assert_eq!(methods(&sent), [&other[1..]]);
+    rig.answer(&sent[0].1, None);
+    assert_eq!(rig.shown_and_stored(conv_id), (wanted, wanted));
+    assert_eq!(rig.pass().await, []);
+
+    let Some(error) = late else { return };
+    rig.answer(&first, error);
+    assert_eq!(rig.shown_and_stored(conv_id), (wanted, wanted), "late");
+    let again = rig.pass().await;
+    if error.is_some() {
+        assert_eq!(again, [], "it changed nothing");
+        return;
+    }
+    assert_eq!(methods(&again), [&other[1..]]);
+    rig.answer(&again[0].1, None);
+    assert_eq!(rig.shown_and_stored(conv_id), (wanted, wanted));
+    assert_eq!(rig.pass().await, []);
+}
+
+/// The late answer to a block says nothing about one that waits, as an
+/// unblock went out in between: it is on its way, or was already done.
+#[rstest]
+#[tokio::test]
+async fn a_late_answer_does_not_stand_in_for_a_newer_block(
+    #[values(false, true)] unblocked_first: bool,
+) {
+    let mut rig = Rig::new(ALICE);
+    let first = rig.send("/block").await;
+    let since = &mut rig.app.pending.undos[0].since;
+    *since = since.checked_sub(BlockState::ANSWER_WAIT).unwrap();
+    let unblock = rig.send("/unblock").await;
+    if unblocked_first {
+        rig.answer(&unblock, None);
+        let block = rig.send("/block").await;
+        rig.send_later("/unblock").await;
+        rig.send_later("/block").await;
+        rig.answer(&block, Some(FAILED));
+        rig.answer(&first, None);
+    } else {
+        rig.send_later("/block").await;
+        rig.answer(&first, None);
+        rig.answer(&unblock, None);
+    }
+    let sent = rig.pass().await;
+    assert_eq!(methods(&sent), ["block"]);
+    rig.answer(&sent[0].1, None);
+    assert_eq!(rig.shown_and_stored(ALICE), (true, true));
+}
+
+/// The second went out after that wait, and both fail in the end.
+#[tokio::test]
+async fn both_fail_after_a_long_wait() {
+    let mut rig = Rig::new(ALICE);
+    let first = rig.send("/block").await;
+    rig.send_later("/unblock").await;
+    let since = &mut rig.app.pending.undos[0].since;
+    *since = since.checked_sub(BlockState::ANSWER_WAIT).unwrap();
+    let sent = rig.pass().await;
+    rig.answer(&first, Some(FAILED));
+    rig.answer(&sent[0].1, Some(FAILED));
+    assert_eq!(rig.shown_and_stored(ALICE), (false, false));
+}
+
+/// Deleting the chat doesn't take back what waits.
+#[tokio::test]
+async fn a_waiting_unblock_outlasts_its_chat() {
+    let mut rig = Rig::new(ALICE);
+    let first = rig.send("/block").await;
+    rig.send_later("/unblock").await;
+    rig.app.delete_active_conversation();
+    rig.answer(&first, None);
+    let sent = rig.pass().await;
+    assert_eq!(methods(&sent), ["unblock"]);
+    rig.answer(&sent[0].1, None);
+    assert!(!rig.app.is_blocked(ALICE));
 }
 
 /// While an unblock of a chat that only the phone blocked is on its way, a
@@ -523,18 +834,21 @@ async fn a_list_during_a_failed_unblock_does_not_lose_the_phones_block(
     assert_eq!(rig.shown_and_stored(conv_id), (true, false), "never sent");
 }
 
-/// The first of two unblocks fails while the second is on its way.
+/// The first of two unblocks fails while the second waits, or is on its way.
 #[tokio::test]
 async fn a_second_unblock_keeps_the_chat_unblocked() {
     let mut rig = Rig::new(ALICE);
     rig.list(ALICE, vec![listed(ALICE, Some(true))]).await;
     let first = rig.send("/unblock").await;
-    rig.send("/block").await;
-    let last = rig.send("/unblock").await;
+    rig.send_later("/block").await;
+    rig.send_later("/unblock").await;
     rig.answer(&first, Some(FAILED));
-    assert!(!rig.app.is_blocked(ALICE), "still on its way");
-    rig.answer(&last, Some(FAILED));
-    assert!(rig.app.is_blocked(ALICE));
+    assert_eq!(rig.shown_and_stored(ALICE), (false, false), "waits");
+    let sent = rig.pass().await;
+    assert_eq!(methods(&sent), ["unblock"]);
+    assert_eq!(rig.shown_and_stored(ALICE), (false, false), "on its way");
+    rig.answer(&sent[0].1, Some(FAILED));
+    assert_eq!(rig.shown_and_stored(ALICE), (true, false));
 }
 
 /// Deleting the chat doesn't unblock anybody, and doesn't forget it.
