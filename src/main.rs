@@ -2219,6 +2219,9 @@ async fn run_app<B: backend::Backend>(
             backend.dispatch(&mut app, req).await;
         }
 
+        // Blocks and unblocks that waited for an earlier one (#1020)
+        backend.send_waiting_blocks(&mut app).await;
+
         // A new message request may mean a stale contact list (#887)
         backend.refresh_contacts_if_wanted(&mut app).await;
         // A group changed: its new state is in the group list

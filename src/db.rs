@@ -1734,16 +1734,18 @@ impl Database {
             return Ok(false);
         };
         let current = self.read_marker(conv_id)?;
+        // A message after `up_to` can't stop the marker. Leaving those out
+        // here spares reading every unread message of the chat (#1020).
         let first_newer: Option<i64> = self.conn.query_row(
             &format!(
                 "SELECT MIN(rowid) FROM messages
-                 WHERE conversation_id = ?1 AND timestamp_ms > ?2 AND rowid > ?3
+                 WHERE conversation_id = ?1 AND timestamp_ms > ?2 AND rowid > ?3 AND rowid <= ?4
                    AND {UNREAD_ROW_SQL} AND NOT {LATE_CAPTION_SQL}"
             ),
-            params![conv_id, timestamp_ms, current],
+            params![conv_id, timestamp_ms, current, up_to],
             |row| row.get(0),
         )?;
-        let marker = first_newer.map_or(up_to, |newer| up_to.min(newer - 1));
+        let marker = first_newer.map_or(up_to, |newer| newer - 1);
         if marker <= current {
             return Ok(false);
         }

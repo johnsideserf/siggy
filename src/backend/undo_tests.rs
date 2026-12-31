@@ -540,10 +540,10 @@ async fn a_failed_action_changes_nothing(
 
 /// One change on its way when signal-cli exits, and another one refused
 /// because it did: both are undone, whichever siggy hears of first (#918).
+/// A second block or unblock would wait instead, see `block_tests`.
 #[rstest]
 #[case::reaction(Act::React("👍"), Act::React("🔥"))]
 #[case::pin(Act::Pin, Act::Unpin)]
-#[case::block(Act::Block, Act::Unblock)]
 #[case::timer(Act::Timer("5m"), Act::Timer("1h"))]
 #[case::rename(Act::Rename("One"), Act::Rename("Two"))]
 #[tokio::test]
