@@ -31,6 +31,7 @@ use std::collections::HashMap;
 use std::future::ready;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::FutureExt as _;
@@ -206,6 +207,54 @@ pub enum SendCommand {
     LoadProfile {
         token: SendToken,
     },
+}
+
+impl SendCommand {
+    /// Something the user did whose success no event reports.
+    fn is_silent_action(&self) -> bool {
+        matches!(
+            self,
+            Self::Reaction(_)
+                | Self::RemoteDelete(_)
+                | Self::ExpirationTimer(_)
+                | Self::MessageRequestResponse(_)
+        )
+    }
+}
+
+/// How many silent actions aren't done yet, so that siggy doesn't end before
+/// they are (#1042). Shared by the adapter, which counts them as it queues
+/// them, and the send loop.
+#[derive(Clone, Default)]
+pub struct SilentActions(Arc<AtomicUsize>);
+
+impl SilentActions {
+    pub fn are_on_their_way(&self) -> bool {
+        self.0.load(Ordering::SeqCst) > 0
+    }
+
+    pub(super) fn count(&self, command: &SendCommand) {
+        if command.is_silent_action() {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Lives as long as the engine works on `command`.
+    fn work_on(&self, command: &SendCommand) -> Option<SilentAction> {
+        command
+            .is_silent_action()
+            .then(|| SilentAction(self.0.clone()))
+    }
+}
+
+/// Held by whatever carries out a silent action, until that ends. What it
+/// reports is queued before.
+struct SilentAction(Arc<AtomicUsize>);
+
+impl Drop for SilentAction {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// The responses siggy offers to a message request: the two signal-cli's
@@ -389,11 +438,13 @@ pub(super) async fn run_send_loop(
     mut commands: mpsc::UnboundedReceiver<SendCommand>,
     event_tx: mpsc::UnboundedSender<EngineEvent>,
     identities: Arc<Identities>,
+    silent: SilentActions,
 ) {
     let mut manager: Option<Engine> = None;
     // Started with the first typing command (it needs the Manager).
     let mut typing_queue: Option<mpsc::UnboundedSender<OutgoingTyping>> = None;
     while let Some(command) = commands.recv().await {
+        let on_its_way = silent.work_on(&command);
         let Some(manager) =
             ensure_manager(&mut manager, &store_file, &identities, &command, &event_tx).await
         else {
@@ -460,7 +511,7 @@ pub(super) async fn run_send_loop(
                 // Same per-send isolation as messages.
                 let manager = manager.clone();
                 let event_tx = event_tx.clone();
-                tokio::task::spawn_local(send_reaction(manager, reaction, event_tx));
+                tokio::task::spawn_local(send_reaction(manager, reaction, event_tx, on_its_way));
             }
             SendCommand::Edit(edit) => {
                 let manager = manager.clone();
@@ -470,7 +521,7 @@ pub(super) async fn run_send_loop(
             SendCommand::RemoteDelete(delete) => {
                 let manager = manager.clone();
                 let event_tx = event_tx.clone();
-                tokio::task::spawn_local(send_delete(manager, delete, event_tx));
+                tokio::task::spawn_local(send_delete(manager, delete, event_tx, on_its_way));
             }
             SendCommand::Action(action) => {
                 let manager = manager.clone();
@@ -518,12 +569,16 @@ pub(super) async fn run_send_loop(
             SendCommand::ExpirationTimer(timer) => {
                 let manager = manager.clone();
                 let event_tx = event_tx.clone();
-                tokio::task::spawn_local(send_expiration_timer(manager, timer, event_tx));
+                tokio::task::spawn_local(send_expiration_timer(
+                    manager, timer, event_tx, on_its_way,
+                ));
             }
             SendCommand::MessageRequestResponse(response) => {
                 let manager = manager.clone();
                 let event_tx = event_tx.clone();
-                tokio::task::spawn_local(send_request_response(manager, response, event_tx));
+                tokio::task::spawn_local(send_request_response(
+                    manager, response, event_tx, on_its_way,
+                ));
             }
             SendCommand::ListIdentities { people } => {
                 let (manager, identities) = (manager.clone(), identities.clone());
@@ -1153,6 +1208,7 @@ async fn send_reaction(
     mut manager: Engine,
     reaction: OutgoingReaction,
     event_tx: mpsc::UnboundedSender<EngineEvent>,
+    _on_its_way: Option<SilentAction>,
 ) {
     let Some(target_aci) = resolve_aci(&manager, &reaction.target_author).await else {
         debug_log::logf(format_args!(
@@ -1348,6 +1404,7 @@ async fn send_delete(
     mut manager: Engine,
     delete: OutgoingDelete,
     event_tx: mpsc::UnboundedSender<EngineEvent>,
+    _on_its_way: Option<SilentAction>,
 ) {
     let ts = delete.timestamp_ms;
     let message = outgoing::delete_message(delete.target_timestamp, ts);
@@ -1669,6 +1726,7 @@ async fn send_expiration_timer(
     mut manager: Engine,
     timer: OutgoingTimer,
     event_tx: mpsc::UnboundedSender<EngineEvent>,
+    _on_its_way: Option<SilentAction>,
 ) {
     let Some(recipient) = resolve_recipient(&manager, &timer.recipient).await else {
         debug_log::logf(format_args!(
@@ -1701,6 +1759,7 @@ async fn send_request_response(
     mut manager: Engine,
     response: OutgoingRequestResponse,
     event_tx: mpsc::UnboundedSender<EngineEvent>,
+    _on_its_way: Option<SilentAction>,
 ) {
     let thread = if response.is_group {
         let Some(identifier) = outgoing::group_identifier(&response.recipient) else {

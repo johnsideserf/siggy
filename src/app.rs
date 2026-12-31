@@ -4684,6 +4684,10 @@ impl App {
 
     /// `status_message`, unless it is empty or ambient.
     pub(crate) fn notice(&self) -> Option<&str> {
+        // The answers that come in meanwhile don't replace it.
+        if self.pending.quitting.is_waiting() {
+            return Some(crate::handlers::quit::NOTICE);
+        }
         Some(self.status_message.as_str())
             .filter(|s| !s.is_empty() && !s.starts_with(AMBIENT_STATUS_PREFIX))
     }

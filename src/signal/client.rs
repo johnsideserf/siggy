@@ -245,6 +245,15 @@ impl SignalClient {
             .contains_key(id)
     }
 
+    /// Whether a request with this method still awaits its reply.
+    pub fn awaits_reply_to(&self, method: &str) -> bool {
+        self.pending_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|(asked, _)| asked == method)
+    }
+
     /// Add a textStyle param with signal-cli's "start:length:STYLE" strings
     /// (UTF-16 offsets). No-op when there are no style ranges.
     fn set_text_styles(params: &mut serde_json::Value, text_styles: &[(usize, usize, StyleType)]) {

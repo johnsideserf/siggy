@@ -77,6 +77,10 @@ impl Supervisor {
             return false;
         }
         let stopped = app.connection_error.is_some();
+        // A new process knows nothing of what siggy waits for (#1042).
+        if stopped && app.should_quit {
+            return false;
+        }
         let mut changed = false;
         if matches!(self.process, Process::Starting) && backend.has_answered() {
             self.process = Process::Working { since: now };
@@ -630,6 +634,26 @@ mod tests {
             assert_eq!(waiting(&l).len(), 1, "the new process still has it");
             undo::finish(&mut l.app, &SendToken::new("new"), None);
             assert_eq!(l.app.status_message, "new done");
+        }
+    }
+
+    /// Neither right after the exit nor when a retry was due (#1042). One
+    /// that is running is still marked connected, as blocks wait for that.
+    #[tokio::test]
+    async fn quitting_starts_no_other_process() {
+        for retry_is_due in [false, true] {
+            let mut l = Loop::new();
+            if retry_is_due {
+                l.exits().await;
+                l.app.should_quit = true;
+            } else {
+                l.app.should_quit = true;
+                l.answers().await;
+                assert!(l.app.connected);
+                l.exits().await;
+            }
+            assert_eq!(l.wait_for_start().await, None);
+            assert_eq!(l.backend.reconnect_calls, 0);
         }
     }
 

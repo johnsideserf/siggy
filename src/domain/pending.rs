@@ -185,6 +185,8 @@ pub struct PendingState {
     /// (lowercased, no `@`). Cleared when the `UserStatusList` response
     /// arrives (#612).
     pub username_resolve: Option<String>,
+    /// What still keeps siggy from ending once the user has quit (#1042).
+    pub quitting: crate::handlers::quit::Quitting,
 }
 
 /// Most messages one read sync names (#861).

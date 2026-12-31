@@ -5,7 +5,7 @@ use crate::app::{App, EditTarget};
 use crate::conversation_store::DisplayMessage;
 use crate::db::RowAuthor;
 use crate::domain::PendingEdit;
-use crate::signal::types::{SendFailure, SendProblem, SendToken, Undelivered};
+use crate::signal::types::{SendFailure, SendProblem, SendToken, SignalEvent, Undelivered};
 
 /// The names of those with `problem`, "them" if none is known.
 fn names(app: &App, undelivered: &[Undelivered], problem: SendProblem) -> String {
@@ -95,6 +95,20 @@ pub(crate) fn failed(app: &mut App, conv_id: &str, local_ts: i64, why: &SendFail
         super::signal::mark_send_failed(app, conv_id, local_ts);
         say(app, "Message", why);
     }
+}
+
+/// Nothing that is on its way gets an answer any more: no message may stay in
+/// Sending, and no change that perhaps never went out may stay here.
+pub(crate) fn fail_unanswered(app: &mut App, reason: &str) {
+    let tokens: Vec<SendToken> = app.pending.sends.keys().cloned().collect();
+    for token in tokens {
+        let why = SendFailure {
+            error: Some(reason.to_string()),
+            ..Default::default()
+        };
+        app.handle_signal_event(SignalEvent::SendFailed { token, why });
+    }
+    super::undo::fail_all(app, reason);
 }
 
 /// A message or an edit has no outcome after a long time (#1006). It is still

@@ -39,6 +39,10 @@ All commands start with `/`. Type `/` in Insert mode to open the autocomplete po
 | `/help` | `/h` | | Show help overlay |
 | `/quit` | `/q`, `/exit` | | Exit siggy |
 
+If a message, a block or another request is still on its way when you quit, siggy
+finishes it first, for at most 5 seconds. Quit again (`Ctrl+C` or `/quit`) to stop
+right away; what wasn't confirmed by then shows as failed or as it was before.
+
 ## Autocomplete
 
 ![Slash command autocomplete](../slash-command-menu.png)

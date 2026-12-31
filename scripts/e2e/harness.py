@@ -176,8 +176,8 @@ class Session:
         command = ["env", "-i", *(f"{key}={value}" for key, value in environment.items())]
         return [*command, self.workspace.siggy, "--config", config, *options]
 
-    def start(self, wait=True):
-        command = self._command()
+    def start(self, wait=True, options=()):
+        command = self._command(*options)
         self._replies_before = len(self.rpc("reply"))
         size = ("-x", str(WIDTH), "-y", str(HEIGHT))
         self.workspace.tmux("new-session", "-d", "-s", self.name, *size, shlex.join(command))
@@ -206,6 +206,33 @@ class Session:
                     raise RuntimeError("siggy or its signal-cli did not stop")
                 time.sleep(POLL)
 
+    def ends(self, within):
+        """siggy ends by itself, without an error, in this many seconds.
+        Returns how long it took. start() starts it again."""
+        started = time.monotonic()
+
+        def ended():
+            try:
+                self.pane()
+            except SiggyExited:
+                return True
+            return False
+
+        self.eventually(ended, f"siggy ends within {within} s", timeout=within)
+        took = time.monotonic() - started
+        format_ = ("-t", f"={self.name}:", "#{pane_dead_status}")
+        status = self.workspace.tmux("display-message", "-p", *format_).strip()
+        self.stop()
+        self._log_exit()
+        if status != "0":
+            raise CheckFailed(f"siggy ended with status {status or 'unknown'}")
+        return took
+
+    def _log_exit(self):
+        """What signal-cli hasn't answered by now never will be."""
+        with open(os.path.join(self.fake_dir, "rpc.jsonl"), "a", encoding="utf-8") as file:
+            file.write(json.dumps({"at": time.time(), "event": "exit", "by": "siggy"}) + "\n")
+
     def run(self, *options):
         """Run siggy without its TUI until it ends. Returns the finished
         process, with `returncode`, `stdout` and `stderr`.
@@ -216,8 +243,7 @@ class Session:
         done = subprocess.run(
             self._command(*options), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=4 * TIMEOUT
         )
-        with open(os.path.join(self.fake_dir, "rpc.jsonl"), "a", encoding="utf-8") as file:
-            file.write(json.dumps({"at": time.time(), "event": "exit", "by": "siggy"}) + "\n")
+        self._log_exit()
         return done
 
     def config_file(self, name, text):

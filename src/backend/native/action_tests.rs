@@ -571,12 +571,14 @@ fn run(rig: &mut Rig, store_file: PathBuf) {
     let commands = rig.commands.take().unwrap();
     let events = rig.events.clone().unwrap();
     // The loop ends once all it was asked has been taken.
-    rig.backend.engine.as_mut().unwrap().commands = mpsc::unbounded_channel().0;
+    let engine = rig.backend.engine.as_mut().unwrap();
+    engine.commands = mpsc::unbounded_channel().0;
+    let silent = engine.silent.clone();
     // presage's futures need the engine thread's stack.
     let engine = EngineThread::spawn("test-send", move || async move {
         let (tx, mut answers) = mpsc::unbounded_channel();
         let identities = Arc::new(Identities::open(&store_file));
-        send::run_send_loop(store_file, commands, tx, identities).await;
+        send::run_send_loop(store_file, commands, tx, identities, silent).await;
         while let Some(answer) = answers.recv().await {
             events.send(answer).ok().unwrap();
         }

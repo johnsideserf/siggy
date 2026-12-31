@@ -798,6 +798,7 @@ impl Rig {
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let engine = self.backend.engine.as_mut().unwrap();
         engine.commands = command_tx;
+        let silent = engine.silent.clone();
         let commands = std::mem::replace(&mut self.commands, command_rx);
         let events = self.events.clone();
         let file = self.file.clone();
@@ -814,7 +815,7 @@ impl Rig {
             });
             let (tx, mut answers) = mpsc::unbounded_channel();
             let identities = Arc::new(Identities::open(&file));
-            send::run_send_loop(file, commands, tx, identities.clone()).await;
+            send::run_send_loop(file, commands, tx, identities.clone(), silent).await;
             // Typing and receipts have no answer. Each has a manager, and so
             // a share of this.
             while Arc::strong_count(&identities) > 1 {
@@ -1461,6 +1462,81 @@ async fn what_else_is_held() {
         ours.sort();
         assert_eq!(ours, ["sent delete", "sync"]);
     }
+}
+
+/// The engine reports nothing when these have worked, so quitting asks
+/// whether it is still busy with them (#1042).
+#[tokio::test]
+async fn quitting_waits_for_what_has_no_answer() {
+    let chat = Alice.key().to_string();
+    let mut rig = Rig::new(&chat).await;
+    rig.say("mine").await;
+    let ts = rig.app.store.conversations[&chat].messages[0].timestamp_ms;
+    let broken = rig.dir.join("broken.sqlite");
+    std::fs::write(&broken, b"this is not a sqlite database").unwrap();
+
+    let react = |app: &mut App| {
+        app.scroll.focused_index = Some(0);
+        app.prepare_reaction_send_emoji("\u{1F44D}").unwrap()
+    };
+    type Ask<'a> = &'a dyn Fn(&mut App) -> SendRequest;
+    let asks: [Ask; 4] = [
+        &react,
+        &|_| SendRequest::UpdateExpiration {
+            conv_id: chat.clone(),
+            is_group: false,
+            seconds: 60,
+        },
+        &|_| SendRequest::MessageRequestResponse {
+            recipient: chat.clone(),
+            is_group: false,
+            response_type: "accept".to_string(),
+        },
+        &|_| SendRequest::RemoteDelete {
+            recipient: chat.clone(),
+            is_group: false,
+            target_timestamp: ts,
+        },
+    ];
+    let file = rig.file.clone();
+    // Whether each counted while it was being sent.
+    let during = Arc::new(std::sync::Mutex::new(Vec::new()));
+    for ask in asks {
+        // Also if the engine can't even begin.
+        for store in [&broken, &file] {
+            rig.file = store.clone();
+            assert!(!rig.backend.has_silent_requests());
+            let request = ask(&mut rig.app);
+            let what = request.kind_name();
+            rig.dispatch(request).await;
+            assert!(rig.backend.has_silent_requests(), "{what} is queued");
+            let silent = rig.backend.engine.as_ref().unwrap().silent.clone();
+            let seen = during.clone();
+            rig.meanwhile = Some(Box::new(move || {
+                seen.lock().unwrap().push((what, silent.are_on_their_way()));
+            }));
+            rig.run();
+            assert!(!rig.backend.has_silent_requests(), "{what} is done");
+        }
+    }
+    // The answer to a request goes to ourselves only, which isn't watched.
+    let sent = ["reactions", "disappearing-message timers", "deletes"];
+    assert_eq!(*during.lock().unwrap(), sent.map(|what| (what, true)));
+
+    // Nobody waits for these.
+    rig.dispatch(SendRequest::Typing {
+        recipient: chat.clone(),
+        is_group: false,
+        stop: false,
+    })
+    .await;
+    rig.dispatch(SendRequest::ReadReceipt(ReadReceipt {
+        recipient: chat.clone(),
+        timestamps: vec![T as i64],
+        conv_id: chat.clone(),
+    }))
+    .await;
+    assert!(!rig.backend.has_silent_requests());
 }
 
 /// Typing in a group with nobody held, and receipts to someone unheld.

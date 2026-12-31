@@ -83,6 +83,8 @@ def edit_received(t):
 - `t.run("--send", ALICE.number, "hi")` runs siggy without its TUI until it
   ends, and returns its exit code and output. `t.config_file(...)` writes a
   file next to `config.toml`, like `triggers.toml`.
+- `t.ends(within=8)` waits until siggy has ended by itself, and returns how long
+  that took. Call it after `/quit`; `t.start()` then starts siggy again.
 - `CAROL` has no phone number, only a uuid, like many real contacts. Cover her
   as well as `ALICE`.
 - Use only the people in `records.py`, or other numbers from the fictional

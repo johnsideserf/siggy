@@ -804,6 +804,11 @@ impl Backend for SignalCliBackend<'_> {
         !self.client.event_rx.is_empty()
     }
 
+    /// A verification: siggy says it worked as soon as it is written.
+    fn has_silent_requests(&self) -> bool {
+        self.client.awaits_reply_to("trust")
+    }
+
     fn supports_reconnect(&self) -> bool {
         true
     }
@@ -1114,6 +1119,40 @@ mod tests {
             .map(|r| (r.timestamps[0], &r.conv_id[..]))
             .collect();
         assert_eq!(queued, [(3, "a group"), (2, "a group")]);
+    }
+
+    /// Siggy says "Verified" once the request is written, so only the
+    /// request itself tells that it isn't done (#1042). Receipts and lists
+    /// aren't waited for.
+    #[tokio::test]
+    async fn quitting_waits_for_a_verification_only() {
+        let mut app = test_app();
+        let (mut client, mut wire) = SignalClient::for_test("me");
+        let mut backend = SignalCliBackend::new(&mut client);
+        let receipt = ReadReceipt {
+            recipient: "a friend".into(),
+            timestamps: vec![1],
+            conv_id: "a friend".into(),
+        };
+        let trust = SendRequest::TrustIdentity {
+            recipient: "a friend".into(),
+            safety_number: "0000".into(),
+        };
+        backend
+            .dispatch(&mut app, SendRequest::ReadReceipt(receipt))
+            .await;
+        backend
+            .dispatch(&mut app, SendRequest::ListIdentities)
+            .await;
+        assert!(!backend.has_silent_requests());
+        while wire.try_recv().is_ok() {}
+
+        backend.dispatch(&mut app, trust).await;
+        assert!(backend.has_silent_requests());
+        let line: serde_json::Value = serde_json::from_str(&wire.try_recv().unwrap()).unwrap();
+        assert_eq!(line["method"], "trust");
+        backend.client.answer_for_test(line["id"].as_str().unwrap());
+        assert!(!backend.has_silent_requests());
     }
 
     /// #918: typed while signal-cli is down. The in-flight sends were failed
