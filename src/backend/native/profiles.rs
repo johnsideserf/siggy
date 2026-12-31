@@ -579,7 +579,7 @@ pub(super) mod fixtures {
             verified: Verified::default(),
             profile_key: key.map(|k| k.to_vec()).unwrap_or_default(),
             expire_timer: 0,
-            expire_timer_version: 2,
+            expire_timer_version: 1,
             inbox_position: 0,
             avatar: None,
         }
