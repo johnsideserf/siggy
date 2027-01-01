@@ -15,12 +15,13 @@ use ratatui::{
     layout::Rect,
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Paragraph, Wrap},
+    widgets::Paragraph,
 };
 
 use super::super::{centered_popup, truncate};
 use crate::app::App;
 use crate::attachment_path::quote_text;
+use crate::wrapped_text::WrappedText;
 
 pub(in crate::ui) fn draw_action_menu(frame: &mut Frame, app: &App, area: Rect) {
     let theme = &app.theme;
@@ -86,7 +87,7 @@ pub(in crate::ui) fn draw_action_menu(frame: &mut Frame, app: &App, area: Rect) 
 }
 
 /// Outgoing prompt, the longer of the two. The popup is sized to this
-/// string; Paragraph still wraps if the terminal clamps the popup (#819).
+/// string; the text still wraps if the terminal clamps the popup (#819).
 const OUTGOING_DELETE_PROMPT: &str = "Delete for everyone? (y)es / (l)ocal / (n)o";
 const INCOMING_DELETE_PROMPT: &str = "Delete locally? (y)es / (n)o";
 
@@ -125,8 +126,7 @@ pub(in crate::ui) fn draw_delete_confirm(frame: &mut Frame, app: &App, area: Rec
             Style::default().fg(theme.fg),
         )),
     ];
-    let popup = Paragraph::new(lines)
-        .block(block)
-        .wrap(Wrap { trim: false });
-    frame.render_widget(popup, popup_area);
+    let inner = block.inner(popup_area);
+    frame.render_widget(block, popup_area);
+    frame.render_widget(WrappedText::new(lines), inner);
 }

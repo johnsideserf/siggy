@@ -53,6 +53,7 @@ mod trigger;
 mod ui;
 mod update_check;
 mod wide_glyph_backend;
+mod wrapped_text;
 
 use std::collections::HashMap;
 use std::io;
@@ -77,7 +78,7 @@ use ratatui::{
     layout::{Constraint, Flex, Layout},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders},
 };
 
 use app::{App, InputMode, OverlayKind, SendRequest};
@@ -88,6 +89,7 @@ use setup::SetupResult;
 use signal::client::SignalClient;
 use signal::types::LinkState;
 use wide_glyph_backend::{AppBackend, WideGlyphBackend};
+use wrapped_text::WrappedText;
 
 /// Keyboard polling interval for the main event loop.
 const POLL_TIMEOUT: Duration = Duration::from_millis(50);
@@ -1455,7 +1457,7 @@ async fn show_error_screen(
                 )),
             ];
 
-            let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+            let paragraph = WrappedText::new(lines);
             frame.render_widget(paragraph, inner);
         })?;
 

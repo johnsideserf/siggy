@@ -14,7 +14,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Flex, Layout},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Padding, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Padding, Paragraph},
 };
 use tokio::process::Command;
 
@@ -23,6 +23,7 @@ use crate::config::Config;
 use crate::link;
 use crate::signal::types::LinkState;
 use crate::wide_glyph_backend::AppBackend;
+use crate::wrapped_text::WrappedText;
 
 pub enum SetupResult {
     /// Wizard finished successfully, use this config.
@@ -674,7 +675,7 @@ fn draw_signal_cli_step(
         )));
     }
 
-    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let paragraph = WrappedText::new(lines);
     frame.render_widget(paragraph, inner);
 
     if let Some(idx) = input_line_idx {
@@ -757,7 +758,7 @@ fn draw_account_step(
         Style::default().fg(Color::DarkGray),
     )));
 
-    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let paragraph = WrappedText::new(lines);
     frame.render_widget(paragraph, inner);
 
     // Position cursor
@@ -894,7 +895,7 @@ fn draw_registered_screen(frame: &mut ratatui::Frame, account: &str) {
         )),
     ];
 
-    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let paragraph = WrappedText::new(lines);
     frame.render_widget(paragraph, inner);
 }
 
@@ -1094,12 +1095,8 @@ fn draw_account_data_box(frame: &mut ratatui::Frame, lines: Vec<Line>) {
     let [content] = Layout::horizontal([Constraint::Length(width)])
         .flex(Flex::Center)
         .areas(content);
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .block(block),
-        content,
-    );
+    frame.render_widget(WrappedText::new(lines), block.inner(content));
+    frame.render_widget(block, content);
 }
 
 /// Plain-English recovery guidance for known `signal-cli link` failures, shown
@@ -1178,7 +1175,7 @@ fn draw_link_error(frame: &mut ratatui::Frame, error: &str) {
         Style::default().fg(Color::DarkGray),
     )));
 
-    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let paragraph = WrappedText::new(lines);
     frame.render_widget(paragraph, inner);
 }
 
@@ -1269,7 +1266,7 @@ fn draw_preferences_step(frame: &mut ratatui::Frame, config: &Config) {
         )),
     ];
 
-    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let paragraph = WrappedText::new(lines);
     frame.render_widget(paragraph, inner);
 }
 
@@ -1310,7 +1307,7 @@ fn draw_done_screen(frame: &mut ratatui::Frame) {
         )),
     ];
 
-    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let paragraph = WrappedText::new(lines);
     frame.render_widget(paragraph, inner);
 }
 
