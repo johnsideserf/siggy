@@ -87,47 +87,47 @@ ureq = "3.3.0"
 
 # BEGIN CRATES-IO-STRIP
 # Native engine deps (#642 U9), active only under `native-backend`. Pinned to
-# John's presage fork, branch siggy-pin-81815ab: upstream main 81815abf1
-# (2026-12-11; libsignal v0.108.2, which clears the libcrux advisories, #777)
-# plus seventeen fork commits:
+# John's presage fork, branch siggy-pin-9702e80: upstream main 9702e805f
+# (2026-12-31; libsignal v0.108.2, which clears the libcrux advisories, #777)
+# plus sixteen fork commits:
 #   1. libsqlite3-sys widened to ">=0.36, <0.41" (#776) and a plain
 #      `bundled-sqlite` feature (no SQLCipher; one libsqlite3-sys per binary)
 #   2. no contact overwrite by profile data on first sight (#878)
-#   3. ack envelopes dropped by an early `continue` (no 500 + redelivery)
-#   4. drop sync messages not sent by our own account
-#   5. derive a missing storage master key from the account entropy pool
+#   3. drop sync messages not sent by our own account
+#   4. derive a missing storage master key from the account entropy pool
 #      (stores linked by older presage revs had only the AEP)
-#   6. the result per member of a group message (#1008)
-#   7. connect before a 1:1 send, not after (#1015)
-#   8. libsignal-service from John's fork, branch siggy-pin-e4b545d: upstream
-#      e4b545d and one commit, so that a failed copy to our own devices doesn't
+#   5. the result per member of a group message (#1008)
+#   6. connect before a 1:1 send, not after (#1015)
+#   7. libsignal-service from John's fork, branch siggy-pin-e9c7fdb: upstream
+#      e9c7fdb and one commit, so that a failed copy to our own devices doesn't
 #      fail the send (#1015)
-#   9. a linked device leaves the account's settings alone, e.g. the
+#   8. a linked device leaves the account's settings alone, e.g. the
 #      registration lock (whisperfish/presage#503)
-#  10. only the receiving manager's websocket takes messages
-#  11. the expire timer version starts at 1, so that an unknown timer isn't
+#   9. only the receiving manager's websocket takes messages
+#  10. the expire timer version starts at 1, so that an unknown timer isn't
 #      switched off
-#  12. one lock for encrypting and decrypting (whisperfish/presage#524)
-#  13. a new profile key of the account is taken from the storage service
+#  11. one session lock per store file (whisperfish/presage#524): upstream's is
+#      per manager, and siggy sends with one and receives with another
+#  12. a new profile key of the account is taken from the storage service
 #      (whisperfish/presage#503)
-#  14. `device_status`: whether the server still knows this device
-#  15. tests only: when pre-keys are due
-#  16. the server's own delivery receipt, for messages that weren't sealed
-#  17. `Received::Undecryptable`
-# The older pin (branch siggy-pin, b8ce61b4) stays reachable for old commits.
+#  13. `device_status`: whether the server still knows this device
+#  14. tests only: when pre-keys are due
+#  15. the server's own delivery receipt, for messages that weren't sealed
+#  16. `Received::Undecryptable`
+# Older pins (siggy-pin-81815ab, siggy-pin) stay reachable for old commits.
 # default-features = false keeps CDSI (and its boring/cmake tree) and
 # SQLCipher out. Build prereqs: protoc on PATH, and Rust >= 1.94 for this
 # lane (sqlx 0.9 and libsignal need it; `rust-version` above is for the
 # release lane, which doesn't build these).
 [dependencies.presage]
 git = "https://github.com/johnsideserf/presage"
-rev = "85f0939eb950f505d48af2b83804266a89cf28d3"
+rev = "83dfe56e2368675f795ee889100d44fdfeed5eed"
 default-features = false
 optional = true
 
 [dependencies.presage-store-sqlite]
 git = "https://github.com/johnsideserf/presage"
-rev = "85f0939eb950f505d48af2b83804266a89cf28d3"
+rev = "83dfe56e2368675f795ee889100d44fdfeed5eed"
 default-features = false
 features = ["bundled-sqlite"]
 optional = true
