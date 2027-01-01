@@ -193,7 +193,7 @@ CLI flags override config file values for the current session:
 | `--list` | Print cached conversations as tab-separated rows (`unread`, `type`, `name`, `id`) and exit; reads the local DB, no signal-cli needed |
 | `--receive` | Stream incoming messages as tab-separated rows (`timestamp_ms`, `sender`, `group-id`, `body`) until signal-cli disconnects or interrupted (Ctrl-C) |
 | `--watch` | Headless trigger mode: run `triggers.toml` rules over the incoming stream (auto-reply / run commands) without the TUI |
-| `-V`, `--version` | Print `siggy <version> (<engine>)` to stdout and exit, e.g. `siggy 1.22.0 (signal-cli)` |
+| `-V`, `--version` | Print `siggy <version> (<engine>)` to stdout and exit, e.g. `siggy 1.22.1 (signal-cli)` |
 
 ## Environment variables
 

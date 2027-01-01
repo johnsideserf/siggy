@@ -958,6 +958,30 @@ def half_width_katakana_has_no_gaps(t):
     t.type("ﾊﾟｿｺﾝ ﾃﾞｰﾀ ok")
 
 
+def wide_text_stays_in_the_chat(t):
+    """Wide and zero-width characters at the right edge: siggy stays up, also
+    with the message in the history, and the border is whole."""
+    columns = 106  # of the chat's text, in the harness's window
+    letters = "a" * (columns - 1)
+    emoji = "👍" * (columns // 2 - 1)
+    t.start()
+    t.open_chat(ALICE)
+    t.receive(message(ALICE, t.timestamp(), f"first\n{letters}\u200b{emoji}👍\uff9ea\nlast"))
+    # Behind the time and the name, 16 columns, this is one too wide.
+    t.receive(message(ALICE, t.timestamp(), "b" * (columns - 17) + "日"))
+
+    def is_whole():
+        t.sees_line("│", "first", "│")
+        t.sees_line("│", "👍", "│")
+        t.sees_line("│", "last", "│")
+        t.sees_line("│", "bbb日", "│")
+
+    is_whole()
+    t.restart()
+    t.open_chat(ALICE)
+    is_whole()
+
+
 def closed_emoji_picker_leaves_nothing_behind(t):
     t.start()
     t.open_chat(ALICE)

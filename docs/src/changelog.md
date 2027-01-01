@@ -4,6 +4,37 @@
      collapsible section, newest open. Keep this above the first entry. -->
 <div class="siggy-accordion" data-open="1"></div>
 
+## v1.22.1
+
+Patch release with a security fix: a received message could crash siggy. Please
+upgrade.
+
+### Security
+
+- **A received message can no longer crash siggy.** A specially made message could
+  close siggy when its chat was open, and again each time you opened that chat.
+  Earlier versions are affected too.
+
+### Fixed
+
+- **The chat's right border stays whole** when a line ends in an emoji or another
+  wide character.
+- **`/block` works after an unblock on your phone.** siggy could say that the chat was
+  already blocked and do nothing. Thanks to
+  [@JuanMCanchala](https://github.com/JuanMCanchala)
+  ([#1046](https://github.com/johnsideserf/siggy/issues/1046),
+  [#1049](https://github.com/johnsideserf/siggy/pull/1049)).
+
+### Changed
+
+- **Drawing the chat takes less time**, most of all when you have scrolled far back in
+  a long one.
+
+### Upgrading and downgrading
+
+The database stays at schema v25, so you can go back to v1.22.0 at any time, but that
+brings the crash back.
+
 ## v1.22.0
 
 Minor release: siggy finishes sending before it quits, the composer wraps between

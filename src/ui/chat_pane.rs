@@ -21,7 +21,6 @@ use ratatui::{
     text::{Line, Span},
     widgets::{
         Block, BorderType, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
-        Wrap,
     },
 };
 
@@ -35,6 +34,7 @@ use crate::image_render::{self, ImageProtocol};
 use crate::input::format_compact_duration;
 use crate::signal::types::{PollData, PollVote, Reaction, TrustLevel};
 use crate::theme::Theme;
+use crate::wrapped_text::{WrappedText, line_count};
 use ratatui::layout::Alignment;
 
 fn sixel_placeholder_line(line: &Line<'static>) -> Line<'static> {
@@ -797,29 +797,23 @@ fn draw_messages(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     }
 
-    // Compute actual content height using ratatui's word-wrap algorithm so that
-    // image-position calculations below align with how the Paragraph widget
-    // actually renders. A character-based div_ceil approximation diverges from
-    // WordWrapper on realistic text and shifts Kitty placeholder cells off their
+    // Compute actual content height using the word-wrap algorithm of WrappedText
+    // so that image-position calculations below align with how it actually
+    // renders the lines. A character-based div_ceil approximation diverges from
+    // it on realistic text and shifts Kitty placeholder cells off their
     // halfblock origins, which caused images to clip into neighboring messages.
     let inner_w_u16 = inner.width.max(1);
-    // Wrapping every line through ratatui (and cloning each into a throwaway
-    // Paragraph) is the dominant per-frame cost. The heights depend only on the
-    // pane width and the line text, so cache them across frames and recompute
-    // only when that key changes -- not on scroll, cursor, or composer keys
-    // (#490). The cached vec is the exact value the uncached path would build.
+    // Wrapping every line is the dominant per-frame cost. The heights depend
+    // only on the pane width and the line text, so cache them across frames and
+    // recompute only when that key changes -- not on scroll, cursor, or composer
+    // keys (#490). The cached vec is the exact value the uncached path would build.
     let cache_key = line_heights_cache_key(inner_w_u16, &lines);
     let line_heights: Vec<usize> = if app.scroll.height_cache_key == Some(cache_key) {
         app.scroll.height_cache.clone()
     } else {
         let heights: Vec<usize> = lines
             .iter()
-            .map(|line| {
-                Paragraph::new(line.clone())
-                    .wrap(Wrap { trim: false })
-                    .line_count(inner_w_u16)
-                    .max(1)
-            })
+            .map(|line| line_count(line, inner_w_u16))
             .collect();
         app.scroll.height_cache = heights.clone();
         app.scroll.height_cache_key = Some(cache_key);
@@ -915,7 +909,7 @@ fn draw_messages(frame: &mut Frame, app: &mut App, area: Rect) {
     // Compute screen positions for native protocol image overlay (before lines is consumed)
     if !image_records.is_empty() {
         // Build cumulative wrapped-line positions from the pre-computed heights so
-        // that image placements line up exactly with Paragraph's rendered rows.
+        // that image placements line up exactly with the rendered rows.
         let mut wrapped_positions: Vec<usize> = Vec::with_capacity(lines.len() + 1);
         let mut cumulative = 0usize;
         for &h in &line_heights {
@@ -984,10 +978,18 @@ fn draw_messages(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     }
 
-    let paragraph = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .scroll((scroll_y as u16, 0));
-    frame.render_widget(paragraph, inner);
+    // Wrap only from the first line on the screen on: the heights of those above
+    // it are known.
+    let mut rows_above = scroll_y;
+    let mut lines_above = 0;
+    while let Some(&height) = line_heights.get(lines_above)
+        && height <= rows_above
+    {
+        rows_above -= height;
+        lines_above += 1;
+    }
+    let text = WrappedText::new(lines.split_off(lines_above)).scroll(rows_above);
+    frame.render_widget(text, inner);
 
     if use_native && app.image.image_protocol == ImageProtocol::Kitty {
         patch_kitty_placeholders(frame, app);

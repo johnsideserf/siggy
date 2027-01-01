@@ -21,6 +21,17 @@ pub(crate) fn test_tempdir() -> PathBuf {
     path
 }
 
+/// A text that, behind an indent of two, puts its last characters past a row
+/// of `width` columns (4 or more) if its wide characters are miscounted:
+/// letters that nearly fill a row, a zero-width space, then emoji, the last
+/// of them with a mark that takes a column of its own.
+pub(crate) fn wide_text_for(width: u16) -> String {
+    let width = usize::from(width);
+    let letters = "a".repeat(width - 1);
+    let emoji = "👍".repeat((width - 2) / 2) + &"a".repeat(width % 2);
+    format!("{letters}\u{200b}{emoji}👍\u{ff9e}a")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

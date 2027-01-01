@@ -759,6 +759,108 @@ mod snapshot_tests {
         insta::assert_snapshot!(output);
     }
 
+    /// The demo's open chat with only these messages from Alice in it.
+    fn app_with_messages(bodies: &[&str]) -> App {
+        use crate::signal::types::{SignalEvent, SignalMessage};
+        let mut app = demo_app();
+        app.end_sync();
+        let conv_id = app.active_conversation.clone().unwrap();
+        let conv = app.store.conversations.get_mut(&conv_id).unwrap();
+        conv.messages.clear();
+        let sent = chrono::Utc::now();
+        for (i, body) in bodies.iter().enumerate() {
+            app.handle_signal_event(SignalEvent::MessageReceived(SignalMessage {
+                source: conv_id.clone(),
+                body: Some(body.to_string()),
+                timestamp: sent + chrono::Duration::milliseconds(i as i64),
+                ..Default::default()
+            }));
+        }
+        app
+    }
+
+    /// Draws the app and checks that the chat's right border, which is the
+    /// last column, is whole: no text is drawn over it.
+    fn assert_border_is_whole(app: &mut App, width: u16, height: u16) -> Terminal<TestBackend> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        let messages = app.mouse.messages_area;
+        let buffer = terminal.backend().buffer();
+        for y in messages.rows().map(|row| row.y) {
+            let border = buffer[(messages.right(), y)].symbol();
+            // The last two are the scrollbar.
+            assert!(
+                ["│", "║", "█"].contains(&border),
+                "{border:?} instead of the border, row {y} of {width}x{height}"
+            );
+        }
+        terminal
+    }
+
+    /// A word that ends in a wide character at the last column of the chat.
+    #[test]
+    fn a_wide_character_at_the_edge_leaves_the_border_alone() {
+        // 130 columns: 106 for the text, 16 of them for the time and name.
+        for letters in 85..=95 {
+            let mut app = app_with_messages(&[&("a".repeat(letters) + "日")]);
+            let terminal = assert_border_is_whole(&mut app, 130, 36);
+            assert_eq!(app.mouse.messages_area.width, 106);
+            let screen = terminal.backend().to_string();
+            assert!(screen.contains("日"), "{letters} letters:\n{screen}");
+        }
+    }
+
+    /// Scrolling by one row moves every row down by one, also when the first
+    /// row on the screen is in the middle of a wrapped line.
+    #[test]
+    fn scrolling_moves_the_chat_row_by_row() {
+        let long = (0..90).map(|n| format!("{n:02}日 ")).collect::<String>();
+        let bodies: Vec<String> = (b'a'..=b'h')
+            .map(|c| format!("{}{long}", c as char))
+            .collect();
+        let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
+        let mut app = app_with_messages(&bodies);
+        let mut above: Option<Vec<String>> = None;
+        for offset in 0..25 {
+            app.scroll.offset = offset;
+            let terminal = assert_border_is_whole(&mut app, 100, 20);
+            assert_eq!(app.scroll.offset, offset);
+            let buffer = terminal.backend().buffer();
+            let rows: Vec<String> = app
+                .mouse
+                .messages_area
+                .rows()
+                .map(|row| row.positions().map(|cell| buffer[cell].symbol()).collect())
+                .collect();
+            assert!(rows.iter().all(|row| !row.trim().is_empty()), "{rows:#?}");
+            if let Some(above) = above {
+                assert_eq!(rows[1..], above[..above.len() - 1], "offset {offset}");
+            }
+            above = Some(rows);
+        }
+    }
+
+    /// Wide and zero-width characters in every window size, tiny ones too.
+    #[test]
+    fn wide_text_stays_inside_the_chat() {
+        let mut empty = app_with_messages(&[]);
+        for width in (1..=40).chain([59, 60, 61, 80, 81, 100, 129, 130, 131, 200]) {
+            render_to_string(&mut empty, width, 36);
+            let text_width = empty.mouse.messages_area.width;
+            // The first line of a message starts with the time and the name.
+            let text = crate::test_support::wide_text_for(text_width.max(4));
+            let mut app = app_with_messages(&[&format!("x\n{text}\nend")]);
+            for height in [1, 2, 3, 5, 8, 36] {
+                if width < 4 || height < 8 {
+                    // No room for the whole frame: it only has to be drawn.
+                    render_to_string(&mut app, width, height);
+                } else {
+                    assert_border_is_whole(&mut app, width, height);
+                }
+            }
+        }
+    }
+
     #[test]
     fn body_newlines_render_as_separate_lines() {
         use crate::conversation_store::DisplayMessage;
