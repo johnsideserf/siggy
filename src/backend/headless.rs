@@ -100,7 +100,7 @@ mod native_impl {
     use crate::backend::native::receive::UNDECRYPTABLE;
     use crate::backend::native::send::SendCommand;
     use crate::backend::native::supervisor::{self, EngineStatus, ReceiveEngine};
-    use crate::backend::native::{NativeBackend, store};
+    use crate::backend::native::{CRASHED, NativeBackend, store};
     use crate::config::Config;
     use crate::signal::types::{LinkState, SendToken, SignalEvent, UserStatus};
 
@@ -252,7 +252,17 @@ mod native_impl {
                     // Drain queued events before acting on a status change.
                     biased;
                     event = self.engine.events.recv() => {
-                        return event.map(|e| e.event);
+                        if let Some(event) = event {
+                            return Some(event.event);
+                        }
+                        // The engine is gone. Its reason can still be unseen,
+                        // because this branch goes first.
+                        let status = self.engine.status.borrow_and_update().clone();
+                        self.terminal = Some(match status {
+                            EngineStatus::Terminal(msg) => msg,
+                            _ => CRASHED.into(),
+                        });
+                        return None;
                     }
                     changed = self.engine.status.changed() => {
                         let status = self.engine.status.borrow_and_update().clone();
@@ -264,7 +274,7 @@ mod native_impl {
                             // Supervisor gone without a Terminal status
                             // (panic): the event channel stays open while
                             // the send loop lives, so stop here.
-                            self.terminal = Some("native engine stopped unexpectedly".into());
+                            self.terminal = Some(CRASHED.into());
                             return None;
                         }
                     }
@@ -363,6 +373,35 @@ mod native_impl {
             assert!(h.next_event().await.is_none());
             assert!(h.next_event().await.is_none(), "stays stopped");
             assert_eq!(h.finish().await.as_deref(), Some("relink needed"));
+        }
+
+        /// The supervisor can send its reason and exit before anyone looks.
+        /// `--receive` must still say why it stopped.
+        #[tokio::test]
+        async fn the_reason_arrives_after_the_engine_is_gone() {
+            let (event_tx, status_tx, _command_rx, mut h) = headless();
+            let (journal_id, event) = (None, SignalEvent::SyncComplete);
+            event_tx.send(EngineEvent { journal_id, event }).unwrap();
+            status_tx
+                .send(EngineStatus::Terminal("relink needed".into()))
+                .unwrap();
+            drop((event_tx, status_tx));
+
+            let queued = h.next_event().await;
+            assert!(matches!(queued, Some(SignalEvent::SyncComplete)));
+            assert!(h.next_event().await.is_none());
+            assert_eq!(h.finish().await.as_deref(), Some("relink needed"));
+        }
+
+        #[tokio::test]
+        async fn a_crash_without_a_reason_is_reported() {
+            let (event_tx, status_tx, _command_rx, mut h) = headless();
+            drop((event_tx, status_tx));
+            assert!(h.next_event().await.is_none());
+            assert_eq!(
+                h.finish().await.as_deref(),
+                Some("native engine stopped unexpectedly")
+            );
         }
 
         #[tokio::test]

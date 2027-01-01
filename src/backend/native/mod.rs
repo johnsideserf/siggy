@@ -235,6 +235,8 @@ fn apply_journaled(app: &mut App, id: i64, event: SignalEvent) {
     app.db.commit_batch();
 }
 
+const RECONNECTING: &str = "native engine: reconnecting";
+
 /// Reflect the supervisor's latest connection status into app state.
 fn apply_status(app: &mut App, status: &EngineStatus) {
     match status {
@@ -247,13 +249,30 @@ fn apply_status(app: &mut App, status: &EngineStatus) {
         }
         EngineStatus::Reconnecting { attempt } => {
             app.connected = false;
-            app.status_message = format!("native engine: reconnecting (attempt {attempt})...");
+            app.status_message = format!("{RECONNECTING} (attempt {attempt})...");
         }
         EngineStatus::Terminal(msg) => {
             app.connected = false;
+            // Nothing reconnects any more.
+            if app.status_message.starts_with(RECONNECTING) {
+                app.status_message.clear();
+            }
             app.connection_error = Some(msg.clone());
         }
     }
+}
+
+/// Reflect the engine's newest status if it wasn't shown yet. This asks the
+/// value itself whether it is new: once the supervisor is gone, the
+/// receiver's own `has_changed` gives only an error, also when the reason for
+/// the stop is still unseen.
+fn show_new_status(app: &mut App, engine: &mut ReceiveEngine) -> bool {
+    let status = engine.status.borrow_and_update();
+    if !status.has_changed() {
+        return false;
+    }
+    apply_status(app, &status);
+    true
 }
 
 /// Show who is trusted now (#999). A list can come at any time, because keys
@@ -281,6 +300,9 @@ fn show_identities(app: &mut App, list: Vec<IdentityInfo>) {
 
 const STOPPED: &str = "the native engine stopped";
 
+/// The engine is gone and gave no reason.
+pub(super) const CRASHED: &str = "native engine stopped unexpectedly";
+
 /// The engine is gone, and what it was asked is unanswered.
 fn fail_unanswered(app: &mut App) {
     handlers::outcome::fail_unanswered(app, STOPPED);
@@ -295,6 +317,66 @@ fn not_sent(app: &mut App, undo: Option<Undo>, status: String) {
         undo::revert(app, undo);
     }
     app.status_message = status;
+}
+
+impl NativeBackend {
+    /// Handle the events that wait in the engine's queue. Returns whether
+    /// there is something new to draw.
+    fn handle_queued(&mut self, app: &mut App) -> bool {
+        let Some(engine) = self.engine.as_mut() else {
+            return false;
+        };
+        let mut changed = false;
+
+        // Deliberately no batch around the loop (plan U6 topology): the engine
+        // thread commits a journal append between every stream pull, and a
+        // long-held main-thread batch transaction would stall those appends
+        // exactly when traffic is heaviest. Native drains commit per
+        // event; the batching optimization (#489) stays signal-cli-internal.
+        loop {
+            match engine.events.try_recv() {
+                Ok(engine_event) => {
+                    match (engine_event.journal_id, engine_event.event) {
+                        (Some(id), event) => apply_journaled(app, id, event),
+                        (None, SignalEvent::IdentityList(list)) => {
+                            self.listing = false;
+                            show_identities(app, list);
+                        }
+                        (None, event) => {
+                            if matches!(&event, SignalEvent::Error(e) if e.starts_with(&send::not_listed("")))
+                            {
+                                self.listing = false;
+                            }
+                            if matches!(&event, SignalEvent::RequestFinished { token, .. }
+                                if app.profile.load.as_ref() == Some(token))
+                            {
+                                app.profile.load = None;
+                            }
+                            app.handle_signal_event(event);
+                        }
+                    }
+                    changed = true;
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    // The supervisor may have sent its reason after this
+                    // tick read the status.
+                    changed |= show_new_status(app, engine);
+                    // Gone without a reason: it panicked.
+                    if app.connection_error.is_none() {
+                        apply_status(app, &EngineStatus::Terminal(CRASHED.to_string()));
+                        changed = true;
+                    }
+                    fail_unanswered(app);
+                    if std::mem::take(&mut self.listing) {
+                        app.status_message = send::not_listed(STOPPED);
+                    }
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        changed
+    }
 }
 
 impl Backend for NativeBackend {
@@ -968,66 +1050,8 @@ impl Backend for NativeBackend {
         let Some(engine) = self.engine.as_mut() else {
             return false;
         };
-        let mut changed = false;
-
-        // Newest connection status wins; the watch channel coalesces.
-        // has_changed errors once the supervisor exits - the Terminal
-        // status it sent beforehand was already consumed, and the closed
-        // event channel below covers unexpected deaths.
-        if engine.status.has_changed().unwrap_or(false) {
-            let status = engine.status.borrow_and_update().clone();
-            apply_status(app, &status);
-            changed = true;
-        }
-
-        // Deliberately no batch around the loop (plan U6 topology): the engine
-        // thread commits a journal append between every stream pull, and a
-        // long-held main-thread batch transaction would stall those appends
-        // exactly when traffic is heaviest. Native drains commit per
-        // event; the batching optimization (#489) stays signal-cli-internal.
-        loop {
-            match engine.events.try_recv() {
-                Ok(engine_event) => {
-                    match (engine_event.journal_id, engine_event.event) {
-                        (Some(id), event) => apply_journaled(app, id, event),
-                        (None, SignalEvent::IdentityList(list)) => {
-                            self.listing = false;
-                            show_identities(app, list);
-                        }
-                        (None, event) => {
-                            if matches!(&event, SignalEvent::Error(e) if e.starts_with(&send::not_listed("")))
-                            {
-                                self.listing = false;
-                            }
-                            if matches!(&event, SignalEvent::RequestFinished { token, .. }
-                                if app.profile.load.as_ref() == Some(token))
-                            {
-                                app.profile.load = None;
-                            }
-                            app.handle_signal_event(event);
-                        }
-                    }
-                    changed = true;
-                }
-                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                    // Supervisor gone without a Terminal status (panic):
-                    // report honestly. Normal terminations already set
-                    // connection_error via apply_status.
-                    if app.connection_error.is_none() {
-                        app.connected = false;
-                        app.connection_error =
-                            Some("native engine stopped unexpectedly".to_string());
-                    }
-                    fail_unanswered(app);
-                    if std::mem::take(&mut self.listing) {
-                        app.status_message = send::not_listed(STOPPED);
-                    }
-                    break;
-                }
-                Err(_) => break,
-            }
-        }
-        changed
+        let changed = show_new_status(app, engine);
+        self.handle_queued(app) || changed
     }
 
     /// Reactions, deletes, timers and answers to message requests: only
@@ -1310,6 +1334,87 @@ mod tests {
             app.connection_error.as_deref(),
             Some("native engine stopped unexpectedly")
         );
+    }
+
+    /// The supervisor can send its reason and exit between two ticks. The
+    /// reason must still arrive, and so must the messages before it.
+    #[tokio::test]
+    async fn the_reason_arrives_after_the_engine_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (event_tx, status_tx, command_rx, mut backend) = engine_backend();
+        status_tx
+            .send(EngineStatus::Reconnecting { attempt: 1 })
+            .unwrap();
+        backend.drain_events(&mut app);
+        assert!(app.status_message.contains("reconnecting"));
+
+        let message = incoming_message();
+        let chat = message.source.clone();
+        let event = SignalEvent::MessageReceived(message);
+        let journal_id = None;
+        event_tx.send(EngineEvent { journal_id, event }).unwrap();
+        status_tx
+            .send(EngineStatus::Terminal("relink needed".into()))
+            .unwrap();
+        drop((event_tx, status_tx, command_rx));
+
+        assert!(backend.drain_events(&mut app));
+        assert_eq!(app.connection_error.as_deref(), Some("relink needed"));
+        assert!(!app.connected);
+        assert_eq!(message_count(&app, &chat), 1);
+        assert!(
+            !app.status_message.contains("reconnecting"),
+            "{}",
+            app.status_message
+        );
+        // Later ticks keep the reason.
+        backend.drain_events(&mut app);
+        assert_eq!(app.connection_error.as_deref(), Some("relink needed"));
+    }
+
+    /// The same, but the engine exits after this tick has read the status
+    /// and before it reads the queue.
+    #[tokio::test]
+    async fn the_reason_arrives_if_the_engine_exits_during_a_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (event_tx, status_tx, command_rx, mut backend) = engine_backend();
+        assert!(!show_new_status(&mut app, backend.engine.as_mut().unwrap()));
+
+        let message = incoming_message();
+        let chat = message.source.clone();
+        let event = SignalEvent::MessageReceived(message);
+        let journal_id = None;
+        event_tx.send(EngineEvent { journal_id, event }).unwrap();
+        status_tx
+            .send(EngineStatus::Terminal("relink needed".into()))
+            .unwrap();
+        drop((event_tx, status_tx, command_rx));
+
+        assert!(backend.handle_queued(&mut app));
+        assert_eq!(app.connection_error.as_deref(), Some("relink needed"));
+        assert_eq!(message_count(&app, &chat), 1);
+    }
+
+    /// A panic while reconnecting: no reason comes, and nothing reconnects.
+    #[tokio::test]
+    async fn a_crash_while_reconnecting_shows_only_the_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = file_backed_app(dir.path());
+        let (event_tx, status_tx, command_rx, mut backend) = engine_backend();
+        status_tx
+            .send(EngineStatus::Reconnecting { attempt: 1 })
+            .unwrap();
+        backend.drain_events(&mut app);
+        drop((event_tx, status_tx, command_rx));
+
+        assert!(backend.drain_events(&mut app), "the error must be drawn");
+        assert_eq!(
+            app.connection_error.as_deref(),
+            Some("native engine stopped unexpectedly")
+        );
+        assert_eq!(app.status_message, "");
     }
 
     #[tokio::test]
