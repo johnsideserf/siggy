@@ -133,6 +133,7 @@ mod tests {
             is_group: false,
             blocked: true,
             previous: false,
+            always: false,
         });
     }
 
