@@ -1,7 +1,7 @@
 //! Welcome / empty-state screen rendered into the chat area.
 //!
 //! Shown whenever no conversation is active. Three branches:
-//! - Connection error: red header + error text + setup hint
+//! - Connection error: red header + error text (+ setup hint for signal-cli)
 //! - Loading: spinner with the current `startup_status` line
 //! - First-run vs returning: tailored "getting started" copy plus
 //!   the most useful slash commands
@@ -31,11 +31,15 @@ pub(super) fn draw_welcome(frame: &mut Frame, app: &App, area: Rect) {
             format!("  {err}"),
             Style::default().fg(theme.error),
         )));
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "  Run with --setup to reconfigure.",
-            Style::default().fg(theme.fg_secondary),
-        )));
+        // The native engine's errors say themselves what to do. After an
+        // unlink, `--setup` alone would take the device for linked.
+        if cfg!(feature = "signal-cli-backend") {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "  Run with --setup to reconfigure.",
+                Style::default().fg(theme.fg_secondary),
+            )));
+        }
     } else if app.loading {
         const SPINNER: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
         let spinner_char = SPINNER[app.spinner_tick % SPINNER.len()];

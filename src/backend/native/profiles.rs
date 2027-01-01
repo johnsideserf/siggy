@@ -391,6 +391,9 @@ pub(super) enum Repair {
 /// Strangers have no storage record and stay nameless, so their message
 /// requests stay requests.
 ///
+/// It runs at session start, and before a link (`linking::link_store`), so
+/// the contacts of a fresh link are never taken for damaged rows.
+///
 /// The marker makes it one-time: after the fix, a username-only contact
 /// can legitimately have a name, no number and a profile key. It stays
 /// "pending" until a storage sync of siggy's own completes

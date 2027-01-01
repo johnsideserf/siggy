@@ -690,6 +690,36 @@ mod snapshot_tests {
         assert!(bar.contains(&app.status_message), "{bar}");
     }
 
+    /// After an unlink `--setup` alone takes the device for linked, so the
+    /// screen must not offer it below the engine's own advice.
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn welcome_leaves_the_advice_to_the_native_engine() {
+        let mut app = demo_app();
+        app.active_conversation = None;
+        app.connected = false;
+        let advice = "no longer linked: siggy --reset-account, then siggy --setup";
+        app.connection_error = Some(advice.to_string());
+        let output = render_to_string(&mut app, 120, 30);
+        assert!(output.contains("Connection Error"), "{output}");
+        assert!(output.contains(advice), "{output}");
+        assert!(!output.contains("Run with --setup"), "{output}");
+    }
+
+    #[cfg(feature = "signal-cli-backend")]
+    #[test]
+    fn welcome_offers_setup_when_signal_cli_fails() {
+        let mut app = demo_app();
+        app.active_conversation = None;
+        app.connected = false;
+        app.connection_error = Some("signal-cli: no network".to_string());
+        let output = render_to_string(&mut app, 120, 30);
+        assert!(
+            output.contains("Run with --setup to reconfigure."),
+            "{output}"
+        );
+    }
+
     #[test]
     fn test_sidebar_layout() {
         let mut app = demo_app();
