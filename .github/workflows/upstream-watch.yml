@@ -1,0 +1,30 @@
+name: Upstream watch
+
+# Lists what presage and libsignal-service changed since the commits that the
+# native engine is pinned to, in one issue (#644, U18). It only reports: a bump
+# is made and checked by a person.
+on:
+  schedule:
+    - cron: "43 5 * * 1" # Mondays 05:43 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    name: Compare the pin with upstream
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/upstream-watch.py --publish
