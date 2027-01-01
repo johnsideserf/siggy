@@ -949,6 +949,15 @@ def triggers_wait_for_acceptance(t):
     assert len(t.rpc("request", "send")) == 2
 
 
+def half_width_katakana_has_no_gaps(t):
+    """A voiced mark takes one column, in the chat and in the composer."""
+    t.start()
+    t.open_chat(ALICE)
+    t.receive(message(ALICE, t.timestamp(), "ｶﾞｷﾞｸﾞ ok"))
+    t.sees_line("<Alice>", "ｶﾞｷﾞｸﾞ ok")
+    t.type("ﾊﾟｿｺﾝ ﾃﾞｰﾀ ok")
+
+
 def closed_emoji_picker_leaves_nothing_behind(t):
     t.start()
     t.open_chat(ALICE)

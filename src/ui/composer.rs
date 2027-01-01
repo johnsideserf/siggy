@@ -13,13 +13,13 @@ use std::path::Path;
 
 use ratatui::{
     Frame,
+    buffer::CellWidth,
     layout::Rect,
     style::{Modifier, Style},
     text::{Line, Span, Text},
     widgets::{Block, BorderType, Borders, Paragraph},
 };
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 use super::truncate;
 use crate::app::{App, InputMode};
@@ -41,13 +41,13 @@ fn vertical_scroll_for(cursor_line: usize, visible_lines: usize) -> usize {
 }
 
 /// How many cells `cluster` (one drawn character, maybe several `char`s, such
-/// as ❤️ or 👍🏽) takes. ratatui measures the same way and skips control
-/// characters.
+/// as ❤️ or 👍🏽) takes. Measured by ratatui, which counts half-width katakana
+/// marks (ｶﾞ) differently from `unicode-width` and skips control characters.
 fn cluster_cols(cluster: &str) -> usize {
     if cluster.contains(char::is_control) {
         0
     } else {
-        cluster.width()
+        cluster.cell_width().into()
     }
 }
 
@@ -168,7 +168,7 @@ pub(crate) fn composer_prefix_cols(app: &App) -> usize {
     let badge = app
         .pending_attachment
         .as_ref()
-        .map(|path| UnicodeWidthStr::width(attachment_badge(path).as_str()))
+        .map(|path| attachment_badge(path).cell_width().into())
         .unwrap_or(0);
     2 + badge
 }
@@ -563,6 +563,7 @@ mod tests {
     #[case::full_row("0123456789", (0, 1))]
     #[case::wide("ab🔥", (4, 0))]
     #[case::cjk("日本語", (6, 0))]
+    #[case::half_width_katakana("ｶﾞﾊﾟb", (5, 0))]
     #[case::variation_selector("ab❤️", (4, 0))]
     #[case::family("ab👨‍👩‍👧", (4, 0))]
     #[case::flag("ab🇯🇴", (4, 0))]
