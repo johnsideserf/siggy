@@ -509,7 +509,8 @@ async fn a_phone_block_can_be_undone_here(
 
 /// signal-cli runs requests side by side, so the second of two could be done
 /// first. It goes out once the first is answered, and only if signal-cli
-/// hasn't confirmed what it asks for.
+/// hasn't confirmed what it asks for. For a block after an unblock see
+/// [`an_unblock_and_then_a_block`].
 #[rstest]
 #[case::the_other_way(&["/block", "/unblock"], None, &["unblock"])]
 #[case::and_back(&["/block", "/unblock", "/block"], None, &[])]
@@ -562,6 +563,9 @@ fn told_not_synced(rig: &Rig) -> bool {
     rig.app.status_message.contains("were not told")
 }
 
+/// The block doesn't wait, so that it isn't lost if siggy ends first. Nobody
+/// knows then which was done last, so it goes out once more after both.
+///
 /// A failure undoes only itself: what is there then is what signal-cli did
 /// before it.
 #[rstest]
@@ -573,6 +577,7 @@ fn told_not_synced(rig: &Rig) -> bool {
 async fn an_unblock_and_then_a_block(
     #[values(ALICE, GROUP)] conv_id: &str,
     #[values(false, true)] was_own: bool,
+    #[values(false, true)] block_answered_first: bool,
     #[case] unblock: Option<&str>,
     #[case] block: Option<&str>,
     #[case] expected: bool,
@@ -583,9 +588,17 @@ async fn an_unblock_and_then_a_block(
         rig.blocked_before(conv_id);
     }
     let first = rig.send("/unblock").await;
-    rig.send_later("/block").await;
-    rig.answer(&first, unblock);
-    assert!(rig.app.is_blocked(conv_id), "the last wish");
+    let second = rig.send("/block").await;
+    let mut answers = [(&first, unblock), (&second, block)];
+    if block_answered_first {
+        answers.reverse();
+    }
+    for (id, error) in answers {
+        assert_eq!(rig.pass().await, [], "not before both are answered");
+        rig.answer(id, error);
+        assert!(rig.app.is_blocked(conv_id), "the last wish");
+        assert!(!rig.app.status_message.starts_with("Not "));
+    }
     let sent = rig.pass().await;
     assert_eq!(methods(&sent), ["block"]);
     rig.answer(&sent[0].1, block);
@@ -725,7 +738,12 @@ async fn an_unanswered_command_does_not_hold_the_next_one_for_ever(
         rig.blocked_before(conv_id);
     }
     let first = rig.send(command).await;
-    rig.send_later(other).await;
+    if wanted {
+        let at_once = rig.send(other).await;
+        rig.answer(&at_once, None);
+    } else {
+        rig.send_later(other).await;
+    }
     assert_eq!(rig.pass().await, []);
     let since = &mut rig.app.pending.undos[0].since;
     *since = since.checked_sub(BlockState::ANSWER_WAIT).unwrap();
@@ -769,9 +787,10 @@ async fn a_late_answer_does_not_stand_in_for_a_newer_block(
         rig.answer(&block, Some(FAILED));
         rig.answer(&first, None);
     } else {
-        rig.send_later("/block").await;
+        let block = rig.send("/block").await;
         rig.answer(&first, None);
         rig.answer(&unblock, None);
+        rig.answer(&block, Some(FAILED));
     }
     let sent = rig.pass().await;
     assert_eq!(methods(&sent), ["block"]);
@@ -835,20 +854,75 @@ async fn a_list_during_a_failed_unblock_does_not_lose_the_phones_block(
 }
 
 /// The first of two unblocks fails while the second waits, or is on its way.
+/// If that fails too, the block in between counts.
 #[tokio::test]
 async fn a_second_unblock_keeps_the_chat_unblocked() {
     let mut rig = Rig::new(ALICE);
     rig.list(ALICE, vec![listed(ALICE, Some(true))]).await;
     let first = rig.send("/unblock").await;
-    rig.send_later("/block").await;
+    let block = rig.send("/block").await;
     rig.send_later("/unblock").await;
     rig.answer(&first, Some(FAILED));
+    assert_eq!(rig.pass().await, [], "the block is not answered");
+    rig.answer(&block, None);
     assert_eq!(rig.shown_and_stored(ALICE), (false, false), "waits");
     let sent = rig.pass().await;
     assert_eq!(methods(&sent), ["unblock"]);
     assert_eq!(rig.shown_and_stored(ALICE), (false, false), "on its way");
     rig.answer(&sent[0].1, Some(FAILED));
-    assert_eq!(rig.shown_and_stored(ALICE), (true, false));
+    assert_eq!(rig.shown_and_stored(ALICE), (true, true));
+}
+
+/// The wish changes while a block is beside an unblock: the last one goes out
+/// after both, also if it is the block again.
+#[rstest]
+#[tokio::test]
+async fn the_last_wish_follows_an_unblock_and_a_block(#[values(false, true)] wanted: bool) {
+    let mut rig = Rig::new(ALICE);
+    rig.blocked_before(ALICE);
+    let unblock = rig.send("/unblock").await;
+    let block = rig.send("/block").await;
+    rig.send_later("/unblock").await;
+    if wanted {
+        rig.send_later("/block").await;
+    }
+    rig.answer(&unblock, None);
+    rig.answer(&block, None);
+    assert_eq!(rig.shown_and_stored(ALICE), (wanted, wanted));
+    let sent = rig.pass().await;
+    assert_eq!(methods(&sent), [if wanted { "block" } else { "unblock" }]);
+    rig.answer(&sent[0].1, None);
+    assert_eq!(rig.shown_and_stored(ALICE), (wanted, wanted));
+    assert_eq!(rig.pass().await, []);
+}
+
+/// signal-cli exits with the unblock on its way, before or after the block is
+/// sent. The block goes to the next one.
+#[rstest]
+#[tokio::test]
+async fn a_block_beside_an_unblock_outlasts_an_exit(#[values(false, true)] sent_before: bool) {
+    let mut rig = Rig::new(ALICE);
+    rig.blocked_before(ALICE);
+    rig.send("/unblock").await;
+    if sent_before {
+        rig.send("/block").await;
+    } else {
+        // It can't be written any more.
+        rig.wire.close();
+        rig.send_later("/block").await;
+    }
+    rig.exit();
+    rig.app.handle_signal_event(SignalEvent::Disconnected);
+    assert_eq!(rig.shown_and_stored(ALICE), (true, true), "down");
+    assert!(!rig.app.status_message.starts_with("Not "));
+
+    (rig.client, rig.wire) = SignalClient::for_test(ME);
+    rig.app.set_connected();
+    let sent = rig.pass().await;
+    assert_eq!(methods(&sent), ["block"]);
+    rig.answer(&sent[0].1, None);
+    assert_eq!(rig.shown_and_stored(ALICE), (true, true));
+    assert_eq!(rig.pass().await, []);
 }
 
 /// Deleting the chat doesn't unblock anybody, and doesn't forget it.
