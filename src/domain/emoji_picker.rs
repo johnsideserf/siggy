@@ -8,6 +8,7 @@
 //! keep the grid manageable.
 
 use crossterm::event::KeyCode;
+use unicode_width::UnicodeWidthStr;
 
 /// Context the emoji picker was opened from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +128,11 @@ impl EmojiPickerState {
         for emoji in emojis::iter() {
             // Skip skin-tone variants (they clutter the grid)
             if emoji.skin_tone().is_some() {
+                continue;
+            }
+
+            // Too new for unicode-width: it would shift the rest of its row.
+            if emoji.as_str().width() != 2 {
                 continue;
             }
 
