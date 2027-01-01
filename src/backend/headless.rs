@@ -97,7 +97,7 @@ mod native_impl {
     use anyhow::Result;
 
     use super::Headless;
-    use crate::backend::native::receive::UNDECRYPTABLE;
+    use crate::backend::native::receive::{NO_NUMBER, UNDECRYPTABLE};
     use crate::backend::native::send::SendCommand;
     use crate::backend::native::supervisor::{self, EngineStatus, ReceiveEngine};
     use crate::backend::native::{CRASHED, NativeBackend, store};
@@ -213,7 +213,7 @@ mod native_impl {
                                 return found;
                             }
                         }
-                        Some(SignalEvent::Error(e)) if e != UNDECRYPTABLE => {
+                        Some(SignalEvent::Error(e)) if e != UNDECRYPTABLE && e != NO_NUMBER => {
                             return Err(anyhow::anyhow!("{e}"));
                         }
                         Some(_) => {}
@@ -465,9 +465,9 @@ mod native_impl {
             assert!(h.send_text("+15550001111", "hi", false).await.is_err());
         }
 
-        /// It is somebody else's message, not the answer to the lookup.
+        /// It is about another message, not the answer to the lookup.
         #[tokio::test]
-        async fn an_undecryptable_message_does_not_end_a_username_lookup() {
+        async fn a_message_that_cant_be_shown_does_not_end_a_username_lookup() {
             let (event_tx, _status_tx, _command_rx, mut h) = headless();
             let found = UserStatus {
                 recipient: "u:ada.42".into(),
@@ -477,6 +477,7 @@ mod native_impl {
             };
             for event in [
                 SignalEvent::Error(UNDECRYPTABLE.into()),
+                SignalEvent::Error(NO_NUMBER.into()),
                 SignalEvent::UserStatusList(vec![found]),
             ] {
                 let journal_id = None;

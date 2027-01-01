@@ -17967,6 +17967,55 @@ fn unmatched_read_syncs_are_bounded() {
     assert_eq!(app.pending.unmatched_reads[0].1, 11, "oldest dropped");
 }
 
+/// Our phone also says that it has seen our own messages, when someone reacts
+/// to one. Ours are never unread, so there is nothing to keep or to mark.
+#[rstest]
+fn a_read_sync_for_our_own_message_is_not_kept(#[values(false, true)] by_uuid: bool) {
+    const OUR_UUID: &str = "99999999-8888-7777-6666-555555555555";
+    let (mut app, db_path) = app_914();
+    let number = app.account.clone();
+    let uuids = &mut app.store.number_to_uuid;
+    uuids.insert(number.clone(), OUR_UUID.into());
+    let me = if by_uuid { OUR_UUID } else { &number };
+    says_914(&mut app, ALICE_914, None, 1_000);
+    let mut ours = make_msg_with_ts(&number, Some("hi"), None, true, 2_000);
+    ours.destination = Some(ALICE_914.to_string());
+    app.handle_signal_event(SignalEvent::MessageReceived(ours));
+    says_914(&mut app, ALICE_914, None, 3_000);
+    let unread = app.store.conversations[ALICE_914].unread;
+    assert!(unread > 0);
+
+    phone_read_914(&mut app, &[(me, 2_000), (me, 9_000)]);
+    assert!(app.pending.unmatched_reads.is_empty());
+    assert_unread_914(&app, &db_path, &[(ALICE_914, unread)]);
+}
+
+#[test]
+fn a_read_sync_for_our_own_message_hides_no_other_in_its_batch() {
+    let (mut app, db_path) = app_914();
+    let me = app.account.clone();
+    says_914(&mut app, ALICE_914, None, 1_000);
+    says_914(&mut app, BOB_914, None, 2_000);
+    phone_read_914(&mut app, &[(&me, 500), (ALICE_914, 1_000), (&me, 1_500)]);
+    assert_unread_914(&app, &db_path, &[(ALICE_914, 0), (BOB_914, 1)]);
+    assert!(app.pending.unmatched_reads.is_empty());
+}
+
+/// A read whose message is still on its way waits for it, however many of
+/// our own come in between.
+#[test]
+fn reads_of_our_own_messages_push_out_no_waiting_one() {
+    let (mut app, db_path) = app_914();
+    let me = app.account.clone();
+    phone_read_914(&mut app, &[(ALICE_914, 9_000)]);
+    let max = crate::domain::PendingState::MAX_UNMATCHED_READS as i64;
+    let ours: Vec<(&str, i64)> = (1..=max).map(|ts| (me.as_str(), ts)).collect();
+    phone_read_914(&mut app, &ours);
+    says_914(&mut app, ALICE_914, None, 9_000);
+    assert_unread_914(&app, &db_path, &[(ALICE_914, 0)]);
+    assert!(app.pending.unmatched_reads.is_empty());
+}
+
 // --- #910: a received poll is a message ---
 //
 // signal-cli 0.14.10 writes a poll as one envelope with `"message": null`
