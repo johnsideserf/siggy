@@ -291,8 +291,10 @@ async fn a_chat_blocked_on_the_phone_is_blocked_here(
     rig.message_from(sender, conv_id);
     assert!(!rig.app.notifications.pending_bell, "no notification");
     rig.app.active_conversation = Some(conv_id.to_string());
-    assert!(rig.command("/block").is_none());
-    assert!(rig.app.status_message.ends_with("is already blocked"));
+    let id = rig.send("/block").await;
+    rig.answer(&id, None);
+    assert!(rig.app.is_blocked(conv_id));
+    rig.sent();
 
     // And unblocked there.
     rig.list(conv_id, vec![listed(conv_id, Some(false))]).await;
@@ -1111,4 +1113,53 @@ async fn the_log_names_nobody() {
     let events = rig.client.read_all_for_test(&line);
     let texts: Vec<String> = events.iter().map(|e| e.redacted_summary()).collect();
     assert_eq!(texts, ["BlockList(count=1)", "ContactList(count=1)"]);
+}
+
+/// A repeated block reaches signal-cli even when siggy still shows the chat
+/// as blocked, as after an unblock on the phone that siggy hasn't read yet.
+#[rstest]
+#[tokio::test]
+async fn block_is_sent_again_for_a_chat_that_shows_as_blocked(
+    #[values(ALICE, CAROL, GROUP)] conv_id: &str,
+    #[values(false, true)] stored: bool,
+) {
+    let mut rig = Rig::new(conv_id);
+    if stored {
+        rig.blocked_before(conv_id);
+    } else {
+        rig.list(conv_id, vec![listed(conv_id, Some(true))]).await;
+    }
+    assert!(rig.app.is_blocked(conv_id));
+
+    let id = rig.send("/block").await;
+    rig.answer(&id, None);
+    assert_eq!(rig.shown_and_stored(conv_id), (true, true));
+}
+
+/// If the repeated block fails, what siggy stored before stays as it was.
+#[rstest]
+#[tokio::test]
+async fn a_failed_repeated_block_keeps_the_previous_block(#[values(false, true)] stored: bool) {
+    let mut rig = Rig::new(ALICE);
+    if stored {
+        rig.blocked_before(ALICE);
+    } else {
+        rig.list(ALICE, vec![listed(ALICE, Some(true))]).await;
+    }
+
+    let id = rig.send("/block").await;
+    rig.answer(&id, Some(FAILED));
+    assert_eq!(rig.shown_and_stored(ALICE), (true, stored));
+}
+
+#[tokio::test]
+async fn repeated_blocks_in_flight_revert_when_every_request_fails() {
+    let mut rig = Rig::new(ALICE);
+    let first = rig.send("/block").await;
+    rig.send_later("/block").await;
+    rig.answer(&first, Some(FAILED));
+    let next = rig.pass().await;
+    assert_eq!(methods(&next), ["block"]);
+    rig.answer(&next[0].1, Some(FAILED));
+    assert_eq!(rig.shown_and_stored(ALICE), (false, false));
 }

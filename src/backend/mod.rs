@@ -542,6 +542,7 @@ mod tests {
             SendRequest::Block {
                 recipient: "+15551234567".into(),
                 is_group: false,
+                previous: false,
             },
         )
         .await;

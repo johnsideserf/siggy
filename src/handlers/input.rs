@@ -1015,7 +1015,9 @@ fn block(app: &mut App) -> Option<SendRequest> {
         .get(&conv_id)
         .map(|c| c.is_group)
         .unwrap_or(false);
-    if app.is_blocked(&conv_id) {
+    // The phone may have unblocked the chat without siggy knowing yet (#1046).
+    // Only the native engine has nothing to send when the chat is already blocked.
+    if app.is_blocked(&conv_id) && app.blocked.sync_gated {
         let name = app
             .store
             .conversations
@@ -1031,12 +1033,14 @@ fn block(app: &mut App) -> Option<SendRequest> {
             .get(&conv_id)
             .map(|c| c.name.as_str())
             .unwrap_or(&conv_id);
+        let previous = app.blocked.conversations.contains(&conv_id);
         app.status_message = block_status("blocked", name, app.blocked.sync_gated);
         app.blocked.conversations.insert(conv_id.clone());
         db_warn(app.db.set_blocked(&conv_id, true), "set_blocked");
         Some(SendRequest::Block {
             recipient: conv_id,
             is_group,
+            previous,
         })
     }
 }

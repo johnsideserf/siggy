@@ -246,6 +246,8 @@ pub enum SendRequest {
     Block {
         recipient: String,
         is_group: bool,
+        /// Whether this id was on siggy's own list before.
+        previous: bool,
     },
     Unblock {
         recipient: String,
