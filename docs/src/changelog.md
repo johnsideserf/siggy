@@ -40,9 +40,17 @@ words, and a `/block` followed by `/unblock` always ends as the last one you typ
   [@diegoQuinas](https://github.com/diegoQuinas), who fixed the first kind and found the cause of the second
   ([#1040](https://github.com/johnsideserf/siggy/pull/1040),
   [#1041](https://github.com/johnsideserf/siggy/pull/1041)).
+  The picker leaves out 9 emoji that are new in Unicode 18, until siggy can draw
+  them correctly ([#1048](https://github.com/johnsideserf/siggy/pull/1048)).
+- **The composer's cursor is in the right place after half-width katakana** such as
+  `ｶﾞ`. It was too far to the left
+  ([#1048](https://github.com/johnsideserf/siggy/pull/1048)).
 
 ### Known issues
 
+- If you unblock a chat on your phone and then type `/block` in siggy, it can say
+  that the chat is already blocked and do nothing. Type `/unblock` first
+  ([#1046](https://github.com/johnsideserf/siggy/issues/1046)).
 - If you close the terminal window instead of quitting siggy, a message that is still
   being sent can get lost.
 - A file that takes longer than 5 seconds to upload shows as failed if you quit
