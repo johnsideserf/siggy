@@ -354,6 +354,7 @@ fn parse_common_message_fields(
             local_path: Some(super::helpers::sticker_local_path(sticker)?),
             // signal-cli's own sticker cache, never ours to delete.
             created_by_siggy: false,
+            missing: None,
         })
     });
     let mut missing_sticker = sticker.filter(|_| sticker_attachment.is_none());

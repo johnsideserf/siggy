@@ -21,7 +21,8 @@ use crate::handlers::calls::RingingCall;
 use crate::mute::MuteState;
 use crate::person_name::shown_name;
 use crate::signal::types::{
-    LinkPreview, Mention, MessageStatus, PollData, PollVote, Reaction, StyleType,
+    FileRef, LinkPreview, Mention, MessageStatus, MissingFile, PollData, PollVote, Reaction,
+    StyleType,
 };
 
 /// (sender, body, timestamp_ms, conversation_id, conversation_name, author)
@@ -441,7 +442,45 @@ const MIGRATIONS: &[Migration] = &[
             COMMIT;
         ",
     },
+    // Files of received messages that aren't here yet (#1058, native only).
+    // What they are fetched by is in presage's store; this only says where,
+    // as `FileRef`. A row belongs to the file's own message row and goes with
+    // it, so nothing is fetched for a message that is gone.
+    Migration {
+        version: 26,
+        sql: "
+            BEGIN;
+            CREATE TABLE missing_files (
+                message_rowid INTEGER PRIMARY KEY REFERENCES messages(rowid) ON DELETE CASCADE,
+                sender_aci    TEXT NOT NULL,
+                timestamp_ms  INTEGER NOT NULL,
+                position      INTEGER NOT NULL,
+                attempts      INTEGER NOT NULL DEFAULT 0,
+                next_try_ms   INTEGER NOT NULL DEFAULT 0
+            );
+            UPDATE schema_version SET version = 26;
+            COMMIT;
+        ",
+    },
 ];
+
+/// How long to leave a missing file alone after its attempt number
+/// `attempts`: 10 s, then twice as long each time, up to 6 h.
+#[cfg_attr(not(feature = "native-backend"), allow(dead_code))]
+fn file_pause_ms(attempts: u32) -> i64 {
+    (10_000 << attempts.saturating_sub(1).min(12)).min(6 * 60 * 60 * 1000)
+}
+
+/// Which row a file belongs to, in terms of what the app has in memory, where
+/// there are no rowids.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FileRow {
+    pub conv_id: String,
+    pub timestamp_ms: i64,
+    pub sender_id: String,
+    /// How many files of the same message come after it.
+    pub later: usize,
+}
 
 /// Which rows at one `(conversation_id, timestamp_ms)` belong to the message
 /// an update is aimed at (#866). Two group members can send in the same
@@ -2241,6 +2280,13 @@ impl Database {
             false,
             &[],
         )?;
+        // Its rows stay, so the foreign key doesn't do this.
+        self.conn.execute(
+            "DELETE FROM missing_files WHERE message_rowid IN
+                 (SELECT rowid FROM messages
+                  WHERE conversation_id = ?1 AND timestamp_ms = ?2 AND is_deleted = 1)",
+            params![conv_id, timestamp_ms],
+        )?;
         // Reactions name the author by whatever id they came with. That only
         // matters if someone else has a message in the same millisecond.
         let ids = author.ids();
@@ -2296,6 +2342,152 @@ impl Database {
             .query_map(params![conv_id, timestamp_ms], |row| row.get(0))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(paths)
+    }
+
+    // --- Files that aren't here yet (#1058) ---
+
+    /// Remember that the file of the row just stored as entry `entry_seq` of
+    /// `sender_id`'s message is missing.
+    pub fn record_missing_file(
+        &self,
+        conv_id: &str,
+        timestamp_ms: i64,
+        sender_id: &str,
+        entry_seq: i64,
+        file: &FileRef,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO missing_files
+                 (message_rowid, sender_aci, timestamp_ms, position)
+             SELECT MAX(rowid), ?5, ?6, ?7 FROM messages
+             WHERE conversation_id = ?1 AND timestamp_ms = ?2 AND sender_id = ?3
+               AND entry_seq = ?4 AND is_attachment = 1
+             HAVING MAX(rowid) IS NOT NULL",
+            params![
+                conv_id,
+                timestamp_ms,
+                sender_id,
+                entry_seq,
+                file.sender,
+                file.timestamp_ms,
+                file.position as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The next missing file to fetch, if one is due: the newest first. This
+    /// counts as an attempt, so the same file isn't due again right away,
+    /// however the attempt ends.
+    #[cfg_attr(not(feature = "native-backend"), allow(dead_code))]
+    pub fn next_missing_file(&self, now_ms: i64) -> Result<Option<MissingFile>> {
+        use rusqlite::OptionalExtension;
+        let due = self.conn.query_row(
+            "SELECT message_rowid, sender_aci, timestamp_ms, position, attempts
+             FROM missing_files WHERE next_try_ms <= ?1
+               AND NOT EXISTS (SELECT 1 FROM messages WHERE rowid = message_rowid
+                   AND expires_in_seconds > 0 AND expiration_start_ms > 0
+                   AND expiration_start_ms + expires_in_seconds * 1000 < ?1)
+             ORDER BY next_try_ms, message_rowid DESC LIMIT 1",
+            params![now_ms],
+            |row| {
+                let file = FileRef {
+                    sender: row.get(1)?,
+                    timestamp_ms: row.get(2)?,
+                    position: row.get::<_, i64>(3)? as usize,
+                };
+                let message_rowid = row.get(0)?;
+                let missing = MissingFile {
+                    message_rowid,
+                    file,
+                };
+                Ok((missing, row.get::<_, u32>(4)?.saturating_add(1)))
+            },
+        );
+        let Some((missing, attempts)) = due.optional()? else {
+            return Ok(None);
+        };
+        self.conn.execute(
+            "UPDATE missing_files SET attempts = ?2, next_try_ms = ?3 WHERE message_rowid = ?1",
+            params![
+                missing.message_rowid,
+                attempts,
+                now_ms.saturating_add(file_pause_ms(attempts))
+            ],
+        )?;
+        Ok(Some(missing))
+    }
+
+    /// Every missing file is due now: siggy has just connected.
+    #[cfg_attr(not(feature = "native-backend"), allow(dead_code))]
+    pub fn retry_missing_files(&self) -> Result<()> {
+        self.conn.execute(
+            "UPDATE missing_files SET next_try_ms = 0 WHERE next_try_ms > 0",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// The body of the row that waits for `missing`. `None` if it doesn't any
+    /// more, because the message is gone.
+    pub fn missing_file_body(&self, missing: &MissingFile) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        let body = self.conn.query_row(
+            "SELECT body FROM messages JOIN missing_files f ON f.message_rowid = messages.rowid
+             WHERE messages.rowid = ?1 AND f.sender_aci = ?2 AND f.timestamp_ms = ?3
+               AND f.position = ?4",
+            params![
+                missing.message_rowid,
+                missing.file.sender,
+                missing.file.timestamp_ms,
+                missing.file.position as i64
+            ],
+            |row| row.get(0),
+        );
+        Ok(body.optional()?)
+    }
+
+    /// Stop waiting for the file of the row `message_rowid`, which now says
+    /// `body`. `created` is the file if siggy wrote it, to be deleted with the
+    /// message (#787). All of it happens or none.
+    pub fn end_missing_file(
+        &self,
+        message_rowid: i64,
+        body: &str,
+        created: Option<&str>,
+    ) -> Result<FileRow> {
+        self.all_or_nothing(|| {
+            self.conn.execute(
+                "UPDATE messages SET body = ?2 WHERE rowid = ?1",
+                params![message_rowid, body],
+            )?;
+            let row = self.conn.query_row(
+                "SELECT conversation_id, timestamp_ms, sender_id,
+                        (SELECT COUNT(*) FROM messages later
+                         WHERE later.conversation_id = messages.conversation_id
+                           AND later.timestamp_ms = messages.timestamp_ms
+                           AND later.sender_id = messages.sender_id
+                           AND later.is_attachment = 1 AND later.rowid > messages.rowid)
+                 FROM messages WHERE rowid = ?1",
+                params![message_rowid],
+                |row| {
+                    Ok(FileRow {
+                        conv_id: row.get(0)?,
+                        timestamp_ms: row.get(1)?,
+                        sender_id: row.get(2)?,
+                        later: row.get::<_, i64>(3)? as usize,
+                    })
+                },
+            )?;
+            if let Some(path) = created {
+                self.record_attachment_files(&row.conv_id, row.timestamp_ms, &[path.to_string()])?;
+            }
+            self.conn.execute(
+                "DELETE FROM missing_files WHERE message_rowid = ?1",
+                params![message_rowid],
+            )?;
+            Ok(row)
+        })
     }
 
     /// Test helper: make a message's disappearing timer long expired, so
@@ -4614,6 +4806,45 @@ mod tests {
                 params![ts, json],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn upgrade_from_v25_adds_missing_files_and_keeps_messages() {
+        let db = db_at_version(25);
+        db.conn
+            .execute_batch(
+                "INSERT INTO conversations (id, name, is_group) VALUES ('+1', 'Alice', 0);
+                 INSERT INTO messages (conversation_id, sender, timestamp, body, sender_id,
+                                       timestamp_ms, is_attachment)
+                 VALUES ('+1', 'Alice', '2026-01-01T00:00:00Z', '[image: a.jpg]', '+1', 1000, 1);",
+            )
+            .unwrap();
+        let file = FileRef {
+            sender: "aci".into(),
+            timestamp_ms: 1000,
+            position: 2,
+        };
+        let record = || db.record_missing_file("+1", 1000, "+1", 0, &file);
+        assert!(record().is_err(), "no table before the migration");
+
+        db.migrate().unwrap();
+
+        let msgs = db.load_messages_page("+1", 10, 0).unwrap();
+        assert_eq!(msgs[0].body, "[image: a.jpg]");
+        assert_eq!(db.next_missing_file(5).unwrap(), None);
+        record().unwrap();
+        let missing = db.next_missing_file(5).unwrap().unwrap();
+        assert_eq!(missing.file, file);
+        db.conn.execute("DELETE FROM messages", []).unwrap();
+        assert_eq!(db.missing_file_body(&missing).unwrap(), None);
+        assert_eq!(db.next_missing_file(i64::MAX).unwrap(), None);
+    }
+
+    #[test]
+    fn a_missing_file_is_left_alone_for_longer_each_time() {
+        let pauses = [1, 2, 3, 12, 13, u32::MAX].map(file_pause_ms);
+        let (s, h) = (1000, 60 * 60 * 1000);
+        assert_eq!(pauses, [10 * s, 20 * s, 40 * s, 20_480 * s, 6 * h, 6 * h]);
     }
 
     #[test]

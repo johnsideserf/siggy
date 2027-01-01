@@ -444,6 +444,12 @@ pub enum SignalEvent {
     ReadSyncReceived {
         read_messages: Vec<(String, i64)>,
     },
+    /// The engine is done with a file it was asked for (#1058, native only).
+    #[cfg_attr(not(feature = "native-backend"), allow(dead_code))]
+    FileFetched {
+        wanted: MissingFile,
+        result: FetchedFile,
+    },
     ContactList(Vec<Contact>),
     /// Our own profile, as asked for by the request `token` (#917). Not sent
     /// when the profile is unknown.
@@ -646,6 +652,15 @@ impl SignalEvent {
             Self::ReadSyncReceived { read_messages } => {
                 format!("ReadSyncReceived(count={})", read_messages.len(),)
             }
+            Self::FileFetched { result, .. } => {
+                let result = match result {
+                    FetchedFile::Here { .. } => "here",
+                    FetchedFile::Failed => "failed",
+                    FetchedFile::Gone => "gone",
+                    FetchedFile::Damaged => "damaged",
+                };
+                format!("FileFetched({result})")
+            }
             Self::ContactList(contacts) => format!("ContactList(count={})", contacts.len()),
             Self::OwnProfile { token, .. } => format!("OwnProfile(token={token})"),
             Self::ProfileNames(names) => format!("ProfileNames(count={})", names.len()),
@@ -803,9 +818,52 @@ pub struct Attachment {
     /// source, or when there is no file. Provenance for #787: only files
     /// siggy created for a message are deleted with it, so a sender cannot
     /// aim a deletion at a file that was already there.
-    /// Parse-time only, never (de)serialized.
-    #[serde(skip)]
+    /// Journaled, so that a replay knows it too. Entries from before #1058
+    /// don't have it, and then the file stays.
+    #[serde(default)]
     pub created_by_siggy: bool,
+    /// How the native engine finds the file while it isn't here (#1058).
+    #[serde(default)]
+    pub missing: Option<FileRef>,
+}
+
+/// Which file of which message in presage's store (#1058). Only that store
+/// has the keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileRef {
+    /// The ACI of the account that sent the envelope: ours, for what we sent
+    /// from another device.
+    pub sender: String,
+    /// The envelope's.
+    pub timestamp_ms: i64,
+    /// Among all attachments of the message, shown or not.
+    pub position: usize,
+}
+
+/// A row of the table `missing_files`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingFile {
+    pub message_rowid: i64,
+    pub file: FileRef,
+}
+
+/// What came of trying to fetch a [`MissingFile`].
+#[cfg_attr(not(feature = "native-backend"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchedFile {
+    /// Complete, as a temporary file of siggy's in the download directory.
+    Here {
+        temp: std::path::PathBuf,
+        /// What to save it as, sanitized.
+        name: String,
+        id: String,
+        content_type: String,
+    },
+    /// Not this time: the network, the server or this computer.
+    Failed,
+    /// Nobody has it any more.
+    Gone,
+    Damaged,
 }
 
 /// JSON-RPC request to signal-cli

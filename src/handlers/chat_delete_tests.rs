@@ -243,6 +243,7 @@ fn every_row_of_a_message_goes_and_so_does_another_of_the_same_time() {
         filename: Some(name.to_string()),
         local_path: None,
         created_by_siggy: false,
+        missing: None,
     };
     for (who, ts) in [(ALICE, T), (BOB, T), (ALICE, T + 1), (BOB, T + 1)] {
         let mut msg = text(who, Some(GROUP), ts, "text");
@@ -593,6 +594,7 @@ fn files_stay_and_thumbnails_go(#[values(false, true)] loaded: bool) {
         filename: Some("a.png".to_string()),
         local_path: Some(paths[0].clone()),
         created_by_siggy: true,
+        missing: None,
     }];
     rig.receive(msg);
     rig.alice(T + 1, &format!("[image: x](file://{})", paths[1]));

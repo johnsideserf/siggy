@@ -12,12 +12,13 @@
 //! prefers the `*_binary` field current clients send (#858).
 //!
 //! Attachment pointers map to [`Attachment`] rows with no `local_path`;
-//! the supervisor downloads them afterwards (`attachments::hydrate`, U14).
+//! the files are fetched later, from what presage stored (`attachments.rs`,
+//! #1058).
 //!
 //! Polls, pins, stickers, shared contacts, payments, calls and admin deletes
 //! map to what the signal-cli parser makes of them (#999); the tests in
 //! `receive_parity_tests.rs` compare the two. A sticker's picture is
-//! fetched like an attachment and replaces its placeholder.
+//! fetched before the message is shown and replaces its placeholder.
 //!
 //! Deliberately unmapped: stories, gift badges, group calls.
 
@@ -465,7 +466,9 @@ fn map_data_message(
         source_uuid: Some(sender_aci.to_string()),
         timestamp: DateTime::from_timestamp_millis(ts_ms).unwrap_or_default(),
         body: placeholder.or_else(|| dm.body.clone()),
-        attachments: shown_attachments(dm).map(map_attachment).collect(),
+        attachments: shown_attachments(dm)
+            .map(|(_, ap)| map_attachment(ap))
+            .collect(),
         group_id,
         group_name: None, // resolved by the supervisor from the store
         is_outgoing,
@@ -498,7 +501,7 @@ fn map_data_message(
                 image_created_by_siggy: false,
             })
             .collect(),
-        // Until `attachments::hydrate` has tried to fetch the picture.
+        // Until `attachments::fetch_sticker` has tried to get the picture.
         missing_sticker: sticker,
     };
     vec![message.into_event(poll_data)]
@@ -508,17 +511,18 @@ fn has_body(dm: &proto::DataMessage) -> bool {
     dm.body.as_deref().is_some_and(|b| !b.is_empty())
 }
 
-/// The files to fetch and show, as in the signal-cli parser: none of a
-/// message to view once, and not the whole of a long text, which presage has
-/// put into the body.
+/// The files to fetch and show, each with its position among all of them, as
+/// in the signal-cli parser: none of a message to view once, and not the whole
+/// of a long text, which presage has put into the body.
 pub(super) fn shown_attachments(
     dm: &proto::DataMessage,
-) -> impl Iterator<Item = &proto::AttachmentPointer> {
+) -> impl Iterator<Item = (usize, &proto::AttachmentPointer)> {
     let in_body = has_body(dm);
     let hidden = move |ap: &proto::AttachmentPointer| {
         dm.is_view_once() || (in_body && ap.content_type() == LONG_TEXT_CONTENT_TYPE)
     };
-    dm.attachments.iter().filter(move |ap| !hidden(ap))
+    let all = dm.attachments.iter().enumerate();
+    all.filter(move |(_, ap)| !hidden(ap))
 }
 
 /// A reply to a story, which siggy doesn't have, looks like any other reply.
@@ -1102,10 +1106,11 @@ fn map_attachment(ap: &proto::AttachmentPointer) -> Attachment {
             .clone()
             .unwrap_or_else(|| "application/octet-stream".to_string()),
         filename: ap.file_name.clone().filter(|f| !f.is_empty()),
-        // Download happens in the Phase 3 attachment unit; a pointer-only
-        // row renders as a placeholder like signal-cli rows with no file.
+        // The file comes after the message (`attachments::mark_missing`).
+        // Until then the row is a placeholder, like signal-cli's without one.
         local_path: None,
         created_by_siggy: false,
+        missing: None,
     }
 }
 

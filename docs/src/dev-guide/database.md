@@ -198,6 +198,30 @@ CREATE INDEX idx_attachment_files_msg ON attachment_files(conversation_id, times
   conversation, here or on another device, or "delete for me" leaves the rows
   in place.
 
+### `missing_files`
+
+Files of received messages that aren't here yet (v26, #1058; native backend
+only). Each row belongs to the message row that shows the file's placeholder.
+
+```sql
+CREATE TABLE missing_files (
+    message_rowid INTEGER PRIMARY KEY REFERENCES messages(rowid) ON DELETE CASCADE,
+    sender_aci    TEXT NOT NULL,
+    timestamp_ms  INTEGER NOT NULL,
+    position      INTEGER NOT NULL,
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    next_try_ms   INTEGER NOT NULL DEFAULT 0
+);
+```
+
+- `sender_aci`, `timestamp_ms` and `position` say which file of which message
+  in presage's store it is. What it takes to download the file, its key
+  included, is only there.
+- A row is removed when the file is saved, when Signal doesn't have it any
+  more, when it is damaged, and 45 days after the message. Otherwise it is
+  tried again at `next_try_ms`, and whenever siggy connects.
+- It goes with its message, and when the sender deletes that.
+
 ### `outgoing_attachments`
 
 The file attached to a message of ours that isn't sent yet (v23, #812). The
@@ -275,6 +299,7 @@ Migrations are version-based and run sequentially in `Database::migrate()`:
 | 21 | Add `is_attachment` column to `messages`, backfilled from the body shape of existing attachment rows, and clear `body_raw`/`mentions_json` on those rows ([#866](https://github.com/johnsideserf/siggy/issues/866)) |
 | 22 | Create `message_revisions` table and its `revision_ts_ms` index (timestamps of a message's edits, [#915](https://github.com/johnsideserf/siggy/issues/915)) |
 | 23 | Create `outgoing_attachments` table (files of messages that aren't sent yet, [#812](https://github.com/johnsideserf/siggy/issues/812)) |
+| 26 | Create `missing_files` table (files of received messages that aren't here yet, [#1058](https://github.com/johnsideserf/siggy/issues/1058)) |
 
 Each migration is wrapped in a transaction. The `schema_version` table tracks
 the current version.

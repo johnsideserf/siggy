@@ -95,33 +95,35 @@ pub(crate) fn contained_dest(
 }
 
 /// Where an attachment's bytes come from: signal-cli's copy on disk, or a
-/// blob the native backend downloaded into memory (#643 U14).
+/// temporary file the native backend downloaded into (#643 U14, #1058).
 #[derive(Clone, Copy)]
 enum Source<'a> {
     File(&'a std::path::Path),
-    #[allow(dead_code)] // constructed only by native-only `place_attachment_bytes`
-    Bytes(&'a [u8]),
+    /// In the download directory, and moved instead of copied: whenever siggy
+    /// stops, what has the final name is complete.
+    #[allow(dead_code)] // constructed only by native-only `place_download`
+    Temp(&'a std::path::Path),
 }
 
 impl Source<'_> {
+    fn path(&self) -> &std::path::Path {
+        let (Source::File(path) | Source::Temp(path)) = self;
+        path
+    }
+
     /// Open the bytes as a reader, with their length.
-    fn open(&self) -> std::io::Result<(Box<dyn std::io::Read + '_>, u64)> {
-        match *self {
-            Source::File(path) => {
-                let f = std::fs::File::open(path)?;
-                let len = f.metadata()?.len();
-                Ok((Box::new(f), len))
-            }
-            Source::Bytes(bytes) => Ok((Box::new(bytes), bytes.len() as u64)),
-        }
+    fn open(&self) -> std::io::Result<(std::fs::File, u64)> {
+        let f = std::fs::File::open(self.path())?;
+        let len = f.metadata()?.len();
+        Ok((f, len))
     }
 
     /// What to show when nothing could be saved: signal-cli's own copy,
-    /// or nothing for an in-memory download.
+    /// or nothing for a download.
     fn fallback(&self) -> Option<String> {
         match *self {
             Source::File(path) => Some(path.to_string_lossy().into_owned()),
-            Source::Bytes(_) => None,
+            Source::Temp(_) => None,
         }
     }
 }
@@ -166,22 +168,21 @@ enum Placement {
 /// `create_new` makes the existence check and the create one atomic step,
 /// so a file appearing between a check and the copy can't be overwritten.
 fn place_at(src: Source<'_>, dest: &std::path::Path) -> Placement {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+    let taken = || match same_content(src, dest) {
+        Ok(true) => Placement::Same,
+        // Different bytes, or unreadable: not ours to reuse.
+        _ => Placement::Taken,
+    };
+    if let Source::Temp(temp) = src {
+        return match move_to_new(temp, dest) {
+            Ok(()) => Placement::Created,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => taken(),
+            Err(_) => Placement::Failed,
+        };
     }
-    let mut out = match opts.open(dest) {
+    let mut out = match create_new(dest) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            return match same_content(src, dest) {
-                Ok(true) => Placement::Same,
-                // Different bytes, or unreadable: not ours to reuse.
-                _ => Placement::Taken,
-            };
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return taken(),
         Err(_) => return Placement::Failed,
     };
     let copied = src
@@ -195,6 +196,41 @@ fn place_at(src: Source<'_>, dest: &std::path::Path) -> Placement {
             Placement::Failed
         }
     }
+}
+
+/// A new file at `path`, for the user's eyes only. Fails if there is one.
+pub(crate) fn create_new(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+/// Move `temp` to `dest` in the same directory, unless there is a file. A
+/// plain rename would replace that, so this gives the file a second name and
+/// takes the first away.
+fn move_to_new(temp: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::hard_link(temp, dest) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(temp);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) => claim_and_rename(temp, dest),
+    }
+}
+
+/// [`move_to_new`] for file systems without hard links, such as exFAT: an
+/// empty file takes the name, and the rename replaces only that one.
+fn claim_and_rename(temp: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+    drop(create_new(dest)?);
+    std::fs::rename(temp, dest).inspect_err(|_| {
+        let _ = std::fs::remove_file(dest);
+    })
 }
 
 /// Most suffixed names (`-2`, `-3`, ...) tried after `<stem>-<shortid>`
@@ -264,6 +300,7 @@ pub(crate) fn parse_attachment(
         filename: Some(final_name),
         local_path,
         created_by_siggy,
+        missing: None,
     })
 }
 
@@ -306,31 +343,37 @@ fn place_attachment(
     (name.to_string(), fallback(), false)
 }
 
-/// Save downloaded attachment bytes into `download_dir` with the same
-/// rules as signal-cli attachments (#643 U14): `name` must come from
-/// [`sanitize_attachment_name`]; a different file already holding the name
-/// is never touched or reused (#793), it gets a suffixed name instead, and
-/// a file with the same bytes is reused. Returns `(name shown, local_path,
-/// created_by_siggy)`; `local_path` is `None` when nothing could be saved.
-// Only the native backend calls this; the default build and the fuzz lib
-// target (which compiles this file too) don't.
+/// Create the download directory for a file of the native backend's.
 #[allow(dead_code)]
-pub(crate) fn place_attachment_bytes(
-    bytes: &[u8],
-    name: &str,
-    id: &str,
-    download_dir: &std::path::Path,
-) -> (String, Option<String>, bool) {
-    if let Err(e) = std::fs::create_dir_all(download_dir) {
-        crate::debug_log::logf(format_args!("attachment dir create failed: {e}"));
-        return (name.to_string(), None, false);
-    }
+pub(crate) fn create_download_dir(download_dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(download_dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(download_dir, std::fs::Permissions::from_mode(0o700));
     }
-    place_attachment(Source::Bytes(bytes), name, short_id(id), download_dir)
+    Ok(())
+}
+
+/// Give the complete download `temp`, a file in `download_dir`, its name by
+/// the same rules as signal-cli attachments (#643 U14): `name` must come from
+/// [`sanitize_attachment_name`]; a different file already holding the name
+/// is never touched or reused (#793), it gets a suffixed name instead, and
+/// a file with the same bytes is reused. Returns `(name shown, local_path,
+/// created_by_siggy)`; `local_path` is `None` when nothing could be saved.
+/// `temp` is gone afterwards.
+// Only the native backend's files come this way. The fuzz lib target compiles
+// this file too.
+#[allow(dead_code)]
+pub(crate) fn place_download(
+    temp: &std::path::Path,
+    name: &str,
+    id: &str,
+    download_dir: &std::path::Path,
+) -> (String, Option<String>, bool) {
+    let placed = place_attachment(Source::Temp(temp), name, short_id(id), download_dir);
+    let _ = std::fs::remove_file(temp);
+    placed
 }
 
 /// Parse link previews from a dataMessage / sentMessage object.
@@ -595,6 +638,27 @@ mod tests {
         let all = ["missing", "null", "number", "empty", "b", "a"];
         assert_eq!(first_str(&obj, &all), Some("B"));
         assert_eq!(first_str(&obj, &all[..4]), None);
+    }
+
+    /// Where there are no hard links. The name can be taken there too.
+    #[test]
+    fn a_claimed_name_is_never_someone_elses() {
+        let dir = tempfile::tempdir().unwrap();
+        let (temp, dest) = (dir.path().join("temp"), dir.path().join("a.jpg"));
+        std::fs::write(&temp, b"new").unwrap();
+        std::fs::write(&dest, b"the user's").unwrap();
+        let e = claim_and_rename(&temp, &dest).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"the user's");
+
+        std::fs::remove_file(&dest).unwrap();
+        claim_and_rename(&temp, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        assert!(!temp.exists());
+        // Nothing to move: the name is free again.
+        std::fs::remove_file(&dest).unwrap();
+        assert!(claim_and_rename(&temp, &dest).is_err());
+        assert!(!dest.exists());
     }
 
     #[test]

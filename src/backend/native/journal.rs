@@ -928,6 +928,24 @@ mod tests {
         assert_eq!(format!("{:?}", roundtrip(&event)), format!("{event:?}"));
     }
 
+    /// Journaled by a siggy from before #1058.
+    #[test]
+    fn an_old_attachment_parses() {
+        let old = r#"{"id":"a","content_type":"image/jpeg","filename":"a.jpg","local_path":"/a"}"#;
+        let parsed: crate::signal::types::Attachment = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed.local_path.as_deref(), Some("/a"));
+        assert!(!parsed.created_by_siggy);
+        assert_eq!(parsed.missing, None);
+        // And what is journaled now says whose file it is.
+        let ours = crate::signal::types::Attachment {
+            created_by_siggy: true,
+            ..parsed
+        };
+        let json = serde_json::to_string(&ours).unwrap();
+        let parsed: crate::signal::types::Attachment = serde_json::from_str(&json).unwrap();
+        assert!(parsed.created_by_siggy);
+    }
+
     #[test]
     fn transient_events_are_not_journaled() {
         for event in [

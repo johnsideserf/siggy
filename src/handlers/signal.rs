@@ -22,15 +22,15 @@ use crate::db::{Database, PinChange, RowAuthor};
 use crate::domain::Undo;
 use crate::person_name::shown_name;
 use crate::signal::types::{
-    BlockReport, Contact, Group, IdentityInfo, LinkPreview, Mention, MessageStatus, PollData,
-    PollVote, ProfileNameEntry, Reaction, ReceiptKind, SendFailure, SendToken, SignalEvent,
-    SignalMessage, Sticker, StyleType, TextStyle,
+    BlockReport, Contact, FileRef, Group, IdentityInfo, LinkPreview, Mention, MessageStatus,
+    PollData, PollVote, ProfileNameEntry, Reaction, ReceiptKind, SendFailure, SendToken,
+    SignalEvent, SignalMessage, Sticker, StyleType, TextStyle,
 };
 
 use super::revisions;
 
 /// Convert a local file path to a file:/// URI (forward slashes, for terminal Ctrl+Click).
-pub(super) fn path_to_file_uri(path: &str) -> String {
+pub(crate) fn path_to_file_uri(path: &str) -> String {
     let normalized = path.replace('\\', "/");
     if normalized.starts_with('/') {
         format!("file://{normalized}")
@@ -305,6 +305,9 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
         SignalEvent::ReadSyncReceived { read_messages } => {
             handle_read_sync(app, read_messages);
         }
+        SignalEvent::FileFetched { wanted, result } => {
+            super::files::fetched(app, &wanted, result);
+        }
         SignalEvent::ContactList(contacts) => handle_contact_list(app, contacts),
         SignalEvent::OwnProfile { token, fields } => super::profile::loaded(app, &token, fields),
         SignalEvent::ProfileNames(entries) => handle_profile_names(app, entries),
@@ -394,6 +397,38 @@ struct ResolvedEntry {
     mentions: Vec<Mention>,
     /// An attachment entry, not the text body (#866).
     is_attachment: bool,
+    /// Its file isn't here yet, and this is how to find it (#1058).
+    missing: Option<FileRef>,
+}
+
+/// Whether siggy shows a file of this type as a picture.
+pub(super) fn is_shown_image(content_type: &str) -> bool {
+    matches!(
+        content_type,
+        "image/jpeg" | "image/png" | "image/gif" | "image/webp"
+    )
+}
+
+/// The body of an attachment row, with a link to the file at `path` if it is
+/// here.
+pub(super) fn attachment_body(content_type: &str, label: &str, path: Option<&str>) -> String {
+    let link = path
+        .map(|p| format!("({})", path_to_file_uri(p)))
+        .unwrap_or_default();
+    if is_shown_image(content_type) {
+        format!("[image: {label}]{link}")
+    } else if crate::audio::is_audio(content_type) {
+        // Voice notes / audio: a play affordance instead of a generic
+        // attachment label. `o` (open) plays it inline (#199), and the
+        // label carries the duration when the file is Ogg Opus (#618).
+        let duration = path
+            .and_then(|p| crate::audio::ogg_opus_duration(Path::new(p)))
+            .map(|d| format!(" {}", crate::audio::format_mmss(d)))
+            .unwrap_or_default();
+        format!("[voice \u{25b6} {label}{duration}]{link}")
+    } else {
+        format!("[attachment: {label}]{link}")
+    }
 }
 
 /// An incoming `SignalMessage` after all pure-read resolution: identity, body
@@ -581,67 +616,31 @@ fn resolve_incoming(app: &App, msg: &SignalMessage) -> Option<ResolvedMessage> {
             body_raw: raw_body_for_msg,
             mentions: mentions_for_msg,
             is_attachment: false,
+            missing: None,
         });
     }
 
     // Attachment entries.
     for att in &msg.attachments {
         let label = att.filename.as_deref().unwrap_or(&att.content_type);
-        let is_image = matches!(
-            att.content_type.as_str(),
-            "image/jpeg" | "image/png" | "image/gif" | "image/webp"
-        );
-        let path_info = att
-            .local_path
-            .as_deref()
-            .map(|p| format!("({})", path_to_file_uri(p)))
-            .unwrap_or_default();
-        if is_image {
-            // Rendering is deferred to `App::ensure_active_images`, which
-            // decodes on a blocking thread once the message is on screen
-            // (#762): decoding here froze the UI during photo-heavy syncs.
-            entries.push(ResolvedEntry {
-                body: format!("[image: {label}]{path_info}"),
-                image_path: att.local_path.clone(),
-                mention_ranges: Vec::new(),
-                style_ranges: Vec::new(),
-                quote: None,
-                body_raw: None,
-                mentions: Vec::new(),
-                is_attachment: true,
-            });
-        } else if crate::audio::is_audio(&att.content_type) {
-            // Voice notes / audio: a play affordance instead of a generic
-            // attachment label. `o` (open) plays it inline (#199), and the
-            // label carries the duration when the file is Ogg Opus (#618).
-            let duration = att
+        let path = att.local_path.as_deref();
+        // Rendering is deferred to `App::ensure_active_images`, which
+        // decodes on a blocking thread once the message is on screen
+        // (#762): decoding here froze the UI during photo-heavy syncs.
+        entries.push(ResolvedEntry {
+            body: attachment_body(&att.content_type, label, path),
+            image_path: att
                 .local_path
-                .as_deref()
-                .and_then(|p| crate::audio::ogg_opus_duration(Path::new(p)))
-                .map(|d| format!(" {}", crate::audio::format_mmss(d)))
-                .unwrap_or_default();
-            entries.push(ResolvedEntry {
-                body: format!("[voice \u{25b6} {label}{duration}]{path_info}"),
-                image_path: None,
-                mention_ranges: Vec::new(),
-                style_ranges: Vec::new(),
-                quote: None,
-                body_raw: None,
-                mentions: Vec::new(),
-                is_attachment: true,
-            });
-        } else {
-            entries.push(ResolvedEntry {
-                body: format!("[attachment: {label}]{path_info}"),
-                image_path: None,
-                mention_ranges: Vec::new(),
-                style_ranges: Vec::new(),
-                quote: None,
-                body_raw: None,
-                mentions: Vec::new(),
-                is_attachment: true,
-            });
-        }
+                .clone()
+                .filter(|_| is_shown_image(&att.content_type)),
+            mention_ranges: Vec::new(),
+            style_ranges: Vec::new(),
+            quote: None,
+            body_raw: None,
+            mentions: Vec::new(),
+            is_attachment: true,
+            missing: att.missing.clone().filter(|_| path.is_none()),
+        });
     }
 
     // A reply without text: the quote goes with the first file, where a restart
@@ -968,6 +967,14 @@ fn append_entries(app: &mut App, r: &ResolvedMessage) -> bool {
             .is_some()
         {
             any_new = true;
+            if let Some(file) = &entry.missing {
+                let seq = entry_seq as i64;
+                app.db_warn_visible(
+                    app.db
+                        .record_missing_file(&r.conv_id, r.msg_ts_ms, &r.sender_id, seq, file),
+                    "record_missing_file",
+                );
+            }
         }
     }
     any_new

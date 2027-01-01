@@ -7241,6 +7241,7 @@ fn message_with_image_attachment(mut app: App) {
         filename: Some("photo.jpg".to_string()),
         local_path: None,
         created_by_siggy: false,
+        missing: None,
     }];
     app.handle_signal_event(SignalEvent::MessageReceived(msg));
     let conv = &app.store.conversations["+1"];
@@ -7260,6 +7261,7 @@ fn message_with_non_image_attachment(mut app: App) {
         filename: Some("doc.pdf".to_string()),
         local_path: None,
         created_by_siggy: false,
+        missing: None,
     }];
     app.handle_signal_event(SignalEvent::MessageReceived(msg));
     let conv = &app.store.conversations["+1"];
@@ -7279,6 +7281,7 @@ fn message_with_body_and_attachment(mut app: App) {
         filename: Some("img.png".to_string()),
         local_path: None,
         created_by_siggy: false,
+        missing: None,
     }];
     app.handle_signal_event(SignalEvent::MessageReceived(msg));
     let conv = &app.store.conversations["+1"];
@@ -7297,6 +7300,7 @@ fn attachment_without_filename_uses_content_type(mut app: App) {
         filename: None,
         local_path: None,
         created_by_siggy: false,
+        missing: None,
     }];
     app.handle_signal_event(SignalEvent::MessageReceived(msg));
     let conv = &app.store.conversations["+1"];
@@ -7326,6 +7330,7 @@ fn incoming_image_msg(path: &str) -> SignalMessage {
         filename: Some("pic.png".to_string()),
         local_path: Some(path.to_string()),
         created_by_siggy: false,
+        missing: None,
     }];
     msg
 }
@@ -7441,6 +7446,7 @@ fn audio_attachment_renders_as_voice(mut app: App) {
         filename: None,
         local_path: None,
         created_by_siggy: false,
+        missing: None,
     }];
     app.handle_signal_event(SignalEvent::MessageReceived(msg));
     let conv = &app.store.conversations["+1"];
@@ -7931,6 +7937,7 @@ fn action_menu_shows_open_attachment(mut app: App) {
         filename: Some("doc.pdf".to_string()),
         local_path: Some("/tmp/doc.pdf".to_string()),
         created_by_siggy: false,
+        missing: None,
     }];
     app.handle_signal_event(SignalEvent::MessageReceived(msg));
     app.active_conversation = Some("+1".to_string());
@@ -7966,6 +7973,7 @@ fn action_menu_shows_both_open_items(mut app: App) {
         filename: Some("photo.png".to_string()),
         local_path: Some("/tmp/photo.png".to_string()),
         created_by_siggy: false,
+        missing: None,
     }];
     app.handle_signal_event(SignalEvent::MessageReceived(msg));
     app.active_conversation = Some("+1".to_string());
@@ -9666,6 +9674,7 @@ fn wire_quote_attached_to_body_row_not_attachment_row(mut app: App) {
         filename: Some("pic.png".to_string()),
         local_path: None,
         created_by_siggy: false,
+        missing: None,
     }];
     app.handle_signal_event(SignalEvent::MessageReceived(m));
 
@@ -10598,6 +10607,7 @@ fn image_866(name: &str) -> Attachment {
         filename: Some(name.to_string()),
         local_path: None,
         created_by_siggy: false,
+        missing: None,
     }
 }
 
@@ -11814,6 +11824,7 @@ fn attachment_message_rows_survive_and_replay_dedups(mut app: App) {
         filename: Some("doc.pdf".to_string()),
         local_path: None,
         created_by_siggy: false,
+        missing: None,
     });
     app.handle_signal_event(SignalEvent::MessageReceived(msg.clone()));
     assert_eq!(
@@ -12926,6 +12937,7 @@ mod attachment_cleanup_787 {
                     filename: Some(name),
                     local_path: Some(path_str(p)),
                     created_by_siggy: *created,
+                    missing: None,
                 }
             })
             .collect();

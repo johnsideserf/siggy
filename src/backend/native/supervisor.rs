@@ -54,7 +54,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::debug_log;
 use crate::signal::types::{
-    BlockReport, Contact, Group, ListedChat, ProfileNameEntry, SignalEvent,
+    BlockReport, Contact, Group, ListedChat, MissingFile, ProfileNameEntry, SignalEvent,
 };
 
 use super::attachments;
@@ -98,6 +98,9 @@ pub struct ReceiveEngine {
     pub commands: mpsc::UnboundedSender<super::send::SendCommand>,
     /// What the user did and the engine answers only if it fails (#1042).
     pub silent: super::send::SilentActions,
+    /// The files the app wants (#1058). Each is answered by a
+    /// [`SignalEvent::FileFetched`].
+    pub files: mpsc::UnboundedSender<MissingFile>,
     /// Adapter → engine mirror of the app's blocked conversations (U16
     /// PR C). The receive loop drops traffic from these before mapping,
     /// journaling or acking it, like signal-cli does for blocked contacts
@@ -119,6 +122,7 @@ impl ReceiveEngine {
 
     /// Test seam: a ReceiveEngine around hand-fed channels, no thread. The
     /// blocked-set mirror starts empty; tests read it back via `blocked`.
+    /// Nobody fetches files until the test sets `files`.
     #[cfg(test)]
     pub fn for_test(
         events: mpsc::UnboundedReceiver<EngineEvent>,
@@ -130,6 +134,7 @@ impl ReceiveEngine {
             status,
             commands,
             silent: Default::default(),
+            files: mpsc::unbounded_channel().0,
             blocked: watch::Sender::new(HashSet::new()),
             thread: None,
         }
@@ -155,6 +160,7 @@ pub fn spawn(
     let (status_tx, status_rx) = watch::channel(EngineStatus::Connecting);
     let (command_tx, command_rx) = mpsc::unbounded_channel();
     let (blocked_tx, blocked_rx) = watch::channel(blocked);
+    let (file_tx, file_rx) = mpsc::unbounded_channel();
     let silent = super::send::SilentActions::default();
     let working = silent.clone();
     let thread = EngineThread::spawn("siggy-native-receive", move || async move {
@@ -168,6 +174,13 @@ pub fn spawn(
             event_tx.clone(),
             identities.clone(),
             working,
+        ));
+        tokio::task::spawn_local(attachments::run_file_loop(
+            store_file.clone(),
+            download_dir.clone(),
+            file_rx,
+            event_tx.clone(),
+            identities.clone(),
         ));
         run_supervisor(
             store_file,
@@ -185,6 +198,7 @@ pub fn spawn(
         status: status_rx,
         commands: command_tx,
         silent,
+        files: file_tx,
         blocked: blocked_tx,
         thread: Some(thread),
     })
@@ -377,11 +391,10 @@ async fn run_session(
     *attempt = 0;
     let _ = status_tx.send(EngineStatus::Connected);
 
-    // Lazily loaded second Manager for attachment fetches (`get_attachment`
-    // takes &self; the receive stream owns `manager` mutably) - a
-    // receive-only session that never sees an attachment pointer never
-    // pays for it.
-    let mut attachments_manager: Option<Engine> = None;
+    // Lazily loaded second Manager for stickers' pictures (`get_attachment`
+    // takes &self; the receive stream owns `manager` mutably) - a session
+    // that never sees a sticker never pays for it.
+    let mut sticker_manager: Option<Engine> = None;
 
     // After a long absence many keys can have changed. Until everything that
     // waited is here, they are collected for one notice per chat.
@@ -444,11 +457,11 @@ async fn run_session(
                 return end;
             }
         }
-        let hydrate = async |events: &mut Vec<SignalEvent>| {
-            attachments::hydrate(
+        let fetch_sticker = async |events: &mut Vec<SignalEvent>| {
+            attachments::fetch_sticker(
                 events,
                 &item,
-                &mut attachments_manager,
+                &mut sticker_manager,
                 store_file,
                 identities,
                 download_dir,
@@ -456,7 +469,8 @@ async fn run_session(
             .await;
         };
         read_group_roles(&store_handle, &mut resolver, &item, &own_aci).await;
-        let used = match process_item(&item, &own_aci, &resolver, blocked, sinks, hydrate).await {
+        let processed = process_item(&item, &own_aci, &resolver, blocked, sinks, fetch_sticker);
+        let used = match processed.await {
             Ok(used) => used,
             Err(end) => return end,
         };
@@ -708,16 +722,17 @@ pub(super) struct ItemSinks<'a> {
 }
 
 /// One stream item, start to finish: drop it if it comes from a blocked
-/// conversation, else map it, journal it, fetch its attachments (`hydrate`)
-/// and emit each event. `Ok(false)` = dropped as blocked, `Ok(true)` =
-/// delivered. `Err` ends the session (the app's event channel is gone).
-async fn process_item(
+/// conversation, else map it, journal it, fetch its sticker's picture
+/// (`fetch_sticker`) and emit each event. Its files come later, when the app
+/// asks for them. `Ok(false)` = dropped as blocked, `Ok(true)` = delivered.
+/// `Err` ends the session (the app's event channel is gone).
+pub(super) async fn process_item(
     item: &Received,
     own_aci: &str,
     resolver: &impl IdentityResolver,
     blocked: &watch::Receiver<HashSet<String>>,
     sinks: &ItemSinks<'_>,
-    hydrate: impl AsyncFnOnce(&mut Vec<SignalEvent>),
+    fetch_sticker: impl AsyncFnOnce(&mut Vec<SignalEvent>),
 ) -> Result<bool, SessionEnd> {
     // U16 PR C, signal-cli parity: traffic from a blocked contact or group
     // is ignored before it is mapped, so it is never journaled (no replay
@@ -737,13 +752,14 @@ async fn process_item(
         return Ok(false);
     }
     let mut events = receive::map_received(item, own_aci, resolver);
-    // Before the files are fetched, which can take minutes: the server has
-    // the ack already.
+    attachments::mark_missing(&mut events, item);
+    // Before a sticker's picture is fetched, which can take a while: the
+    // server has the ack already.
     let journaled: Vec<_> = events.iter().map(|event| journal(event, sinks)).collect();
-    hydrate(&mut events).await;
+    fetch_sticker(&mut events).await;
     for (event, journal_id) in events.into_iter().zip(journaled) {
         if let (Some(writer), Some(id), Some(fetched)) =
-            (sinks.journal, journal_id, with_files(&event))
+            (sinks.journal, journal_id, with_picture(&event))
             && let Err(e) = writer.update(id, &fetched)
         {
             debug_log::logf(format_args!("journal update failed: {e}"));
@@ -753,8 +769,9 @@ async fn process_item(
     Ok(true)
 }
 
-/// What the journal is to hold of a message once its files are here.
-fn with_files(event: &SignalEvent) -> Option<JournalEvent> {
+/// What the journal is to hold of a message once its sticker's picture is
+/// here.
+fn with_picture(event: &SignalEvent) -> Option<JournalEvent> {
     let (SignalEvent::MessageReceived(message) | SignalEvent::PollCreated { message, .. }) = event
     else {
         return None;
