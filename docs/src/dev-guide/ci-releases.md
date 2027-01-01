@@ -40,6 +40,14 @@ from the Actions tab, and keeps no binaries. See the
 [Parity checklist](parity-checklist.md) for what has to pass before the native
 engine can ship.
 
+### Upstream watch
+
+`.github/workflows/upstream-watch.yml` runs every Monday. It compares the
+pinned presage and libsignal-service commits with upstream's `main` and keeps
+the result in one issue, with a comment when something changed. It never
+changes the pin. `python3 scripts/upstream-watch.py` prints the same report
+without touching the issue.
+
 ### Security audit
 
 `.github/workflows/audit.yml` runs `cargo audit` against the RustSec
