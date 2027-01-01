@@ -136,6 +136,9 @@ pub struct WaitingBlock {
     pub blocked: bool,
     /// Whether the chat is on siggy's own list again if this one fails.
     pub previous: bool,
+    /// A block went out beside an unblock, and nobody knows which was done
+    /// last. So this goes out after both, whatever they say.
+    pub always: bool,
 }
 
 impl From<WaitingBlock> for Undo {

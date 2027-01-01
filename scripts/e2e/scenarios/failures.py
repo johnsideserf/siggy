@@ -421,10 +421,37 @@ def block_and_unblock_in_a_row(t):
     t.no_longer_sees("Bob x")
     t.submit("/block")
     t.sees("Bob x")
-    answered(block=5, unblock=4)
+    answered(block=6, unblock=4)
     t.restart()
     t.sees("Bob x")
     assert _blocked(t, BOB)
+
+
+def block_beside_a_slow_unblock(t):
+    """A block isn't lost if siggy or signal-cli ends before an unblock is
+    answered: it goes out at once."""
+    endings = {
+        ALICE: lambda: (t.submit("/quit"), t.ends(within=8)),
+        CAROL: lambda: (t.kill_signal_cli(stderr="Connection closed unexpectedly"), t.press("C-c"), t.ends(within=8)),
+        CLUB: lambda: t.stop(),
+    }
+    for chat, end in endings.items():
+        t.rules()
+        t.start()
+        t.open_chat(chat)
+        t.submit("/block")
+        t.eventually(lambda: _blocked(t, chat), f"signal-cli blocks {chat.name}")
+        # Done at once, but answered too late.
+        t.rules({"method": "unblock", "hold": 30})
+        t.submit("/unblock")
+        t.eventually(lambda: not _blocked(t, chat), "signal-cli has unblocked the chat")
+        t.submit("/block")
+        t.eventually(lambda: _blocked(t, chat), f"signal-cli blocks {chat.name} without waiting")
+        end()
+        t.start()
+        t.sees(f"{chat.name} x")
+        assert _blocked(t, chat), f"{chat.name} is not blocked"
+        t.stop()
 
 
 def block_again_before_the_answer(t):

@@ -212,7 +212,12 @@ pub(crate) fn settle(app: &mut App, sent: anyhow::Result<SendToken>, undo: Optio
         }
         Err(e) => {
             let text = failed_text(&undo);
+            // A block beside an unblock goes out again, to the next engine.
+            let one_waits = update_waiting_block(app, &undo, false, false, false);
             block_answered(app, &undo, false);
+            if one_waits {
+                return on_its_way;
+            }
             revert(app, undo);
             app.status_message = format!("{text}: {e}");
         }
@@ -331,6 +336,10 @@ fn unanswered_block(app: &App, conv_id: &str) -> Option<bool> {
 
 /// Whether this is a block or unblock that can't go out yet, because of an
 /// earlier one of its chat. Then it waits, instead of what waited before.
+///
+/// A block after an unblock doesn't wait, as it would be lost if siggy or
+/// signal-cli ended before the unblock is answered. It goes out again after
+/// the unblock, which may have been done last.
 #[cfg_attr(feature = "native-backend", allow(dead_code))]
 pub(crate) fn must_wait(app: &mut App, undo: &Undo) -> bool {
     let Undo::Block {
@@ -351,13 +360,15 @@ pub(crate) fn must_wait(app: &mut App, undo: &Undo) -> bool {
     let Some(before) = unanswered_block(app, conv_id) else {
         return false;
     };
+    let goes_out_now = *blocked && !before;
     app.pending.blocks.push(WaitingBlock {
         conv_id: conv_id.clone(),
         is_group: *is_group,
         blocked: *blocked,
         previous: before,
+        always: goes_out_now,
     });
-    true
+    !goes_out_now
 }
 
 /// Take a block or unblock that has waited long enough.
@@ -396,7 +407,7 @@ fn update_waiting_block(
         if superseded || later {
             return true;
         }
-        if worked && blocks[at].blocked == *blocked {
+        if worked && blocks[at].blocked == *blocked && !blocks[at].always {
             blocks.remove(at);
             return false;
         }
@@ -413,6 +424,7 @@ fn update_waiting_block(
             is_group: *is_group,
             blocked: wanted,
             previous: app.blocked.conversations.contains(conv_id),
+            always: false,
         });
     }
     undone
