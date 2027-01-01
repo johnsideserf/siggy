@@ -612,6 +612,7 @@ impl Backend for SignalCliBackend<'_> {
             SendRequest::Block {
                 recipient,
                 is_group,
+                ..
             } => {
                 let sent = self.client.block_contact(&recipient, is_group).await;
                 undo::settle(app, sent, undo);
@@ -1258,6 +1259,7 @@ mod tests {
                 SendRequest::Block {
                     recipient: "+15550001111".into(),
                     is_group: false,
+                    previous: false,
                 },
                 "block",
             ),

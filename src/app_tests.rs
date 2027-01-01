@@ -6482,7 +6482,7 @@ fn block_adds_to_set_and_returns_send_request(mut app: App) {
     let req = app.handle_input();
     assert!(app.blocked.conversations.contains("+1"));
     assert!(
-        matches!(req, Some(SendRequest::Block { ref recipient, is_group }) if recipient == "+1" && !is_group)
+        matches!(req, Some(SendRequest::Block { ref recipient, is_group, .. }) if recipient == "+1" && !is_group)
     );
     assert!(app.status_message.contains("blocked"));
 }
@@ -6526,7 +6526,7 @@ fn block_without_block_sync_says_this_device_only(mut app: App) {
     );
     assert!(db_blocked(&app, "+1"), "and persists");
     assert!(
-        matches!(req, Some(SendRequest::Block { ref recipient, is_group: false }) if recipient == "+1")
+        matches!(req, Some(SendRequest::Block { ref recipient, is_group: false, .. }) if recipient == "+1")
     );
     assert_eq!(
         app.status_message,
@@ -6581,7 +6581,7 @@ fn block_with_block_sync_keeps_the_plain_copy(
 }
 
 #[rstest]
-#[case("/block", true, "already blocked")]
+#[case("/block", true, "blocked Alice")]
 #[case("/unblock", false, "not blocked")]
 fn block_unblock_already_in_state(
     mut app: App,
@@ -6597,7 +6597,15 @@ fn block_unblock_already_in_state(
     }
     app.input.buffer = cmd.to_string();
     let req = app.handle_input();
-    assert!(req.is_none());
+    if cmd == "/block" {
+        assert!(matches!(
+            req,
+            Some(SendRequest::Block { ref recipient, is_group: false, previous: true })
+                if recipient == "+1"
+        ));
+    } else {
+        assert!(req.is_none());
+    }
     assert!(app.status_message.contains(expected_msg));
 }
 

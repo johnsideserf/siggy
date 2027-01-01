@@ -2245,6 +2245,7 @@ mod tests {
         let block = || SendRequest::Block {
             recipient: "+15550001111".into(),
             is_group: false,
+            previous: false,
         };
 
         // handle_input already applied the block and set the copy.

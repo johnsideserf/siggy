@@ -514,7 +514,9 @@ A contact or group that you blocked on your phone shows as blocked in siggy too:
 - With signal-cli, blocks go both ways. `/block` and `/unblock` count for all
   your devices, also for a chat that you blocked on the phone. A block made on
   the phone shows in siggy right away. An unblock shows once siggy reads the
-  contact list again, at the latest when you restart siggy.
+  contact list again, at the latest when you restart siggy. If you unblock a
+  chat on your phone and siggy still shows it as blocked, use `/block` to send
+  the block again.
 - The native backend preview can't change blocks on your phone yet. `/block` and
   `/unblock` only count in siggy on this device. siggy tells you if a chat is
   blocked on your phone, and you have to unblock it there.

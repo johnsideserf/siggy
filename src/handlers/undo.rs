@@ -104,11 +104,12 @@ pub(crate) fn of(app: &App, request: &SendRequest) -> Option<Undo> {
         SendRequest::Block {
             recipient,
             is_group,
+            previous,
         } => Undo::Block {
             conv_id: recipient.clone(),
             is_group: *is_group,
             blocked: true,
-            previous: false,
+            previous: *previous,
         },
         SendRequest::Unblock {
             recipient,
