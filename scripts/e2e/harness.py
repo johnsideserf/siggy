@@ -205,6 +205,7 @@ class Session:
                 if time.monotonic() > deadline:
                     raise RuntimeError("siggy or its signal-cli did not stop")
                 time.sleep(POLL)
+            self._log_exit()
 
     def ends(self, within):
         """siggy ends by itself, without an error, in this many seconds.
@@ -223,7 +224,6 @@ class Session:
         format_ = ("-t", f"={self.name}:", "#{pane_dead_status}")
         status = self.workspace.tmux("display-message", "-p", *format_).strip()
         self.stop()
-        self._log_exit()
         if status != "0":
             raise CheckFailed(f"siggy ended with status {status or 'unknown'}")
         return took
