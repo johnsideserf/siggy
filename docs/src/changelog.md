@@ -4,6 +4,71 @@
      collapsible section, newest open. Keep this above the first entry. -->
 <div class="siggy-accordion" data-open="1"></div>
 
+## v1.22.0
+
+Minor release: siggy finishes sending before it quits, the composer wraps between
+words, and a `/block` followed by `/unblock` always ends as the last one you typed.
+
+### Added
+
+- **The composer wraps long lines between words.** Before, a word at the edge was cut
+  in two. Only a word longer than a whole row is still split, and the text you send
+  is unchanged. See
+  [Multi-line input](https://siggy.chat/user-guide/features.html#multi-line-input).
+  Thanks to [@diegoQuinas](https://github.com/diegoQuinas)
+  ([#1039](https://github.com/johnsideserf/siggy/pull/1039)).
+
+### Changed
+
+- **Quitting finishes what you just sent.** A message sent right before `/quit` could
+  get lost, and so could a block, an edit or a delete. siggy now finishes them first,
+  for at most 5 seconds, and says so in the status bar. Quit again to stop right
+  away. With nothing left to send, it closes at once as before
+  ([#1042](https://github.com/johnsideserf/siggy/issues/1042)).
+- **Marking a message as read on your phone is faster in siggy** when a chat has
+  thousands of unread messages: 10 ms instead of 18 ms with 7,000
+  ([#1020](https://github.com/johnsideserf/siggy/issues/1020)).
+
+### Fixed
+
+- **`/block` and `/unblock` in a row end as the last one.** signal-cli could carry
+  them out in the wrong order. Someone could then stay blocked while siggy showed
+  them as unblocked, or the other way round, until a restart
+  ([#1020](https://github.com/johnsideserf/siggy/issues/1020)).
+- **Popups no longer leave pieces of their border in the chat.** This happened with
+  emoji such as ❤️ and with newer ones, mostly after closing the emoji picker. Thanks to
+  [@diegoQuinas](https://github.com/diegoQuinas), who fixed the first kind and found the cause of the second
+  ([#1040](https://github.com/johnsideserf/siggy/pull/1040),
+  [#1041](https://github.com/johnsideserf/siggy/pull/1041)).
+  The picker leaves out 9 emoji that are new in Unicode 18, until siggy can draw
+  them correctly ([#1048](https://github.com/johnsideserf/siggy/pull/1048)).
+- **The composer's cursor is in the right place after half-width katakana** such as
+  `ｶﾞ`. It was too far to the left
+  ([#1048](https://github.com/johnsideserf/siggy/pull/1048)).
+
+### Known issues
+
+- If you unblock a chat on your phone and then type `/block` in siggy, it can say
+  that the chat is already blocked and do nothing. Type `/unblock` first
+  ([#1046](https://github.com/johnsideserf/siggy/issues/1046)).
+- If you close the terminal window instead of quitting siggy, a message that is still
+  being sent can get lost.
+- A file that takes longer than 5 seconds to upload shows as failed if you quit
+  meanwhile. It may have been sent after all.
+- If you unblock a chat on your phone while siggy is open, it stays marked until
+  siggy reads the contact list again, at the latest when you restart siggy.
+- If you block a chat on your phone while siggy is disconnected, it can still get a
+  read receipt right after siggy reconnects.
+
+### Upgrading and downgrading
+
+The database stays at schema v25, so you can go back to v1.21.1 at any time.
+
+### Native backend (preview, not in release builds yet)
+
+- It also finishes what you just sent before siggy quits
+  ([#1042](https://github.com/johnsideserf/siggy/issues/1042)).
+
 ## v1.21.1
 
 Patch release: messages that share a millisecond no longer get stuck, lost or mixed
