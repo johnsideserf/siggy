@@ -23,7 +23,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::NativeBackend;
 use super::action_tests::linked_store;
-use super::fake_wire::{Server, server};
+use super::fake_wire::{Groups, Server, server};
 use super::guarded_store::{GuardedProtocolStore, GuardedStore, Use};
 use super::identities::{Held, Identities};
 use super::identity_tests::{new_key, phone_says, set_key, set_keys, set_session};
@@ -679,7 +679,7 @@ pub(super) struct Rig {
     pub(super) dir: PathBuf,
     file: PathBuf,
     store: SqliteStore,
-    backend: NativeBackend,
+    pub(super) backend: NativeBackend,
     events: mpsc::UnboundedSender<EngineEvent>,
     _status: watch::Sender<EngineStatus>,
     commands: mpsc::UnboundedReceiver<SendCommand>,
@@ -691,6 +691,7 @@ pub(super) struct Rig {
     arrived: Vec<(Uuid, IdentityKey, ContentBody)>,
     uploads: usize,
     fetches: usize,
+    pub(super) groups: Groups,
 }
 
 fn open(dir: &std::path::Path) -> App {
@@ -734,12 +735,13 @@ impl Rig {
             arrived: Vec::new(),
             uploads: 0,
             fetches: 0,
+            groups: Groups::default(),
         };
         rig.notice().await;
         rig
     }
 
-    async fn dispatch(&mut self, request: SendRequest) {
+    pub(super) async fn dispatch(&mut self, request: SendRequest) {
         self.backend.dispatch(&mut self.app, request).await;
     }
 
@@ -768,7 +770,7 @@ impl Rig {
     }
 
     /// The real send loop, just started, answers what it was asked so far.
-    fn run(&mut self) {
+    pub(super) fn run(&mut self) {
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let engine = self.backend.engine.as_mut().unwrap();
         engine.commands = command_tx;
@@ -778,11 +780,13 @@ impl Rig {
         let file = self.file.clone();
         let (devices, offline) = (self.devices.clone(), self.offline.clone());
         let meanwhile = self.meanwhile.take();
+        let groups = std::mem::take(&mut self.groups);
         let engine = EngineThread::spawn("test-send", move || async move {
             server(|s| {
                 *s = Server {
                     devices,
                     offline: offline.into_iter().collect(),
+                    groups,
                     ..Default::default()
                 };
                 s.meanwhile = meanwhile.map(|f| f as Box<dyn FnOnce()>);
@@ -798,9 +802,14 @@ impl Rig {
             while let Some(answer) = answers.recv().await {
                 events.send(answer).ok().unwrap();
             }
-            server(|s| (std::mem::take(&mut s.arrived), s.uploads, s.fetches))
+            server(|s| {
+                let arrived = std::mem::take(&mut s.arrived);
+                let groups = std::mem::take(&mut s.groups);
+                (arrived, s.uploads, s.fetches, groups)
+            })
         });
-        let (arrived, uploads, fetches) = engine.unwrap().join().unwrap();
+        let (arrived, uploads, fetches, groups) = engine.unwrap().join().unwrap();
+        self.groups = groups;
         self.arrived.extend(arrived);
         self.uploads += uploads;
         self.fetches += fetches;
@@ -813,6 +822,10 @@ impl Rig {
             self.app.pending.undos.is_empty(),
             "every request is answered"
         );
+    }
+
+    pub(super) fn disconnect(&mut self) {
+        self.backend.engine = None;
     }
 
     /// The engine starts, looks at the keys and says what is new.

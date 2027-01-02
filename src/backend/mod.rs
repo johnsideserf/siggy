@@ -37,6 +37,7 @@ use std::time::Duration;
 
 use crate::app::{App, SendRequest};
 use crate::config::Config;
+use crate::domain::GroupOp;
 use crate::signal::types::LinkState;
 
 pub use demo::DemoBackend;
@@ -123,7 +124,7 @@ impl ReconnectPolicy {
 /// Methods are grouped:
 ///
 /// - identity and capabilities: [`display_name`](Backend::display_name),
-///   [`supports_group_admin`](Backend::supports_group_admin),
+///   [`supports_group_op`](Backend::supports_group_op),
 ///   [`supports_block_sync`](Backend::supports_block_sync)
 /// - send path: [`dispatch`](Backend::dispatch)
 /// - main-loop plumbing carried over from the retired `MessagingBackend`
@@ -148,12 +149,15 @@ pub trait Backend {
     /// them byte-identical for signal-cli and truthful for other engines.
     fn display_name(&self) -> &'static str;
 
-    /// Capability flag (plan KTD-10): whether group admin operations
-    /// (create/rename/invite/kick) work on this engine. The native backend
-    /// answers false until presage grows the API; UI gating lands with it.
-    #[allow(dead_code)]
-    fn supports_group_admin(&self) -> bool {
+    /// Capability flag (plan KTD-10): whether this engine can change a group
+    /// in this way. The native engine can't do all of them yet (#999).
+    fn supports_group_op(&self, _op: GroupOp) -> bool {
         true
+    }
+
+    fn unsupported_group_ops(&self) -> Vec<GroupOp> {
+        let ops = GroupOp::ALL.into_iter();
+        ops.filter(|op| !self.supports_group_op(*op)).collect()
     }
 
     /// Capability flag (plan KTD-10, #643 U16): whether a block or unblock
@@ -799,8 +803,10 @@ mod tests {
 
     #[test]
     fn group_admin_capability_defaults_to_supported() {
-        assert!(DemoBackend.supports_group_admin());
-        assert!(MockBackend::default().supports_group_admin());
+        for op in GroupOp::ALL {
+            assert!(DemoBackend.supports_group_op(op));
+            assert!(MockBackend::default().supports_group_op(op));
+        }
     }
 
     /// #643 U16: only the native engine opts out of block sync.

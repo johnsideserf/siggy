@@ -99,8 +99,9 @@ ureq = "3.3.0"
 #   5. the result per member of a group message (#1008)
 #   6. connect before a 1:1 send, not after (#1015)
 #   7. libsignal-service from John's fork, branch siggy-pin-e9c7fdb: upstream
-#      e9c7fdb and three commits: a failed copy to our own devices doesn't fail
-#      the send (#1015), what 17. needs, and a sync message goes out once (#1067)
+#      e9c7fdb and four commits: a failed copy to our own devices doesn't fail
+#      the send (#1015), what 17. and 18. need, and a sync message goes out
+#      once (#1067)
 #   8. a linked device leaves the account's settings alone, e.g. the
 #      registration lock (whisperfish/presage#503)
 #   9. only the receiving manager's websocket takes messages
@@ -115,6 +116,7 @@ ureq = "3.3.0"
 #  15. the server's own delivery receipt, for messages that weren't sealed
 #  16. `Received::Undecryptable`
 #  17. `update_about`: change the about text and emoji, keep the rest (#999)
+#  18. `create_group` and `change_group`, modelled on whisperfish/presage#448 (#999)
 # Older pins (siggy-pin-81815ab, siggy-pin) stay reachable for old commits.
 # default-features = false keeps CDSI (and its boring/cmake tree) and
 # SQLCipher out. Build prereqs: protoc on PATH, and Rust >= 1.94 for this
@@ -122,13 +124,13 @@ ureq = "3.3.0"
 # release lane, which doesn't build these).
 [dependencies.presage]
 git = "https://github.com/johnsideserf/presage"
-rev = "eaea63e74191a9b787f7dd5f8af27524d2e787ee"
+rev = "4a9f53de9ddb915113c366ed0f5dedaf28dbbcc3"
 default-features = false
 optional = true
 
 [dependencies.presage-store-sqlite]
 git = "https://github.com/johnsideserf/presage"
-rev = "eaea63e74191a9b787f7dd5f8af27524d2e787ee"
+rev = "4a9f53de9ddb915113c366ed0f5dedaf28dbbcc3"
 default-features = false
 features = ["bundled-sqlite"]
 optional = true

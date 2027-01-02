@@ -483,6 +483,13 @@ Use `/group` (alias `/g`) to manage groups directly from the TUI:
 - **Leave** -- leave the group with confirmation. Its chat moves to the archive
   with the messages you have
 
+The native backend preview can create and rename groups and set their
+disappearing-message timer. It can't add or remove members or leave a group
+yet: the menu says so, and you do it on your phone. A new group has only you in
+it. Your phone learns of it from a message that siggy sends to your own
+devices. If that message fails, siggy says so, and your phone shows the group
+after the next message you send in it.
+
 ### Message requests
 
 A new 1:1 conversation started by someone who isn't in your Signal contact

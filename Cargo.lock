@@ -2593,7 +2593,7 @@ dependencies = [
 [[package]]
 name = "libsignal-service"
 version = "0.1.0"
-source = "git+https://github.com/johnsideserf/libsignal-service-rs?rev=46e85a0d5e780fc98c37e010b7d004b22fbc73e2#46e85a0d5e780fc98c37e010b7d004b22fbc73e2"
+source = "git+https://github.com/johnsideserf/libsignal-service-rs?rev=437e5daf5a62f56ef9079a552811f3e47a25a92e#437e5daf5a62f56ef9079a552811f3e47a25a92e"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -3557,7 +3557,7 @@ checksum = "925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c"
 [[package]]
 name = "presage"
 version = "0.8.0-dev"
-source = "git+https://github.com/johnsideserf/presage?rev=eaea63e74191a9b787f7dd5f8af27524d2e787ee#eaea63e74191a9b787f7dd5f8af27524d2e787ee"
+source = "git+https://github.com/johnsideserf/presage?rev=4a9f53de9ddb915113c366ed0f5dedaf28dbbcc3#4a9f53de9ddb915113c366ed0f5dedaf28dbbcc3"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3584,7 +3584,7 @@ dependencies = [
 [[package]]
 name = "presage-store-sqlite"
 version = "0.8.0-dev"
-source = "git+https://github.com/johnsideserf/presage?rev=eaea63e74191a9b787f7dd5f8af27524d2e787ee#eaea63e74191a9b787f7dd5f8af27524d2e787ee"
+source = "git+https://github.com/johnsideserf/presage?rev=4a9f53de9ddb915113c366ed0f5dedaf28dbbcc3#4a9f53de9ddb915113c366ed0f5dedaf28dbbcc3"
 dependencies = [
  "async-trait",
  "bytes",
