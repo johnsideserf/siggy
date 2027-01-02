@@ -3,10 +3,12 @@
 //! end.
 //!
 //! The store is on disk and looks linked. Nothing here gets as far as the
-//! network: verifying needs none, and where a profile would be fetched the
-//! test answers instead (`own_profile::retrieve` refuses in test builds).
+//! network: verifying needs none, and where a profile would be fetched or
+//! changed the test answers instead (`own_profile` refuses in test builds).
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,7 +25,7 @@ use super::NativeBackend;
 use super::action_tests::linked_store;
 use super::identities::Identities;
 use super::identity_tests::{OUR_NUMBER, new_key, set_key, set_keys};
-use super::own_profile;
+use super::own_profile::{self, AboutChange};
 use super::profiles::fixtures as fx;
 use super::receive_parity_tests::Who::{self, Alice, Carol, Me};
 use super::receive_parity_tests::{T, group_id, received, send_directory, text};
@@ -62,7 +64,7 @@ impl Rig {
         let mut backend = NativeBackend::new();
         backend.engine = Some(ReceiveEngine::for_test(event_rx, status_rx, command_tx));
         app.verify.this_device_only = !backend.supports_verified_sync();
-        app.profile.read_only = !backend.supports_profile_update();
+        app.profile.name_read_only = !backend.supports_profile_name_update();
         Self {
             app,
             backend,
@@ -338,20 +340,28 @@ async fn without_an_engine_every_request_is_answered() {
         (trust as fn() -> SendRequest, "Alice not verified: "),
         (|| SendRequest::ListIdentities, "Identities not loaded: "),
         (|| SendRequest::LoadProfile, "Profile not loaded: "),
+        (new_about, "Profile update failed: "),
     ] {
+        // The editor is closed here, so a failed save says where to go.
+        let retry = match text {
+            "Profile update failed: " => " (/profile to retry)",
+            _ => "",
+        };
         // Not connected.
         let mut rig = Rig::new(Alice.key());
         rig.backend.engine = None;
         rig.dispatch(request()).await;
-        assert_eq!(rig.app.status_message, format!("{text}not connected"));
+        let status = format!("{text}not connected{retry}");
+        assert_eq!(rig.app.status_message, status);
 
         // The engine stopped before.
         let mut rig = Rig::new(Alice.key());
         rig.commands = None;
         rig.dispatch(request()).await;
-        let status = format!("{text}native engine stopped");
+        let status = format!("{text}native engine stopped{retry}");
         assert_eq!(rig.app.status_message, status);
         assert!(rig.app.pending.undos.is_empty() && rig.app.profile.load.is_none());
+        assert!(rig.app.profile.save.is_none());
 
         // It stops with the request on its way.
         let mut rig = Rig::new(Alice.key());
@@ -359,14 +369,20 @@ async fn without_an_engine_every_request_is_answered() {
         assert!(rig.asked().is_some());
         rig.events = None;
         rig.backend.drain_events(&mut rig.app);
-        let status = format!("{text}the native engine stopped");
+        let status = format!("{text}the native engine stopped{retry}");
         assert_eq!(rig.app.status_message, status);
         assert!(rig.app.pending.undos.is_empty() && rig.app.profile.load.is_none());
+        assert!(rig.app.profile.save.is_none());
         // Said once.
         rig.app.status_message.clear();
         rig.backend.drain_events(&mut rig.app);
         assert_eq!(rig.app.status_message, "");
     }
+}
+
+fn new_about() -> SendRequest {
+    let changes = [None, None, Some("Bye".to_string()), None];
+    SendRequest::UpdateProfile { changes }
 }
 
 /// The engine's own guard for a store that doesn't answer.
@@ -477,7 +493,6 @@ enum Fetch {
     /// Fails with nothing stored.
     Fails,
     Hangs,
-    /// libsignal-service panics on a field that is too short.
     Panics,
 }
 
@@ -505,7 +520,7 @@ async fn load_profile(stored: Option<Profile>, fetch: Fetch, wait: Duration) -> 
             Fetch::Stored => Ok(stored.unwrap()),
             Fetch::Fails => Err("offline".to_string()),
             Fetch::Hangs => std::future::pending().await,
-            Fetch::Panics => panic!("a field that is too short"),
+            Fetch::Panics => panic!("a bug"),
         }
     };
     let whose = (Me.aci().parse().unwrap(), ProfileKey::create(KEY));
@@ -607,39 +622,251 @@ async fn the_send_loop_answers_for_the_profile() {
     }
 }
 
-/// The pinned libsignal-service would clear the badges, the payment address
-/// and the phone number sharing with every update, so there is none.
-#[tokio::test]
-async fn the_profile_cannot_be_changed() {
+/// The editor with the profile Ann Example, "Hello" and a fish.
+async fn editor() -> Rig {
     let mut rig = Rig::new(Alice.key());
     rig.command("/profile").await;
     rig.asked();
     let token = rig.app.profile.load.clone().unwrap();
-    let fields = ["Ann", "Example", "", ""].map(str::to_string);
+    let fields = ["Ann", "Example", "Hello", "🐠"].map(str::to_string);
     rig.engine(SignalEvent::OwnProfile { token, fields });
-    for code in [KeyCode::Enter, KeyCode::Char('x')] {
+    rig
+}
+
+const ABOUT: usize = 2;
+const EMOJI: usize = 3;
+const SAVE: usize = 4;
+
+/// Replace what is in `field`.
+async fn retype(rig: &mut Rig, field: usize, text: &str) {
+    rig.app.profile.index = field;
+    rig.press(KeyCode::Enter).await;
+    while !rig.app.profile.edit_buffer.is_empty() {
+        rig.press(KeyCode::Backspace).await;
+    }
+    for c in text.chars() {
+        rig.press(KeyCode::Char(c)).await;
+    }
+    rig.press(KeyCode::Enter).await;
+}
+
+async fn press_save(rig: &mut Rig) {
+    rig.app.profile.index = SAVE;
+    rig.press(KeyCode::Enter).await;
+}
+
+#[tokio::test]
+async fn only_the_changed_profile_fields_are_sent() {
+    for (about, emoji) in [
+        (Some("Bye"), None),
+        (None, Some("🎸")),
+        (Some("Bye"), Some("🎸")),
+        (Some(""), None),
+        (None, Some("")),
+    ] {
+        let mut rig = editor().await;
+        for (field, text) in [(ABOUT, about), (EMOJI, emoji)] {
+            if let Some(text) = text {
+                retype(&mut rig, field, text).await;
+            }
+        }
+        press_save(&mut rig).await;
+        let Some(SendCommand::UpdateAbout {
+            token,
+            change: sent,
+        }) = rig.asked()
+        else {
+            panic!("not asked: {}", rig.app.status_message);
+        };
+        let [about, emoji] = [about, emoji].map(|text| text.map(str::to_string));
+        assert_eq!(sent, AboutChange { about, emoji });
+        assert_eq!(rig.app.profile.save, Some(token));
+        assert_eq!(rig.app.status_message, "", "not answered yet");
+        assert!(rig.app.is_overlay(OverlayKind::Profile));
+        // A second Save waits for the answer to the first.
+        press_save(&mut rig).await;
+        assert!(rig.asked().is_none());
+    }
+}
+
+/// An iPhone would put the old name back.
+#[tokio::test]
+async fn the_name_cannot_be_changed() {
+    let mut rig = editor().await;
+    assert_eq!(rig.app.profile.index, ABOUT, "starts at the first editable");
+    for (field, code) in [
+        (0, KeyCode::Enter),
+        (0, KeyCode::Char('x')),
+        (1, KeyCode::Enter),
+        (1, KeyCode::Char('x')),
+    ] {
         rig.app.status_message.clear();
-        rig.app.profile.index = 1;
+        rig.app.profile.index = field;
         rig.press(code).await;
         assert!(!rig.app.profile.editing && !rig.app.profile.has_changes());
         let status = &rig.app.status_message;
-        assert!(status.contains("Change it on your phone"), "{status}");
+        assert!(
+            status.contains("change your name on your phone"),
+            "{status}"
+        );
     }
-    // There is no Save button to reach.
-    for _ in 0..9 {
-        rig.press(KeyCode::Char('j')).await;
-    }
-    assert_eq!(rig.app.profile.index, 3);
-    rig.press(KeyCode::Esc).await;
-    assert!(!rig.app.is_overlay(OverlayKind::Profile));
 
-    // Nor does a request get through.
-    let changes = [Some("Eve".to_string()), None, None, None];
-    rig.dispatch(SendRequest::UpdateProfile { changes }).await;
-    assert!(rig.asked().is_none());
-    assert!(rig.app.profile.save.is_none());
-    let status = &rig.app.status_message;
-    assert!(status.contains("Change it on your phone"), "{status}");
+    // Nor does a request get through, whatever else it changes.
+    for name in [0, 1] {
+        for text in ["Eve", ""] {
+            let mut changes = [None, None, Some("Bye".to_string()), None];
+            changes[name] = Some(text.to_string());
+            rig.app.status_message.clear();
+            rig.dispatch(SendRequest::UpdateProfile { changes }).await;
+            assert!(rig.asked().is_none());
+            assert!(rig.app.profile.save.is_none());
+            let status = &rig.app.status_message;
+            let refusal = "Profile update failed: change your name";
+            assert!(status.contains(refusal), "{status}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_text_that_is_too_long_is_refused_and_kept() {
+    for (field, fits, too_long) in [
+        (ABOUT, "ä".repeat(256), "ä".repeat(256) + "a"),
+        (EMOJI, "🎸".repeat(8), "🎸".repeat(8) + "a"),
+    ] {
+        let mut rig = editor().await;
+        retype(&mut rig, field, &too_long).await;
+        press_save(&mut rig).await;
+        assert!(rig.asked().is_none());
+        let status = &rig.app.status_message;
+        assert!(status.contains("is too long"), "{status}");
+        assert_eq!(rig.app.profile.edits[field], Some(too_long));
+        retype(&mut rig, field, &fits).await;
+        press_save(&mut rig).await;
+        assert!(rig.asked().is_some());
+    }
+}
+
+/// How changing the profile, or telling our other devices, goes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    Works,
+    Fails,
+    Hangs,
+    Panics,
+}
+
+async fn step(how: Step) -> Result<(), String> {
+    match how {
+        Step::Works => Ok(()),
+        Step::Fails => Err("offline".to_string()),
+        Step::Hangs => std::future::pending().await,
+        Step::Panics => panic!("a bug"),
+    }
+}
+
+/// Save a new about text. Returns also what was done, in order, and how many
+/// answers came.
+async fn save_about(write: Step, tell: Step) -> (Rig, Vec<&'static str>, usize) {
+    let mut rig = editor().await;
+    retype(&mut rig, ABOUT, "Bye").await;
+    press_save(&mut rig).await;
+    let Some(SendCommand::UpdateAbout { token, .. }) = rig.asked() else {
+        panic!("not asked: {}", rig.app.status_message);
+    };
+    let done = Rc::new(RefCell::new(vec![]));
+    let (writes, tells) = (done.clone(), done.clone());
+    let write = async move {
+        writes.borrow_mut().push("write");
+        step(write).await
+    };
+    let tell = async move {
+        tells.borrow_mut().push("tell");
+        step(tell).await
+    };
+    let (tx, mut answers) = mpsc::unbounded_channel();
+    let saved = own_profile::save(write, tell, token, &tx, WAIT);
+    LocalSet::new().run_until(saved).await;
+    let mut count = 0;
+    while let Ok(answer) = answers.try_recv() {
+        assert!(matches!(answer.event, SignalEvent::RequestFinished { .. }));
+        rig.engine(answer.event);
+        count += 1;
+    }
+    let done = done.borrow().clone();
+    (rig, done, count)
+}
+
+/// Also if our other devices can't be told: the profile is changed.
+#[tokio::test]
+async fn a_changed_profile_is_told_to_our_devices_once() {
+    for tell in [Step::Works, Step::Fails, Step::Hangs] {
+        let (rig, done, answers) = save_about(Step::Works, tell).await;
+        assert_eq!((done, answers), (vec!["write", "tell"], 1), "{tell:?}");
+        assert_eq!(rig.app.status_message, "Profile updated", "{tell:?}");
+        assert!(!rig.app.is_overlay(OverlayKind::Profile));
+        assert!(!rig.app.profile.has_changes());
+    }
+}
+
+#[tokio::test]
+async fn a_failed_save_keeps_what_was_typed() {
+    for (write, why) in [
+        (Step::Fails, "offline"),
+        (Step::Hangs, "it may be saved or not"),
+        (Step::Panics, "something went wrong"),
+    ] {
+        let (mut rig, done, answers) = save_about(write, Step::Works).await;
+        assert_eq!((done, answers), (vec!["write"], 1), "{write:?}");
+        let status = &rig.app.status_message;
+        assert!(status.contains("Profile update failed: "), "{status}");
+        assert!(status.contains(why), "{write:?}: {status}");
+        assert!(rig.app.is_overlay(OverlayKind::Profile));
+        assert_eq!(rig.app.profile.edits[ABOUT].as_deref(), Some("Bye"));
+        // And Save tries again.
+        press_save(&mut rig).await;
+        assert!(rig.asked().is_some(), "{write:?}");
+    }
+}
+
+/// What it read is old by then, and the user may have saved again.
+#[tokio::test]
+async fn nothing_is_written_after_the_answer_that_it_took_too_long() {
+    let written = Rc::new(RefCell::new(false));
+    let late = written.clone();
+    let write = async move {
+        tokio::time::sleep(WAIT * 2).await;
+        *late.borrow_mut() = true;
+        Ok(())
+    };
+    let tell = async { panic!("nothing to tell") };
+    let (tx, _answers) = mpsc::unbounded_channel();
+    let token = SendToken::new("1");
+    let tasks = LocalSet::new();
+    let saved = own_profile::save(write, tell, token, &tx, WAIT);
+    tasks.run_until(saved).await;
+    tasks.run_until(tokio::time::sleep(WAIT * 3)).await;
+    assert!(!*written.borrow());
+}
+
+/// Through the real send loop, as far as the network. Quitting waits for it,
+/// so that our other devices are still told.
+#[tokio::test]
+async fn the_send_loop_answers_for_a_profile_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = store_with_keys(dir.path()).await;
+    let broken = broken_store(dir.path());
+    for file in [&file, &broken] {
+        let mut rig = editor().await;
+        retype(&mut rig, ABOUT, "Bye").await;
+        press_save(&mut rig).await;
+        assert!(rig.backend.has_silent_requests());
+        rig.run(file);
+        assert!(!rig.backend.has_silent_requests());
+        let status = &rig.app.status_message;
+        assert!(status.contains("Profile update failed: "), "{status}");
+        assert!(rig.app.profile.save.is_none() && rig.app.profile.has_changes());
+        release(file);
+    }
 }
 
 /// A late answer to an earlier `/profile` is not this one's.

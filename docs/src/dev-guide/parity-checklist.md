@@ -53,7 +53,7 @@ against Signal.
 | 17 | Delete a chat on the phone: it goes here too, newer messages stay | - |
 | 18 | `/verify`: the number is the same as on the other person's phone | - |
 | 19 | The other person reinstalls Signal: the notice appears. If they were verified, messages are held until you confirm | - |
-| 20 | `/profile` shows name, about and picture as on the phone | - |
+| 20 | `/profile` shows name and about as on the phone. Change the about text and emoji: the phone shows them, and name, picture, badges, payments and who can see your number stay as they were | - |
 | 21 | Start a chat by username | - |
 | 22 | Close siggy, receive 10 messages, start it: all are there, once | - |
 | 23 | `kill -9` while messages arrive, start it: all are there, once | - |
@@ -65,7 +65,7 @@ against Signal.
 These work with signal-cli and not in the native build, so they are no failures
 of a run:
 
-- Change your profile, and manage groups:
+- Change the name in your profile, and manage groups:
   [#999](https://github.com/johnsideserf/siggy/issues/999).
 - Blocks and verified people from siggy are not passed on to your phone.
 - There is no native build for Windows.

@@ -4,7 +4,7 @@
 //! about-emoji. Each field can be selected and entered for editing
 //! (block-cursor visible while typing). A `[ Save ]` button after them
 //! commits the changed fields (`handlers::profile`). With a backend that
-//! can't change the profile (#999) it only shows the fields.
+//! can't change the name (#999) it says where to do that.
 
 use ratatui::{
     Frame,
@@ -104,16 +104,18 @@ pub(in crate::ui) fn draw_profile(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(theme.warning),
         ));
     }
-    if !app.profile.read_only {
-        lines.push(Line::from(""));
-        lines.push(Line::from(save_line));
-    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(save_line));
 
     // Footer
     lines.push(Line::from(""));
-    let footer = if app.profile.read_only {
-        "  Change it on your phone | Esc close"
-    } else if app.profile.confirming_close {
+    if app.profile.name_read_only {
+        lines.push(Line::from(Span::styled(
+            "  Change your name on your phone",
+            Style::default().fg(theme.fg_muted),
+        )));
+    }
+    let footer = if app.profile.confirming_close {
         "  Save changes? Enter save | Esc discard"
     } else if app.profile.editing {
         "  Type to edit | Enter confirm | Esc cancel"
@@ -133,11 +135,7 @@ pub(in crate::ui) fn draw_profile(frame: &mut Frame, app: &App, area: Rect) {
         area,
         PROFILE_POPUP_WIDTH,
         pref_height,
-        if app.profile.read_only {
-            " Your Profile "
-        } else {
-            " Edit Profile "
-        },
+        " Edit Profile ",
         theme,
     );
 
