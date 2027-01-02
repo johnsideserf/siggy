@@ -12,6 +12,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use presage::libsignal_service::content::{Content, ContentBody, Metadata, ServiceError};
+use presage::libsignal_service::groups_v2::Role;
+use presage::libsignal_service::prelude::Timer;
 use presage::libsignal_service::prelude::{MessageSenderError, Uuid};
 use presage::libsignal_service::proto::AttachmentPointer;
 use presage::libsignal_service::protocol::{
@@ -21,6 +23,8 @@ use presage::libsignal_service::protocol::{
 use presage::libsignal_service::sender::AttachmentSpec;
 use presage::libsignal_service::session_store::SessionStoreExt as _;
 use presage::libsignal_service::zkgroup::GroupMasterKeyBytes;
+use presage::manager::{GroupEdit, Untold};
+use presage::model::groups::{Group, Member};
 use presage::store::{ContentsStore as _, Store as _, Thread};
 use presage_store_sqlite::SqliteStoreError;
 
@@ -44,10 +48,115 @@ pub(super) struct Server {
     pub(super) uploads: usize,
     /// How often a new key was fetched.
     pub(super) fetches: usize,
+    pub(super) groups: Groups,
     /// What the server does with each file it is asked for, by CDN key.
     pub(super) files: HashMap<String, File>,
     /// The files it was asked for, in order.
     pub(super) asked: Vec<String>,
+}
+
+/// The group server (#999), and who is told of its groups.
+#[derive(Default)]
+pub(super) struct Groups {
+    /// Why it refuses the next change.
+    pub(super) refuses: Option<&'static str>,
+    pub(super) breaks: bool,
+    /// How long the first answer takes.
+    pub(super) slow_start: std::time::Duration,
+    /// The group is that way already.
+    pub(super) has_it: bool,
+    /// Our store doesn't take the group.
+    pub(super) unsaved: bool,
+    pub(super) untold: Untold,
+    /// What it was asked and who was told, in order.
+    pub(super) log: Vec<String>,
+}
+
+/// The one created group's master key.
+pub(super) const NEW_GROUP: GroupMasterKeyBytes = [8; 32];
+
+pub(super) struct GroupUpdate {
+    is_stored: bool,
+}
+
+pub(super) fn is_stored(update: &GroupUpdate) -> bool {
+    update.is_stored
+}
+
+/// What the group server says to one request.
+async fn ask(request: String) -> Result<(), String> {
+    let delay = server(|s| {
+        s.groups.log.push(request);
+        std::mem::take(&mut s.groups.slow_start)
+    });
+    tokio::time::sleep(delay).await;
+    assert!(!server(|s| s.groups.breaks), "a bug");
+    match server(|s| s.groups.refuses) {
+        Some(why) => Err(why.to_string()),
+        None => Ok(()),
+    }
+}
+
+async fn save_group(manager: &Engine, key: GroupMasterKeyBytes, group: Group) -> GroupUpdate {
+    let is_stored = !server(|s| s.groups.unsaved);
+    if is_stored {
+        manager.store().save_group(key, group).await.unwrap();
+    }
+    GroupUpdate { is_stored }
+}
+
+pub(super) async fn create_group(manager: Engine, name: String) -> Result<GroupUpdate, String> {
+    ask(format!("create {name}")).await?;
+    let us = Member {
+        aci: manager.registration_data().service_ids.aci(),
+        role: Role::Administrator,
+        profile_key: manager.profile_key(),
+        joined_at_revision: 0,
+        label: None,
+        label_emoji: None,
+    };
+    let group = Group {
+        title: name,
+        avatar: String::new(),
+        disappearing_messages_timer: None,
+        access_control: None,
+        revision: 0,
+        members: vec![us],
+        pending_members: vec![],
+        requesting_members: vec![],
+        invite_link_password: vec![],
+        description: None,
+    };
+    Ok(save_group(&manager, NEW_GROUP, group).await)
+}
+
+pub(super) async fn change_group(
+    manager: Engine,
+    key: GroupMasterKeyBytes,
+    edit: GroupEdit,
+) -> Result<Option<GroupUpdate>, String> {
+    ask(match &edit {
+        GroupEdit::Title(name) => format!("rename {name}"),
+        GroupEdit::Timer(seconds) => format!("timer {seconds}"),
+    })
+    .await?;
+    if server(|s| s.groups.has_it) {
+        return Ok(None);
+    }
+    let mut group = manager.store().group(key).await.unwrap().expect("a group");
+    group.revision += 1;
+    match edit {
+        GroupEdit::Title(name) => group.title = name,
+        GroupEdit::Timer(duration) => group.disappearing_messages_timer = Some(Timer { duration }),
+    }
+    Ok(Some(save_group(&manager, key, group).await))
+}
+
+pub(super) async fn announce(_manager: Engine, _update: GroupUpdate) -> Untold {
+    server(|s| {
+        s.groups.log.push("tell".to_string());
+        s.groups.untold
+    })
 }
 
 /// An answer to a download.

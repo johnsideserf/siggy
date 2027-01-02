@@ -478,6 +478,9 @@ pub enum SignalEvent {
     /// used for username → uuid resolution (#612).
     UserStatusList(Vec<UserStatus>),
     Error(String),
+    /// Something the user should know that is no failure. Only shown.
+    #[cfg_attr(not(feature = "native-backend"), allow(dead_code))]
+    Notice(String),
     /// The initial sync burst has ended (boundary contract KTD-5 in the
     /// native-backend plan, #640). Emitted by the signal-cli path when its
     /// wall-clock quiet-period heuristic fires; the native backend will map
@@ -676,6 +679,7 @@ impl SignalEvent {
                 format!("UserStatusList(count={})", statuses.len())
             }
             Self::Error(e) => format!("Error({e})"),
+            Self::Notice(text) => format!("Notice({text})"),
             Self::SyncComplete => "SyncComplete".to_string(),
             Self::ContactsSynced => "ContactsSynced".to_string(),
             Self::GroupsSynced => "GroupsSynced".to_string(),

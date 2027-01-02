@@ -1842,10 +1842,10 @@ async fn run_app<B: backend::Backend>(
         .flat_map(|c| &c.messages)
         .filter(|m| m.expires_in_seconds > 0)
         .count();
-    // KTD-10 (#643 U13): the group menu gates mutating admin ops when the
-    // active backend cannot perform them. Runtime, not compile-time: --demo
-    // picks DemoBackend inside the same binary.
-    app.group_menu.admin_gated = !backend.supports_group_admin();
+    // KTD-10 (#643 U13): the group menu says what the active backend can't
+    // do. Runtime, not compile-time: --demo picks DemoBackend inside the same
+    // binary.
+    app.group_menu.unsupported = backend.unsupported_group_ops();
     // Same for blocks (#643 U16): they still apply locally, the copy says
     // when they cannot reach the phone.
     app.blocked.sync_gated = !backend.supports_block_sync();

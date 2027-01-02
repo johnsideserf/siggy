@@ -604,7 +604,7 @@ pub fn read_receipt(timestamps: Vec<u64>) -> proto::ReceiptMessage {
 /// timer". The version is left to presage, which sends stored + 1 for any
 /// explicit timer (`restore_thread_timer`) and writes the new pair back to
 /// the peer's `Contact` row. Groups cannot use this: a v2 group's timer
-/// changes only through a GroupChange (group admin).
+/// changes only through a GroupChange (`group_admin`).
 pub fn expiration_timer_update(seconds: u32, timestamp_ms: u64) -> DataMessage {
     DataMessage {
         flags: Some(proto::data_message::Flags::ExpirationTimerUpdate as u32),

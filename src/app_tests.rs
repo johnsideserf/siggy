@@ -5748,14 +5748,12 @@ fn gated_group_admin_answers_with_capability_copy(mut app: App) {
     app.store
         .get_or_create_conversation("g1", "Family", true, &app.db);
     app.active_conversation = Some("g1".to_string());
-    app.group_menu.admin_gated = true;
+    app.group_menu.unsupported = vec![GroupOp::Rename];
 
     app.transition_group_menu(GroupMenuHint::Rename);
-    assert!(
-        app.status_message
-            .contains("not supported by the native engine yet"),
-        "mutating op must answer with capability copy, got: {}",
-        app.status_message
+    assert_eq!(
+        app.status_message,
+        "renaming a group: not supported by the native engine yet (#999)"
     );
     assert!(
         !matches!(app.group_menu.state, Some(GroupMenuState::Rename)),
@@ -5768,6 +5766,38 @@ fn gated_group_admin_answers_with_capability_copy(mut app: App) {
         app.group_menu.state,
         Some(GroupMenuState::Members)
     ));
+
+    // Nor is another entry gated with it.
+    app.transition_group_menu(GroupMenuHint::Leave);
+    assert!(matches!(
+        app.group_menu.state,
+        Some(GroupMenuState::LeaveConfirm)
+    ));
+}
+
+/// Every entry that changes the group has its own gate.
+#[rstest]
+#[case(GroupMenuHint::Create, GroupOp::Create)]
+#[case(GroupMenuHint::Rename, GroupOp::Rename)]
+#[case(GroupMenuHint::AddMember, GroupOp::AddMember)]
+#[case(GroupMenuHint::RemoveMember, GroupOp::RemoveMember)]
+#[case(GroupMenuHint::Leave, GroupOp::Leave)]
+fn each_group_menu_entry_has_its_gate(
+    mut app: App,
+    #[case] hint: GroupMenuHint,
+    #[case] op: GroupOp,
+) {
+    app.store
+        .get_or_create_conversation("g1", "Family", true, &app.db);
+    app.active_conversation = Some("g1".to_string());
+    app.group_menu.unsupported = vec![op];
+    app.transition_group_menu(hint);
+    assert_eq!(app.group_menu.state, None);
+    assert_eq!(app.status_message, op.unsupported());
+
+    app.group_menu.unsupported = GroupOp::ALL.into_iter().filter(|o| *o != op).collect();
+    app.transition_group_menu(hint);
+    assert!(app.group_menu.state.is_some());
 }
 
 // --- Message request tests ---
@@ -9611,13 +9641,12 @@ fn group_with_timer(app: &mut App) {
     app.active_conversation = Some("g1".to_string());
 }
 
-/// #643 U16: a group's timer needs a GroupChange (group admin), which the
-/// native engine cannot send. The gate answers BEFORE the local write, so
-/// the timer never claims something that did not happen.
+/// For an engine that can't change a group's timer. The gate answers BEFORE
+/// the local write, so the timer never claims something that did not happen.
 #[rstest]
 fn group_disappearing_timer_is_gated_without_group_admin(mut app: App) {
     group_with_timer(&mut app);
-    app.group_menu.admin_gated = true;
+    app.group_menu.unsupported = vec![GroupOp::Timer];
 
     app.input.buffer = "/disappearing 1h".to_string();
     let req = app.handle_input();
@@ -9625,7 +9654,7 @@ fn group_disappearing_timer_is_gated_without_group_admin(mut app: App) {
     assert!(req.is_none(), "no wire request");
     assert_eq!(
         app.status_message,
-        "group disappearing timer: not supported by the native engine yet (#643)"
+        "group disappearing timer: not supported by the native engine yet (#999)"
     );
     assert_eq!(app.store.conversations["g1"].expiration_timer, 300);
     assert_eq!(db_expiration_timer(&app, "g1"), Some(300), "DB untouched");
@@ -9636,7 +9665,7 @@ fn group_disappearing_timer_is_gated_without_group_admin(mut app: App) {
 #[rstest]
 fn group_disappearing_timer_with_group_admin_waits_for_the_answer(mut app: App) {
     group_with_timer(&mut app);
-    app.group_menu.admin_gated = false;
+    app.group_menu.unsupported.clear();
 
     app.input.buffer = "/disappearing 1h".to_string();
     let req = app.handle_input();
@@ -9659,7 +9688,7 @@ fn one_to_one_disappearing_timer_is_not_gated(mut app: App) {
     app.store
         .get_or_create_conversation("+1", "Alice", false, &app.db);
     app.active_conversation = Some("+1".to_string());
-    app.group_menu.admin_gated = true;
+    app.group_menu.unsupported = vec![GroupOp::Timer];
 
     app.input.buffer = "/disappearing off".to_string();
     let req = app.handle_input();

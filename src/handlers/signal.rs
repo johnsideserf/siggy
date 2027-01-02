@@ -350,6 +350,7 @@ pub fn handle_signal_event(app: &mut App, event: SignalEvent) {
                 }
             }
         }
+        SignalEvent::Notice(text) => app.status_message = text,
         SignalEvent::SyncComplete => {
             // End-of-initial-sync (KTD-5, #640): flush the notification
             // digest, deferred read receipts, and viewport pin. The signal-cli

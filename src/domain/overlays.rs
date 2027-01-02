@@ -14,6 +14,7 @@ use std::collections::HashMap;
 
 use crate::conversation_store::DisplayMessage;
 use crate::db::RowAuthor;
+use crate::domain::GroupOp;
 use crate::keybindings::{KeyAction, KeyCombo};
 use crate::settings_profile::SettingsProfile;
 use crate::signal::types::{IdentityInfo, PollOption, ProfileChanges, ProfileFields, SendToken};
@@ -302,12 +303,9 @@ pub struct GroupMenuOverlayState {
     pub filtered: Vec<(String, String)>,
     /// Separate text input buffer for rename/create
     pub input: String,
-    /// KTD-10 capability gate (#643 U13): true when the active backend
-    /// cannot perform group admin operations (the native engine, until
-    /// presage grows admin APIs). Mutating menu entries answer with
-    /// capability copy instead of transitioning. `/disappearing` reads it
-    /// too: a group's timer is a group-admin change on the wire (U16).
-    pub admin_gated: bool,
+    /// What the engine can't do with groups (KTD-10, #999). The menu entries
+    /// for it, and `/disappearing` in a group, only say so.
+    pub unsupported: Vec<GroupOp>,
 }
 
 /// State for the keybindings configuration overlay.

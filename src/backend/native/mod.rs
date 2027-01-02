@@ -27,6 +27,9 @@ mod delivery;
 mod fake_wire;
 #[cfg(test)]
 mod file_tests;
+mod group_admin;
+#[cfg(test)]
+mod group_tests;
 mod guarded_store;
 #[cfg(test)]
 mod hold_tests;
@@ -53,13 +56,14 @@ use anyhow::Context as _;
 use crate::app::{App, SendRequest};
 use crate::config::Config;
 use crate::debug_log;
-use crate::domain::{ReadReceipt, Undo};
+use crate::domain::{GroupOp, ReadReceipt, Undo};
 use crate::handlers::{self, undo};
 use crate::signal::types::{
     FetchedFile, IdentityInfo, LinkState, SendFailure, SendToken, SignalEvent,
 };
 
 use super::Backend;
+use group_admin::GroupChange;
 use outgoing::Action;
 use supervisor::{EngineStatus, ReceiveEngine};
 
@@ -124,6 +128,20 @@ impl NativeBackend {
         let command = command(token.clone(), wire_ts as u64);
         anyhow::ensure!(engine.send_silent(command), "native engine stopped");
         Ok(token)
+    }
+
+    /// Create or change a group. Nothing shows here before the engine has
+    /// answered.
+    fn change_group(
+        &mut self,
+        app: &mut App,
+        undo: Option<Undo>,
+        change: anyhow::Result<GroupChange>,
+    ) {
+        let sent = change.and_then(|change| {
+            self.queue(|token, _| send::SendCommand::ChangeGroup { token, change })
+        });
+        undo::settle(app, sent, undo);
     }
 
     /// Send a pin, an unpin, a vote or the end of a poll (#999). The app
@@ -464,10 +482,12 @@ impl Backend for NativeBackend {
         ENGINE_NAME
     }
 
-    /// Group admin operations need presage APIs that are still upstream
-    /// work (plan KTD-10); the native engine answers false until then.
-    fn supports_group_admin(&self) -> bool {
-        false
+    /// The others are still to be built (#999).
+    fn supports_group_op(&self, op: GroupOp) -> bool {
+        match op {
+            GroupOp::Create | GroupOp::Rename | GroupOp::Timer => true,
+            GroupOp::AddMember | GroupOp::RemoveMember | GroupOp::Leave => false,
+        }
     }
 
     /// No safe block sync (U16 PR C, OPTION 1): the storage service is
@@ -500,20 +520,24 @@ impl Backend for NativeBackend {
     /// matching what the signal-cli adapter does for each. U16: typing and
     /// read receipts route as silent fire-and-forget commands (debug log
     /// only), 1:1 disappearing timers as a reported fire-and-forget one
-    /// (group timers are gated app-side), message-request responses as a
-    /// reported fire-and-forget sync to our own devices. Block and unblock
-    /// send nothing (they stay on this device, app copy says so) and only
-    /// update the engine's receive filter. #999: a new poll is a tracked
+    /// (a group's goes the way of its other changes), message-request
+    /// responses as a reported fire-and-forget sync to our own devices.
+    /// Block and unblock send nothing (they stay on this device, app copy
+    /// says so) and only update the engine's receive filter. #999: a new poll is a tracked
     /// send, and pins, unpins, votes and poll ends are undone if the engine
     /// says that they failed ([`NativeBackend::dispatch_action`]).
     /// `/verify` needs only the store, and `/profile` can't change the name.
-    /// Everything else (group admin) says that it isn't implemented instead
-    /// of silently dropping the request (KTD-10 spirit).
+    /// A group is changed once the server says so ([`group_admin`]). What
+    /// [`Backend::supports_group_op`] denies never gets to the engine, and
+    /// says that (KTD-10 spirit).
     async fn dispatch(&mut self, app: &mut App, req: SendRequest) {
         // For the kinds before #999 the engine reports no outcome that could
         // be waited for: a change is applied once it is queued, and undone if
         // it can't be (#916).
         let undo = undo::of(app, &req);
+        if let Some(op) = req.group_op().filter(|op| !self.supports_group_op(*op)) {
+            return not_sent(app, undo, op.unsupported());
+        }
         match req {
             SendRequest::Message {
                 recipient,
@@ -816,15 +840,16 @@ impl Backend for NativeBackend {
                 is_group,
                 seconds,
             } => {
+                if is_group {
+                    let group_id = conv_id;
+                    let change = u32::try_from(seconds)
+                        .map(|seconds| GroupChange::Timer { group_id, seconds })
+                        .context("invalid duration");
+                    return self.change_group(app, undo, change);
+                }
                 // Fire-and-forget: the timer changes here, with its status,
                 // once the request is queued, and a failure in the engine
                 // only reaches the status bar.
-                if is_group {
-                    // Gated app-side before any local write; defensive: a
-                    // DataMessage cannot change a v2 group's timer.
-                    app.status_message = handlers::input::GROUP_TIMER_GATED.to_string();
-                    return;
-                }
                 let Ok(wire_seconds) = u32::try_from(seconds) else {
                     app.status_message =
                         "Disappearing timer not sent: invalid duration".to_string();
@@ -1072,6 +1097,12 @@ impl Backend for NativeBackend {
                     Ok(token) => app.profile.save = Some(token),
                     Err(e) => handlers::profile::save_failed(app, &e.to_string()),
                 }
+            }
+            SendRequest::CreateGroup { name } => {
+                self.change_group(app, undo, Ok(GroupChange::Create { name }));
+            }
+            SendRequest::RenameGroup { group_id, name } => {
+                self.change_group(app, undo, Ok(GroupChange::Rename { group_id, name }));
             }
             other => {
                 let reason = format!(
@@ -1878,21 +1909,6 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn dispatch_names_unrouted_operations() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = file_backed_app(dir.path());
-        let (_event_tx, _status_tx, _command_rx, mut backend) = engine_backend();
-        backend
-            .dispatch(&mut app, SendRequest::CreateGroup { name: "x".into() })
-            .await;
-        assert!(
-            app.status_message.contains("group management"),
-            "capability copy names the operation: {}",
-            app.status_message
-        );
-    }
-
     // --- U16: typing and read receipts ---
 
     fn typing_req(recipient: &str, is_group: bool, stop: bool) -> SendRequest {
@@ -2282,22 +2298,29 @@ mod tests {
         );
     }
 
-    /// Group timers are gated app-side before any local write; a group
-    /// request that reaches the adapter anyway still never hits the wire
-    /// (a DataMessage cannot change a v2 group's timer).
+    /// A message can't change a group's timer, so it goes as a group change.
     #[tokio::test]
-    async fn group_timer_never_reaches_the_engine() {
+    async fn a_group_timer_is_a_group_change() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = file_backed_app(dir.path());
         let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
         backend
             .dispatch(&mut app, timer_req("Z3JvdXBpZA==", true, 3600))
             .await;
+        assert!(matches!(
+            command_rx.try_recv().unwrap(),
+            send::SendCommand::ChangeGroup {
+                change: GroupChange::Timer { group_id, seconds: 3600 },
+                ..
+            } if group_id == "Z3JvdXBpZA=="
+        ));
         assert!(command_rx.try_recv().is_err());
-        assert_eq!(
-            app.status_message,
-            "group disappearing timer: not supported by the native engine yet (#643)"
-        );
+        backend
+            .dispatch(&mut app, timer_req("Z3JvdXBpZA==", true, -1))
+            .await;
+        assert!(command_rx.try_recv().is_err());
+        let status = "Disappearing messages not changed: invalid duration";
+        assert_eq!(app.status_message, status);
     }
 
     /// Composer → engine: `/disappearing 1h` on a 1:1 reaches the engine,
@@ -2307,7 +2330,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = file_backed_app(dir.path());
         let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
-        app.group_menu.admin_gated = !backend.supports_group_admin();
+        app.group_menu.unsupported = backend.unsupported_group_ops();
         let conv = "+15550001111";
         app.store
             .get_or_create_conversation(conv, "Ada", false, &app.db);

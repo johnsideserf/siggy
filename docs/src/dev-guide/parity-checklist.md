@@ -59,13 +59,16 @@ against Signal.
 | 23 | `kill -9` while messages arrive, start it: all are there, once | - |
 | 24 | Lose the network for a minute: siggy reconnects. A message sent meanwhile goes out once or shows as failed | - |
 | 25 | `--check`, `--send`, `--receive` and `--watch` | - |
+| 26 | `/group`: create a group. The phone shows it, with you as its only member and admin, without a message request, and its link is off | - |
+| 27 | Rename that group and set its timer, then turn it off. The phone shows each change once, and everything else in the group stays as it was | - |
 
 ## Known gaps
 
 These work with signal-cli and not in the native build, so they are no failures
 of a run:
 
-- Change the name in your profile, and manage groups:
+- Change the name in your profile, add or remove group members, and leave a
+  group:
   [#999](https://github.com/johnsideserf/siggy/issues/999).
 - Blocks and verified people from siggy are not passed on to your phone.
 - There is no native build for Windows.

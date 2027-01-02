@@ -51,6 +51,7 @@ use crate::signal::types::{SendFailure, SendToken, SignalEvent, UserStatus};
 use super::delivery::{self, Missed, to_anyone};
 #[cfg(not(test))]
 use super::delivery::{Results, SendError};
+use super::group_admin;
 use super::guarded_store::{self, Engine, Sending, Use};
 use super::identities::{Held, Identities};
 use super::outgoing::{self, Action, Poll, RichBody, WireRich};
@@ -69,8 +70,43 @@ pub(super) fn not_listed(why: &str) -> String {
 /// Where messages leave siggy. Test builds have their own ([`fake_wire`]), so
 /// that no test can reach Signal, whatever it breaks.
 #[cfg(not(test))]
-mod wire {
+pub(super) mod wire {
+    use presage::manager::{GroupEdit, Untold};
+
     use super::*;
+
+    pub(in super::super) use presage::manager::GroupUpdate;
+
+    pub(in super::super) fn is_stored(update: &GroupUpdate) -> bool {
+        update.is_stored()
+    }
+
+    fn why(error: presage::Error<presage_store_sqlite::SqliteStoreError>) -> String {
+        match error {
+            // Without "group not changed", which the answer says already.
+            presage::Error::GroupChange(why) => why.to_string(),
+            error => error.to_string(),
+        }
+    }
+
+    pub(in super::super) async fn create_group(
+        manager: Engine,
+        name: String,
+    ) -> Result<GroupUpdate, String> {
+        manager.create_group(&name).await.map_err(why)
+    }
+
+    pub(in super::super) async fn change_group(
+        manager: Engine,
+        group: GroupMasterKeyBytes,
+        edit: GroupEdit,
+    ) -> Result<Option<GroupUpdate>, String> {
+        manager.change_group(group, edit).await.map_err(why)
+    }
+
+    pub(in super::super) async fn announce(mut manager: Engine, update: GroupUpdate) -> Untold {
+        manager.announce_group_update(update).await
+    }
 
     pub(super) async fn person(
         manager: &mut Engine,
@@ -106,7 +142,7 @@ mod wire {
     }
 }
 #[cfg(test)]
-use super::fake_wire as wire;
+pub(super) use super::fake_wire as wire;
 
 /// The adapter → engine send vocabulary (U12: 1:1 messages and username
 /// resolution; U13 adds group sends; U14 attachments; U15 rich bodies).
@@ -175,8 +211,8 @@ pub enum SendCommand {
         /// Wire timestamp of the sync itself, uniqueness-adjusted.
         timestamp_ms: u64,
     },
-    /// 1:1 disappearing-message timer change (U16). Group timers need a
-    /// GroupChange (group admin) and are gated app-side before this.
+    /// 1:1 disappearing-message timer change (U16). A group's is a
+    /// [`ChangeGroup`](Self::ChangeGroup).
     ExpirationTimer(OutgoingTimer),
     /// Accept or delete a message request (U16 PR C): a sync message to our
     /// own devices so the phone mirrors the choice.
@@ -213,6 +249,12 @@ pub enum SendCommand {
         token: SendToken,
         change: own_profile::AboutChange,
     },
+    /// Create or change a group (#999). Answered by one `RequestFinished`
+    /// when the server has decided, and maybe a `Notice` after it.
+    ChangeGroup {
+        token: SendToken,
+        change: group_admin::GroupChange,
+    },
 }
 
 impl SendCommand {
@@ -222,6 +264,7 @@ impl SendCommand {
         matches!(
             self,
             Self::UpdateAbout { .. }
+                | Self::ChangeGroup { .. }
                 | Self::Reaction(_)
                 | Self::RemoteDelete(_)
                 | Self::ExpirationTimer(_)
@@ -451,6 +494,7 @@ pub(super) async fn run_send_loop(
     let mut manager: Option<Engine> = None;
     // Started with the first typing command (it needs the Manager).
     let mut typing_queue: Option<mpsc::UnboundedSender<OutgoingTyping>> = None;
+    let group_turn = group_admin::Turn::default();
     while let Some(command) = commands.recv().await {
         let on_its_way = silent.work_on(&command);
         let Some(manager) =
@@ -647,6 +691,9 @@ pub(super) async fn run_send_loop(
             }
             SendCommand::UpdateAbout { token, change } => {
                 own_profile::start_change(manager, change, token, &event_tx, on_its_way);
+            }
+            SendCommand::ChangeGroup { token, change } => {
+                group_admin::start(manager, change, token, &group_turn, &event_tx, on_its_way);
             }
         }
     }
@@ -889,6 +936,7 @@ async fn ensure_manager<'a>(
                     }
                     SendCommand::TrustIdentity { token, .. }
                     | SendCommand::SendAnyway { token, .. }
+                    | SendCommand::ChangeGroup { token, .. }
                     | SendCommand::UpdateAbout { token, .. } => {
                         finish_action(event_tx, token, Some(e.to_string()));
                     }
@@ -1131,7 +1179,10 @@ pub(super) fn find_group(
     })
 }
 
-async fn resolve_group(manager: &Engine, group_id: &str) -> Option<(GroupMasterKeyBytes, u32)> {
+pub(super) async fn resolve_group(
+    manager: &Engine,
+    group_id: &str,
+) -> Option<(GroupMasterKeyBytes, u32)> {
     let groups = match manager.store().groups().await {
         Ok(groups) => groups,
         Err(e) => {

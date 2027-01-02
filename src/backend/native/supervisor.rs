@@ -599,7 +599,7 @@ fn is_group_change(item: &Received) -> bool {
 /// Re-read contacts, groups and cached profiles from the store and send
 /// the app the directory. Runs at session start, after every storage sync,
 /// which rewrites contacts in the store, and after a group changed.
-async fn reload_directory(
+pub(super) async fn reload_directory(
     store: &SqliteStore,
     own_aci: &str,
     own_e164: &str,

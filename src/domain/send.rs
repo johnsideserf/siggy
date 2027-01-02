@@ -153,8 +153,8 @@ impl From<WaitingBlock> for Undo {
 }
 
 /// A request from the UI to the main loop to send something.
-// The native adapter can't route profile changes and group administration
-// yet, so field-read analysis flags those variants' payloads.
+// The native adapter can't route all of the group administration yet, so
+// field-read analysis flags those variants' payloads.
 // Drop the allow when the vocabulary is fully routed.
 #[cfg_attr(feature = "native-backend", allow(dead_code))]
 #[cfg_attr(test, derive(Debug))]
@@ -312,7 +312,56 @@ pub enum SendRequest {
     },
 }
 
+/// A way to change a group. An engine may support only some of them (#999).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupOp {
+    Create,
+    Rename,
+    Timer,
+    AddMember,
+    RemoveMember,
+    Leave,
+}
+
+impl GroupOp {
+    pub const ALL: [Self; 6] = [
+        Self::Create,
+        Self::Rename,
+        Self::Timer,
+        Self::AddMember,
+        Self::RemoveMember,
+        Self::Leave,
+    ];
+
+    /// What the user is told where the engine doesn't support it.
+    pub fn unsupported(self) -> String {
+        let what = match self {
+            Self::Create => "creating a group",
+            Self::Rename => "renaming a group",
+            Self::Timer => "group disappearing timer",
+            Self::AddMember => "adding a member",
+            Self::RemoveMember => "removing a member",
+            Self::Leave => "leaving a group",
+        };
+        format!("{what}: not supported by the native engine yet (#999)")
+    }
+}
+
 impl SendRequest {
+    /// How this changes a group, if it does.
+    #[cfg_attr(not(feature = "native-backend"), allow(dead_code))]
+    pub fn group_op(&self) -> Option<GroupOp> {
+        Some(match self {
+            Self::CreateGroup { .. } => GroupOp::Create,
+            Self::RenameGroup { .. } => GroupOp::Rename,
+            Self::UpdateExpiration { is_group: true, .. } => GroupOp::Timer,
+            Self::AddGroupMembers { .. } => GroupOp::AddMember,
+            Self::RemoveGroupMembers { .. } => GroupOp::RemoveMember,
+            Self::LeaveGroup { .. } => GroupOp::Leave,
+            _ => return None,
+        })
+    }
+
     /// Short human-readable name of the operation, for capability copy
     /// ("native engine: reactions not implemented yet") when a backend
     /// cannot route a variant (KTD-10 honest-gaps rule, #642 U12).

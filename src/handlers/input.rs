@@ -13,7 +13,7 @@ use chrono::Utc;
 use crate::app::{App, EditTarget, GroupMenuState, OverlayKind, SendRequest, WireQuote};
 use crate::conversation_store::{DisplayMessage, Quote, db_warn};
 use crate::db::RowAuthor;
-use crate::domain::{EmojiPickerSource, MessageText, PendingEdit};
+use crate::domain::{EmojiPickerSource, GroupOp, MessageText, PendingEdit};
 use crate::input::{self, InputAction};
 use crate::mute::MuteState;
 use crate::signal::types::{IdentityInfo, Mention, MessageStatus, PollData, PollOption, StyleType};
@@ -1142,11 +1142,6 @@ fn verify(app: &mut App) -> Option<SendRequest> {
     Some(SendRequest::ListIdentities)
 }
 
-/// Capability copy for a group disappearing timer on a backend without
-/// group admin (#643 U16).
-pub(crate) const GROUP_TIMER_GATED: &str =
-    "group disappearing timer: not supported by the native engine yet (#643)";
-
 fn set_disappearing(app: &mut App, duration_str: String) -> Option<SendRequest> {
     let seconds = match input::parse_duration_to_seconds(&duration_str) {
         Ok(s) => s,
@@ -1165,10 +1160,8 @@ fn set_disappearing(app: &mut App, duration_str: String) -> Option<SendRequest> 
         .get(&conv_id)
         .map(|c| c.is_group)
         .unwrap_or(false);
-    // KTD-10 (#643 U16): a group's timer changes only through a GroupChange,
-    // which is group admin.
-    if is_group && app.group_menu.admin_gated {
-        app.status_message = GROUP_TIMER_GATED.to_string();
+    if is_group && app.group_menu.unsupported.contains(&GroupOp::Timer) {
+        app.status_message = GroupOp::Timer.unsupported();
         return None;
     }
     // The old timer stays until the request has worked (`handlers::undo`).

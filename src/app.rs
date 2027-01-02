@@ -22,11 +22,12 @@ use crate::conversation_store::{ConversationStore, OUTGOING_SENDER, db_warn};
 use crate::db::{Database, DeletedPart, RowAuthor};
 use crate::domain::{
     ActionMenuState, BlockState, ContactsOverlayState, EmojiPickerState, FilePickerState,
-    ForwardOverlayState, GroupMenuOverlayState, ImageState, InputState, KeybindingsOverlayState,
-    LockState, MediaState, MouseState, NotificationState, PaletteItem, PaletteState, PendingState,
-    PinDurationOverlayState, PollVoteOverlayState, ProfileOverlayState, ReactionState, ReadReceipt,
-    ScrollState, SearchAction, SearchState, SettingsOverlayState, SettingsProfileOverlayState,
-    SidebarFilterState, ThemePickerState, TypingState, VerifyOverlayState,
+    ForwardOverlayState, GroupMenuOverlayState, GroupOp, ImageState, InputState,
+    KeybindingsOverlayState, LockState, MediaState, MouseState, NotificationState, PaletteItem,
+    PaletteState, PendingState, PinDurationOverlayState, PollVoteOverlayState, ProfileOverlayState,
+    ReactionState, ReadReceipt, ScrollState, SearchAction, SearchState, SettingsOverlayState,
+    SettingsProfileOverlayState, SidebarFilterState, ThemePickerState, TypingState,
+    VerifyOverlayState,
 };
 // These value types were relocated into `domain` so the domain layer is a leaf
 // (#495). Re-export them here so existing `crate::app::*` references across the
@@ -497,10 +498,17 @@ impl GroupMenuHint {
         })
     }
 
-    /// Menu entries that mutate the group on the wire - everything except
-    /// the read-only member list (#643 U13 capability gate).
-    pub fn mutates_group(&self) -> bool {
-        !matches!(self, GroupMenuHint::Members)
+    /// How this entry changes the group. `None` for the member list, which
+    /// every engine can show.
+    pub fn group_op(self) -> Option<GroupOp> {
+        Some(match self {
+            Self::Members => return None,
+            Self::AddMember => GroupOp::AddMember,
+            Self::RemoveMember => GroupOp::RemoveMember,
+            Self::Rename => GroupOp::Rename,
+            Self::Leave => GroupOp::Leave,
+            Self::Create => GroupOp::Create,
+        })
     }
 }
 
@@ -1914,9 +1922,9 @@ impl App {
 
     /// Transition from the top-level group menu to a sub-state.
     pub(crate) fn transition_group_menu(&mut self, hint: GroupMenuHint) {
-        if self.group_menu.admin_gated && hint.mutates_group() {
-            self.status_message =
-                "group admin: not supported by the native engine yet (#643)".to_string();
+        let unsupported = &self.group_menu.unsupported;
+        if let Some(op) = hint.group_op().filter(|op| unsupported.contains(op)) {
+            self.status_message = op.unsupported();
             return;
         }
         self.group_menu.index = 0;
