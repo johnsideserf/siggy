@@ -58,6 +58,7 @@ use crate::signal::types::{
 };
 
 use super::attachments;
+use super::copies;
 use super::guarded_store::{Engine, GuardedStore, Use};
 use super::identities::Identities;
 use super::journal::{JournalEvent, JournalWriter};
@@ -175,6 +176,9 @@ pub fn spawn(
             identities.clone(),
             working,
         ));
+        if let Some(siggy_db) = journal_db.clone() {
+            tokio::task::spawn_local(copies::run_cleaner(store_file.clone(), siggy_db));
+        }
         tokio::task::spawn_local(attachments::run_file_loop(
             store_file.clone(),
             download_dir.clone(),
@@ -249,6 +253,7 @@ async fn run_supervisor(
     let sinks = ItemSinks {
         journal: journal.as_ref(),
         events: &event_tx,
+        copies: None,
     };
     let mut attempt: u32 = 0;
     loop {
@@ -342,6 +347,25 @@ async fn run_session(
     // (native twin of the startup listContacts/listGroups round-trip).
     let mut resolver = reload(&store_handle, own_id, &own_e164, identities, event_tx).await;
 
+    // Lazily loaded second Manager for stickers' pictures (`get_attachment`
+    // takes &self; the receive stream owns `manager` mutably) - a session
+    // that never sees a sticker never pays for it.
+    let mut sticker_manager: Option<Engine> = None;
+
+    let sinks = &ItemSinks {
+        copies: Some(&store_handle),
+        ..*sinks
+    };
+    let mut fetch_sticker = async |item: &Received, events: &mut Vec<SignalEvent>| {
+        let manager = &mut sticker_manager;
+        attachments::fetch_sticker(events, item, manager, store_file, identities, download_dir)
+            .await;
+    };
+    let recovered = recover(&own_aci, &mut resolver, blocked, sinks, &mut fetch_sticker);
+    if let Err(end) = recovered.await {
+        return end;
+    }
+
     // Contacts and block flags come from the storage service (#777). Sync
     // at every session start, before receive, even on a store that has
     // contacts: a stale block flag makes presage drop and ack a sender's
@@ -390,11 +414,6 @@ async fn run_session(
     tokio::pin!(stream);
     *attempt = 0;
     let _ = status_tx.send(EngineStatus::Connected);
-
-    // Lazily loaded second Manager for stickers' pictures (`get_attachment`
-    // takes &self; the receive stream owns `manager` mutably) - a session
-    // that never sees a sticker never pays for it.
-    let mut sticker_manager: Option<Engine> = None;
 
     // After a long absence many keys can have changed. Until everything that
     // waited is here, they are collected for one notice per chat.
@@ -458,15 +477,7 @@ async fn run_session(
             }
         }
         let fetch_sticker = async |events: &mut Vec<SignalEvent>| {
-            attachments::fetch_sticker(
-                events,
-                &item,
-                &mut sticker_manager,
-                store_file,
-                identities,
-                download_dir,
-            )
-            .await;
+            fetch_sticker(&item, events).await;
         };
         read_group_roles(&store_handle, &mut resolver, &item, &own_aci).await;
         let processed = process_item(&item, &own_aci, &resolver, blocked, sinks, fetch_sticker);
@@ -713,12 +724,40 @@ fn queue_profile_backfill(
     }
 }
 
+/// Handle what presage has received and siggy hasn't stored, because it was
+/// killed in between or couldn't write. The server doesn't send it again.
+pub(super) async fn recover(
+    own_aci: &str,
+    resolver: &mut StoreResolver,
+    blocked: &watch::Receiver<HashSet<String>>,
+    sinks: &ItemSinks<'_>,
+    mut fetch_sticker: impl AsyncFnMut(&Received, &mut Vec<SignalEvent>),
+) -> Result<(), SessionEnd> {
+    // Without a journal it wouldn't be stored now either.
+    let (Some(store), Some(_)) = (sinks.copies, sinks.journal) else {
+        return Ok(());
+    };
+    for content in copies::left(store).await {
+        let item = Received::Content(Box::new(content));
+        read_group_roles(store, resolver, &item, own_aci).await;
+        let fetch_sticker = async |events: &mut Vec<SignalEvent>| {
+            fetch_sticker(&item, events).await;
+        };
+        process_item(&item, own_aci, resolver, blocked, sinks, fetch_sticker).await?;
+    }
+    Ok(())
+}
+
 /// Where a stream item's results go: the KTD-2 journal and the app's
 /// event queue.
+#[derive(Clone, Copy)]
 pub(super) struct ItemSinks<'a> {
-    /// `None` when journaling is unavailable (in-memory DB in tests).
+    /// `None` when nothing is stored: siggy.db is in memory (incognito), or
+    /// there is none yet.
     pub journal: Option<&'a JournalWriter>,
     pub events: &'a mpsc::UnboundedSender<EngineEvent>,
+    /// The store where presage has put a copy of the item ([`copies`]).
+    pub copies: Option<&'a SqliteStore>,
 }
 
 /// One stream item, start to finish: drop it if it comes from a blocked
@@ -734,6 +773,11 @@ pub(super) async fn process_item(
     sinks: &ItemSinks<'_>,
     fetch_sticker: impl AsyncFnOnce(&mut Vec<SignalEvent>),
 ) -> Result<bool, SessionEnd> {
+    let done = async |events: &[SignalEvent]| {
+        if let Some(store) = sinks.copies {
+            copies::done(store, item, events).await;
+        }
+    };
     // U16 PR C, signal-cli parity: traffic from a blocked contact or group
     // is ignored before it is mapped, so it is never journaled (no replay
     // can resurrect it). presage acked the envelope to the server before
@@ -741,14 +785,17 @@ pub(super) async fn process_item(
     // signal-cli, presage has already queued a delivery receipt for a
     // sealed-sender message: siggy's blocked set is not presage's, #777.)
     // The watch guard drops before any await.
-    if receive::is_blocked(item, own_aci, resolver, &blocked.borrow()) {
+    let is_blocked = receive::is_blocked(item, own_aci, resolver, &blocked.borrow());
+    if is_blocked {
         debug_log::logf(format_args!(
             "native receive: ignoring an item from a blocked contact or group"
         ));
+        done(&[]).await;
         return Ok(false);
     }
     if receive::is_outsider(item, own_aci, resolver) {
         debug_log::log("native receive: ignoring a group item, its sender is no member");
+        done(&[]).await;
         return Ok(false);
     }
     let mut events = receive::map_received(item, own_aci, resolver);
@@ -756,8 +803,13 @@ pub(super) async fn process_item(
     // Before a sticker's picture is fetched, which can take a while: the
     // server has the ack already.
     let journaled: Vec<_> = events.iter().map(|event| journal(event, sinks)).collect();
+    // What couldn't be written is tried again when the next session starts.
+    if journaled.iter().all(Result::is_ok) {
+        done(&events).await;
+    }
     fetch_sticker(&mut events).await;
-    for (event, journal_id) in events.into_iter().zip(journaled) {
+    for (event, journaled) in events.into_iter().zip(journaled) {
+        let journal_id = journaled.ok().flatten();
         if let (Some(writer), Some(id), Some(fetched)) =
             (sinks.journal, journal_id, with_picture(&event))
             && let Err(e) = writer.update(id, &fetched)
@@ -782,27 +834,29 @@ fn with_picture(event: &SignalEvent) -> Option<JournalEvent> {
 
 /// Journal `event`, if it is of a kind that is, and hand it to the app.
 fn deliver(event: SignalEvent, sinks: &ItemSinks<'_>) -> Result<(), SessionEnd> {
-    let journal_id = journal(&event, sinks);
+    let journal_id = journal(&event, sinks).ok().flatten();
     emit(event, journal_id, sinks)
 }
 
-fn journal(event: &SignalEvent, sinks: &ItemSinks<'_>) -> Option<i64> {
+/// The id of `event` in the journal. `None` if it is of a kind that isn't
+/// journaled, or there is no journal.
+fn journal(event: &SignalEvent, sinks: &ItemSinks<'_>) -> Result<Option<i64>> {
     // KTD-2 ordering: the journal append commits before this
     // iteration ends, i.e. before the next stream pull can ack
     // anything further. (This item's own envelope was acked just
     // before presage yielded it: the window `journal.rs` covers.)
     match (sinks.journal, JournalEvent::from_signal(event)) {
         (Some(writer), Some(journaled)) => match writer.append(&journaled) {
-            Ok(id) => Some(id),
+            Ok(id) => Ok(Some(id)),
             Err(e) => {
                 // A failed append re-opens the ack window for this
                 // one event; log loudly and still deliver rather
                 // than dropping it on the floor.
                 debug_log::logf(format_args!("journal append failed: {e}"));
-                None
+                Err(e)
             }
         },
-        _ => None,
+        _ => Ok(None),
     }
 }
 
@@ -1064,7 +1118,11 @@ fn seed_own_identity(
 /// members) becomes a profile-name candidate (U16 PR D). Contacts are read
 /// too, to tell a storage-service fallback name from a real contact name
 /// (#777); a real contact name always wins over the profile.
-async fn load_resolver(store: &SqliteStore, own_aci: &str, own_e164: &str) -> StoreResolver {
+pub(super) async fn load_resolver(
+    store: &SqliteStore,
+    own_aci: &str,
+    own_e164: &str,
+) -> StoreResolver {
     let mut by_aci = HashMap::new();
     let mut candidates: HashMap<String, Option<KeyBytes>> = HashMap::new();
     match store.contacts().await {
@@ -1511,6 +1569,7 @@ mod tests {
         let sinks = ItemSinks {
             journal: Some(&rig.journal),
             events: &rig.event_tx,
+            copies: None,
         };
         let outcome = process_item(
             &item(ALICE, 1, message),
@@ -1584,6 +1643,7 @@ mod tests {
             let sinks = ItemSinks {
                 journal: Some(&self.journal),
                 events: &self.event_tx,
+                copies: None,
             };
             let outcome = process_item(
                 &item,

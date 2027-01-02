@@ -217,6 +217,10 @@ CREATE TABLE missing_files (
 - `sender_aci`, `timestamp_ms` and `position` say which file of which message
   in presage's store it is. What it takes to download the file, its key
   included, is only there.
+- While a message has a row here, presage's store keeps its copy of it. All
+  other copies there are deleted as soon as siggy has stored the message
+  ([#1059](https://github.com/johnsideserf/siggy/issues/1059),
+  `backend/native/copies.rs`).
 - A row is removed when the file is saved, when Signal doesn't have it any
   more, when it is damaged, and 45 days after the message. Otherwise it is
   tried again at `next_try_ms`, and whenever siggy connects.

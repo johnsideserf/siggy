@@ -75,5 +75,7 @@ async fn a_new_profile_key_is_sent_without_a_restart() {
     };
     let sending = run_send_loop(file, command_rx, event_tx, identities, Default::default());
     let local = tokio::task::LocalSet::new();
-    local.run_until(futures::future::join(sending, talk)).await;
+    // Too big for the stack of a test in debug builds.
+    let both = Box::pin(futures::future::join(sending, talk));
+    local.run_until(both).await;
 }

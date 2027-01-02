@@ -590,10 +590,7 @@ pub fn group_identifier(group_id: &str) -> Option<Vec<u8>> {
 /// A read receipt (U16) for the messages a peer sent at `timestamps`.
 /// Receipts go 1:1 to the message's author, also for group messages.
 /// Read receipts only: presage sends delivery receipts itself since #777,
-/// so siggy has no way to build one (it would go out twice). Note:
-/// presage's `send_message` persists outgoing `ReceiptMessage`s in its own
-/// thread store (`save_message`); siggy never reads that table, so the
-/// only cost is slow store growth.
+/// so siggy has no way to build one (it would go out twice).
 pub fn read_receipt(timestamps: Vec<u64>) -> proto::ReceiptMessage {
     proto::ReceiptMessage {
         r#type: Some(proto::receipt_message::Type::Read as i32),

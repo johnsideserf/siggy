@@ -11,7 +11,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use presage::libsignal_service::content::{ContentBody, ServiceError};
+use presage::libsignal_service::content::{Content, ContentBody, Metadata, ServiceError};
 use presage::libsignal_service::prelude::{MessageSenderError, Uuid};
 use presage::libsignal_service::proto::AttachmentPointer;
 use presage::libsignal_service::protocol::{
@@ -21,7 +21,7 @@ use presage::libsignal_service::protocol::{
 use presage::libsignal_service::sender::AttachmentSpec;
 use presage::libsignal_service::session_store::SessionStoreExt as _;
 use presage::libsignal_service::zkgroup::GroupMasterKeyBytes;
-use presage::store::{ContentsStore as _, Store as _};
+use presage::store::{ContentsStore as _, Store as _, Thread};
 use presage_store_sqlite::SqliteStoreError;
 
 use super::delivery::{Results, SendError};
@@ -212,7 +212,7 @@ pub(super) async fn person(
     manager: &mut Engine,
     to: ServiceId,
     mut message: ContentBody,
-    _timestamp_ms: u64,
+    timestamp_ms: u64,
 ) -> Result<(), SendError> {
     if let ContentBody::DataMessage(message) = &mut message {
         let key = manager.profile_key().get_bytes();
@@ -221,15 +221,41 @@ pub(super) async fn person(
     let own: ServiceId = Aci::from(manager.registration_data().service_ids.aci).into();
     let ours = transcript(&message);
     if to == own {
-        let message = ours.unwrap_or(message);
-        return Ok(deliver(manager, own, &message).await?);
+        deliver(manager, own, ours.as_ref().unwrap_or(&message)).await?;
+    } else {
+        let result = deliver(manager, to, &message).await;
+        if let Some(ours) = ours {
+            // A failure is only logged.
+            let _ = deliver(manager, own, &ours).await;
+        }
+        result?;
     }
-    let result = deliver(manager, to, &message).await;
-    if let Some(ours) = ours {
-        // A failure is only logged.
-        let _ = deliver(manager, own, &ours).await;
-    }
-    Ok(result?)
+    Ok(Box::pin(save(manager, Thread::Contact(to), message, timestamp_ms)).await?)
+}
+
+/// presage saves every message that went out.
+async fn save(
+    manager: &Engine,
+    chat: Thread,
+    body: ContentBody,
+    timestamp_ms: u64,
+) -> Result<(), SqliteStoreError> {
+    let own: ServiceId = Aci::from(manager.registration_data().service_ids.aci).into();
+    let time = chrono::DateTime::from_timestamp_millis(timestamp_ms as i64).unwrap();
+    let metadata = Metadata {
+        sender: own,
+        destination: own,
+        sender_device: 2u32.try_into().unwrap(),
+        pni_verified: None,
+        client_timestamp: time,
+        server_timestamp: time,
+        needs_receipt: false,
+        unidentified_sender: false,
+        was_plaintext: false,
+        server_guid: None,
+    };
+    let content = Content { metadata, body };
+    manager.store().save_message(&chat, content).await
 }
 
 /// `send_message_to_group`, and what presage makes of its results.
@@ -237,7 +263,7 @@ pub(super) async fn group(
     manager: &mut Engine,
     to: &GroupMasterKeyBytes,
     message: ContentBody,
-    _timestamp_ms: u64,
+    timestamp_ms: u64,
 ) -> Result<Results<()>, SendError> {
     let own = manager.registration_data().service_ids.aci;
     let group = manager.store().group(*to).await.unwrap().expect("a group");
@@ -258,6 +284,7 @@ pub(super) async fn group(
     {
         results.swap_remove(at).1?;
     }
+    Box::pin(save(manager, Thread::Group(*to), message, timestamp_ms)).await?;
     Ok(results)
 }
 
