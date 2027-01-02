@@ -1501,15 +1501,11 @@ pub fn handle_group_menu_key(app: &mut App, code: KeyCode) -> Option<SendRequest
                     app.group_menu.index = app.group_menu.index.saturating_sub(1);
                 }
                 KeyCode::Enter => {
-                    if let Some((phone, _)) = app.group_menu.filtered.get(app.group_menu.index) {
-                        let phone = phone.clone();
-                        let group_id = app.active_conversation.clone()?;
-                        app.group_menu.state = None;
-                        app.close_overlay();
-                        app.group_menu.filter.clear();
-                        return Some(SendRequest::RemoveGroupMembers {
-                            group_id,
-                            members: vec![phone],
+                    if let Some((phone, name)) = app.group_menu.filtered.get(app.group_menu.index) {
+                        app.group_menu.state = Some(GroupMenuState::RemoveConfirm {
+                            group_id: app.active_conversation.clone()?,
+                            phone: phone.clone(),
+                            name: name.clone(),
                         });
                     }
                 }
@@ -1582,6 +1578,28 @@ pub fn handle_group_menu_key(app: &mut App, code: KeyCode) -> Option<SendRequest
                 }
                 KeyCode::Char(c) => {
                     app.group_menu.input.push(c);
+                }
+                _ => {}
+            }
+            None
+        }
+        GroupMenuState::RemoveConfirm {
+            group_id, phone, ..
+        } => {
+            match code {
+                KeyCode::Char('y') => {
+                    app.group_menu.state = None;
+                    app.close_overlay();
+                    app.group_menu.filter.clear();
+                    return Some(SendRequest::RemoveGroupMembers {
+                        group_id,
+                        members: vec![phone],
+                    });
+                }
+                KeyCode::Char('n') | KeyCode::Esc => {
+                    app.group_menu.index = 0;
+                    app.refresh_group_remove_filter();
+                    app.group_menu.state = Some(GroupMenuState::RemoveMember);
                 }
                 _ => {}
             }

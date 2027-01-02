@@ -297,6 +297,30 @@ def member_without_number(t):
     t.stored([(CAROL.uuid,)], "SELECT quote_author FROM messages WHERE body = 'I do'")
 
 
+def remove_a_member(t):
+    """Nobody is removed before the question is answered."""
+    t.start()
+    t.open_chat(CLUB)
+    t.submit("/group")
+    t.sees("Members")
+    t.press("r")
+    t.sees("Remove Member", "Carol", "Bob")
+    t.type("Car")
+    t.no_longer_sees(f"  {BOB.name}  ")
+    t.press("Enter")
+    t.sees("Remove Carol?", "(y)es / (n)o")
+    t.press("n")
+    t.no_longer_sees("Remove Carol?")
+    t.sees("Remove Member [Car]")
+    assert not t.rpc("request", "updateGroup")
+
+    t.press("Enter")
+    t.sees("Remove Carol?")
+    t.press("y")
+    t.delivered("updateGroup", groupId=CLUB.id, removeMembers=[CAROL.uuid])
+    t.sees("Removed Carol")
+
+
 def verify_without_number(t):
     """The safety number of someone known only by uuid can be verified."""
     t.start()

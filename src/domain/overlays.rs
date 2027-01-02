@@ -29,6 +29,13 @@ pub enum GroupMenuState {
     Rename,       // text input (pre-filled)
     Create,       // text input (empty)
     LeaveConfirm, // y/n confirmation
+    /// y/n confirmation. Holds who was picked, since the member list can
+    /// change before the answer.
+    RemoveConfirm {
+        group_id: String,
+        phone: String,
+        name: String,
+    },
 }
 
 /// The message something was opened on (#944): an overlay, a reply, the

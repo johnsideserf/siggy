@@ -5656,6 +5656,66 @@ fn group_leave_produces_send_request(mut app: App) {
     assert_eq!(app.group_menu.state, None);
 }
 
+/// Alice and Bob in Family, with Remove Member open and Bob selected.
+fn remove_bob(app: &mut App) {
+    for (phone, name) in [("+1", "Alice"), ("+2", "Bob")] {
+        app.store
+            .contact_names
+            .insert(phone.to_string(), name.to_string());
+    }
+    app.store
+        .get_or_create_conversation("g1", "Family", true, &app.db);
+    app.active_conversation = Some("g1".to_string());
+    app.store.groups.insert(
+        "g1".to_string(),
+        Group {
+            id: "g1".to_string(),
+            name: "Family".to_string(),
+            members: vec!["+1".to_string(), "+2".to_string()],
+            member_uuids: vec![],
+            expiration_timer: None,
+            is_member: true,
+        },
+    );
+    app.transition_group_menu(GroupMenuHint::RemoveMember);
+    app.group_menu.index = app
+        .group_menu
+        .filtered
+        .iter()
+        .position(|(phone, _)| phone == "+2")
+        .unwrap();
+}
+
+#[rstest]
+fn removing_a_member_asks_first(mut app: App) {
+    remove_bob(&mut app);
+    assert!(app.handle_group_menu_key(KeyCode::Enter).is_none());
+    // A second Enter is no answer.
+    assert!(app.handle_group_menu_key(KeyCode::Enter).is_none());
+
+    // Whoever moves up in the list meanwhile isn't the one who was picked.
+    app.group_menu.filtered.clear();
+    app.active_conversation = Some("g2".to_string());
+    let req = app.handle_group_menu_key(KeyCode::Char('y'));
+    assert!(
+        matches!(&req, Some(SendRequest::RemoveGroupMembers { group_id, members }) if group_id == "g1" && members == &["+2"]),
+        "{req:?}"
+    );
+    assert_eq!(app.group_menu.state, None);
+    assert!(app.handle_group_menu_key(KeyCode::Char('y')).is_none());
+}
+
+#[rstest]
+#[case(KeyCode::Char('n'))]
+#[case(KeyCode::Esc)]
+fn declining_to_remove_goes_back_to_the_picker(mut app: App, #[case] key: KeyCode) {
+    remove_bob(&mut app);
+    app.handle_group_menu_key(KeyCode::Enter);
+    assert!(app.handle_group_menu_key(key).is_none());
+    assert_eq!(app.group_menu.state, Some(GroupMenuState::RemoveMember));
+    assert_eq!(app.group_menu.filtered.len(), 2);
+}
+
 #[rstest]
 fn group_create_produces_send_request(mut app: App) {
     app.group_menu.state = Some(GroupMenuState::Create);
