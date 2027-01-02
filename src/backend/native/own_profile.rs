@@ -1,13 +1,16 @@
-//! Our own profile, to look at (#999).
+//! Our own profile (#999): to look at, and to change the about text and emoji.
 //!
-//! Only to look at. A profile update replaces the whole profile, and the
-//! pinned libsignal-service neither reads nor writes the payment address and
-//! the phone number sharing, and can't name the badges to show
-//! (`websocket/profile.rs`: `SignalServiceProfile`, `SignalServiceProfileWrite`).
-//! Every update from here would lose them, so [`Backend::supports_profile_update`]
-//! is false.
+//! An update replaces the whole profile, so libsignal-service's
+//! `AccountManager::update_about` reads it right before and sends everything
+//! else back as it is, or changes nothing. If the phone changes the profile
+//! between the two, its change is lost: Signal offers no check for that.
 //!
-//! [`Backend::supports_profile_update`]: crate::backend::Backend::supports_profile_update
+//! The name can't be changed, see [`Backend::supports_profile_name_update`].
+//! It is also in the storage service, which presage can't write to. An iPhone
+//! takes the name only from there, and writes its old one back to the profile
+//! if the two differ.
+//!
+//! [`Backend::supports_profile_name_update`]: crate::backend::Backend::supports_profile_name_update
 
 use std::future::Future;
 use std::time::Duration;
@@ -20,10 +23,112 @@ use presage_store_sqlite::SqliteStore;
 use tokio::sync::mpsc;
 
 use super::guarded_store::Engine;
-use super::send::{answered_within, emit, finish_action, without_ids};
+use super::send::{
+    SEND_TIMEOUT, SilentAction, answered_within, drive_silent, emit, finish_action, without_ids,
+};
 use super::supervisor::EngineEvent;
 use crate::debug_log;
-use crate::signal::types::{ProfileFields, SendToken, SignalEvent};
+use crate::handlers::profile::NAME_READ_ONLY;
+use crate::signal::types::{ProfileChanges, ProfileFields, SendToken, SignalEvent};
+
+/// What Signal has room for, in bytes.
+const MAX_ABOUT: usize = 512;
+const MAX_EMOJI: usize = 32;
+
+/// The part of a profile that can be changed here. There is no place for a
+/// name, so that none gets to the engine.
+#[derive(Debug, PartialEq)]
+pub struct AboutChange {
+    /// `None` leaves it as it is, and an empty one clears it.
+    pub(super) about: Option<String>,
+    pub(super) emoji: Option<String>,
+}
+
+impl AboutChange {
+    pub(super) fn from_changes(changes: ProfileChanges) -> Result<Self, &'static str> {
+        let [None, None, about, emoji] = changes else {
+            return Err(NAME_READ_ONLY);
+        };
+        if about.as_ref().is_some_and(|about| about.len() > MAX_ABOUT) {
+            return Err("the about text is too long");
+        }
+        if emoji.as_ref().is_some_and(|emoji| emoji.len() > MAX_EMOJI) {
+            return Err("the about emoji is too long");
+        }
+        Ok(Self { about, emoji })
+    }
+}
+
+/// Have Signal change our profile. Tests must never get as far as the network.
+pub(super) async fn write(mut manager: Engine, change: AboutChange) -> Result<(), String> {
+    if cfg!(test) {
+        panic!("a test tried to change a profile on Signal");
+    }
+    let written = manager.update_about(change.about, change.emoji).await;
+    written.map_err(|e| without_ids(&e.to_string()))
+}
+
+/// Have our other devices fetch our profile.
+pub(super) async fn tell_our_devices(mut manager: Engine) -> Result<(), String> {
+    if cfg!(test) {
+        panic!("a test tried to send to our devices");
+    }
+    let told = manager.send_profile_changed().await;
+    told.map_err(|e| e.to_string())
+}
+
+/// Start to change our profile, and answer the request `token`. A function of
+/// its own, because the send loop's future is almost too big for a test
+/// thread's stack.
+pub(super) fn start_change(
+    manager: &Engine,
+    change: AboutChange,
+    token: SendToken,
+    event_tx: &mpsc::UnboundedSender<EngineEvent>,
+    on_its_way: Option<SilentAction>,
+) {
+    let (writer, teller) = (manager.clone(), manager.clone());
+    let event_tx = event_tx.clone();
+    tokio::task::spawn_local(async move {
+        let (write, tell) = (write(writer, change), tell_our_devices(teller));
+        save(write, tell, token, &event_tx, SEND_TIMEOUT).await;
+        drop(on_its_way);
+    });
+}
+
+/// Answer the request `token` with the outcome of `write`, and then `tell` our
+/// other devices. If they aren't told, they find out later, so that is only
+/// logged.
+pub(super) async fn save(
+    write: impl Future<Output = Result<(), String>> + 'static,
+    tell: impl Future<Output = Result<(), String>>,
+    token: SendToken,
+    event_tx: &mpsc::UnboundedSender<EngineEvent>,
+    timeout: Duration,
+) {
+    // In a task of its own, so that a panic is answered as well.
+    let mut task = tokio::task::spawn_local(write);
+    let error = match tokio::time::timeout(timeout, &mut task).await {
+        Ok(Ok(written)) => written.err(),
+        Ok(Err(_)) => Some("something went wrong in siggy".to_string()),
+        // What was read is old by now, so it mustn't be written any more.
+        Err(_) => {
+            task.abort();
+            let seconds = timeout.as_secs();
+            Some(format!(
+                "no answer after {seconds}s, so it may be saved or not"
+            ))
+        }
+    };
+    if let Some(why) = &error {
+        debug_log::logf(format_args!("own profile: not changed: {why}"));
+    }
+    let is_saved = error.is_none();
+    finish_action(event_tx, &token, error);
+    if is_saved {
+        drive_silent(tell, "profile sync", timeout).await;
+    }
+}
 
 /// The store itself waits up to 30 s for another writer. That long the answer
 /// shouldn't wait for a look at the stored profile.
@@ -79,8 +184,7 @@ pub(super) async fn answer<Fut>(
     }
     let started = Utc::now().timestamp_millis();
 
-    // In a task of its own, because libsignal-service panics on a field that
-    // is too short (`ProfileCipher::decrypt_and_unpad`).
+    // In a task of its own, so that a panic is answered as well.
     let mut task = tokio::task::spawn_local(async move { fetch().await });
     let fetched = answered_within(
         async {

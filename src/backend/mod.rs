@@ -172,10 +172,10 @@ pub trait Backend {
         true
     }
 
-    /// Capability flag (#999): whether the own profile can be changed. The
-    /// native engine answers false: the pinned libsignal-service can't write
-    /// a profile without clearing the fields that it doesn't know.
-    fn supports_profile_update(&self) -> bool {
+    /// Capability flag (#999): whether the name in the own profile can be
+    /// changed, and not only the about text and emoji. The native engine
+    /// answers false: an iPhone would put the old name back.
+    fn supports_profile_name_update(&self) -> bool {
         true
     }
 
@@ -812,11 +812,11 @@ mod tests {
 
     /// #999: only the native engine opts out of these two.
     #[test]
-    fn verified_sync_and_profile_updates_default_to_supported() {
+    fn verified_sync_and_profile_names_default_to_supported() {
         assert!(DemoBackend.supports_verified_sync());
         assert!(MockBackend::default().supports_verified_sync());
-        assert!(DemoBackend.supports_profile_update());
-        assert!(MockBackend::default().supports_profile_update());
+        assert!(DemoBackend.supports_profile_name_update());
+        assert!(MockBackend::default().supports_profile_name_update());
     }
 
     // --- Reconnect policy (plan U5, flow gap G2) ---

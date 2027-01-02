@@ -89,7 +89,7 @@ ureq = "3.3.0"
 # Native engine deps (#642 U9), active only under `native-backend`. Pinned to
 # John's presage fork, branch siggy-pin-9702e80: upstream main 9702e805f
 # (2026-12-31; libsignal v0.108.2, which clears the libcrux advisories, #777)
-# plus sixteen fork commits:
+# plus seventeen fork commits:
 #   1. libsqlite3-sys widened to ">=0.36, <0.41" (#776) and a plain
 #      `bundled-sqlite` feature (no SQLCipher; one libsqlite3-sys per binary)
 #   2. no contact overwrite by profile data on first sight (#878)
@@ -99,8 +99,8 @@ ureq = "3.3.0"
 #   5. the result per member of a group message (#1008)
 #   6. connect before a 1:1 send, not after (#1015)
 #   7. libsignal-service from John's fork, branch siggy-pin-e9c7fdb: upstream
-#      e9c7fdb and one commit, so that a failed copy to our own devices doesn't
-#      fail the send (#1015)
+#      e9c7fdb and two commits: a failed copy to our own devices doesn't fail
+#      the send (#1015), and what 17. needs
 #   8. a linked device leaves the account's settings alone, e.g. the
 #      registration lock (whisperfish/presage#503)
 #   9. only the receiving manager's websocket takes messages
@@ -114,6 +114,7 @@ ureq = "3.3.0"
 #  14. tests only: when pre-keys are due
 #  15. the server's own delivery receipt, for messages that weren't sealed
 #  16. `Received::Undecryptable`
+#  17. `update_about`: change the about text and emoji, keep the rest (#999)
 # Older pins (siggy-pin-81815ab, siggy-pin) stay reachable for old commits.
 # default-features = false keeps CDSI (and its boring/cmake tree) and
 # SQLCipher out. Build prereqs: protoc on PATH, and Rust >= 1.94 for this
@@ -121,13 +122,13 @@ ureq = "3.3.0"
 # release lane, which doesn't build these).
 [dependencies.presage]
 git = "https://github.com/johnsideserf/presage"
-rev = "83dfe56e2368675f795ee889100d44fdfeed5eed"
+rev = "28822094723fc4588ba2bf8fc874c9a6d6b158e9"
 default-features = false
 optional = true
 
 [dependencies.presage-store-sqlite]
 git = "https://github.com/johnsideserf/presage"
-rev = "83dfe56e2368675f795ee889100d44fdfeed5eed"
+rev = "28822094723fc4588ba2bf8fc874c9a6d6b158e9"
 default-features = false
 features = ["bundled-sqlite"]
 optional = true

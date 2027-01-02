@@ -258,9 +258,9 @@ pub struct ProfileOverlayState {
     pub save: Option<SendToken>,
     /// Closing would drop changes, so the editor asks first.
     pub confirming_close: bool,
-    /// Capability gate (#999): the active backend can show the profile but
-    /// not change it.
-    pub read_only: bool,
+    /// Capability gate (#999): the active backend can show the name but not
+    /// change it.
+    pub name_read_only: bool,
 }
 
 impl ProfileOverlayState {

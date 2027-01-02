@@ -558,10 +558,12 @@ Versions before v1.18.1 sent all four fields, always starting out empty. Saving
 there cleared every field you didn't retype, so check your profile if you used
 `/profile` with an older version.
 
-The native backend preview can show your profile but not change it yet, so
-`/profile` has no Save there. Change it on your phone. If siggy can't get the
-profile from Signal, it shows the last one it has and says that it may be out of
-date.
+The native backend preview can change the about text and the about emoji, but not
+your name yet. Change your name on your phone. Everything else in your profile
+stays as it is. If siggy can't read your current profile completely, it saves
+nothing and says so. Don't change your profile on your phone at the same moment:
+the later save wins. If siggy can't get the profile from Signal when the editor
+opens, it shows the last one it has and says that it may be out of date.
 
 ## Privacy and security
 

@@ -16,14 +16,18 @@ const GIVEN_NAME: usize = 0;
 /// The Save button comes after the fields.
 pub(crate) const SAVE_INDEX: usize = 4;
 
-/// Capability copy for a backend that can only show the profile (#999).
-pub(crate) const READ_ONLY: &str = "changing your profile is not supported by the native engine yet (#999). Change it on your phone.";
+/// The fields from here on can be changed with every backend.
+const ABOUT: usize = 2;
+
+/// Capability copy for a backend that can't change the name (#999).
+pub(crate) const NAME_READ_ONLY: &str =
+    "change your name on your phone, the native engine can't do it yet (#999)";
 
 /// Open the editor and ask for the current profile. Edits are left over only
 /// from a save that failed or is still on its way.
 pub(super) fn open(app: &mut App) -> SendRequest {
     app.open_overlay(OverlayKind::Profile);
-    app.profile.index = 0;
+    app.profile.index = if app.profile.name_read_only { ABOUT } else { 0 };
     app.profile.editing = false;
     app.profile.confirming_close = false;
     app.profile.current = None;
@@ -102,17 +106,12 @@ pub fn handle_key(app: &mut App, code: KeyCode) -> Option<SendRequest> {
         return None;
     }
 
-    let read_only = app.profile.read_only;
-    let rows = if read_only {
-        SAVE_INDEX
-    } else {
-        SAVE_INDEX + 1
-    };
     let action = classify_list_key(code, false);
-    if apply_nav(&action, &mut app.profile.index, rows) {
+    if apply_nav(&action, &mut app.profile.index, SAVE_INDEX + 1) {
         return None;
     }
     let field = app.profile.index;
+    let read_only = app.profile.name_read_only && field < ABOUT;
     let saving = app.profile.save.is_some();
     match code {
         // The edits stay until the save on its way is answered.
@@ -126,7 +125,7 @@ pub fn handle_key(app: &mut App, code: KeyCode) -> Option<SendRequest> {
         }
         _ if saving => {}
         KeyCode::Enter | KeyCode::Char('x') if read_only => {
-            app.status_message = READ_ONLY.to_string();
+            app.status_message = format!("Name not changed: {NAME_READ_ONLY}");
         }
         KeyCode::Enter if field == SAVE_INDEX => return save(app),
         KeyCode::Enter => {

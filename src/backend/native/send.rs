@@ -59,7 +59,7 @@ use super::supervisor::EngineEvent;
 
 /// KTD-4: native has no eventually-answering RPC peer; a hung websocket
 /// must not leave messages in Sending forever.
-const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What a `/verify` that failed says.
 pub(super) fn not_listed(why: &str) -> String {
@@ -207,14 +207,22 @@ pub enum SendCommand {
     LoadProfile {
         token: SendToken,
     },
+    /// Change the about text and emoji in our own profile (#999). Answered by
+    /// one `RequestFinished`.
+    UpdateAbout {
+        token: SendToken,
+        change: own_profile::AboutChange,
+    },
 }
 
 impl SendCommand {
-    /// Something the user did whose success no event reports.
+    /// Something the user did whose success no event reports, or that goes on
+    /// after it is reported.
     fn is_silent_action(&self) -> bool {
         matches!(
             self,
-            Self::Reaction(_)
+            Self::UpdateAbout { .. }
+                | Self::Reaction(_)
                 | Self::RemoteDelete(_)
                 | Self::ExpirationTimer(_)
                 | Self::MessageRequestResponse(_)
@@ -249,7 +257,7 @@ impl SilentActions {
 
 /// Held by whatever carries out a silent action, until that ends. What it
 /// reports is queued before.
-struct SilentAction(Arc<AtomicUsize>);
+pub(super) struct SilentAction(Arc<AtomicUsize>);
 
 impl Drop for SilentAction {
     fn drop(&mut self) {
@@ -637,6 +645,9 @@ pub(super) async fn run_send_loop(
                     own_profile::answer(store, whose, fetch, token, &event_tx, SEND_TIMEOUT).await;
                 });
             }
+            SendCommand::UpdateAbout { token, change } => {
+                own_profile::start_change(manager, change, token, &event_tx, on_its_way);
+            }
         }
     }
 }
@@ -798,7 +809,7 @@ async fn send_read_sync(mut manager: Engine, messages: Vec<(String, u64)>, times
 /// indicator or receipt is worth nothing, and the typing queue must not
 /// wedge behind it. The success value (presage returns the sent Content)
 /// is not needed.
-async fn drive_silent<F, T, E>(send: F, what: &str, timeout: Duration)
+pub(super) async fn drive_silent<F, T, E>(send: F, what: &str, timeout: Duration)
 where
     F: std::future::Future<Output = Result<T, E>>,
     E: std::fmt::Display,
@@ -878,7 +889,8 @@ async fn ensure_manager<'a>(
                         emit(event_tx, SignalEvent::Error(text));
                     }
                     SendCommand::TrustIdentity { token, .. }
-                    | SendCommand::SendAnyway { token, .. } => {
+                    | SendCommand::SendAnyway { token, .. }
+                    | SendCommand::UpdateAbout { token, .. } => {
                         finish_action(event_tx, token, Some(e.to_string()));
                     }
                     SendCommand::LoadProfile { token } => {

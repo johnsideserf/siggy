@@ -1328,24 +1328,21 @@ mod snapshot_tests {
         }
     }
 
-    /// #999: a profile that can only be looked at offers no editing.
+    /// #999: the editor says where to change a name that can't be changed
+    /// here, and only then.
     #[test]
-    fn a_read_only_profile_offers_no_editing() {
+    fn the_profile_editor_says_that_the_name_is_read_only() {
+        let hint = "Change your name on your phone";
         let mut app = demo_app();
         app.open_overlay(OverlayKind::Profile);
-        let editor = render_to_string(&mut app, 100, 30);
-        assert!(editor.contains("[ Save ]") && editor.contains("Enter edit"));
-        app.profile.read_only = true;
         app.profile.current = Some(["Ann", "", "", ""].map(str::to_string));
-        let shown = render_to_string(&mut app, 100, 30);
-        assert!(
-            shown.contains("Ann") && shown.contains("(empty)"),
-            "{shown}"
-        );
-        assert!(shown.contains("Your Profile"), "{shown}");
-        assert!(shown.contains("Change it on your phone"), "{shown}");
-        for gone in ["Save", "Enter edit", "x clear", "Edit Profile"] {
-            assert!(!shown.contains(gone), "{gone}: {shown}");
+        for read_only in [false, true] {
+            app.profile.name_read_only = read_only;
+            let shown = render_to_string(&mut app, 80, 24);
+            assert_eq!(shown.contains(hint), read_only, "{shown}");
+            for text in ["Ann", "(empty)", "[ Save ]", "Enter edit", "Esc close"] {
+                assert!(shown.contains(text), "{text}: {shown}");
+            }
         }
     }
 

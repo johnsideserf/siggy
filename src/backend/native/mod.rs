@@ -11,8 +11,8 @@
 //! requests, and engine-side dropping of blocked traffic (blocks
 //! themselves stay on this device: [`Backend::supports_block_sync`]). Pins
 //! and polls (#999) are sent as well as received. Who is verified is kept on
-//! this device ([`identities`]), and the own profile is read-only
-//! ([`own_profile`]).
+//! this device ([`identities`]), and of the own profile only the about text
+//! and emoji can be changed ([`own_profile`]).
 
 #[cfg(test)]
 mod account_tests;
@@ -122,8 +122,7 @@ impl NativeBackend {
         let engine = self.engine.as_ref().context("not connected")?;
         let token = SendToken::new(wire_ts.to_string());
         let command = command(token.clone(), wire_ts as u64);
-        let sent = engine.commands.send(command);
-        sent.map_err(|_| anyhow::anyhow!("native engine stopped"))?;
+        anyhow::ensure!(engine.send_silent(command), "native engine stopped");
         Ok(token)
     }
 
@@ -327,6 +326,9 @@ pub(super) const CRASHED: &str = "native engine stopped unexpectedly";
 /// The engine is gone, and what it was asked is unanswered.
 fn fail_unanswered(app: &mut App) {
     handlers::outcome::fail_unanswered(app, STOPPED);
+    if app.profile.save.take().is_some() {
+        handlers::profile::save_failed(app, STOPPED);
+    }
     if app.profile.load.take().is_some() {
         app.status_message = own_profile::not_loaded(STOPPED);
     }
@@ -485,8 +487,8 @@ impl Backend for NativeBackend {
         false
     }
 
-    /// Every update would lose fields ([`own_profile`]).
-    fn supports_profile_update(&self) -> bool {
+    /// Only the about text and emoji can be changed ([`own_profile`]).
+    fn supports_profile_name_update(&self) -> bool {
         false
     }
 
@@ -504,7 +506,7 @@ impl Backend for NativeBackend {
     /// update the engine's receive filter. #999: a new poll is a tracked
     /// send, and pins, unpins, votes and poll ends are undone if the engine
     /// says that they failed ([`NativeBackend::dispatch_action`]).
-    /// `/verify` needs only the store, and `/profile` can only be shown.
+    /// `/verify` needs only the store, and `/profile` can't change the name.
     /// Everything else (group admin) says that it isn't implemented instead
     /// of silently dropping the request (KTD-10 spirit).
     async fn dispatch(&mut self, app: &mut App, req: SendRequest) {
@@ -1061,9 +1063,15 @@ impl Backend for NativeBackend {
                     Err(e) => app.status_message = own_profile::not_loaded(&e.to_string()),
                 }
             }
-            // The editor is read-only here, so this shouldn't come.
-            SendRequest::UpdateProfile { .. } => {
-                handlers::profile::save_failed(app, handlers::profile::READ_ONLY);
+            SendRequest::UpdateProfile { changes } => {
+                let change = own_profile::AboutChange::from_changes(changes);
+                let sent = change.map_err(anyhow::Error::msg).and_then(|change| {
+                    self.queue(|token, _| send::SendCommand::UpdateAbout { token, change })
+                });
+                match sent {
+                    Ok(token) => app.profile.save = Some(token),
+                    Err(e) => handlers::profile::save_failed(app, &e.to_string()),
+                }
             }
             other => {
                 let reason = format!(
@@ -1542,13 +1550,14 @@ mod tests {
         );
     }
 
-    /// This engine can't change the profile yet. Without the read-only editor
-    /// that `main` asks for (#999), Save says so and doesn't throw the text
-    /// away (#917).
+    /// This engine can't change the name yet. Even if the editor isn't told
+    /// so, as `main` does (#999), Save says it and doesn't throw the text away
+    /// (#917).
     #[tokio::test]
-    async fn the_profile_editor_says_that_this_engine_cannot_save() {
+    async fn the_profile_editor_says_that_this_engine_cannot_save_a_name() {
         use crossterm::event::KeyCode;
-        let refusal = format!("Profile update failed: {}", handlers::profile::READ_ONLY);
+        let reason = handlers::profile::NAME_READ_ONLY;
+        let refusal = format!("Profile update failed: {reason}");
         let dir = tempfile::tempdir().unwrap();
         let mut app = file_backed_app(dir.path());
         let (_event_tx, _status_tx, mut command_rx, mut backend) = engine_backend();
