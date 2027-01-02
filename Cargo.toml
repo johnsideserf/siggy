@@ -81,7 +81,7 @@ unicode-segmentation = "1"
 # 0.2.3 counts the half-width katakana marks U+FF9E and U+FF9F as a column,
 # which ratatui-core 0.1.2 does as well, so they would get two. Newer ratatui
 # needs 0.2.3: lift this together with it.
-unicode-width = ">=0.2.2, <0.2.3"
+unicode-width = ">=0.2.2, <0.2.4"
 icy_sixel = "0.7"
 ureq = "3.3.0"
 
