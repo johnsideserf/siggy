@@ -476,7 +476,8 @@ Use `/group` (alias `/g`) to manage groups directly from the TUI:
 
 - **View members** -- see all group members
 - **Add member** -- type-to-filter contact picker to add members
-- **Remove member** -- type-to-filter member picker to remove members
+- **Remove member** -- type-to-filter member picker to remove members, with
+  confirmation
 - **Rename** -- change the group name
 - **Create** -- create a new group (available from any conversation)
 - **Leave** -- leave the group with confirmation. Its chat moves to the archive

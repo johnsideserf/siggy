@@ -92,7 +92,10 @@ impl Act {
             Act::Unblock => command(app, "/unblock"),
             Act::Accept => app.handle_message_request_key(KeyCode::Char('a')),
             Act::AddMember => group_menu(app, GroupMenuState::AddMember, KeyCode::Enter),
-            Act::RemoveMember => group_menu(app, GroupMenuState::RemoveMember, KeyCode::Enter),
+            Act::RemoveMember => {
+                assert!(group_menu(app, GroupMenuState::RemoveMember, KeyCode::Enter).is_none());
+                app.handle_group_menu_key(KeyCode::Char('y'))
+            }
             Act::Rename(name) => {
                 app.group_menu.input = name.to_string();
                 group_menu(app, GroupMenuState::Rename, KeyCode::Enter)

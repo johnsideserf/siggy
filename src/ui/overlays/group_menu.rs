@@ -1,12 +1,12 @@
 //! Group management overlay (multi-screen).
 //!
-//! Six sub-screens driven by `app.group_menu.state`:
+//! Sub-screens driven by `app.group_menu.state`:
 //! - `Menu`: per-group action list (members, add/remove, rename, leave)
 //! - `Members`: scrollable member list with `(you)` marker
 //! - `AddMember` / `RemoveMember`: type-to-filter contact pickers,
 //!   sized to `CONTACTS_POPUP_WIDTH` to match the contacts overlay
 //! - `Rename` / `Create`: text-input popup with block cursor
-//! - `LeaveConfirm`: y/n confirmation prompt
+//! - `LeaveConfirm` / `RemoveConfirm`: y/n confirmation prompt
 
 use ratatui::{
     Frame,
@@ -270,6 +270,33 @@ pub(in crate::ui) fn draw_group_menu(frame: &mut Frame, app: &App, area: Rect) {
             )));
             let popup = Paragraph::new(lines);
             frame.render_widget(popup, inner);
+        }
+        GroupMenuState::RemoveConfirm { phone, name, .. } => {
+            let (popup_area, block) = centered_popup(
+                frame,
+                area,
+                GROUP_MENU_POPUP_WIDTH,
+                6,
+                " Remove Member ",
+                theme,
+            );
+            let name_max = (popup_area.width as usize).saturating_sub("  Remove ?".len() + 2);
+            let lines = vec![
+                Line::from(Span::styled(
+                    format!("  Remove {}?", truncate(name, name_max)),
+                    Style::default().fg(theme.warning),
+                )),
+                Line::from(Span::styled(
+                    format!("  {phone}"),
+                    Style::default().fg(theme.fg_muted),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  (y)es / (n)o",
+                    Style::default().fg(theme.fg_muted),
+                )),
+            ];
+            frame.render_widget(Paragraph::new(lines).block(block), popup_area);
         }
         GroupMenuState::LeaveConfirm => {
             let group_name = app
