@@ -1141,6 +1141,8 @@ async fn a_key_that_changes_during_the_send_gets_nothing() {
                     rig.meanwhile = Some(Box::new(move || {
                         // As the receive loop does it.
                         tokio::task::spawn_local(async move {
+                            let lock = store.session_lock();
+                            let _step = lock.step().await;
                             set_key(&store, Alice, &new_key(9)).await;
                             set_session(&store, Alice, 1, &new_key(9)).await;
                         });

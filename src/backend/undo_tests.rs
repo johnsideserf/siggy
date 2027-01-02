@@ -218,6 +218,7 @@ impl Rig {
                 filename: Some("photo.png".to_string()),
                 local_path: Some(photo.to_string_lossy().to_string()),
                 created_by_siggy: true,
+                missing: None,
             }],
             quote: Some((RICH - 1000, ALICE.to_string(), "hello".to_string())),
             previews: vec![LinkPreview {

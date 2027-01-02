@@ -22,6 +22,8 @@ pub mod attachments;
 mod delivery;
 #[cfg(test)]
 mod fake_wire;
+#[cfg(test)]
+mod file_tests;
 mod guarded_store;
 #[cfg(test)]
 mod hold_tests;
@@ -50,7 +52,9 @@ use crate::config::Config;
 use crate::debug_log;
 use crate::domain::{ReadReceipt, Undo};
 use crate::handlers::{self, undo};
-use crate::signal::types::{IdentityInfo, LinkState, SendFailure, SendToken, SignalEvent};
+use crate::signal::types::{
+    FetchedFile, IdentityInfo, LinkState, SendFailure, SendToken, SignalEvent,
+};
 
 use super::Backend;
 use outgoing::Action;
@@ -71,6 +75,19 @@ pub struct NativeBackend {
     last_wire_ts: i64,
     /// `/verify` has asked for the identities, and no answer came yet.
     listing: bool,
+    files: FileRequests,
+}
+
+/// Which files the engine is asked for, and when (#1058).
+#[derive(Default)]
+struct FileRequests {
+    /// Everything that waited on the server is here. Before that, files would
+    /// only hold up the messages.
+    caught_up: bool,
+    /// The engine is at work on one.
+    fetching: bool,
+    /// When siggy last looked for one that is due.
+    looked: Option<std::time::Instant>,
 }
 
 impl NativeBackend {
@@ -79,6 +96,7 @@ impl NativeBackend {
             engine: None,
             last_wire_ts: 0,
             listing: false,
+            files: FileRequests::default(),
         }
     }
 
@@ -319,7 +337,49 @@ fn not_sent(app: &mut App, undo: Option<Undo>, status: String) {
     app.status_message = status;
 }
 
+/// How often to look for a missing file that is due.
+const FILE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long after its message a file is fetched: Signal's servers don't keep
+/// it longer.
+const FILE_DAYS: i64 = 45;
+
 impl NativeBackend {
+    /// Ask the engine for the next missing file, one at a time. Returns
+    /// whether there is something new to draw.
+    fn request_file(&mut self, app: &mut App) -> bool {
+        let Some(engine) = &self.engine else {
+            return false;
+        };
+        let looked = self.files.looked;
+        if !self.files.caught_up
+            || self.files.fetching
+            || !app.connected
+            || looked.is_some_and(|at| at.elapsed() < FILE_INTERVAL)
+        {
+            return false;
+        }
+        self.files.looked = Some(std::time::Instant::now());
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let wanted = match app.db.next_missing_file(now_ms) {
+            Ok(Some(wanted)) => wanted,
+            Ok(None) => return false,
+            Err(e) => {
+                debug_log::logf(format_args!("next_missing_file failed: {e}"));
+                return false;
+            }
+        };
+        let age = now_ms.saturating_sub(wanted.file.timestamp_ms);
+        if age > chrono::Duration::days(FILE_DAYS).num_milliseconds() {
+            let result = FetchedFile::Gone;
+            app.handle_signal_event(SignalEvent::FileFetched { wanted, result });
+            self.files.looked = None;
+            return true;
+        }
+        self.files.fetching = engine.files.send(wanted).is_ok();
+        false
+    }
+
     /// Handle the events that wait in the engine's queue. Returns whether
     /// there is something new to draw.
     fn handle_queued(&mut self, app: &mut App) -> bool {
@@ -351,6 +411,21 @@ impl NativeBackend {
                                 if app.profile.load.as_ref() == Some(token))
                             {
                                 app.profile.load = None;
+                            }
+                            match &event {
+                                SignalEvent::SyncComplete => {
+                                    self.files.caught_up = true;
+                                    if let Err(e) = app.db.retry_missing_files() {
+                                        debug_log::logf(format_args!(
+                                            "retry_missing_files failed: {e}"
+                                        ));
+                                    }
+                                }
+                                SignalEvent::FileFetched { .. } => {
+                                    self.files.fetching = false;
+                                    self.files.looked = None;
+                                }
+                                _ => {}
                             }
                             app.handle_signal_event(event);
                         }
@@ -1050,8 +1125,10 @@ impl Backend for NativeBackend {
         let Some(engine) = self.engine.as_mut() else {
             return false;
         };
-        let changed = show_new_status(app, engine);
-        self.handle_queued(app) || changed
+        let mut changed = show_new_status(app, engine);
+        changed |= self.handle_queued(app);
+        changed |= self.request_file(app);
+        changed
     }
 
     /// Reactions, deletes, timers and answers to message requests: only

@@ -157,8 +157,12 @@ impl IdentityResolver for Store {
 
 // --- one message, as both engines get it ---
 
+pub(super) fn service_id(who: Who) -> ServiceId {
+    Aci::from(who.aci().parse::<Uuid>().unwrap()).into()
+}
+
 pub(super) fn received(from: Who, ts: u64, body: impl Into<ContentBody>) -> Received {
-    let id = |who: Who| ServiceId::from(Aci::from(who.aci().parse::<Uuid>().unwrap()));
+    let id = service_id;
     let time = DateTime::from_timestamp_millis(ts as i64).unwrap();
     let metadata = Metadata {
         sender: id(from),

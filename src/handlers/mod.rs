@@ -9,6 +9,7 @@ pub(crate) mod calls;
 pub(crate) mod chat_delete;
 #[cfg(test)]
 mod chat_delete_tests;
+pub(crate) mod files;
 pub(crate) mod input;
 pub(crate) mod keys;
 pub(crate) mod outcome;

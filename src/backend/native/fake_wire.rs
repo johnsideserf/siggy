@@ -22,6 +22,7 @@ use presage::libsignal_service::sender::AttachmentSpec;
 use presage::libsignal_service::session_store::SessionStoreExt as _;
 use presage::libsignal_service::zkgroup::GroupMasterKeyBytes;
 use presage::store::{ContentsStore as _, Store as _};
+use presage_store_sqlite::SqliteStoreError;
 
 use super::delivery::{Results, SendError};
 use super::guarded_store::Engine;
@@ -43,6 +44,21 @@ pub(super) struct Server {
     pub(super) uploads: usize,
     /// How often a new key was fetched.
     pub(super) fetches: usize,
+    /// What the server does with each file it is asked for, by CDN key.
+    pub(super) files: HashMap<String, File>,
+    /// The files it was asked for, in order.
+    pub(super) asked: Vec<String>,
+}
+
+/// An answer to a download.
+pub(super) enum File {
+    Bytes(Vec<u8>),
+    /// It takes longer than the test.
+    Loading,
+    Offline,
+    /// An HTTP status.
+    Status(u16),
+    BadDigest,
 }
 
 thread_local! {
@@ -84,6 +100,10 @@ async fn encrypt(
     device: u8,
     current: &IdentityKey,
 ) -> Result<IdentityKey, MessageSenderError> {
+    // As libsignal-service does, so that the receive loop can't change the
+    // session in between.
+    let lock = manager.store().session_lock();
+    let _step = lock.step().await;
     let mut store = manager.store().aci_protocol_store();
     let address = id.to_protocol_address(device.try_into().unwrap());
     if store.load_session(&address).await?.is_none() {
@@ -239,6 +259,30 @@ pub(super) async fn group(
         results.swap_remove(at).1?;
     }
     Ok(results)
+}
+
+/// `get_attachment`. A file the test didn't name is gone.
+pub(super) async fn download(
+    _manager: &Engine,
+    ap: &AttachmentPointer,
+) -> Result<Vec<u8>, presage::Error<SqliteStoreError>> {
+    let key = super::receive::attachment_id(ap);
+    let status = server(|s| {
+        s.asked.push(key.clone());
+        match s.files.get(&key) {
+            Some(File::Bytes(bytes)) => Ok(Ok(bytes.clone())),
+            Some(File::Loading) => Err(None),
+            Some(File::Offline) => Ok(Err(std::io::Error::other("no network").into())),
+            Some(File::BadDigest) => Ok(Err(presage::Error::UnexpectedAttachmentChecksum)),
+            Some(File::Status(status)) => Err(Some(*status)),
+            None => Err(Some(404)),
+        }
+    });
+    match status {
+        Ok(answer) => answer,
+        Err(Some(status)) => Err(super::attachments::tests::http_error(status).await),
+        Err(None) => std::future::pending().await,
+    }
 }
 
 pub(super) async fn upload(
