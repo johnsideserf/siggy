@@ -2174,6 +2174,12 @@ fn handle_read_sync(app: &mut App, read_messages: Vec<(String, i64)>) -> HashSet
         if timestamp <= 0 {
             continue;
         }
+        // Phones also say that our own messages were seen, when someone reacts
+        // to one. Those are never unread, and waiting for one to come in would
+        // be in vain.
+        if app.store.same_account(&sender, &app.account) {
+            continue;
+        }
         let author = app.store.row_author(&sender, &app.account);
         let original = revisions::original(app, None, timestamp, Some(&author));
         match find_read_target(app, &sender, original) {

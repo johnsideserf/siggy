@@ -230,6 +230,22 @@ def read_on_phone(t):
     t.stored([(0,)], UNREAD, ALICE.id, ALICE.id)
 
 
+def own_messages_read_on_phone(t):
+    """Phones also report our own messages as read. However many those are, a
+    message that was read on the phone before it got here is read here too."""
+    t.start()
+    t.open_chat(BOB)
+    received = t.timestamp()
+    own = [(ME, received - age) for age in range(1, 501)]
+    t.receive(phone_read(t.timestamp(), (ALICE, received), *own))
+    t.receive(message(ALICE, received, "psst"), message(CAROL, t.timestamp(), "hello?"))
+    t.catch_up(BOB)
+    t.sees("Carol (1)")
+    assert "Alice (1)" not in t.pane(), "it was read on the phone"
+    t.stored([(1,)], UNREAD, CAROL.id, CAROL.id)
+    t.stored([(0,)], UNREAD, ALICE.id, ALICE.id)
+
+
 def group_read_on_phone(t):
     """Reading a group on the phone leaves its sender's 1:1 chat unread."""
     t.start()

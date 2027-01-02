@@ -70,6 +70,18 @@ fn peer_id(aci: &str, resolver: &impl IdentityResolver) -> String {
         .unwrap_or_else(|| aci.to_string())
 }
 
+/// The key of the 1:1 chat with the person `service_id`, if they can have one.
+/// Until someone first answers, our phone may know them only by the id of
+/// their phone number (PNI). Nothing can be sent to that from here, and their
+/// messages never come under it, so it is no key. presage's contacts don't
+/// have PNIs, so the number has to come with the id.
+fn chat_key(service_id: &str, resolver: &impl IdentityResolver) -> Option<String> {
+    match ServiceId::parse_from_service_id_string(service_id)? {
+        ServiceId::Aci(_) => Some(peer_id(service_id, resolver)),
+        ServiceId::Pni(_) => None,
+    }
+}
+
 /// A service id from a proto's `*_binary` / legacy string field pair
 /// (#858). Current Signal clients fill only the binary form (16-byte uuid
 /// for an ACI, 0x01 + uuid for a PNI); older clients only the string. The
@@ -131,6 +143,10 @@ pub(super) fn is_outsider(
 /// Shown for each message that could not be decrypted. The server has the ack
 /// already, so it doesn't come again.
 pub const UNDECRYPTABLE: &str = "a message could not be decrypted and is lost";
+
+/// Shown for each message sent on the phone that has no chat here
+/// ([`chat_key`]).
+pub const NO_NUMBER: &str = "message sent on the phone not shown: number unknown";
 
 /// Map one stream item to zero or more boundary events.
 pub fn map_received(
@@ -667,12 +683,14 @@ fn map_sync_message(
     // syncMessage.sentMessage (#639 spike finding).
     if let Some(SyncContent::Sent(sent)) = &sm.content {
         // Current phones fill only destination_service_id_binary (#858).
-        let destination = service_id_from(
+        let service_id = service_id_from(
             sent.destination_service_id_binary.as_deref(),
             sent.destination_service_id.as_deref(),
-        )
-        .map(|a| peer_id(&a, resolver))
-        .or_else(|| sent.destination_e164.clone().filter(|e| !e.is_empty()));
+        );
+        let destination = service_id
+            .as_deref()
+            .and_then(|id| chat_key(id, resolver))
+            .or_else(|| sent.destination_e164.clone().filter(|e| !e.is_empty()));
         // The last resort for a 1:1 chat is the sender, which here is this
         // account: without a recipient or a group it would be filed under
         // our own number, as in the signal-cli parser (#913).
@@ -681,7 +699,27 @@ fn map_sync_message(
             .as_ref()
             .or_else(|| sent.edit_message.as_ref()?.data_message.as_ref());
         if destination.is_none() && data.is_some_and(|dm| dm.group_v2.is_none()) {
-            return dropped("sent 1:1 transcript", "destination");
+            crate::debug_log::logf(format_args!(
+                "native receive: sent 1:1 transcript with no usable destination: dropped ({})",
+                about_transcript(sent)
+            ));
+            // Android sends some transcripts a second time, first without any
+            // destination. One that has an id comes only once.
+            let is_lost = service_id.is_some()
+                && sent.message.as_ref().is_some_and(|dm| {
+                    let events = map_data_message(dm, own_aci, true, None, 0, resolver);
+                    events.iter().any(|event| {
+                        matches!(
+                            event,
+                            SignalEvent::MessageReceived(_) | SignalEvent::PollCreated { .. }
+                        )
+                    })
+                });
+            return if is_lost {
+                vec![SignalEvent::Error(NO_NUMBER.to_string())]
+            } else {
+                vec![]
+            };
         }
         let fallback_ts = sent.timestamp.unwrap_or(0) as i64;
         if let Some(dm) = &sent.message {
@@ -728,6 +766,55 @@ fn map_sync_message(
     }
 
     vec![]
+}
+
+/// What a transcript holds and which fields name its chat, for logs: never an
+/// id, a number or any text.
+fn about_transcript(sent: &proto::sync_message::Sent) -> String {
+    let yes_no = |present: bool| if present { "yes" } else { "no" };
+    let has_text = |field: &Option<String>| yes_no(field.as_ref().is_some_and(|t| !t.is_empty()));
+    let binary = sent.destination_service_id_binary.as_ref();
+    format!(
+        "{}, number: {}, service id: {}, binary service id: {}, unidentified_status: {}, \
+         is_recipient_update: {}",
+        transcript_kind(sent),
+        has_text(&sent.destination_e164),
+        has_text(&sent.destination_service_id),
+        yes_no(binary.is_some_and(|bytes| !bytes.is_empty())),
+        sent.unidentified_status.len(),
+        sent.is_recipient_update(),
+    )
+}
+
+/// In the order in which [`map_data_message`] looks for them.
+fn transcript_kind(sent: &proto::sync_message::Sent) -> &'static str {
+    let Some(dm) = &sent.message else {
+        return if sent.edit_message.is_some() {
+            "edit"
+        } else {
+            "other"
+        };
+    };
+    let is_timer = proto::data_message::Flags::ExpirationTimerUpdate as u32;
+    let kinds = [
+        (dm.reaction.is_some(), "reaction"),
+        (dm.poll_vote.is_some(), "poll vote"),
+        (dm.poll_terminate.is_some(), "poll end"),
+        (dm.poll_create.is_some(), "poll"),
+        (dm.pin_message.is_some(), "pin"),
+        (dm.unpin_message.is_some(), "unpin"),
+        (dm.delete.is_some(), "delete"),
+        (dm.admin_delete.is_some(), "admin delete"),
+        (dm.flags() & is_timer != 0, "timer"),
+        (dm.is_view_once(), "view once"),
+        (dm.sticker.is_some(), "sticker"),
+        (!dm.attachments.is_empty(), "attachment"),
+        (has_body(dm), "text"),
+        (!dm.contact.is_empty(), "contact"),
+        (dm.payment.is_some(), "payment"),
+    ];
+    let kind = kinds.into_iter().find(|(is_it, _)| *is_it);
+    kind.map_or("other", |(_, name)| name)
 }
 
 /// What a sync message carries, for logs: never its content. The kinds
@@ -853,11 +940,9 @@ fn delete_for_me_conversation(
     use proto::conversation_identifier::Identifier;
     match conversation.identifier.as_ref()? {
         Identifier::ThreadServiceIdBinary(bytes) => {
-            service_id_from(Some(bytes), None).map(|id| peer_id(&id, resolver))
+            service_id_from(Some(bytes), None).and_then(|id| chat_key(&id, resolver))
         }
-        Identifier::ThreadServiceId(id) => {
-            service_id_from(None, Some(id)).map(|id| peer_id(&id, resolver))
-        }
+        Identifier::ThreadServiceId(id) => chat_key(id, resolver),
         Identifier::ThreadGroupId(identifier) => {
             (identifier.len() == 32).then(|| BASE64.encode(identifier))
         }
@@ -2537,6 +2622,357 @@ mod tests {
         for app in [&app, &open()] {
             assert!(app.store.conversations.is_empty());
         }
+    }
+
+    // --- people known only by their phone number's id (PNI, #1060) ---
+
+    const NEW_E164: &str = "+12025550142";
+
+    /// Our phone's transcript to a PNI, with the number if it sent one.
+    fn sent_to_pni(number: Option<&str>, binary: bool) -> proto::sync_message::Sent {
+        proto::sync_message::Sent {
+            destination_service_id_binary: binary.then(|| pni_bytes(PNI_UUID)),
+            destination_service_id: (!binary).then(|| format!("PNI:{PNI_UUID}")),
+            destination_e164: number.map(str::to_string),
+            timestamp: Some(1_700_000_009_000),
+            ..Default::default()
+        }
+    }
+
+    fn map_sent(sent: proto::sync_message::Sent, resolver: &FakeResolver) -> Vec<SignalEvent> {
+        let item = content(OWN_ACI, proto::SyncMessage::from(sent));
+        map_received(&Received::Content(Box::new(item)), OWN_ACI, resolver)
+    }
+
+    /// What can be sent to one person, and whether it is a message of its own.
+    fn sent_kinds() -> Vec<(&'static str, bool, proto::DataMessage)> {
+        use proto::data_message as dm;
+        const TEXT: &str = "secret plan";
+        let message = || proto::DataMessage {
+            timestamp: Some(1_700_000_009_000),
+            ..Default::default()
+        };
+        let target = Some(1_700_000_000_012);
+        let author = || Some(aci_bytes(OWN_ACI));
+
+        let mut text = message();
+        text.body = Some(TEXT.into());
+        let mut attachment = message();
+        attachment.attachments = vec![Default::default()];
+        let mut sticker = message();
+        sticker.sticker = Some(Default::default());
+        let mut view_once = attachment.clone();
+        view_once.is_view_once = Some(true);
+        let mut contact = message();
+        contact.contact = vec![dm::Contact {
+            organization: Some(TEXT.into()),
+            ..Default::default()
+        }];
+        let mut payment = message();
+        payment.payment = Some(dm::Payment {
+            item: Some(dm::payment::Item::Notification(Default::default())),
+        });
+        let mut poll = message();
+        poll.poll_create = Some(dm::PollCreate {
+            question: Some(TEXT.into()),
+            ..Default::default()
+        });
+        let mut vote = message();
+        vote.poll_vote = Some(dm::PollVote {
+            target_author_aci_binary: author(),
+            target_sent_timestamp: target,
+            ..Default::default()
+        });
+        let mut poll_end = message();
+        poll_end.poll_terminate = Some(dm::PollTerminate {
+            target_sent_timestamp: target,
+        });
+        let mut pin = message();
+        pin.pin_message = Some(dm::PinMessage {
+            target_author_aci_binary: author(),
+            target_sent_timestamp: target,
+            pin_duration: None,
+        });
+        let mut unpin = message();
+        unpin.unpin_message = Some(dm::UnpinMessage {
+            target_author_aci_binary: author(),
+            target_sent_timestamp: target,
+        });
+        let mut reaction = message();
+        reaction.reaction = Some(dm::Reaction {
+            emoji: Some("\u{1F419}".into()),
+            target_author_aci_binary: author(),
+            target_sent_timestamp: target,
+            ..Default::default()
+        });
+        let mut delete = message();
+        delete.delete = Some(dm::Delete {
+            target_sent_timestamp: target,
+        });
+        let mut timer = message();
+        timer.flags = Some(dm::Flags::ExpirationTimerUpdate as u32);
+        timer.expire_timer = Some(3600);
+        vec![
+            ("text", true, text),
+            ("attachment", true, attachment),
+            ("sticker", true, sticker),
+            ("view once", true, view_once),
+            ("contact", true, contact),
+            ("payment", true, payment),
+            ("poll", true, poll),
+            ("poll vote", false, vote),
+            ("poll end", false, poll_end),
+            ("pin", false, pin),
+            ("unpin", false, unpin),
+            ("reaction", false, reaction),
+            ("delete", false, delete),
+            ("timer", false, timer),
+        ]
+    }
+
+    fn sent_edit(mut sent: proto::sync_message::Sent) -> proto::sync_message::Sent {
+        sent.edit_message = Some(proto::EditMessage {
+            target_sent_timestamp: Some(1_700_000_000_012),
+            data_message: Some(text_data_message("secret plan", 1_700_000_009_000)),
+        });
+        sent
+    }
+
+    /// The chat an event belongs to.
+    fn chat_of(event: &SignalEvent) -> &str {
+        match event {
+            SignalEvent::MessageReceived(message) | SignalEvent::PollCreated { message, .. } => {
+                message.destination.as_deref().expect("a 1:1 transcript")
+            }
+            SignalEvent::PollVoteReceived { conv_id, .. }
+            | SignalEvent::PollTerminated { conv_id, .. }
+            | SignalEvent::PinReceived { conv_id, .. }
+            | SignalEvent::UnpinReceived { conv_id, .. }
+            | SignalEvent::ReactionReceived { conv_id, .. }
+            | SignalEvent::RemoteDeleteReceived { conv_id, .. }
+            | SignalEvent::ExpirationTimerChanged { conv_id, .. }
+            | SignalEvent::EditReceived { conv_id, .. }
+            | SignalEvent::ChatDeleteForMeReceived { conv_id, .. } => conv_id,
+            other => panic!("no chat: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn what_is_sent_to_a_pni_goes_to_the_chat_of_its_number() {
+        let resolver = FakeResolver::default();
+        for binary in [true, false] {
+            for (kind, _, message) in sent_kinds() {
+                let mut sent = sent_to_pni(Some(NEW_E164), binary);
+                sent.message = Some(message);
+                let events = map_sent(sent, &resolver);
+                let [event] = &events[..] else {
+                    panic!("{kind}: {events:?}");
+                };
+                assert_eq!(chat_of(event), NEW_E164, "{kind}");
+            }
+            let events = map_sent(sent_edit(sent_to_pni(Some(NEW_E164), binary)), &resolver);
+            assert_eq!(chat_of(&events[0]), NEW_E164, "edit");
+        }
+    }
+
+    /// Nothing can be sent to a bare PNI, so it gets no chat. Only a missing
+    /// message is announced: the rest is about messages that aren't here.
+    #[test]
+    fn a_pni_without_a_number_opens_no_chat_and_says_so() {
+        let resolver = FakeResolver::default();
+        for number in [None, Some("")] {
+            for (kind, is_message, message) in sent_kinds() {
+                let mut sent = sent_to_pni(number, true);
+                sent.message = Some(message);
+                let events = map_sent(sent, &resolver);
+                match &events[..] {
+                    [SignalEvent::Error(text)] if is_message => assert_eq!(text, NO_NUMBER),
+                    [] if !is_message => {}
+                    _ => panic!("{kind}: {events:?}"),
+                }
+            }
+            let events = map_sent(sent_edit(sent_to_pni(number, true)), &resolver);
+            assert!(events.is_empty(), "edit: {events:?}");
+        }
+    }
+
+    /// Their own messages are filed under the ACI until the store knows the
+    /// number, so ours have to be too.
+    #[test]
+    fn an_aci_is_not_replaced_by_the_number_the_phone_sent() {
+        let sent = proto::sync_message::Sent {
+            destination_service_id_binary: Some(aci_bytes(ALICE_ACI)),
+            destination_e164: Some(NEW_E164.into()),
+            message: Some(text_data_message("hi", 1_700_000_009_000)),
+            ..Default::default()
+        };
+        let events = map_sent(sent, &FakeResolver::default());
+        assert_eq!(chat_of(&events[0]), ALICE_ACI);
+    }
+
+    /// Such a delete has no number, so nothing says which chat it means.
+    #[test]
+    fn a_chat_delete_that_names_a_pni_is_dropped() {
+        let delete = |identifier| DeleteForMe {
+            conversation_deletes: vec![ConversationDelete {
+                conversation: thread(identifier),
+                most_recent_messages: vec![addressable(
+                    Some(Author::AuthorServiceIdBinary(aci_bytes(OWN_ACI))),
+                    Some(1_700_000_000_012),
+                )],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for identifier in [
+            Identifier::ThreadServiceIdBinary(pni_bytes(PNI_UUID)),
+            Identifier::ThreadServiceId(format!("PNI:{PNI_UUID}")),
+        ] {
+            let events = map_delete_for_me(delete(identifier), &FakeResolver::default());
+            assert!(events.is_empty(), "{events:?}");
+        }
+        let by_number = delete(Identifier::ThreadE164(NEW_E164.into()));
+        let events = map_delete_for_me(by_number, &FakeResolver::default());
+        assert_eq!(chat_of(&events[0]), NEW_E164);
+    }
+
+    /// An app of our own account over the database in `dir`.
+    fn app_in(dir: &std::path::Path) -> crate::app::App {
+        let db = crate::db::Database::open(&dir.join("siggy.db")).unwrap();
+        let mut app = crate::app::App::new(OWN_E164.into(), db, &dir.join("config.toml"));
+        app.load_from_db().unwrap();
+        app
+    }
+    const OWN_E164: &str = "+12025550100";
+
+    /// The answer comes from the ACI, before the contact list has paired it
+    /// with the number. After that there is one chat, also after a restart.
+    #[test]
+    fn a_new_contacts_answer_ends_up_in_the_same_chat() {
+        const BOB_ACI: &str = "22223333-4444-5555-6666-777788889999";
+        let dir = crate::test_support::test_tempdir();
+        let mut app = app_in(&dir);
+        let mut resolver = FakeResolver::default();
+        let mut sent = sent_to_pni(Some(NEW_E164), true);
+        sent.message = Some(text_data_message("hello Bob", 1_700_000_009_000));
+        let answer = |body, ts| {
+            let item = content(BOB_ACI, text_data_message(body, ts));
+            Received::Content(Box::new(item))
+        };
+
+        let mut events = map_sent(sent, &resolver);
+        let first = answer("who is this?", 1_700_000_010_000);
+        events.extend(map_received(&first, OWN_ACI, &resolver));
+        for event in events {
+            app.handle_signal_event(event);
+        }
+        let bob = crate::signal::types::Contact {
+            number: Some(NEW_E164.into()),
+            name: Some("Bob".into()),
+            uuid: Some(BOB_ACI.into()),
+            username: None,
+            expiration_timer: None,
+        };
+        app.handle_signal_event(SignalEvent::ContactList(vec![bob]));
+        resolver.numbers.insert(BOB_ACI.into(), NEW_E164.into());
+        let second = answer("ah, you", 1_700_000_011_000);
+        for event in map_received(&second, OWN_ACI, &resolver) {
+            app.handle_signal_event(event);
+        }
+
+        for app in [&app, &app_in(&dir)] {
+            let chats: Vec<_> = app.store.conversations.keys().collect();
+            assert_eq!(chats, [NEW_E164]);
+            let messages = app.store.conversations[NEW_E164].messages.iter();
+            let bodies: Vec<_> = messages.map(|m| m.body.as_str()).collect();
+            assert_eq!(bodies, ["hello Bob", "who is this?", "ah, you"]);
+        }
+    }
+
+    // --- transcripts without a destination ---
+
+    /// Android sends a reaction in Note to Self twice, the first time without
+    /// a destination.
+    #[test]
+    fn a_reaction_in_note_to_self_counts_once() {
+        let dir = crate::test_support::test_tempdir();
+        let mut app = app_in(&dir);
+        let mut resolver = FakeResolver::default();
+        resolver.numbers.insert(OWN_ACI.into(), OWN_E164.into());
+        let note = text_data_message("milk", 1_700_000_000_012);
+        let note = content(OWN_ACI, binary_sync_sent(aci_bytes(OWN_ACI), note));
+        for event in map_received(&Received::Content(Box::new(note)), OWN_ACI, &resolver) {
+            app.handle_signal_event(event);
+        }
+
+        let mut kinds = sent_kinds().into_iter();
+        let (_, _, reaction) = kinds.find(|(kind, ..)| *kind == "reaction").unwrap();
+        let first = proto::sync_message::Sent {
+            message: Some(reaction),
+            unidentified_status: vec![Default::default()],
+            ..Default::default()
+        };
+        let mut second = first.clone();
+        second.destination_service_id_binary = Some(aci_bytes(OWN_ACI));
+        let mut events = map_sent(first, &resolver);
+        events.extend(map_sent(second, &resolver));
+        assert!(
+            matches!(&events[..], [SignalEvent::ReactionReceived { .. }]),
+            "{events:?}"
+        );
+        for event in events {
+            app.handle_signal_event(event);
+        }
+        for app in [&app, &app_in(&dir)] {
+            assert_eq!(app.store.conversations.len(), 1);
+            let note = &app.store.conversations[OWN_E164].messages[0];
+            assert_eq!(note.reactions.len(), 1);
+        }
+    }
+
+    /// Compared whole, so there is no id, number or text in the line.
+    #[test]
+    fn the_line_about_a_dropped_transcript_says_what_it_was_and_not_whose() {
+        for (kind, _, message) in sent_kinds() {
+            let sent = proto::sync_message::Sent {
+                message: Some(message),
+                unidentified_status: vec![Default::default()],
+                ..Default::default()
+            };
+            let expected = format!(
+                "{kind}, number: no, service id: no, binary service id: no, \
+                 unidentified_status: 1, is_recipient_update: false"
+            );
+            assert_eq!(about_transcript(&sent), expected);
+        }
+
+        let mut full = sent_edit(sent_to_pni(Some(NEW_E164), true));
+        full.destination_service_id = Some(format!("PNI:{PNI_UUID}"));
+        full.is_recipient_update = Some(true);
+        let status = proto::sync_message::sent::UnidentifiedDeliveryStatus {
+            destination_service_id: Some(ALICE_ACI.into()),
+            ..Default::default()
+        };
+        full.unidentified_status = vec![status.clone(), status];
+        assert_eq!(
+            about_transcript(&full),
+            "edit, number: yes, service id: yes, binary service id: yes, \
+             unidentified_status: 2, is_recipient_update: true"
+        );
+
+        // An empty field counts as missing. Bytes that are no id don't.
+        let odd = proto::sync_message::Sent {
+            destination_e164: Some(String::new()),
+            destination_service_id: Some(String::new()),
+            destination_service_id_binary: Some(vec![1, 2, 3]),
+            message: Some(Default::default()),
+            ..Default::default()
+        };
+        assert_eq!(
+            about_transcript(&odd),
+            "other, number: no, service id: no, binary service id: yes, \
+             unidentified_status: 0, is_recipient_update: false"
+        );
     }
 
     // --- sync messages are only valid from our own account ---
