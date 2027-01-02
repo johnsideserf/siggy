@@ -89,7 +89,7 @@ ureq = "3.3.0"
 # Native engine deps (#642 U9), active only under `native-backend`. Pinned to
 # John's presage fork, branch siggy-pin-9702e80: upstream main 9702e805f
 # (2026-12-31; libsignal v0.108.2, which clears the libcrux advisories, #777)
-# plus seventeen fork commits:
+# plus these fork commits:
 #   1. libsqlite3-sys widened to ">=0.36, <0.41" (#776) and a plain
 #      `bundled-sqlite` feature (no SQLCipher; one libsqlite3-sys per binary)
 #   2. no contact overwrite by profile data on first sight (#878)
@@ -99,8 +99,8 @@ ureq = "3.3.0"
 #   5. the result per member of a group message (#1008)
 #   6. connect before a 1:1 send, not after (#1015)
 #   7. libsignal-service from John's fork, branch siggy-pin-e9c7fdb: upstream
-#      e9c7fdb and two commits: a failed copy to our own devices doesn't fail
-#      the send (#1015), and what 17. needs
+#      e9c7fdb and three commits: a failed copy to our own devices doesn't fail
+#      the send (#1015), what 17. needs, and a sync message goes out once (#1067)
 #   8. a linked device leaves the account's settings alone, e.g. the
 #      registration lock (whisperfish/presage#503)
 #   9. only the receiving manager's websocket takes messages
@@ -122,13 +122,13 @@ ureq = "3.3.0"
 # release lane, which doesn't build these).
 [dependencies.presage]
 git = "https://github.com/johnsideserf/presage"
-rev = "28822094723fc4588ba2bf8fc874c9a6d6b158e9"
+rev = "eaea63e74191a9b787f7dd5f8af27524d2e787ee"
 default-features = false
 optional = true
 
 [dependencies.presage-store-sqlite]
 git = "https://github.com/johnsideserf/presage"
-rev = "28822094723fc4588ba2bf8fc874c9a6d6b158e9"
+rev = "eaea63e74191a9b787f7dd5f8af27524d2e787ee"
 default-features = false
 features = ["bundled-sqlite"]
 optional = true

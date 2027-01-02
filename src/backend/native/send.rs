@@ -766,8 +766,7 @@ async fn send_read_receipt(
 /// sender out of reach. Each author resolves to an ACI the way a receipt's
 /// recipient does; one that does not resolve drops only its own entries
 /// (debug log). Silent like receipts: a lost read sync only leaves the
-/// phone's unread badge up. libsignal-service delivers a sync to our own
-/// ACI twice (Phase A §0); marking read is idempotent, so that is harmless.
+/// phone's unread badge up.
 async fn send_read_sync(mut manager: Engine, messages: Vec<(String, u64)>, timestamp_ms: u64) {
     let mut acis: HashMap<String, Option<Uuid>> = HashMap::new();
     let mut reads = Vec::with_capacity(messages.len());
@@ -1762,11 +1761,10 @@ async fn send_expiration_timer(
 ///
 /// libsignal-service's own `send_message_request_response` is out of reach
 /// (presage keeps its MessageSender private), so the sync is built by hand
-/// and sent to our own ACI. libsignal-service delivers it to our other
-/// devices twice (as the message, then as its multi-device sync); the
-/// response is idempotent, so that is harmless. No explicit profile-key
-/// update on accept: presage puts our profile key on every outgoing
-/// DataMessage, so the peer gets it with our first reply.
+/// and sent to our own ACI. It must go out once: the phone notes each accept
+/// it gets in the chat. No explicit profile-key update on accept: presage
+/// puts our profile key on every outgoing DataMessage, so the peer gets it
+/// with our first reply.
 async fn send_request_response(
     mut manager: Engine,
     response: OutgoingRequestResponse,
