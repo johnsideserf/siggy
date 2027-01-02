@@ -546,6 +546,14 @@ Save sends only the fields you changed. The editor closes once signal-cli
 confirms the update. If it fails, the editor keeps what you typed, so you can
 save again.
 
+Two things to know before you save:
+
+- **Donor badges:** saving can hide them on your profile, whichever field you
+  change, because signal-cli doesn't send them along. They aren't lost: show
+  them again in the Signal app on your phone.
+- **Name, if your phone is an iPhone:** it may change your name back after a
+  moment. Change it on the phone instead.
+
 Versions before v1.18.1 sent all four fields, always starting out empty. Saving
 there cleared every field you didn't retype, so check your profile if you used
 `/profile` with an older version.
