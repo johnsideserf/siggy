@@ -9,6 +9,8 @@
 //!
 //! Receiving is not restricted: what people send arrives with any key.
 //!
+//! siggy also decides which messages presage keeps ([`copies`]).
+//!
 //! Everything else goes straight to presage's own store. **When presage is
 //! updated:** a method that `SqliteStore` or its protocol store newly
 //! overrides although the trait has a default for it must be added here, or
@@ -48,8 +50,9 @@ use presage::store::{
     ContentsStore, MessagesQueryParams, SessionLock, StateStore, StickerPack, Store, StoriesStore,
     Thread,
 };
-use presage_store_sqlite::{SqliteStore, SqliteStoreError};
+use presage_store_sqlite::{SqliteConnectOptions, SqliteStore, SqliteStoreError};
 
+use super::copies;
 use super::identities::Identities;
 
 /// presage's manager on this store.
@@ -85,8 +88,14 @@ impl GuardedStore {
         identities: Arc<Identities>,
         r#use: Use,
     ) -> Result<Self, SqliteStoreError> {
+        let options: SqliteConnectOptions = path.parse()?;
+        let options = options
+            .create_if_missing(true)
+            .foreign_keys(true)
+            // As in siggy.db: what is deleted doesn't stay in the file.
+            .pragma("secure_delete", "ON");
         // People's messages have to arrive with a new key too.
-        let inner = SqliteStore::open(path, OnNewIdentity::Trust).await?;
+        let inner = SqliteStore::open_with_options(options, OnNewIdentity::Trust).await?;
         let registration = inner.load_registration_data().await?;
         Ok(Self {
             own: registration.map(|data| data.service_ids.aci),
@@ -264,24 +273,24 @@ impl ContentsStore for GuardedStore {
     async fn clear_thread(&mut self, thread: &Thread) -> Stored<()> {
         self.inner.clear_thread(thread).await
     }
-    async fn save_message(&self, thread: &Thread, message: Content) -> Stored<()> {
-        self.inner.save_message(thread, message).await
+    /// Not to the chat that presage names: see [`copies`].
+    async fn save_message(&self, _: &Thread, message: Content) -> Stored<()> {
+        copies::save(&self.inner, self.r#use, message).await
     }
     async fn delete_message(&mut self, thread: &Thread, timestamp: u64) -> Stored<bool> {
         self.inner.delete_message(thread, timestamp).await
     }
-    async fn message(&self, thread: &Thread, timestamp: u64) -> Stored<Option<Content>> {
-        self.inner.message(thread, timestamp).await
+    /// presage looks for a message only to delete it, here and below. siggy
+    /// deletes copies itself, once it knows that the message may be deleted.
+    async fn message(&self, _: &Thread, _: u64) -> Stored<Option<Content>> {
+        Ok(None)
     }
     async fn thread_for_sender_and_timestamp(
         &self,
-        sender: &ServiceId,
-        timestamp: u64,
+        _: &ServiceId,
+        _: u64,
     ) -> Stored<Option<Thread>> {
-        let thread = self
-            .inner
-            .thread_for_sender_and_timestamp(sender, timestamp);
-        thread.await
+        Ok(None)
     }
     async fn messages<R: RangeBounds<u64>, P: Into<MessagesQueryParams<R>>>(
         &self,

@@ -19,6 +19,9 @@ mod account_tests;
 #[cfg(test)]
 mod action_tests;
 pub mod attachments;
+mod copies;
+#[cfg(test)]
+mod copy_tests;
 mod delivery;
 #[cfg(test)]
 mod fake_wire;

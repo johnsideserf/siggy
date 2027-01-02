@@ -8,7 +8,9 @@
 //! delivered again on the next connection). Before, libsignal-service
 //! acked each envelope as it was read off the websocket. The window this
 //! journal covers - item yielded and acked, events not yet persisted by
-//! siggy - is the same either way.
+//! siggy - is the same either way. What presage saves of an envelope before
+//! the ack is taken up at the next start ([`copies`](super::copies)); it
+//! doesn't save everything, deletes for one.
 //!
 //! The contract: the engine thread appends each
 //! mapped event here, on its own connection, before pulling the next

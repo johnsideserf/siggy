@@ -3,9 +3,10 @@
 //! A message is stored and shown right away, and its files are fetched
 //! afterwards, one at a time, by [`run_file_loop`] on the engine thread. The
 //! app says which one is next, from its table `missing_files`. What a file is
-//! fetched by, its key included, is only in presage's store, which has the
-//! whole message: a [`FileRef`] says where. So whatever isn't here when siggy
-//! stops, for whatever reason, is fetched the next time.
+//! fetched by, its key included, is only in presage's store, which keeps the
+//! whole message until then ([`copies`](super::copies)): a [`FileRef`] says
+//! where. So whatever isn't here when siggy stops, for whatever reason, is
+//! fetched the next time.
 //!
 //! The bytes go to a temporary file in the download directory. The app gives
 //! it its name when it shows it, by the signal-cli path's rules (#793): a

@@ -133,7 +133,7 @@ pub(super) struct Store {
 }
 
 impl Store {
-    fn with_admins(admins: &[Who]) -> Self {
+    pub(super) fn with_admins(admins: &[Who]) -> Self {
         Self {
             admins: admins.iter().map(|w| (group_id(), w.aci())).collect(),
         }
@@ -152,6 +152,9 @@ impl IdentityResolver for Store {
         self.admins
             .iter()
             .any(|(group, admin)| group == group_id && *admin == aci)
+    }
+    fn is_group_member(&self, _: &str, aci: &str) -> Option<bool> {
+        Some([Me, Alice, Carol].iter().any(|who| who.aci() == aci))
     }
 }
 
@@ -279,7 +282,7 @@ pub(super) fn poll(question: &str, options: &[&str], allow_multiple: bool) -> Pa
     (message, payload)
 }
 
-fn vote(author: Who, target: u64, options: &[u32], count: u32) -> Payload {
+pub(super) fn vote(author: Who, target: u64, options: &[u32], count: u32) -> Payload {
     let message = proto::DataMessage {
         poll_vote: Some(dm::PollVote {
             target_author_aci_binary: Some(author.bytes()),
@@ -439,7 +442,7 @@ fn payment(note: Option<&str>) -> Payload {
     )
 }
 
-fn admin_delete(author: Who, target: u64) -> Payload {
+pub(super) fn admin_delete(author: Who, target: u64) -> Payload {
     let message = proto::DataMessage {
         admin_delete: Some(dm::AdminDelete {
             target_author_aci_binary: Some(author.bytes()),

@@ -5,6 +5,7 @@
 //! siggy.db, as it does in siggy. Only the download itself is
 //! [`fake_wire`](super::fake_wire)'s.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,6 +14,7 @@ use presage::libsignal_service::proto;
 use presage::libsignal_service::proto::attachment_pointer::AttachmentIdentifier;
 use presage::model::messages::Received;
 use presage::store::{ContentsStore as _, Thread};
+use presage_store_sqlite::SqliteStore;
 use rstest::rstest;
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, LocalSet};
@@ -20,14 +22,17 @@ use tokio::task::{JoinHandle, LocalSet};
 use super::NativeBackend;
 use super::action_tests::linked_store;
 use super::attachments::{run_file_loop, temp_file};
+use super::copies::run_cleaner;
 use super::fake_wire::{File, server};
+use super::guarded_store::{GuardedStore, Use};
 use super::identities::Identities;
 use super::journal::JournalWriter;
-use super::profiles::fixtures as fx;
 use super::receive_parity_tests::Chat::{self, With};
 use super::receive_parity_tests::Who::{self, Alice, Carol, Me};
 use super::receive_parity_tests::{MASTER_KEY, Store, item, send_directory};
-use super::supervisor::{EngineEvent, EngineStatus, ItemSinks, ReceiveEngine, process_item};
+use super::supervisor::{
+    EngineEvent, EngineStatus, ItemSinks, ReceiveEngine, load_resolver, process_item, recover,
+};
 use crate::app::App;
 use crate::backend::Backend as _;
 use crate::db::Database;
@@ -35,14 +40,14 @@ use crate::signal::types::SignalEvent;
 
 const KEY: [u8; 64] = [0xC7; 64];
 const DIGEST: [u8; 32] = [0xD9; 32];
-const PHOTO: &[u8] = b"the photo";
+pub(super) const PHOTO: &[u8] = b"the photo";
 
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     chrono::Utc::now().timestamp_millis() as u64 - 5000
 }
 
 /// A file as the sender's phone describes it. The server knows it by `cdn`.
-fn file(cdn: &str, name: &str, content_type: &str) -> proto::AttachmentPointer {
+pub(super) fn file(cdn: &str, name: &str, content_type: &str) -> proto::AttachmentPointer {
     proto::AttachmentPointer {
         content_type: Some(content_type.into()),
         file_name: Some(name.into()),
@@ -54,11 +59,14 @@ fn file(cdn: &str, name: &str, content_type: &str) -> proto::AttachmentPointer {
     }
 }
 
-fn photo() -> proto::AttachmentPointer {
+pub(super) fn photo() -> proto::AttachmentPointer {
     file("photo-cdn", "photo.jpg", "image/jpeg")
 }
 
-fn message(body: Option<&str>, files: Vec<proto::AttachmentPointer>) -> proto::DataMessage {
+pub(super) fn message(
+    body: Option<&str>,
+    files: Vec<proto::AttachmentPointer>,
+) -> proto::DataMessage {
     proto::DataMessage {
         body: body.map(Into::into),
         attachments: files,
@@ -66,7 +74,7 @@ fn message(body: Option<&str>, files: Vec<proto::AttachmentPointer>) -> proto::D
     }
 }
 
-fn serve(cdn: &str, answer: File) {
+pub(super) fn serve(cdn: &str, answer: File) {
     server(|s| s.files.insert(cdn.into(), answer));
 }
 
@@ -74,16 +82,27 @@ fn asked() -> Vec<String> {
     server(|s| s.asked.clone())
 }
 
+pub(super) fn thread(chat: Chat) -> Thread {
+    match chat {
+        With(who) => Thread::Contact(super::receive_parity_tests::service_id(who)),
+        Chat::Group => Thread::Group(MASTER_KEY),
+    }
+}
+
 /// A row as the user sees it: what it says, and its picture.
 type Row = (String, Option<String>);
 
-struct Rig {
-    dir: PathBuf,
-    app: App,
+pub(super) struct Rig {
+    pub(super) dir: PathBuf,
+    pub(super) app: App,
     backend: NativeBackend,
     events: mpsc::UnboundedSender<EngineEvent>,
     status: watch::Sender<EngineStatus>,
-    files: JoinHandle<()>,
+    /// The engine's loops for files and for presage's copies.
+    loops: Vec<JoinHandle<()>>,
+    /// Who is an admin.
+    pub(super) directory: Store,
+    pub(super) blocked: HashSet<String>,
 }
 
 fn downloads(dir: &Path) -> PathBuf {
@@ -91,14 +110,15 @@ fn downloads(dir: &Path) -> PathBuf {
 }
 
 impl Rig {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let dir = crate::test_support::test_tempdir();
         linked_store(&dir).await;
-        Self::start(dir)
+        Self::start(dir).await
     }
 
-    fn start(dir: PathBuf) -> Self {
-        let db = Database::open(&dir.join("siggy.db")).unwrap();
+    pub(super) async fn start(dir: PathBuf) -> Self {
+        let siggy_db = dir.join("siggy.db");
+        let db = Database::open(&siggy_db).unwrap();
         let mut app = App::new(Me.key().to_string(), db, &dir.join("config.toml"));
         app.media.download_dir = downloads(&dir);
         app.load_from_db().unwrap();
@@ -110,6 +130,7 @@ impl Rig {
         let (wanted, wanted_rx) = mpsc::unbounded_channel();
         engine.files = wanted;
         let store = dir.join("store.sqlite");
+        let cleaner = tokio::task::spawn_local(run_cleaner(store.clone(), siggy_db));
         let files = tokio::task::spawn_local(run_file_loop(
             store.clone(),
             downloads(&dir),
@@ -120,62 +141,111 @@ impl Rig {
         let mut backend = NativeBackend::new();
         backend.engine = Some(engine);
         super::apply_status(&mut app, &EngineStatus::Connected);
-        Self {
+        let rig = Self {
             dir,
             app,
             backend,
             events,
             status,
-            files,
-        }
+            loops: vec![cleaner, files],
+            directory: Store::default(),
+            blocked: HashSet::new(),
+        };
+        rig.recover().await;
+        rig
+    }
+
+    /// A session of the engine starts.
+    pub(super) async fn recover(&self) {
+        let journal = JournalWriter::open(&self.dir.join("siggy.db")).unwrap();
+        self.recover_with(Some(&journal)).await;
+    }
+
+    pub(super) async fn recover_with(&self, journal: Option<&JournalWriter>) {
+        let store = self.store().await;
+        let own = (Me.aci(), Me.number().unwrap());
+        let mut resolver = load_resolver(&store, own.0, own.1).await;
+        let sinks = ItemSinks {
+            journal,
+            events: &self.events,
+            copies: Some(&store),
+        };
+        let (_blocked, blocked) = watch::channel(self.blocked.clone());
+        let recovered = recover(own.0, &mut resolver, &blocked, &sinks, async |_, _| {});
+        assert!(recovered.await.is_ok());
     }
 
     /// Killed, and started again.
-    async fn restart(self) -> Self {
-        self.files.abort();
-        let _ = self.files.await;
+    pub(super) async fn restart(self) -> Self {
+        let dir = self.stop().await;
+        Self::start(dir).await
+    }
+
+    /// Killed. Returns where its files are.
+    pub(super) async fn stop(self) -> PathBuf {
+        for task in self.loops {
+            task.abort();
+            let _ = task.await;
+        }
         let dir = self.dir.clone();
         drop((self.app, self.backend, self.events, self.status));
         let store = dir.join("store.sqlite");
         crate::instance_lock::release_for_process(&super::store::lock_file_for(&store));
-        Self::start(dir)
+        dir
+    }
+
+    /// The store as the engine that receives has it.
+    pub(super) async fn store(&self) -> GuardedStore {
+        let path = self.dir.join("store.sqlite");
+        let identities = Arc::new(Identities::open(&path));
+        let store = GuardedStore::open(path.to_str().unwrap(), identities, Use::Receiving);
+        store.await.unwrap()
     }
 
     /// `item` arrives: presage stores it, and the engine hands it over.
-    async fn arrive(&self, chat: Chat, item: &Received) {
-        let Received::Content(content) = item else {
-            panic!("no message");
-        };
-        let thread = match chat {
-            With(who) => Thread::Contact(super::receive_parity_tests::service_id(who)),
-            Chat::Group => Thread::Group(MASTER_KEY),
-        };
-        let store = fx::open_store(&self.dir).await;
-        store
-            .save_message(&thread, (**content).clone())
-            .await
-            .unwrap();
+    pub(super) async fn arrive(&self, chat: Chat, item: &Received) {
+        self.presage_saves(chat, item).await;
         self.map(item).await;
     }
 
-    async fn map(&self, item: &Received) {
-        let journal = JournalWriter::open(&self.dir.join("siggy.db")).unwrap();
-        let sinks = ItemSinks {
-            journal: Some(&journal),
-            events: &self.events,
+    pub(super) async fn presage_saves(&self, chat: Chat, item: &Received) {
+        let Received::Content(content) = item else {
+            panic!("no message");
         };
-        let (_blocked, blocked) = watch::channel(Default::default());
-        let store = Store::default();
-        let done = process_item(item, Me.aci(), &store, &blocked, &sinks, async |_| {});
+        let (store, chat) = (self.store().await, thread(chat));
+        let saved = store.save_message(&chat, (**content).clone());
+        saved.await.unwrap();
+    }
+
+    pub(super) async fn map(&self, item: &Received) {
+        let journal = JournalWriter::open(&self.dir.join("siggy.db")).unwrap();
+        let store = self.store().await;
+        self.map_with(item, Some(&journal), Some(&store)).await;
+    }
+
+    pub(super) async fn map_with(
+        &self,
+        item: &Received,
+        journal: Option<&JournalWriter>,
+        copies: Option<&SqliteStore>,
+    ) {
+        let sinks = ItemSinks {
+            journal,
+            events: &self.events,
+            copies,
+        };
+        let (_blocked, blocked) = watch::channel(self.blocked.clone());
+        let directory = &self.directory;
+        let done = process_item(item, Me.aci(), directory, &blocked, &sinks, async |_| {});
         assert!(done.await.is_ok());
     }
 
-    async fn queue_empty(&self) {
+    pub(super) async fn queue_empty(&self) {
         self.map(&Received::QueueEmpty).await;
     }
 
     /// siggy runs until `done`.
-    async fn until(&mut self, done: impl Fn(&Self) -> bool) {
+    pub(super) async fn until(&mut self, done: impl Fn(&Self) -> bool) {
         for _ in 0..2000 {
             self.backend.files.looked = None;
             self.backend.drain_events(&mut self.app);
@@ -188,11 +258,11 @@ impl Rig {
     }
 
     /// siggy runs until it has nothing to fetch for now.
-    async fn idle(&mut self) {
+    pub(super) async fn idle(&mut self) {
         self.until(|rig| !rig.backend.files.fetching).await;
     }
 
-    fn rows(&self) -> Vec<Row> {
+    pub(super) fn rows(&self) -> Vec<Row> {
         let mut chats: Vec<_> = self.app.store.conversations.iter().collect();
         chats.sort_by_key(|(id, _)| id.to_string());
         let rows = chats.into_iter().flat_map(|(_, chat)| &chat.messages);
@@ -200,7 +270,7 @@ impl Rig {
             .collect()
     }
 
-    fn bodies(&self) -> Vec<String> {
+    pub(super) fn bodies(&self) -> Vec<String> {
         self.rows().into_iter().map(|(body, _)| body).collect()
     }
 
@@ -219,7 +289,7 @@ impl Rig {
     }
 
     /// How many files siggy still waits for.
-    fn waiting(&self) -> i64 {
+    pub(super) fn waiting(&self) -> i64 {
         self.count("missing_files")
     }
 
@@ -235,16 +305,17 @@ impl Rig {
     }
 
     /// The row of a picture that is here.
-    fn shown(&self, name: &str) -> Row {
+    pub(super) fn shown(&self, name: &str) -> Row {
         let path = self.link(name);
         let uri = crate::handlers::signal::path_to_file_uri(&path);
         (format!("[image: {name}]({uri})"), Some(path))
     }
 }
 
-/// Run a test that has a file loop.
-async fn local(test: impl Future<Output = ()>) {
-    LocalSet::new().run_until(test).await;
+/// Run a test that has a file loop. In debug builds the futures of the store
+/// are too big for the stack of a test.
+pub(super) async fn local(test: impl Future<Output = ()>) {
+    LocalSet::new().run_until(Box::pin(test)).await;
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -373,8 +444,8 @@ async fn files_are_fetched_once_the_waiting_messages_are_in() {
     .await;
 }
 
-/// One file at a time: whatever is asked for is fetched, also if its message
-/// is deleted before its turn.
+/// One file at a time, so that none is fetched for a message that is deleted
+/// before its turn.
 #[tokio::test]
 async fn the_next_file_is_asked_for_when_the_last_one_is_done() {
     local(async {
@@ -514,7 +585,9 @@ async fn nothing_is_fetched_for_a_message_that_is_gone(
         rig.app.db.retry_missing_files().unwrap();
         rig.idle().await;
         assert_eq!(rig.saved(), []);
-        assert_eq!(asked().len(), if is_loading { 2 } else { 1 });
+        // Without presage's copy a file that was asked for isn't fetched.
+        let asked = asked().len();
+        assert!(asked == 1 || is_loading && asked == 2, "{asked}");
         assert_eq!(rig.count("attachment_files"), 0);
     })
     .await;

@@ -674,9 +674,9 @@ async fn many_changes_are_one_event() {
 
 // --- the whole way ---
 
-struct Rig {
-    app: App,
-    dir: PathBuf,
+pub(super) struct Rig {
+    pub(super) app: App,
+    pub(super) dir: PathBuf,
     file: PathBuf,
     store: SqliteStore,
     backend: NativeBackend,
@@ -702,7 +702,7 @@ fn open(dir: &std::path::Path) -> App {
 
 impl Rig {
     /// In the chat `chat` (an id in the app).
-    async fn new(chat: &str) -> Self {
+    pub(super) async fn new(chat: &str) -> Self {
         let dir = crate::test_support::test_tempdir();
         let file = linked_store(&dir).await;
         let store = fx::open_store(&dir).await;
@@ -743,8 +743,14 @@ impl Rig {
         self.backend.dispatch(&mut self.app, request).await;
     }
 
+    /// The app asks for `request`, and the engine answers.
+    pub(super) async fn request(&mut self, request: SendRequest) {
+        self.dispatch(request).await;
+        self.run();
+    }
+
     /// Type `line` and press Enter. Returns the message's time here.
-    async fn say(&mut self, line: &str) {
+    pub(super) async fn say(&mut self, line: &str) {
         self.app.input.buffer = line.to_string();
         self.app.input.cursor = line.len();
         let request = self.app.handle_input().expect("a request");
@@ -825,6 +831,7 @@ impl Rig {
         let sinks = ItemSinks {
             journal: Some(&journal),
             events: &self.events,
+            copies: None,
         };
         let own = uuid(Me);
         let told = supervisor::announce(item, &self.store, own, identities, &sinks);
@@ -848,7 +855,7 @@ impl Rig {
     }
 
     /// What `who` got, as text or kind of message.
-    fn got(&self, who: Who) -> Vec<String> {
+    pub(super) fn got(&self, who: Who) -> Vec<String> {
         let theirs = self.arrived.iter().filter(|(aci, _, _)| *aci == uuid(who));
         theirs.map(|(_, _, message)| kind(message)).collect()
     }
