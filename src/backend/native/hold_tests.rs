@@ -678,9 +678,9 @@ pub(super) struct Rig {
     pub(super) app: App,
     pub(super) dir: PathBuf,
     file: PathBuf,
-    store: SqliteStore,
+    pub(super) store: SqliteStore,
     pub(super) backend: NativeBackend,
-    events: mpsc::UnboundedSender<EngineEvent>,
+    pub(super) events: mpsc::UnboundedSender<EngineEvent>,
     _status: watch::Sender<EngineStatus>,
     commands: mpsc::UnboundedReceiver<SendCommand>,
     /// For the next [`Rig::run`].
@@ -694,7 +694,7 @@ pub(super) struct Rig {
     pub(super) groups: Groups,
 }
 
-fn open(dir: &std::path::Path) -> App {
+pub(super) fn open(dir: &std::path::Path) -> App {
     let db = Database::open(&dir.join("siggy.db")).unwrap();
     let mut app = App::new(Me.key().to_string(), db, &dir.join("config.toml"));
     app.load_from_db().unwrap();

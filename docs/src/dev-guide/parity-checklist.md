@@ -61,15 +61,18 @@ against Signal.
 | 25 | `--check`, `--send`, `--receive` and `--watch` | - |
 | 26 | `/group`: create a group. The phone shows it, with you as its only member and admin, without a message request, and its link is off | - |
 | 27 | Rename that group and set its timer, then turn it off. The phone shows each change once, and everything else in the group stays as it was | - |
+| 28 | Leave that group while you are alone in it. The phone shows that you left. In siggy the chat is in the archive, also after a restart, and a message in it fails | - |
+| 29 | Leave a group that has another admin. The others see it once, and nobody's role changes. As the only admin among others, siggy refuses | - |
+| 30 | Leave a group on the phone, and have an admin remove you from another. Both chats go to the archive, and come back once you are added again | - |
 
 ## Known gaps
 
 These work with signal-cli and not in the native build, so they are no failures
 of a run:
 
-- Change the name in your profile, add or remove group members, and leave a
-  group:
+- Change the name in your profile, and add or remove group members:
   [#999](https://github.com/johnsideserf/siggy/issues/999).
+- Decline an invitation to a group. Leaving says to do that on your phone.
 - Blocks and verified people from siggy are not passed on to your phone.
 - There is no native build for Windows.
 

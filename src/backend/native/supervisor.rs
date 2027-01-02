@@ -59,6 +59,7 @@ use crate::signal::types::{
 
 use super::attachments;
 use super::copies;
+use super::group_admin::{self, GroupState};
 use super::guarded_store::{Engine, GuardedStore, Use};
 use super::identities::Identities;
 use super::journal::{JournalEvent, JournalWriter};
@@ -487,7 +488,7 @@ async fn run_session(
         };
         // Also after an ignored item: whoever leaves a group says so when
         // they are no member any more.
-        if is_storage_manifest_fetch(&item, &own_aci) || is_group_change(&item) {
+        if is_directory_older(&store_handle, &resolver, &item, &own_aci).await {
             // presage synced from the storage service, or fetched the
             // changed group, before it yielded this item: re-read
             // what it wrote. Whether that sync worked, presage only
@@ -574,13 +575,13 @@ fn is_storage_manifest_fetch(item: &Received, own_aci: &str) -> bool {
         )
 }
 
-/// Whether a stream item says that a group changed: a member's update, or
-/// our own from another device.
-fn is_group_change(item: &Received) -> bool {
+/// The group that a message is in: a member's, or our own from another
+/// device.
+fn group_context(item: &Received) -> Option<&presage::libsignal_service::proto::GroupContextV2> {
     use presage::libsignal_service::content::ContentBody;
     use presage::libsignal_service::proto::sync_message::Content as SyncContent;
     let Received::Content(content) = item else {
-        return false;
+        return None;
     };
     let message = match &content.body {
         ContentBody::DataMessage(message) => Some(message),
@@ -590,11 +591,49 @@ fn is_group_change(item: &Received) -> bool {
         },
         _ => None,
     };
-    message
-        .and_then(|m| m.group_v2.as_ref())
+    message?.group_v2.as_ref()
+}
+
+/// Whether a stream item says that a group changed: a member's update, or
+/// our own from another device.
+fn is_group_change(item: &Received) -> bool {
+    group_context(item)
         .and_then(|group| group.group_change.as_ref())
         .is_some_and(|change| !change.is_empty())
 }
+
+/// Whether presage has learned something about the item's group since siggy
+/// last read the store. A message can also show that by its revision alone,
+/// and then we may have been removed or added.
+async fn has_group_moved(
+    store: &SqliteStore,
+    resolver: &StoreResolver,
+    item: &Received,
+    own_aci: &str,
+) -> bool {
+    let key = group_context(item).and_then(|group| group.master_key.as_deref());
+    let Some(key) = key.and_then(|key| <[u8; 32]>::try_from(key).ok()) else {
+        return false;
+    };
+    let known = resolver.groups.get(&key).copied();
+    group_admin::state(store, key, own_aci).await != known
+}
+
+/// Whether the directory that the app has may be older than the store.
+async fn is_directory_older(
+    store: &SqliteStore,
+    resolver: &StoreResolver,
+    item: &Received,
+    own_aci: &str,
+) -> bool {
+    is_storage_manifest_fetch(item, own_aci)
+        || is_group_change(item)
+        || has_group_moved(store, resolver, item, own_aci).await
+}
+
+/// Only one at a time: what was read from the store first has to get to the
+/// app first, or an old list shows us in a group that we have left.
+static RELOAD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Re-read contacts, groups and cached profiles from the store and send
 /// the app the directory. Runs at session start, after every storage sync,
@@ -605,6 +644,7 @@ pub(super) async fn reload_directory(
     own_e164: &str,
     event_tx: &mpsc::UnboundedSender<EngineEvent>,
 ) -> StoreResolver {
+    let _turn = RELOAD.lock().await;
     let resolver = load_resolver(store, own_aci, own_e164).await;
     emit_blocked(store, &resolver, event_tx).await;
     emit_directory(store, &resolver, own_aci, own_e164, event_tx).await;
@@ -975,6 +1015,8 @@ pub(super) struct StoreResolver {
     fallback_named: HashSet<String>,
     /// The group that the item at hand is for ([`read_group_roles`]).
     group_roles: Option<GroupRoles>,
+    /// By master key, as the app has them too.
+    groups: HashMap<[u8; 32], GroupState>,
 }
 
 /// The members of a group (ACIs), and whether each is an admin.
@@ -1140,9 +1182,12 @@ pub(super) async fn load_resolver(
         }
         Err(e) => debug_log::logf(format_args!("store contacts read failed: {e}")),
     }
+    let mut stored_groups = HashMap::new();
     match store.groups().await {
         Ok(groups) => {
-            for (_, group) in groups.flatten() {
+            for (master_key, group) in groups.flatten() {
+                let state = GroupState::of(store, master_key, &group, own_aci).await;
+                stored_groups.insert(master_key, state);
                 for member in &group.members {
                     let aci = member.aci.service_id_string();
                     candidates
@@ -1172,6 +1217,7 @@ pub(super) async fn load_resolver(
         profiles,
         fallback_named,
         group_roles: None,
+        groups: stored_groups,
     }
 }
 
@@ -1276,6 +1322,7 @@ async fn emit_directory(
                     members.push(key.clone());
                     member_uuids.push((key, aci));
                 }
+                let state = GroupState::of(store, master_key, &group, own_aci).await;
                 groups_out.push(Group {
                     id,
                     name: group.title.clone(),
@@ -1289,7 +1336,7 @@ async fn emit_directory(
                             .as_ref()
                             .map_or(0, |timer| i64::from(timer.duration)),
                     ),
-                    is_member: true,
+                    is_member: state.are_in,
                 });
             }
         }
@@ -2322,6 +2369,39 @@ mod tests {
         assert!(!is_group_change(&item(ALICE, 1, in_group(text(1)))));
         assert!(!is_group_change(&item(ALICE, 1, text(1))));
         assert!(!is_group_change(&Received::QueueEmpty));
+    }
+
+    /// A message whose revision made presage ask the server shows by itself
+    /// that we were removed or added: nobody has to send an update for that.
+    #[tokio::test]
+    async fn a_group_that_moved_triggers_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = profile_store(dir.path()).await;
+        let members = [(OWN, K3), (ALICE, K1)];
+        fx::save_group(&store, MASTER_KEY, "Crew", &members).await;
+        let theirs = item(ALICE, 1, in_group(text(1)));
+        let ours = item(OWN, 2, own_transcript(ALICE, in_group(text(2))));
+        for (marks, reloads) in [(false, false), (true, true), (true, false)] {
+            let resolver = load_resolver(&store, OWN, OWN_NUMBER).await;
+            if reloads {
+                store.mark_group_left(MASTER_KEY).await.unwrap();
+            }
+            assert_eq!(store.is_group_left(MASTER_KEY).await.unwrap(), marks);
+            for item in [&theirs, &ours] {
+                let older = is_directory_older(&store, &resolver, item, OWN).await;
+                assert_eq!(older, reloads);
+            }
+        }
+
+        // We are in it again.
+        let resolver = load_resolver(&store, OWN, OWN_NUMBER).await;
+        fx::save_group(&store, MASTER_KEY, "Crew", &members).await;
+        assert!(is_directory_older(&store, &resolver, &theirs, OWN).await);
+
+        let resolver = load_resolver(&store, OWN, OWN_NUMBER).await;
+        for item in [item(ALICE, 3, text(3)), Received::QueueEmpty] {
+            assert!(!is_directory_older(&store, &resolver, &item, OWN).await);
+        }
     }
 
     /// #873's regression risk, end to end: a stranger's message request
