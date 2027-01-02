@@ -720,9 +720,12 @@ pub(super) async fn run_typing_queue<F, Fut>(
 async fn send_typing(mut manager: Engine, typing: OutgoingTyping) {
     let ts = typing.timestamp_ms;
     if typing.is_group {
-        let Some((master_key, _)) = resolve_group(&manager, &typing.conv_id).await else {
-            debug_log::logf(format_args!("native typing: group not found"));
-            return;
+        let (master_key, _) = match resolve_group(&manager, &typing.conv_id).await {
+            Ok(group) => group,
+            Err(why) => {
+                debug_log::logf(format_args!("native typing: {why}"));
+                return;
+            }
         };
         let Some(identifier) = outgoing::group_identifier(&typing.conv_id) else {
             debug_log::logf(format_args!("native typing: malformed group id"));
@@ -1179,7 +1182,8 @@ pub(super) fn find_group(
     })
 }
 
-pub(super) async fn resolve_group(
+/// Find a stored group by its id. We may have left it: see [`resolve_group`].
+pub(super) async fn stored_group(
     manager: &Engine,
     group_id: &str,
 ) -> Option<(GroupMasterKeyBytes, u32)> {
@@ -1196,6 +1200,20 @@ pub(super) async fn resolve_group(
             .map(|(master_key, group)| (master_key, group.revision)),
         group_id,
     )
+}
+
+/// The group that something is sent to. Only if we are in it: presage would
+/// send to its members all the same.
+async fn resolve_group(
+    manager: &Engine,
+    group_id: &str,
+) -> Result<(GroupMasterKeyBytes, u32), &'static str> {
+    let (master_key, revision) = stored_group(manager, group_id).await.ok_or(NO_GROUP)?;
+    let own_aci = own_aci(manager).to_string();
+    match group_admin::state(manager.store(), master_key, &own_aci).await {
+        Some(state) if !state.are_in => Err(NOT_IN_GROUP),
+        _ => Ok((master_key, revision)),
+    }
 }
 
 /// Outgoing group DataMessage: the shared builder plus the group context.
@@ -1226,13 +1244,16 @@ async fn send_group_one(
     outgoing: Outgoing,
     event_tx: mpsc::UnboundedSender<EngineEvent>,
 ) {
-    let Some((master_key, revision)) = resolve_group(&manager, &group_id).await else {
-        debug_log::logf(format_args!(
-            "native group send: no master key for group {}",
-            debug_log::mask_phone(&group_id)
-        ));
-        fail_send(&event_tx, token, NO_GROUP);
-        return;
+    let (master_key, revision) = match resolve_group(&manager, &group_id).await {
+        Ok(group) => group,
+        Err(why) => {
+            debug_log::logf(format_args!(
+                "native group send: {}: {why}",
+                debug_log::mask_phone(&group_id)
+            ));
+            fail_send(&event_tx, token, why);
+            return;
+        }
     };
     let to = Destination::Group(master_key);
     if let Err(held) = check_held(&manager, &to).await {
@@ -1294,13 +1315,16 @@ async fn send_reaction(
     let ts = reaction.timestamp_ms;
     let own = own_number(&manager);
     if reaction.is_group {
-        let Some((master_key, revision)) = resolve_group(&manager, &reaction.conv_id).await else {
-            debug_log::logf(format_args!(
-                "native reaction: no master key for group {}",
-                debug_log::mask_phone(&reaction.conv_id)
-            ));
-            not_sent(&event_tx, REACTION, NO_GROUP);
-            return;
+        let (master_key, revision) = match resolve_group(&manager, &reaction.conv_id).await {
+            Ok(group) => group,
+            Err(why) => {
+                debug_log::logf(format_args!(
+                    "native reaction: {}: {why}",
+                    debug_log::mask_phone(&reaction.conv_id)
+                ));
+                not_sent(&event_tx, REACTION, why);
+                return;
+            }
         };
         let message = outgoing::with_group_context(message, &master_key, revision);
         let to = Destination::Group(master_key);
@@ -1350,6 +1374,7 @@ fn put_back_if_held(
 /// Why something can't be addressed.
 const NO_PERSON: &str = "no Signal identity for this conversation";
 const NO_GROUP: &str = "group not found";
+const NOT_IN_GROUP: &str = "you are not a member of this group";
 
 /// Status-bar names of the fire-and-forget operations.
 const REACTION: &str = "Reaction";
@@ -1419,13 +1444,16 @@ async fn send_edit(
     let rich = wire_rich(&manager, &edit.rich).await;
     let inner = outgoing::data_message(edit.body, ts, Vec::new(), rich);
     if edit.is_group {
-        let Some((master_key, revision)) = resolve_group(&manager, &edit.recipient).await else {
-            debug_log::logf(format_args!(
-                "native edit: no master key for group {}",
-                debug_log::mask_phone(&edit.recipient)
-            ));
-            fail_send(&event_tx, token, NO_GROUP);
-            return;
+        let (master_key, revision) = match resolve_group(&manager, &edit.recipient).await {
+            Ok(group) => group,
+            Err(why) => {
+                debug_log::logf(format_args!(
+                    "native edit: {}: {why}",
+                    debug_log::mask_phone(&edit.recipient)
+                ));
+                fail_send(&event_tx, token, why);
+                return;
+            }
         };
         // group_v2 goes INSIDE the edit's data message (Signal clients and
         // the native receive mapping read it there), and so does the
@@ -1471,13 +1499,16 @@ async fn send_delete(
     let ts = delete.timestamp_ms;
     let message = outgoing::delete_message(delete.target_timestamp, ts);
     if delete.is_group {
-        let Some((master_key, revision)) = resolve_group(&manager, &delete.recipient).await else {
-            debug_log::logf(format_args!(
-                "native delete: no master key for group {}",
-                debug_log::mask_phone(&delete.recipient)
-            ));
-            not_sent(&event_tx, DELETE, NO_GROUP);
-            return;
+        let (master_key, revision) = match resolve_group(&manager, &delete.recipient).await {
+            Ok(group) => group,
+            Err(why) => {
+                debug_log::logf(format_args!(
+                    "native delete: {}: {why}",
+                    debug_log::mask_phone(&delete.recipient)
+                ));
+                not_sent(&event_tx, DELETE, why);
+                return;
+            }
         };
         let message = outgoing::with_group_context(message, &master_key, revision);
         let to = Destination::Group(master_key);
@@ -1513,7 +1544,7 @@ async fn address(
     message: DataMessage,
 ) -> Result<(Destination, DataMessage), &'static str> {
     if is_group {
-        let (master_key, revision) = resolve_group(manager, conv_id).await.ok_or(NO_GROUP)?;
+        let (master_key, revision) = resolve_group(manager, conv_id).await?;
         let message = outgoing::with_group_context(message, &master_key, revision);
         return Ok((Destination::Group(master_key), message));
     }

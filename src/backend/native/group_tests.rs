@@ -1,5 +1,7 @@
-//! Creating and changing groups with the native engine (#999): from the
-//! user's keys to the group server, which is [`fake_wire`](super::fake_wire)'s.
+//! Creating, changing and leaving groups with the native engine (#999): from
+//! the user's keys to the group server, which is
+//! [`fake_wire`](super::fake_wire)'s. What comes after leaving is in
+//! [`leave_tests`](super::leave_tests).
 
 use crossterm::event::KeyCode;
 
@@ -18,9 +20,10 @@ enum Act {
     Create,
     Rename,
     Timer,
+    Leave,
 }
 
-const ACTS: [Act; 3] = [Act::Create, Act::Rename, Act::Timer];
+const ACTS: [Act; 4] = [Act::Create, Act::Rename, Act::Timer, Act::Leave];
 
 impl Act {
     /// As the user does it, from the menu or the composer.
@@ -31,6 +34,11 @@ impl Act {
             Self::Timer => {
                 rig.app.input.buffer = "/disappearing 1h".to_string();
                 return rig.app.handle_input().expect("a request");
+            }
+            Self::Leave => {
+                rig.app.transition_group_menu(GroupMenuHint::Leave);
+                let request = rig.app.handle_group_menu_key(KeyCode::Char('y'));
+                return request.expect("a request");
             }
         };
         rig.app.transition_group_menu(hint);
@@ -44,6 +52,7 @@ impl Act {
             Self::Create => "create Team",
             Self::Rename => "rename Team",
             Self::Timer => "timer 3600",
+            Self::Leave => "leave",
         }
     }
 
@@ -52,6 +61,7 @@ impl Act {
             Self::Create => "Created group \"Team\"",
             Self::Rename => "Renamed group to \"Team\"",
             Self::Timer => "Disappearing messages set to 1h",
+            Self::Leave => "Left group \"Crew\"",
         }
     }
 
@@ -60,16 +70,18 @@ impl Act {
             Self::Create => "Group \"Team\" not created",
             Self::Rename => "Group not renamed",
             Self::Timer => "Disappearing messages not changed",
+            Self::Leave => "Group not left",
         }
     }
 
     fn is_done(self, rig: &Rig) -> bool {
         let chats = &rig.app.store.conversations;
-        let crew = &chats[&group_id()];
+        let crew = || &chats[&group_id()];
         match self {
             Self::Create => chats.get(&new_group()).is_some_and(|c| c.name == "Team"),
-            Self::Rename => crew.name == "Team",
-            Self::Timer => crew.expiration_timer == 3600,
+            Self::Rename => crew().name == "Team",
+            Self::Timer => crew().expiration_timer == 3600,
+            Self::Leave => !chats.contains_key(&group_id()),
         }
     }
 }
@@ -170,6 +182,7 @@ async fn a_change_that_few_were_told_of_is_done_and_says_so() {
             assert_eq!(rig.groups.log, [act.asked(), "tell"]);
             let done = match act {
                 Act::Create => "The group is created",
+                Act::Leave => "You have left the group",
                 _ => "The group is changed",
             };
             let status = &rig.app.status_message;
@@ -267,7 +280,7 @@ async fn the_menu_has_a_gate_for_each_change() {
         (Rename, true),
         (AddMember, false),
         (RemoveMember, false),
-        (Leave, false),
+        (Leave, true),
     ] {
         let mut rig = rig().await;
         rig.app.transition_group_menu(hint);
@@ -297,12 +310,6 @@ async fn what_is_not_supported_never_gets_to_the_engine() {
                 members: members(),
             },
             GroupOp::RemoveMember,
-        ),
-        (
-            SendRequest::LeaveGroup {
-                group_id: group_id.clone(),
-            },
-            GroupOp::Leave,
         ),
     ] {
         let mut rig = rig().await;

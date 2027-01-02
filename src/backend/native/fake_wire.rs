@@ -23,7 +23,7 @@ use presage::libsignal_service::protocol::{
 use presage::libsignal_service::sender::AttachmentSpec;
 use presage::libsignal_service::session_store::SessionStoreExt as _;
 use presage::libsignal_service::zkgroup::GroupMasterKeyBytes;
-use presage::manager::{GroupEdit, Untold};
+use presage::manager::{GroupChangeError, GroupEdit, Untold};
 use presage::model::groups::{Group, Member};
 use presage::store::{ContentsStore as _, Store as _, Thread};
 use presage_store_sqlite::SqliteStoreError;
@@ -65,6 +65,8 @@ pub(super) struct Groups {
     pub(super) slow_start: std::time::Duration,
     /// The group is that way already.
     pub(super) has_it: bool,
+    /// We are not in the group any more, which our store doesn't know.
+    pub(super) out: bool,
     /// Our store doesn't take the group.
     pub(super) unsaved: bool,
     pub(super) untold: Untold,
@@ -138,8 +140,16 @@ pub(super) async fn change_group(
     ask(match &edit {
         GroupEdit::Title(name) => format!("rename {name}"),
         GroupEdit::Timer(seconds) => format!("timer {seconds}"),
+        GroupEdit::Leave => "leave".to_string(),
     })
     .await?;
+    if server(|s| s.groups.out) {
+        manager.store().mark_group_left(key).await.unwrap();
+        return match edit {
+            GroupEdit::Leave => Ok(None),
+            _ => Err(GroupChangeError::NotMember.to_string()),
+        };
+    }
     if server(|s| s.groups.has_it) {
         return Ok(None);
     }
@@ -148,6 +158,13 @@ pub(super) async fn change_group(
     match edit {
         GroupEdit::Title(name) => group.title = name,
         GroupEdit::Timer(duration) => group.disappearing_messages_timer = Some(Timer { duration }),
+        GroupEdit::Leave => {
+            let is_stored = !server(|s| s.groups.unsaved);
+            if is_stored {
+                manager.store().mark_group_left(key).await.unwrap();
+            }
+            return Ok(Some(GroupUpdate { is_stored }));
+        }
     }
     Ok(Some(save_group(&manager, key, group).await))
 }

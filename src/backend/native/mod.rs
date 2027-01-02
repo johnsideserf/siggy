@@ -37,6 +37,8 @@ mod identities;
 #[cfg(test)]
 mod identity_tests;
 pub mod journal;
+#[cfg(test)]
+mod leave_tests;
 pub mod linking;
 pub mod outgoing;
 #[cfg(test)]
@@ -51,6 +53,8 @@ pub mod send;
 pub mod store;
 pub mod supervisor;
 
+use std::collections::HashSet;
+
 use anyhow::Context as _;
 
 use crate::app::{App, SendRequest};
@@ -59,7 +63,7 @@ use crate::debug_log;
 use crate::domain::{GroupOp, ReadReceipt, Undo};
 use crate::handlers::{self, undo};
 use crate::signal::types::{
-    FetchedFile, IdentityInfo, LinkState, SendFailure, SendToken, SignalEvent,
+    FetchedFile, Group, IdentityInfo, LinkState, SendFailure, SendToken, SignalEvent,
 };
 
 use super::Backend;
@@ -83,6 +87,8 @@ pub struct NativeBackend {
     /// `/verify` has asked for the identities, and no answer came yet.
     listing: bool,
     files: FileRequests,
+    /// The groups that the engine has listed as left.
+    left_groups: HashSet<String>,
 }
 
 /// Which files the engine is asked for, and when (#1058).
@@ -104,6 +110,7 @@ impl NativeBackend {
             last_wire_ts: 0,
             listing: false,
             files: FileRequests::default(),
+            left_groups: HashSet::new(),
         }
     }
 
@@ -271,6 +278,27 @@ fn apply_journaled(app: &mut App, id: i64, event: SignalEvent) {
         debug_log::logf(format_args!("journal delete {id} failed: {e}"));
     }
     app.db.commit_batch();
+}
+
+/// A group list doesn't bring back the chat of a group we left: signal-cli's
+/// can be old. What does is the "Group updated" that signal-cli reports when
+/// we are added again. The engine has no such event, so this is from its
+/// list. `left`: what earlier lists called left.
+fn reopen_rejoined(app: &mut App, left: &mut HashSet<String>, groups: &[Group]) {
+    for group in groups {
+        if !group.is_member {
+            left.insert(group.id.clone());
+        } else if left.remove(&group.id) {
+            let now = chrono::Utc::now();
+            app.handle_signal_event(SignalEvent::SystemMessage {
+                conv_id: group.id.clone(),
+                is_group: true,
+                body: "Group updated".to_string(),
+                timestamp: now,
+                timestamp_ms: now.timestamp_millis(),
+            });
+        }
+    }
 }
 
 const RECONNECTING: &str = "native engine: reconnecting";
@@ -448,6 +476,9 @@ impl NativeBackend {
                                     self.files.fetching = false;
                                     self.files.looked = None;
                                 }
+                                SignalEvent::GroupList(groups) => {
+                                    reopen_rejoined(app, &mut self.left_groups, groups);
+                                }
                                 _ => {}
                             }
                             app.handle_signal_event(event);
@@ -485,8 +516,8 @@ impl Backend for NativeBackend {
     /// The others are still to be built (#999).
     fn supports_group_op(&self, op: GroupOp) -> bool {
         match op {
-            GroupOp::Create | GroupOp::Rename | GroupOp::Timer => true,
-            GroupOp::AddMember | GroupOp::RemoveMember | GroupOp::Leave => false,
+            GroupOp::Create | GroupOp::Rename | GroupOp::Timer | GroupOp::Leave => true,
+            GroupOp::AddMember | GroupOp::RemoveMember => false,
         }
     }
 
@@ -1103,6 +1134,9 @@ impl Backend for NativeBackend {
             }
             SendRequest::RenameGroup { group_id, name } => {
                 self.change_group(app, undo, Ok(GroupChange::Rename { group_id, name }));
+            }
+            SendRequest::LeaveGroup { group_id } => {
+                self.change_group(app, undo, Ok(GroupChange::Leave { group_id }));
             }
             other => {
                 let reason = format!(
